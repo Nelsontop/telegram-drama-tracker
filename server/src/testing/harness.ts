@@ -120,6 +120,8 @@ export interface CreateTestAppOptions {
   telegramReady?: boolean;
   setupExtra?: Record<string, unknown>;
   workerIntervalMs?: number;
+  /** Directory with built SPA files; defaults to a missing dir so static is disabled. */
+  staticDir?: string;
 }
 
 export async function createTestApp(options: CreateTestAppOptions = {}): Promise<TestApp> {
@@ -128,7 +130,7 @@ export async function createTestApp(options: CreateTestAppOptions = {}): Promise
     dataDir,
     downloadsDir: path.join(dataDir, 'downloads'),
     mediaDir: path.join(dataDir, 'media'),
-    staticDir: path.join(dataDir, 'no-public'),
+    staticDir: options.staticDir ?? path.join(dataDir, 'no-public'),
     adapterMode: 'mock',
     allowTestRoutes: true,
     workerEnabled: false,

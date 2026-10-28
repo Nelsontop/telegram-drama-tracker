@@ -2,7 +2,7 @@ import { existsSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
-import fastifyStatic from '@fastify/static';
+import fastifyStatic, { type SetHeadersResponse } from '@fastify/static';
 import { loadConfig, type AppConfig } from './config.ts';
 import { initRuntime } from './runtime.ts';
 import { closeDb, initDb, isDbInitialized, schemaVersion } from './db/index.ts';
@@ -31,6 +31,34 @@ function isPublicApi(method: string, urlPath: string, allowTestRoutes: boolean):
   if (urlPath === '/api/auth/login' && method === 'POST') return true;
   if (urlPath === '/api/auth/logout' && method === 'POST') return true;
   return false;
+}
+
+/** Vite emits content-hashed files under /assets, so they can be cached forever. */
+const HASHED_ASSET_CACHE_CONTROL = 'public, max-age=31536000, immutable';
+const HTML_CACHE_CONTROL = 'no-cache';
+
+function applyStaticHeaders(res: SetHeadersResponse, filePath: string, staticRoot: string): void {
+  // Judge by the path relative to the static root: ancestor directories of the
+  // deployment may themselves be named "assets" and must not make index.html
+  // immutable. Pre-compressed siblings keep working because their paths still
+  // start with "assets/".
+  const rel = path.relative(staticRoot, filePath).split(path.sep).join('/');
+  const hashed = rel.startsWith('assets/');
+  res.setHeader('cache-control', hashed ? HASHED_ASSET_CACHE_CONTROL : HTML_CACHE_CONTROL);
+  res.setHeader('vary', 'Accept-Encoding');
+}
+
+/** Respond to a missing static asset without falling back to the SPA document. */
+function sendMissingAsset(reply: FastifyReply): void {
+  void reply
+    .code(404)
+    .header('cache-control', 'no-store')
+    .type('text/plain; charset=utf-8')
+    .send('Not Found');
+}
+
+function isAssetPath(urlPath: string): boolean {
+  return urlPath === '/assets' || urlPath.startsWith('/assets/');
 }
 
 export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp> {
@@ -92,6 +120,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       prefix: '/',
       index: ['index.html'],
       wildcard: true,
+      // Headers come from setHeaders so send() cannot override them.
+      cacheControl: false,
+      // Serve pre-built .br/.gz siblings (scripts/precompress-assets.mjs).
+      preCompressed: true,
+      setHeaders: (res, filePath) => applyStaticHeaders(res, filePath, config.staticDir),
     });
     app.setNotFoundHandler((request, reply) => {
       const urlPath = request.url.split('?')[0] ?? '/';
@@ -99,13 +132,21 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
         void reply.code(404).send({ error: { code: 'not_found', message: '接口不存在' } });
         return;
       }
-      void reply.sendFile('index.html');
+      if (isAssetPath(urlPath)) {
+        sendMissingAsset(reply);
+        return;
+      }
+      void reply.code(200).sendFile('index.html');
     });
   } else {
     app.setNotFoundHandler((request, reply) => {
       const urlPath = request.url.split('?')[0] ?? '/';
       if (urlPath.startsWith('/api/')) {
         void reply.code(404).send({ error: { code: 'not_found', message: '接口不存在' } });
+        return;
+      }
+      if (isAssetPath(urlPath)) {
+        sendMissingAsset(reply);
         return;
       }
       void reply
