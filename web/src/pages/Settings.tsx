@@ -90,6 +90,7 @@ interface SettingsFormState {
   schedulerIntervalSeconds: string;
   maxTaskAttempts: string;
   workerConcurrency: string;
+  minDownloadSizeMb: string;
   autoArchive: boolean;
   allowLanAccess: boolean;
   networkProxyEnabled: boolean;
@@ -107,6 +108,7 @@ function formFrom(settings: AppSettings): SettingsFormState {
     schedulerIntervalSeconds: String(settings.schedulerIntervalSeconds ?? 3600),
     maxTaskAttempts: String(settings.maxTaskAttempts ?? 3),
     workerConcurrency: String(settings.workerConcurrency ?? 1),
+    minDownloadSizeMb: String(settings.minDownloadSizeMb ?? 500),
     autoArchive: Boolean(settings.autoArchive),
     allowLanAccess: Boolean(settings.allowLanAccess),
     networkProxyEnabled: Boolean(settings.networkProxyEnabled),
@@ -316,6 +318,13 @@ function splitAllowlist(text: string): string[] {
   return lines;
 }
 
+/**
+ * Bridge so the page-level "保存设置" button also persists the QQ form.
+ * QqBotCard registers its save handler on every render, before any
+ * loading/error return, so the bridge stays valid while QQ data is pending.
+ */
+let qqConfigSaver: (() => Promise<void>) | null = null;
+
 function QqBotCard() {
   const qq = useAsyncData(() => api.getQqStatus(), []);
   const sources = useAsyncData(() => api.listSources(), []);
@@ -367,7 +376,7 @@ function QqBotCard() {
       return;
     }
     setForm({ ...form, allowlistText: [...lines, groupOpenId].join('\n') });
-    setNotice({ tone: 'info', text: '已加入编辑中的白名单，保存 QQ 配置后生效' });
+    setNotice({ tone: 'info', text: '已加入编辑中的白名单，点右上角「保存设置」后生效' });
   };
 
   const handleSave = async () => {
@@ -494,6 +503,8 @@ function QqBotCard() {
       setLlmTesting(false);
     }
   };
+
+  qqConfigSaver = handleSave;
 
   if (qq.loading) {
     return (
@@ -980,9 +991,6 @@ function QqBotCard() {
           >
             刷新状态
           </Button>
-          <Button variant="primary" loading={saving} onClick={() => void handleSave()}>
-            保存 QQ 配置
-          </Button>
         </div>
       </div>
     </Card>
@@ -1298,9 +1306,15 @@ export function SettingsPage() {
       setSaveError('并发数需要在 1–4 之间');
       return;
     }
+    const minSize = parseIntInRange(form.minDownloadSizeMb, 0, 1048576);
+    if (minSize === null) {
+      setSaveError('最小文件体积需要在 0–1048576 MB 之间（0 = 不限制）');
+      return;
+    }
     patch.schedulerIntervalSeconds = interval;
     patch.maxTaskAttempts = attempts;
     patch.workerConcurrency = concurrency;
+    patch.minDownloadSizeMb = minSize;
 
     // Network proxy (IP + port) for the server-side headless browser.
     patch.networkProxyEnabled = form.networkProxyEnabled;
@@ -1329,6 +1343,7 @@ export function SettingsPage() {
       showFlash('success', '设置已保存');
       settings.reload();
       diagnostics.reload();
+      await qqConfigSaver?.();
     } catch (reason) {
       setSaveError(toApiError(reason).message);
     } finally {
@@ -1382,6 +1397,7 @@ export function SettingsPage() {
     <>
       <PageHeader
         title="设置"
+        className="settings-sticky-header"
         actions={
           <Button variant="primary" icon="check" loading={saving} disabled={!form} onClick={() => void handleSave()}>
             保存设置
@@ -1600,6 +1616,15 @@ export function SettingsPage() {
                     />
                   </Field>
                 </div>
+                <div className="form-grid two">
+                  <Field label="最小文件体积（MB）" hint="小于该值的资源一律跳过，0 = 不限制">
+                    <TextInput
+                      inputMode="numeric"
+                      value={form.minDownloadSizeMb}
+                      onChange={(event) => setForm({ ...form, minDownloadSizeMb: event.target.value })}
+                    />
+                  </Field>
+                </div>
                 <div className="row row-static">
                   <span className="row-main">
                     <span className="row-title">自动归档</span>
@@ -1667,12 +1692,6 @@ export function SettingsPage() {
                 {checkError ? <Notice tone="error">{checkError}</Notice> : null}
               </div>
             </Card>
-
-            <div className="card-foot standalone-foot">
-              <Button variant="secondary" loading={saving} onClick={() => void handleSave()}>
-                保存设置
-              </Button>
-            </div>
           </>
         ) : null}
       </AsyncSection>

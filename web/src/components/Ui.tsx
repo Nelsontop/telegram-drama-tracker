@@ -550,6 +550,7 @@ export function PageHeader({
   backLabel = '返回',
   eyebrow,
   actions,
+  className,
 }: {
   title: ReactNode;
   subtitle?: ReactNode;
@@ -557,9 +558,10 @@ export function PageHeader({
   backLabel?: string;
   eyebrow?: ReactNode;
   actions?: ReactNode;
+  className?: string;
 }) {
   return (
-    <header className="page-header-block">
+    <header className={'page-header-block' + (className ? ' ' + className : '')}>
       {backTo ? (
         <Link to={backTo} className="back-link">
           <Icon name="chevronLeft" size={18} />

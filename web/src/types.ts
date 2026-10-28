@@ -95,6 +95,7 @@ export interface AppSettings {
   maxTaskAttempts: number;
   autoArchive: boolean;
   workerConcurrency: number;
+  minDownloadSizeMb: number;
   allowLanAccess: boolean;
   networkProxyEnabled?: boolean;
   networkProxyHost?: string;
@@ -114,6 +115,7 @@ export interface SettingsPatch {
   maxTaskAttempts?: number;
   autoArchive?: boolean;
   workerConcurrency?: number;
+  minDownloadSizeMb?: number;
   allowLanAccess?: boolean;
   networkProxyEnabled?: boolean;
   networkProxyHost?: string;
@@ -528,6 +530,7 @@ export interface TaskDTO {
   nextRetryAt?: string | null;
   progressBytes?: number;
   totalBytes?: number | null;
+  speedBytesPerSec?: number | null;
   /** Archiving stage progress (schema 009); absent on historical tasks. */
   archivePhase?: 'copying' | 'verifying' | 'publishing' | null;
   archiveProgressBytes?: number;
