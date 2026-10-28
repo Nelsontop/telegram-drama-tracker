@@ -1,0 +1,284 @@
+/**
+ * QQ progress notifier (QQ02, research §3.5): turns download/archive task events
+ * into active group messages for dramas that were requested from this group in
+ * the last 24 hours.
+ *
+ * Rules:
+ *  - only `completed` / `failed` / `needs_review` task transitions are reported;
+ *  - per (group, drama) at most one active message per 60 seconds;
+ *  - active-message permission/quota errors (40034105 / 40034100) put that group
+ *    into a 30-minute backoff: audited once, never retried in a loop, and the
+ *    passive command flow keeps working normally;
+ *  - duplicate milestone per task+state is sent at most once (memory + DB check);
+ *  - sending failures are recorded in `qq_replies.error` and never break the
+ *    download pipeline or the event bus.
+ */
+
+import { all, get, run } from '../../db/index.ts';
+import { recordEvent, subscribeEvents, type AppEvent } from '../../events.ts';
+import { nowIso } from '../../lib/util.ts';
+import { getSettings } from '../settings.ts';
+import { computeDramaCoverage } from '../catalog.ts';
+import { truncateReplyText, sanitizeReplyText } from './commands.ts';
+import { isActiveBackoffResult, qqErrorCodeFromMessage } from './official.ts';
+import { getQqTransport } from './transport.ts';
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const ACTIVE_GROUP_WINDOW_MS = 60_000;
+/** 40034105 (no active-message permission) / 40034100 (active quota) cooldown. */
+const DEFAULT_ACTIVE_BACKOFF_MS = 30 * 60 * 1000;
+const DAILY_ACTIVE_LIMIT = 1000;
+const LIVE_TASK_STATES = [
+  'queued',
+  'downloading',
+  'verifying',
+  'archiving',
+  'waiting_network',
+  'waiting_storage',
+  'waiting_auth',
+  'retry_scheduled',
+];
+
+type Milestone = 'completed' | 'failed' | 'needs_review';
+
+interface TaskInfo {
+  id: number;
+  drama_id: number | null;
+  episode_id: number | null;
+  state: string;
+  error_code: string | null;
+}
+
+interface TrackedCommand {
+  id: number;
+  group_openid: string;
+}
+
+let unsubscribe: (() => void) | null = null;
+let activeWindowMs = ACTIVE_GROUP_WINDOW_MS;
+let activeBackoffMs = DEFAULT_ACTIVE_BACKOFF_MS;
+const lastActiveAt = new Map<string, number>();
+const sentMilestones = new Set<string>();
+/** group_openid → epoch ms until active pushes are suppressed. */
+const activeBackoffUntil = new Map<string, number>();
+
+export interface ProgressNotifierOptions {
+  /** Minimum gap between active messages for the same (group, drama). */
+  throttleMs?: number;
+  /** Cooldown after 40034105/40034100 (default 30 minutes, tests use small values). */
+  permissionBackoffMs?: number;
+}
+
+/** Subscribe to the app event stream; returns a stop function (idempotent). */
+export function startProgressNotifier(options: ProgressNotifierOptions = {}): () => void {
+  // Options are applied even on a repeated call so a leaked/kept subscription
+  // never keeps stale throttles (defensive; runtime stops this module on disable).
+  activeWindowMs = Math.max(0, options.throttleMs ?? ACTIVE_GROUP_WINDOW_MS);
+  activeBackoffMs = Math.max(
+    0,
+    options.permissionBackoffMs ?? DEFAULT_ACTIVE_BACKOFF_MS,
+  );
+  if (unsubscribe) return stopProgressNotifier;
+  unsubscribe = subscribeEvents((event) => {
+    void handleAppEvent(event).catch(() => undefined);
+  });
+  return stopProgressNotifier;
+}
+
+export function stopProgressNotifier(): void {
+  if (unsubscribe) unsubscribe();
+  unsubscribe = null;
+  activeWindowMs = ACTIVE_GROUP_WINDOW_MS;
+  activeBackoffMs = DEFAULT_ACTIVE_BACKOFF_MS;
+  lastActiveAt.clear();
+  sentMilestones.clear();
+  activeBackoffUntil.clear();
+}
+
+export function resetProgressNotifierForTests(): void {
+  stopProgressNotifier();
+}
+
+function milestoneFromEvent(event: AppEvent): { taskId: number; milestone: Milestone } | null {
+  if (event.category !== 'task' || event.refType !== 'task' || event.refId === null) return null;
+  const taskId = Number(event.refId);
+  if (!Number.isInteger(taskId) || taskId <= 0) return null;
+  const data = event.data as { to?: unknown; from?: unknown } | null;
+  const to = typeof data?.to === 'string' ? data.to : null;
+  if (to !== 'completed' && to !== 'failed' && to !== 'needs_review') return null;
+  if (data?.from === to) return null;
+  return { taskId, milestone: to };
+}
+
+function episodeLabel(task: TaskInfo): string {
+  if (task.episode_id === null) return '该集';
+  const episode = get<{ season_number: number; episode_number: number }>(
+    'SELECT season_number, episode_number FROM episodes WHERE id = ?',
+    task.episode_id,
+  );
+  if (!episode) return '该集';
+  // task-26: user-facing label, no SxxEyy technical form.
+  return `第 ${episode.episode_number} 集`;
+}
+
+function milestoneText(
+  task: TaskInfo,
+  milestone: Milestone,
+  dramaTitle: string,
+): string | null {
+  const label = episodeLabel(task);
+  if (milestone === 'completed') {
+    const live = get<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM download_tasks
+       WHERE drama_id = ? AND state IN (${LIVE_TASK_STATES.map(() => '?').join(',')})`,
+      task.drama_id,
+      ...LIVE_TASK_STATES,
+    );
+    const remaining = Number(live?.n ?? 0);
+    const coverage = task.drama_id === null ? null : computeDramaCoverage(task.drama_id);
+    if (coverage && coverage.totalKnown && coverage.missingTotal === 0 && remaining === 0) {
+      // task-26: plain-text card, no error codes / technical terms.
+      return `✅ 《${dramaTitle}》已全部完成\n\n📺 共 ${coverage.have} 集已入库`;
+    }
+    return `✅ 《${dramaTitle}》${label}已入库`;
+  }
+  if (milestone === 'failed') {
+    return `❌ 《${dramaTitle}》${label}下载失败\n\n可在网页任务中心重试`;
+  }
+  return `⚠️ 《${dramaTitle}》${label}需要人工处理\n\n请在网页任务中心处理`;
+}
+
+function groupsTrackingDrama(dramaId: number, since: string): TrackedCommand[] {
+  const rows = all<TrackedCommand>(
+    `SELECT id, group_openid FROM qq_commands
+     WHERE drama_id = ? AND state = 'done' AND created_at >= ?
+     ORDER BY id DESC`,
+    dramaId,
+    since,
+  );
+  const byGroup = new Map<string, TrackedCommand>();
+  for (const row of rows) {
+    if (!byGroup.has(row.group_openid)) byGroup.set(row.group_openid, row);
+  }
+  return [...byGroup.values()];
+}
+
+function activeSentToday(groupOpenId: string): number {
+  const dayStart = new Date();
+  dayStart.setUTCHours(0, 0, 0, 0);
+  const row = get<{ n: number }>(
+    `SELECT COUNT(*) AS n FROM qq_replies r
+     JOIN qq_commands c ON c.id = r.command_id
+     WHERE r.kind = 'active' AND c.group_openid = ? AND r.sent_at >= ?`,
+    groupOpenId,
+    dayStart.toISOString(),
+  );
+  return Number(row?.n ?? 0);
+}
+
+export async function processProgressEventForTests(event: AppEvent): Promise<void> {
+  await handleAppEvent(event);
+}
+
+async function handleAppEvent(event: AppEvent): Promise<void> {
+  try {
+    const settings = getSettings();
+    if (!settings.qqNotifyEnabled) return;
+    const milestoneInfo = milestoneFromEvent(event);
+    if (!milestoneInfo) return;
+    const dedupeKey = `${milestoneInfo.taskId}:${milestoneInfo.milestone}`;
+    if (sentMilestones.has(dedupeKey)) return;
+
+    const task = get<TaskInfo>(
+      'SELECT id, drama_id, episode_id, state, error_code FROM download_tasks WHERE id = ?',
+      milestoneInfo.taskId,
+    );
+    if (!task || task.drama_id === null) return;
+    const drama = get<{ title: string }>('SELECT title FROM dramas WHERE id = ?', task.drama_id);
+    if (!drama) return;
+    const text = milestoneText(task, milestoneInfo.milestone, drama.title);
+    if (!text) return;
+    const clean = sanitizeReplyText(truncateReplyText(text), 900);
+    if (clean === '') return;
+
+    const since = new Date(Date.now() - DAY_MS).toISOString();
+    const targets = groupsTrackingDrama(task.drama_id, since);
+    if (targets.length === 0) {
+      sentMilestones.add(dedupeKey);
+      return;
+    }
+    const transport = getQqTransport();
+    for (const target of targets) {
+      const throttleKey = `${target.group_openid}:${task.drama_id}`;
+      const now = Date.now();
+      // 40034105/40034100 cooldown: do not hammer the platform or flood audit rows.
+      if (now < (activeBackoffUntil.get(target.group_openid) ?? 0)) continue;
+      const last = lastActiveAt.get(throttleKey) ?? 0;
+      if (now - last < activeWindowMs) continue;
+      if (activeSentToday(target.group_openid) >= DAILY_ACTIVE_LIMIT) continue;
+      // Cross-process/restart dedupe: same audit row means it was already sent.
+      const already = get<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM qq_replies WHERE command_id = ? AND kind = 'active' AND text = ? AND ok = 1",
+        target.id,
+        clean,
+      );
+      if (Number(already?.n ?? 0) > 0) continue;
+      const result = await transport
+        .sendActive(target.group_openid, clean)
+        .catch((error: unknown) => ({ ok: false, error: (error as Error)?.message ?? 'send failed' }));
+      const error = result.ok ? null : sanitizeReplyText(result.error ?? '发送失败', 200);
+      try {
+        const seqRow = get<{ seq: number }>(
+          'SELECT COALESCE(MAX(msg_seq), 0) + 1 AS seq FROM qq_replies WHERE command_id = ?',
+          target.id,
+        );
+        run(
+          `INSERT INTO qq_replies (command_id, msg_seq, kind, text, ok, error, sent_at)
+           VALUES (?, ?, 'active', ?, ?, ?, ?)`,
+          target.id,
+          Number(seqRow?.seq ?? 1),
+          clean,
+          result.ok ? 1 : 0,
+          error,
+          nowIso(),
+        );
+      } catch {
+        /* audit failures must not break the event bus */
+      }
+      if (result.ok) {
+        lastActiveAt.set(throttleKey, now);
+      } else if (isActiveBackoffResult(result)) {
+        // Active-message permission/quota failure: back off this group and audit
+        // the degradation exactly once instead of retrying at every milestone.
+        const code =
+          (result as { errorCode?: string }).errorCode !== undefined
+            ? Number.parseInt((result as { errorCode?: string }).errorCode ?? '', 10)
+            : qqErrorCodeFromMessage(result.error);
+        const wasActive = (activeBackoffUntil.get(target.group_openid) ?? 0) > now;
+        activeBackoffUntil.set(target.group_openid, now + activeBackoffMs);
+        if (!wasActive) {
+          try {
+            recordEvent({
+              severity: 'warning',
+              category: 'qq',
+              message: `QQ 主动消息受限${Number.isFinite(code) ? `（code ${code}）` : ''}，该群暂停主动推送 ${Math.max(
+                1,
+                Math.round(activeBackoffMs / 60_000),
+              )} 分钟；被动回复不受影响`,
+              data: {
+                code: Number.isFinite(code) ? code : null,
+                groupOpenId: target.group_openid,
+                backoffMs: activeBackoffMs,
+              },
+            });
+          } catch {
+            /* audit failures must not break the event bus */
+          }
+        }
+      }
+    }
+    sentMilestones.add(dedupeKey);
+  } catch {
+    /* progress reporting is best-effort */
+  }
+}

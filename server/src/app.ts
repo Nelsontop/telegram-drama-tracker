@@ -1,0 +1,152 @@
+import { existsSync, readdirSync } from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
+import fastifyStatic from '@fastify/static';
+import { loadConfig, type AppConfig } from './config.ts';
+import { initRuntime } from './runtime.ts';
+import { closeDb, initDb, isDbInitialized, schemaVersion } from './db/index.ts';
+import { getSessionAdmin } from './auth/store.ts';
+import { isMutationAllowed, readSessionToken } from './auth/http.ts';
+import { AppError, errors, toAppError } from './lib/errors.ts';
+import { getAdapter } from './runtime.ts';
+
+export interface BuildAppOptions {
+  config?: AppConfig;
+  configOverrides?: Partial<AppConfig>;
+}
+
+export interface BuiltApp {
+  app: FastifyInstance;
+  config: AppConfig;
+}
+
+const routesDir = path.join(import.meta.dirname, 'routes');
+
+function isPublicApi(method: string, urlPath: string, allowTestRoutes: boolean): boolean {
+  if (urlPath.startsWith('/api/_test/')) return allowTestRoutes;
+  if (urlPath === '/api/health' || urlPath.startsWith('/api/health/')) return true;
+  if (urlPath === '/api/setup/status') return true;
+  if (urlPath === '/api/setup' && method === 'POST') return true;
+  if (urlPath === '/api/auth/login' && method === 'POST') return true;
+  if (urlPath === '/api/auth/logout' && method === 'POST') return true;
+  return false;
+}
+
+export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp> {
+  const config = options.config ?? loadConfig(options.configOverrides ?? {});
+  await initRuntime(config);
+  if (!isDbInitialized()) initDb(path.join(config.dataDir, 'app.db'));
+
+  const app = Fastify({
+    logger:
+      config.logLevel === 'silent'
+        ? false
+        : { level: config.logLevel, redact: ['req.headers.cookie', 'req.headers.authorization'] },
+    bodyLimit: 1024 * 1024,
+  });
+
+  app.addHook('onRequest', async (request: FastifyRequest, reply: FastifyReply) => {
+    const urlPath = request.url.split('?')[0] ?? '/';
+    if (!urlPath.startsWith('/api/')) return;
+
+    if (request.method !== 'GET' && request.method !== 'HEAD' && request.method !== 'OPTIONS') {
+      if (!isMutationAllowed(request)) {
+        await reply
+          .code(403)
+          .send({ error: { code: 'forbidden', message: '缺少同源客户端标记' } });
+        return;
+      }
+    }
+    if (isPublicApi(request.method, urlPath, config.allowTestRoutes)) return;
+
+    const token = readSessionToken(request);
+    const admin = token ? getSessionAdmin(token) : null;
+    if (!admin) {
+      await reply.code(401).send({ error: { code: 'unauthorized', message: '请先登录' } });
+      return;
+    }
+    request.admin = admin;
+  });
+
+  app.setErrorHandler((error: unknown, request: FastifyRequest, reply: FastifyReply) => {
+    const appError =
+      error instanceof AppError
+        ? error
+        : (error as { statusCode?: number; code?: string }).statusCode === 400
+          ? errors.badRequest('请求格式不合法')
+          : toAppError(error);
+    if (appError.statusCode >= 500) request.log.error({ err: error }, 'request failed');
+    void reply.code(appError.statusCode).send({
+      error: {
+        code: appError.code,
+        message: appError.message,
+        ...(appError.details === undefined ? {} : { details: appError.details }),
+      },
+    });
+  });
+
+  if (existsSync(path.join(config.staticDir, 'index.html'))) {
+    await app.register(fastifyStatic, {
+      root: config.staticDir,
+      prefix: '/',
+      index: ['index.html'],
+      wildcard: true,
+    });
+    app.setNotFoundHandler((request, reply) => {
+      const urlPath = request.url.split('?')[0] ?? '/';
+      if (urlPath.startsWith('/api/')) {
+        void reply.code(404).send({ error: { code: 'not_found', message: '接口不存在' } });
+        return;
+      }
+      void reply.sendFile('index.html');
+    });
+  } else {
+    app.setNotFoundHandler((request, reply) => {
+      const urlPath = request.url.split('?')[0] ?? '/';
+      if (urlPath.startsWith('/api/')) {
+        void reply.code(404).send({ error: { code: 'not_found', message: '接口不存在' } });
+        return;
+      }
+      void reply
+        .code(404)
+        .type('text/plain; charset=utf-8')
+        .send('前端尚未构建：请先运行 npm run build:web');
+    });
+  }
+
+  await registerRoutes(app);
+
+  app.addHook('onClose', async () => {
+    try {
+      await getAdapter().shutdown();
+    } catch {
+      /* adapter may already be closed */
+    }
+    closeDb();
+  });
+
+  return { app, config };
+}
+
+async function registerRoutes(app: FastifyInstance): Promise<void> {
+  const files = readdirSync(routesDir)
+    .filter((file) => file.endsWith('.ts') && !file.startsWith('_') && file !== 'index.ts')
+    .sort();
+  for (const file of files) {
+    const module = (await import(pathToFileURL(path.join(routesDir, file)).href)) as {
+      register?: (instance: FastifyInstance) => void | Promise<void>;
+      default?: (instance: FastifyInstance) => void | Promise<void>;
+    };
+    const register = module.register ?? module.default;
+    if (!register) continue;
+    await register(app);
+  }
+  const testRoutesPath = path.join(routesDir, '_test.ts');
+  if (existsSync(testRoutesPath)) {
+    const module = (await import(pathToFileURL(testRoutesPath).href)) as {
+      register?: (instance: FastifyInstance) => void | Promise<void>;
+    };
+    if (module.register) await module.register(app);
+  }
+}

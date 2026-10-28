@@ -1,0 +1,2043 @@
+/**
+ * QQ command workflow (QQ02): `想看/追/订阅` → drama resolve/create → source
+ * binding → subscription + immediate scan → staged text replies; plus
+ * `状态`/`帮助`/`选 N`.
+ *
+ * Reuses the existing pipeline end-to-end (catalog → scheduler.scanSubscriptionNow
+ * → task-queue → download worker). No download/archive logic is duplicated here.
+ * All outbound text is sanitized (plain text, no URLs/paths/secrets) and passive
+ * replies are capped at the platform's 5-per-message limit.
+ */
+
+import { all, get, run } from '../../db/index.ts';
+import { recordEvent } from '../../events.ts';
+import { nowIso } from '../../lib/util.ts';
+import type { QqIncomingMessage } from './transport.ts';
+import { getQqTransport } from './transport.ts';
+import { getSettings } from '../settings.ts';
+import { enqueueDramaMetadata } from '../metadata/queue.ts';
+import {
+  computeDramaCoverage,
+  getSubscriptionForDrama,
+  saveSubscription,
+  type SubscriptionDTO,
+} from '../catalog.ts';
+import { scanSubscriptionNow, type ManualScanResult } from '../scheduler.ts';
+import type { Quality } from '../matcher.ts';
+import {
+  bindSourceForDrama,
+  bindToSource,
+  scanMovieResourceHints,
+  type BindInput,
+  type BindResult,
+  type MovieResourceHint,
+} from './bind.ts';
+import { createDramaForTitle, getDramaById, resolveDramaTitle } from './resolve.ts';
+import {
+  parseQqCommand,
+  sanitizeReplyText,
+  truncateReplyText,
+  uniqueKeywords,
+  QQ_HELP_TEXT,
+  type ParsedQqCommand,
+  type QqCommandKind,
+} from './commands.ts';
+import { analyzeQqText, composeQqUserReply, type QqIntent, type QqReplyActionTaken, type QqReplyFacts } from './llm.ts';
+import {
+  isActiveBackoffResult,
+  qqErrorCodeFromMessage,
+  type QqSendFailure,
+} from './official.ts';
+import { retryTask as retryDownloadTask } from '../task-queue.ts';
+
+const PASSIVE_REPLY_LIMIT = 5;
+const COMMAND_WINDOW_MS = 60_000;
+const FINAL_REPLY_MAX_ATTEMPTS_DEFAULT = 5;
+const FINAL_REPLY_RETRY_MS_DEFAULT = 30_000;
+const ACTIVE_BACKOFF_MS_DEFAULT = 30 * 60 * 1000;
+const FINAL_REPLY_FLUSH_MS_DEFAULT = 30_000;
+const PENDING_CHOICE_STATES = ['awaiting_choice', 'awaiting_source_choice'];
+
+const UNKNOWN_REPLY = '没听懂这条指令。可用：想看 <剧名> / 状态 [剧名] / 选 N / 帮助。';
+const CHOOSE_FORMAT_REPLY = '请回复 选 1、选 2 这样的数字。';
+const FALLBACK_ACTIONS = '可以发：想看 <剧名> / 状态 [剧名] / 选 N / 帮助。';
+
+/** Positive integer env override (tests use tiny values); blank/invalid keeps default. */
+function envMs(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? Math.trunc(value) : fallback;
+}
+
+function finalReplyMaxAttempts(): number {
+  return Math.max(1, envMs('QQ_FINAL_REPLY_MAX_ATTEMPTS', FINAL_REPLY_MAX_ATTEMPTS_DEFAULT));
+}
+
+function finalReplyRetryMs(): number {
+  return envMs('QQ_FINAL_REPLY_RETRY_MS', FINAL_REPLY_RETRY_MS_DEFAULT);
+}
+
+function activeBackoffMs(): number {
+  return envMs('QQ_ACTIVE_BACKOFF_MS', ACTIVE_BACKOFF_MS_DEFAULT);
+}
+
+/** Plain-language quality label for user-visible replies (no p/i jargon). */
+function qualityLabel(quality: string | null | undefined): string {
+  switch (quality) {
+    case '2160p':
+      return '4K';
+    case '1080p':
+      return '1080P';
+    case '720p':
+      return '720P';
+    case '480p':
+      return '480P';
+    default:
+      return '实际可用';
+  }
+}
+
+/* ------------------------------- task-19: existing-drama status-aware reply */
+
+/** Task states that mean "something is already happening; do not start another". */
+const ACTIVE_DOWNLOAD_STATES = new Set([
+  'queued',
+  'downloading',
+  'verifying',
+  'archiving',
+  'waiting_network',
+  'waiting_storage',
+  'waiting_auth',
+  'retry_scheduled',
+]);
+
+interface DramaTaskSummary {
+  id: number;
+  state: string;
+  progress_bytes: number;
+  total_bytes: number | null;
+  error_code: string | null;
+  target_quality: string | null;
+  archive_phase: string | null;
+  archive_progress_bytes: number;
+  archive_total_bytes: number | null;
+}
+
+function latestDramaTask(dramaId: number): DramaTaskSummary | null {
+  return (
+    get<DramaTaskSummary>(
+      `SELECT id, state, progress_bytes, total_bytes, error_code, target_quality,
+              archive_phase, archive_progress_bytes, archive_total_bytes
+         FROM download_tasks WHERE drama_id = ? ORDER BY id DESC LIMIT 1`,
+      dramaId,
+    ) ?? null
+  );
+}
+
+function countArchivedMedia(dramaId: number): number {
+  const row = get<{ n: number }>(
+    "SELECT COUNT(*) AS n FROM media_files WHERE drama_id = ? AND verify_state != 'missing'",
+    dramaId,
+  );
+  return Number(row?.n ?? 0);
+}
+
+/** Read the facts a status-aware reply is allowed to mention (contract §5.4). */
+function buildDramaReplyFacts(
+  dramaId: number,
+  subscription: SubscriptionDTO,
+  actionTaken: QqReplyActionTaken,
+): QqReplyFacts {
+  const drama = getDramaById(dramaId);
+  const coverage = computeDramaCoverage(dramaId);
+  const latest = latestDramaTask(dramaId);
+  const downloadPercent =
+    latest !== null && latest.progress_bytes > 0 && latest.total_bytes !== null && latest.total_bytes > 0
+      ? Math.min(100, Math.round((latest.progress_bytes / latest.total_bytes) * 100))
+      : null;
+  // task-23: while archiving, the meaningful progress is the media-library copy
+  // (download itself is already 100%), so replies must not say "下载 100%".
+  const archiving = latest !== null && (latest.state === 'archiving' || latest.archive_phase !== null);
+  const archivePercent =
+    latest !== null &&
+    latest.archive_total_bytes !== null &&
+    latest.archive_total_bytes > 0 &&
+    latest.archive_progress_bytes >= 0
+      ? Math.min(100, Math.round((latest.archive_progress_bytes / latest.archive_total_bytes) * 100))
+      : null;
+  const progressPercent = archiving ? archivePercent : downloadPercent;
+  return {
+    title: drama.title,
+    mediaType: readDramaMediaType(dramaId),
+    archivedCount: countArchivedMedia(dramaId),
+    totalKnown: coverage.totalKnown,
+    missingTotal: coverage.totalKnown ? coverage.missingTotal : null,
+    quality: latest?.target_quality ?? subscription.qualityPref ?? null,
+    latestTask:
+      latest === null
+        ? null
+        : {
+            state: latest.state,
+            progressPercent,
+            archivePhase: latest.archive_phase ?? null,
+            archiveProgressPercent: archivePercent,
+            archiveTotalBytes: latest.archive_total_bytes ?? null,
+            error: latest.error_code ?? null,
+          },
+    actionTaken,
+  };
+}
+
+/** Compose (LLM first, deterministic template on failure) and send the reply. */
+async function replyFromDramaFacts(
+  ctx: CommandContext,
+  dramaId: number,
+  subscription: SubscriptionDTO,
+  actionTaken: QqReplyActionTaken,
+): Promise<{ source: 'llm' | 'template'; facts: QqReplyFacts }> {
+  const facts = buildDramaReplyFacts(dramaId, subscription, actionTaken);
+  const composed = await composeQqUserReply({
+    text: ctx.msg.text ?? '',
+    groupOpenId: ctx.msg.groupOpenId,
+    facts,
+  });
+  await reply(ctx, composed.text);
+  return { source: composed.source, facts };
+}
+
+/**
+ * Map a sanitized LLM failure reason to a sentence ordinary users understand
+ * (contract §5.3). The raw error/正文/密钥 never reaches the group.
+ */
+function humanizeLlmFallbackReason(error: string | null): string {
+  const value = String(error ?? '');
+  if (/超时|timeout/i.test(value)) return '刚才联网分析超时了，请再发一次试试。';
+  if (/HTTP\s*40[13]|Invalid credential|鉴权|unauthorized/i.test(value)) {
+    return 'AI 助手的登录凭据失效了，请在网页设置里重新填写 API Key。';
+  }
+  if (/HTTP\s*429|限流|rate.?limit/i.test(value)) return 'AI 助手太忙了，请稍后再试。';
+  if (/HTTP\s*5\d\d|网络|请求失败|响应/i.test(value)) {
+    return 'AI 助手暂时连不上，请稍后再试。';
+  }
+  return '我刚才没听清楚，请换一种说法或再发一次试试。';
+}
+
+/** Fixed replies for the intent-layer outcomes (contract §5.2). */
+const UNSUPPORTED_REPLY =
+  '这个追剧操作暂不支持。QQ 群只开放：想看 <剧名> / 状态 [剧名] / 选 N / 帮助；其它追剧操作请到网页端处理。';
+const REJECT_REPLY =
+  '我只处理追剧相关的操作，不做其它事情。\n可以发「想看 <剧名>」「状态 [剧名]」「选 N」或「帮助」。';
+
+const LIVE_QUEUE_STATES = [
+  'queued',
+  'downloading',
+  'verifying',
+  'archiving',
+  'waiting_network',
+  'waiting_storage',
+  'waiting_auth',
+  'retry_scheduled',
+];
+
+export interface QqCommandRow {
+  id: number;
+  provider: string;
+  group_openid: string;
+  message_id: string;
+  member_openid: string | null;
+  member_role: string | null;
+  raw_text: string;
+  command: string | null;
+  args_json: string;
+  state: string;
+  drama_id: number | null;
+  subscription_id: number | null;
+  task_ids_json: string;
+  error: string | null;
+  reply_count: number;
+  intent_source: string | null;
+  intent_json: string | null;
+  /** Package 3: exactly-one final reply bookkeeping (migration 012). */
+  final_reply_sent: number;
+  final_reply_text: string | null;
+  final_reply_state: string;
+  final_reply_attempts: number;
+  final_reply_error: string | null;
+  final_reply_at: string | null;
+  final_reply_next_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface QqWorkflowResult {
+  kind: QqCommandKind;
+  commandId: number | null;
+  ignored?: 'duplicate' | 'group_not_allowed' | 'disabled' | 'rate_limited' | 'group_disallowed';
+  state: string | null;
+  replies: string[];
+}
+
+/** Result of the production async entry point (ack now, final reply later). */
+export interface QqAsyncDispatchResult {
+  kind: QqCommandKind;
+  commandId: number | null;
+  ignored?: QqWorkflowResult['ignored'];
+  /** True when the ack was accepted by the transport (passive or active fallback). */
+  acked: boolean;
+  /** True when the command was handed to the background per-group queue. */
+  queued: boolean;
+}
+
+export interface QqDeliveryStats {
+  pending: number;
+  sending: number;
+  failed: number;
+  sent: number;
+  skipped: number;
+  oldestPendingAt: string | null;
+}
+
+interface ChoiceCandidate {
+  kind: 'drama' | 'source';
+  dramaId?: number;
+  title?: string;
+  sourceId?: number;
+  matchedEpisodes?: number;
+  bestQuality?: string | null;
+  qualityFallback?: boolean;
+}
+
+interface ChoiceArgs {
+  kind: 'drama' | 'source';
+  candidates: ChoiceCandidate[];
+}
+
+interface CommandContext {
+  msg: QqIncomingMessage;
+  command: QqCommandRow;
+  settings: ReturnType<typeof getSettings>;
+  replies: string[];
+  /** Background mode: collect replies and send them as one active final message. */
+  collect?: boolean;
+  /** The async entry point already sent the immediate ack. */
+  ackSent?: boolean;
+}
+
+/* ------------------------------------------------------------ persistence */
+
+function nowMs(): number {
+  return Date.now();
+}
+
+function upsertGroup(message: QqIncomingMessage): { allowed: boolean } {
+  const now = nowIso();
+  run(
+    `INSERT INTO qq_groups (group_openid, title, allowed, default_source_id, first_seen_at, last_seen_at)
+     VALUES (?, NULL, 1, NULL, ?, ?)
+     ON CONFLICT(group_openid) DO UPDATE SET last_seen_at = excluded.last_seen_at`,
+    message.groupOpenId,
+    now,
+    now,
+  );
+  const row = get<{ allowed: number }>(
+    'SELECT allowed FROM qq_groups WHERE group_openid = ?',
+    message.groupOpenId,
+  );
+  return { allowed: row?.allowed !== 0 };
+}
+
+function insertCommand(message: QqIncomingMessage): { command: QqCommandRow | null; duplicate: boolean } {
+  const now = nowIso();
+  const result = run(
+    `INSERT INTO qq_commands
+       (provider, group_openid, message_id, member_openid, member_role, raw_text, command,
+        args_json, state, task_ids_json, reply_count, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, NULL, '{}', 'received', '[]', 0, ?, ?)
+     ON CONFLICT(provider, message_id) DO NOTHING`,
+    message.provider,
+    message.groupOpenId,
+    message.messageId,
+    message.memberOpenId,
+    message.memberRole,
+    String(message.text ?? ''),
+    now,
+    now,
+  );
+  const row = get<QqCommandRow>(
+    'SELECT * FROM qq_commands WHERE provider = ? AND message_id = ?',
+    message.provider,
+    message.messageId,
+  );
+  return { command: row ?? null, duplicate: result.changes === 0 };
+}
+
+function updateCommand(
+  commandId: number,
+  patch: {
+    command?: string;
+    argsJson?: string;
+    state?: string;
+    dramaId?: number | null;
+    subscriptionId?: number | null;
+    taskIds?: number[];
+    error?: string | null;
+    replyCount?: number;
+    intentSource?: string | null;
+    intentJson?: string | null;
+  },
+): void {
+  const sets: string[] = [];
+  const params: (string | number | null)[] = [];
+  if (patch.command !== undefined) {
+    sets.push('command = ?');
+    params.push(patch.command);
+  }
+  if (patch.argsJson !== undefined) {
+    sets.push('args_json = ?');
+    params.push(patch.argsJson);
+  }
+  if (patch.state !== undefined) {
+    sets.push('state = ?');
+    params.push(patch.state);
+  }
+  if (patch.dramaId !== undefined) {
+    sets.push('drama_id = ?');
+    params.push(patch.dramaId);
+  }
+  if (patch.subscriptionId !== undefined) {
+    sets.push('subscription_id = ?');
+    params.push(patch.subscriptionId);
+  }
+  if (patch.taskIds !== undefined) {
+    sets.push('task_ids_json = ?');
+    params.push(JSON.stringify(patch.taskIds));
+  }
+  if (patch.error !== undefined) {
+    sets.push('error = ?');
+    params.push(patch.error);
+  }
+  if (patch.replyCount !== undefined) {
+    sets.push('reply_count = ?');
+    params.push(patch.replyCount);
+  }
+  if (patch.intentSource !== undefined) {
+    sets.push('intent_source = ?');
+    params.push(patch.intentSource);
+  }
+  if (patch.intentJson !== undefined) {
+    sets.push('intent_json = ?');
+    params.push(patch.intentJson);
+  }
+  sets.push('updated_at = ?');
+  params.push(nowIso());
+  params.push(commandId);
+  run(`UPDATE qq_commands SET ${sets.join(', ')} WHERE id = ?`, ...params);
+}
+
+function countCommands(where: string, since: string, ...params: (string | number | null)[]): number {
+  const row = get<{ n: number }>(
+    `SELECT COUNT(*) AS n FROM qq_commands WHERE created_at >= ? AND ${where}`,
+    since,
+    ...params,
+  );
+  return Number(row?.n ?? 0);
+}
+
+function rateLimited(
+  message: QqIncomingMessage,
+  settings: ReturnType<typeof getSettings>,
+): boolean {
+  const since = new Date(nowMs() - COMMAND_WINDOW_MS).toISOString();
+  const perUser = countCommands('member_openid = ?', since, message.memberOpenId);
+  const perGroup = countCommands('group_openid = ?', since, message.groupOpenId);
+  return (
+    perUser > Math.max(1, settings.qqRateLimitPerUserPerMinute) ||
+    perGroup > Math.max(1, settings.qqRateLimitPerGroupPerMinute)
+  );
+}
+
+function recordReply(
+  commandId: number,
+  kind: 'passive' | 'active',
+  text: string,
+  ok: boolean,
+  error: string | null,
+): number {
+  const seqRow = get<{ seq: number }>(
+    'SELECT COALESCE(MAX(msg_seq), 0) + 1 AS seq FROM qq_replies WHERE command_id = ?',
+    commandId,
+  );
+  const seq = Number(seqRow?.seq ?? 1);
+  run(
+    `INSERT INTO qq_replies (command_id, msg_seq, kind, text, ok, error, sent_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    commandId,
+    seq,
+    kind,
+    text,
+    ok ? 1 : 0,
+    error,
+    nowIso(),
+  );
+  return seq;
+}
+
+function errorSummary(error: unknown): string {
+  const code = (error as { code?: string } | null)?.code;
+  if (typeof code === 'string' && code !== '') return `错误码 ${code}`;
+  return '暂时不可用';
+}
+
+/* ---------------------------------------------------------------- replies */
+
+async function reply(ctx: CommandContext, text: string): Promise<boolean> {
+  const clean = sanitizeReplyText(truncateReplyText(String(text ?? '')));
+  if (clean === '') return false;
+  if (ctx.collect === true) {
+    // Background mode: no passive sends (the msg_id expires long before the
+    // scan finishes). Everything is delivered as one active final message.
+    ctx.replies.push(clean);
+    return true;
+  }
+  const countRow = get<{ n: number }>(
+    'SELECT COUNT(*) AS n FROM qq_replies WHERE command_id = ? AND kind = ?',
+    ctx.command.id,
+    'passive',
+  );
+  const passiveCount = Number(countRow?.n ?? 0);
+  const transport = getQqTransport();
+  if (passiveCount >= PASSIVE_REPLY_LIMIT) {
+    // Passive window exhausted: fall back to one throttled active message.
+    const since = new Date(nowMs() - COMMAND_WINDOW_MS).toISOString();
+    const recentActive = get<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM qq_replies r JOIN qq_commands c ON c.id = r.command_id WHERE r.kind = 'active' AND c.group_openid = ? AND r.sent_at >= ?",
+      ctx.msg.groupOpenId,
+      since,
+    );
+    if (Number(recentActive?.n ?? 0) > 0) {
+      recordReply(ctx.command.id, 'active', clean, false, '主动消息节流');
+      return false;
+    }
+    const result = await transport
+      .sendActive(ctx.msg.groupOpenId, clean)
+      .catch((error: unknown) => ({ ok: false, error: errorSummary(error) }));
+    recordReply(ctx.command.id, 'active', clean, result.ok === true, result.ok ? null : result.error ?? '发送失败');
+    if (result.ok) ctx.replies.push(clean);
+    return result.ok === true;
+  }
+  const result = await transport
+    .reply({ groupOpenId: ctx.msg.groupOpenId, messageId: ctx.msg.messageId }, clean)
+    .catch((error: unknown) => ({ ok: false, error: errorSummary(error) }));
+  const seq = recordReply(ctx.command.id, 'passive', clean, result.ok === true, result.ok ? null : result.error ?? '发送失败');
+  updateCommand(ctx.command.id, { replyCount: seq });
+  if (result.ok) ctx.replies.push(clean);
+  return result.ok === true;
+}
+
+/* ------------------------------------------------ final reply delivery (P3) */
+
+/**
+ * Active-message backoff per group. Mirrors progress.ts: 40034105 (no active
+ * permission) / 40034100 (active quota) stop active pushes for 30 minutes.
+ * Pending final replies stay in the DB and are retried after the cooldown.
+ */
+const activeBackoffUntil = new Map<string, number>();
+const activeBackoffNoted = new Set<string>();
+let finalReplyFlusher: ReturnType<typeof setInterval> | null = null;
+
+function isPassiveExpiredResult(result: { ok: boolean; error?: string }): boolean {
+  const enriched = result as QqSendFailure;
+  if (enriched.errorKind === 'passive_expired' || enriched.errorCode === '40034005') return true;
+  return qqErrorCodeFromMessage(result.error) === 40034005;
+}
+
+function sendFailureMessage(result: { ok: boolean; error?: string }): string {
+  return sanitizeReplyText(result.error ?? '发送失败', 200);
+}
+
+function markActiveBackoff(groupOpenId: string): void {
+  const now = Date.now();
+  const wasActive = (activeBackoffUntil.get(groupOpenId) ?? 0) > now;
+  activeBackoffUntil.set(groupOpenId, now + activeBackoffMs());
+  if (wasActive || activeBackoffNoted.has(groupOpenId)) return;
+  activeBackoffNoted.add(groupOpenId);
+  try {
+    recordEvent({
+      severity: 'warning',
+      category: 'qq',
+      message: 'qq.final_reply_deferred',
+      data: {
+        type: 'qq.final_reply_deferred',
+        groupOpenId,
+        backoffMs: activeBackoffMs(),
+      },
+    });
+  } catch {
+    /* observability must never break delivery */
+  }
+}
+
+function activeBackoffRemaining(groupOpenId: string): number {
+  return Math.max(0, (activeBackoffUntil.get(groupOpenId) ?? 0) - Date.now());
+}
+
+/**
+ * Deliver the single final reply for a command. Idempotent: a command whose
+ * `final_reply_sent` is 1 (or whose row is already in `sending`) is never sent
+ * again. Failures stay `pending` with bounded attempts, or become `failed`
+ * (observable + event) once the cap is reached.
+ */
+export async function deliverFinalReply(commandId: number): Promise<
+  'sent' | 'deferred' | 'retry' | 'failed' | 'skipped' | 'busy' | 'missing'
+> {
+  const row = get<QqCommandRow>('SELECT * FROM qq_commands WHERE id = ?', commandId);
+  if (!row) return 'missing';
+  if (Number(row.final_reply_sent) !== 0 || row.final_reply_state === 'sent') return 'sent';
+  const text = sanitizeReplyText(String(row.final_reply_text ?? ''));
+  if (text === '') {
+    run(
+      `UPDATE qq_commands
+          SET final_reply_sent = 1, final_reply_state = 'skipped', final_reply_at = ?, updated_at = ?
+        WHERE id = ? AND final_reply_sent = 0`,
+      nowIso(),
+      nowIso(),
+      commandId,
+    );
+    return 'skipped';
+  }
+  const now = Date.now();
+  const nextAt = row.final_reply_next_at ? Date.parse(row.final_reply_next_at) : 0;
+  if (Number.isFinite(nextAt) && nextAt > now) return 'deferred';
+  const backoffMs = activeBackoffRemaining(row.group_openid);
+  if (backoffMs > 0) {
+    run(
+      `UPDATE qq_commands SET final_reply_state = 'pending', final_reply_next_at = ?, updated_at = ?
+        WHERE id = ? AND final_reply_sent = 0`,
+      new Date(now + backoffMs).toISOString(),
+      nowIso(),
+      commandId,
+    );
+    return 'deferred';
+  }
+
+  // Claim the row so concurrent flushers/duplicate events cannot double-send.
+  const claimed = run(
+    `UPDATE qq_commands SET final_reply_state = 'sending', updated_at = ?
+      WHERE id = ? AND final_reply_sent = 0 AND final_reply_state != 'sending'`,
+    nowIso(),
+    commandId,
+  );
+  if (claimed.changes === 0) return 'busy';
+
+  const attempts = Number(row.final_reply_attempts ?? 0) + 1;
+  const transport = getQqTransport();
+  const result = await transport
+    .sendActive(row.group_openid, text)
+    .catch((error: unknown) => ({ ok: false, error: errorSummary(error) }));
+  if (result.ok === true) {
+    run(
+      `UPDATE qq_commands
+          SET final_reply_sent = 1, final_reply_state = 'sent', final_reply_attempts = ?,
+              final_reply_error = NULL, final_reply_at = ?, final_reply_next_at = NULL, updated_at = ?
+        WHERE id = ?`,
+      attempts,
+      nowIso(),
+      nowIso(),
+      commandId,
+    );
+    recordReply(commandId, 'active', text, true, null);
+    activeBackoffNoted.delete(row.group_openid);
+    return 'sent';
+  }
+
+  const error = sendFailureMessage(result);
+  if (isActiveBackoffResult(result)) {
+    markActiveBackoff(row.group_openid);
+    run(
+      `UPDATE qq_commands
+          SET final_reply_state = 'pending', final_reply_attempts = ?, final_reply_error = ?,
+              final_reply_next_at = ?, updated_at = ?
+        WHERE id = ?`,
+      attempts,
+      error,
+      new Date(Date.now() + activeBackoffMs()).toISOString(),
+      nowIso(),
+      commandId,
+    );
+    return 'deferred';
+  }
+
+  if (attempts >= finalReplyMaxAttempts()) {
+    run(
+      `UPDATE qq_commands
+          SET final_reply_state = 'failed', final_reply_attempts = ?, final_reply_error = ?,
+              final_reply_next_at = NULL, updated_at = ?
+        WHERE id = ?`,
+      attempts,
+      error,
+      nowIso(),
+      commandId,
+    );
+    try {
+      recordEvent({
+        severity: 'error',
+        category: 'qq',
+        refType: 'qq_command',
+        refId: commandId,
+        message: 'qq.final_reply_failed',
+        data: {
+          type: 'qq.final_reply_failed',
+          commandId,
+          attempts,
+          groupOpenId: row.group_openid,
+        },
+      });
+    } catch {
+      /* observability must never break delivery */
+    }
+    return 'failed';
+  }
+
+  run(
+    `UPDATE qq_commands
+        SET final_reply_state = 'pending', final_reply_attempts = ?, final_reply_error = ?,
+            final_reply_next_at = ?, updated_at = ?
+      WHERE id = ?`,
+    attempts,
+    error,
+    new Date(Date.now() + finalReplyRetryMs()).toISOString(),
+    nowIso(),
+    commandId,
+  );
+  return 'retry';
+}
+
+/** Persist the collected background replies as this command's final message. */
+async function finalizeCommand(commandId: number, replies: string[]): Promise<void> {
+  const text = sanitizeReplyText(truncateReplyText(replies.join('\n')));
+  if (text === '') {
+    run(
+      `UPDATE qq_commands
+          SET final_reply_sent = 1, final_reply_state = 'skipped', final_reply_at = ?, updated_at = ?
+        WHERE id = ? AND final_reply_sent = 0`,
+      nowIso(),
+      nowIso(),
+      commandId,
+    );
+    return;
+  }
+  run(
+    `UPDATE qq_commands
+        SET final_reply_text = ?, final_reply_state = 'pending', final_reply_next_at = NULL, updated_at = ?
+      WHERE id = ? AND final_reply_sent = 0`,
+    text,
+    nowIso(),
+    commandId,
+  );
+  await deliverFinalReply(commandId);
+}
+
+/** Retry due pending final replies (called by the runtime timer and tests). */
+export async function flushPendingFinalReplies(limit = 20): Promise<number> {
+  const due = all<{ id: number }>(
+    `SELECT id FROM qq_commands
+      WHERE final_reply_sent = 0 AND final_reply_state = 'pending'
+        AND (final_reply_next_at IS NULL OR final_reply_next_at <= ?)
+      ORDER BY id ASC LIMIT ?`,
+    nowIso(),
+    limit,
+  );
+  let delivered = 0;
+  for (const row of due) {
+    const outcome = await deliverFinalReply(row.id);
+    if (outcome === 'sent' || outcome === 'skipped') delivered += 1;
+  }
+  return delivered;
+}
+
+/** Start the periodic retry loop (runtime start). Idempotent; returns stop. */
+export function startFinalReplyFlusher(): () => void {
+  // A crash during send leaves rows in `sending`; no live sender exists now.
+  run(
+    `UPDATE qq_commands SET final_reply_state = 'pending', updated_at = ?
+      WHERE final_reply_sent = 0 AND final_reply_state = 'sending'`,
+    nowIso(),
+  );
+  if (!finalReplyFlusher) {
+    finalReplyFlusher = setInterval(() => {
+      void flushPendingFinalReplies().catch(() => undefined);
+    }, envMs('QQ_FINAL_REPLY_FLUSH_MS', FINAL_REPLY_FLUSH_MS_DEFAULT));
+    finalReplyFlusher.unref?.();
+  }
+  return stopFinalReplyFlusher;
+}
+
+export function stopFinalReplyFlusher(): void {
+  if (finalReplyFlusher) clearInterval(finalReplyFlusher);
+  finalReplyFlusher = null;
+}
+
+/** Observability for `/api/qq/status`: never contains message text. */
+export function qqFinalReplyStats(): QqDeliveryStats {
+  const row = get<{
+    pending: number;
+    sending: number;
+    failed: number;
+    sent: number;
+    skipped: number;
+    oldest: string | null;
+  }>(
+    `SELECT
+       SUM(CASE WHEN final_reply_sent = 0 AND final_reply_state = 'pending' THEN 1 ELSE 0 END) AS pending,
+       SUM(CASE WHEN final_reply_sent = 0 AND final_reply_state = 'sending' THEN 1 ELSE 0 END) AS sending,
+       SUM(CASE WHEN final_reply_sent = 0 AND final_reply_state = 'failed' THEN 1 ELSE 0 END) AS failed,
+       SUM(CASE WHEN final_reply_sent = 1 AND final_reply_state != 'skipped' THEN 1 ELSE 0 END) AS sent,
+       SUM(CASE WHEN final_reply_state = 'skipped' THEN 1 ELSE 0 END) AS skipped,
+       MIN(CASE WHEN final_reply_sent = 0 THEN created_at END) AS oldest
+     FROM qq_commands`,
+  );
+  return {
+    pending: Number(row?.pending ?? 0),
+    sending: Number(row?.sending ?? 0),
+    failed: Number(row?.failed ?? 0),
+    sent: Number(row?.sent ?? 0),
+    skipped: Number(row?.skipped ?? 0),
+    oldestPendingAt: row?.oldest ?? null,
+  };
+}
+
+/* -------------------------------------------------- per-group serialization */
+
+const groupQueues = new Map<string, Promise<void>>();
+const groupQueueDepth = new Map<string, number>();
+
+/**
+ * Run a background command after every earlier command of the same group.
+ * Different groups keep independent tails and therefore run in parallel; this
+ * is the only guard preventing concurrent scans on the shared Playwright page.
+ */
+function enqueueForGroup<T>(groupOpenId: string, task: () => Promise<T>): Promise<T> {
+  const previous = groupQueues.get(groupOpenId) ?? Promise.resolve();
+  groupQueueDepth.set(groupOpenId, (groupQueueDepth.get(groupOpenId) ?? 0) + 1);
+  const runTask = previous.catch(() => undefined).then(task);
+  const tail = runTask
+    .then(
+      () => undefined,
+      () => undefined,
+    )
+    .finally(() => {
+      const depth = (groupQueueDepth.get(groupOpenId) ?? 1) - 1;
+      if (depth <= 0) {
+        groupQueueDepth.delete(groupOpenId);
+        if (groupQueues.get(groupOpenId) === tail) groupQueues.delete(groupOpenId);
+      } else {
+        groupQueueDepth.set(groupOpenId, depth);
+      }
+    });
+  groupQueues.set(groupOpenId, tail);
+  return runTask;
+}
+
+/** Test/diagnostic hook: pending background commands for one group. */
+export function pendingCommandsForGroup(groupOpenId: string): number {
+  return groupQueueDepth.get(groupOpenId) ?? 0;
+}
+
+/** Wait until every queued background command of a group has finished. */
+export async function waitForGroupIdle(groupOpenId: string): Promise<void> {
+  await (groupQueues.get(groupOpenId) ?? Promise.resolve());
+}
+
+/** Reset in-memory delivery/queue state between tests. */
+export function resetQqWorkflowStateForTests(): void {
+  stopFinalReplyFlusher();
+  groupQueues.clear();
+  groupQueueDepth.clear();
+  activeBackoffUntil.clear();
+  activeBackoffNoted.clear();
+}
+
+function otherDramaTitles(excludeId: number): string[] {
+  const rows = all<{ title: string; aliases_json: string }>(
+    'SELECT title, aliases_json FROM dramas WHERE id != ?',
+    excludeId,
+  );
+  const titles: string[] = [];
+  for (const row of rows) {
+    titles.push(row.title);
+    try {
+      const aliases = JSON.parse(row.aliases_json) as unknown;
+      if (Array.isArray(aliases)) {
+        for (const alias of aliases) {
+          if (typeof alias === 'string') titles.push(alias);
+        }
+      }
+    } catch {
+      /* ignore malformed aliases */
+    }
+  }
+  return titles.slice(0, 20);
+}
+
+function subscriptionInputFrom(
+  sub: SubscriptionDTO,
+  overrides: Partial<SubscriptionDTO> = {},
+): {
+  sourceId: number;
+  include: string[];
+  exclude: string[];
+  qualityPref: SubscriptionDTO['qualityPref'];
+  startEpisode: number | null;
+  scheduleIntervalSeconds: number;
+  timezone: string;
+  enabled: boolean;
+} {
+  return {
+    sourceId: overrides.sourceId ?? sub.sourceId,
+    include: overrides.include ?? sub.include,
+    exclude: overrides.exclude ?? sub.exclude,
+    qualityPref:
+      overrides.qualityPref !== undefined ? overrides.qualityPref : sub.qualityPref,
+    startEpisode: overrides.startEpisode !== undefined ? overrides.startEpisode : sub.startEpisode,
+    scheduleIntervalSeconds:
+      overrides.scheduleIntervalSeconds ?? sub.scheduleIntervalSeconds,
+    timezone: overrides.timezone ?? sub.timezone,
+    enabled: overrides.enabled ?? sub.enabled,
+  };
+}
+
+interface CandidateStats {
+  matched: number;
+  needsReview: number;
+  episodes: number;
+}
+
+function candidateStats(subscriptionId: number): CandidateStats {
+  const matched = get<{ n: number }>(
+    "SELECT COUNT(DISTINCT COALESCE(season_number, 1) || 'x' || episode_number) AS n FROM candidates WHERE subscription_id = ? AND verdict = 'matched' AND episode_number IS NOT NULL",
+    subscriptionId,
+  );
+  const needsReview = get<{ n: number }>(
+    "SELECT COUNT(*) AS n FROM candidates WHERE subscription_id = ? AND verdict = 'needs_review'",
+    subscriptionId,
+  );
+  return {
+    matched: Number(matched?.n ?? 0),
+    needsReview: Number(needsReview?.n ?? 0),
+    episodes: Number(matched?.n ?? 0),
+  };
+}
+
+async function scanSafely(subscriptionId: number): Promise<{ scan: ManualScanResult | null; error: string | null }> {
+  try {
+    // task-12: read the newest page here. The source cursor belongs to the
+    // scheduled old-history sweep and may already point *older* than the messages
+    // bind just matched; reusing it would leave the subscription with 0 tasks.
+    const scan = await scanSubscriptionNow(subscriptionId, {
+      queueMissing: true,
+      fromLatest: true,
+    });
+    return { scan, error: null };
+  } catch (error) {
+    return { scan: null, error: errorSummary(error) };
+  }
+}
+
+/* ------------------------------------------------------------ watch flow */
+
+/* ------------------------------------------------------ media type / metadata */
+
+const DEFAULT_METADATA_BIND_WAIT_MS = 8_000;
+const MAX_METADATA_BIND_WAIT_MS = 60_000;
+
+type DramaMediaType = 'tv' | 'movie' | 'unknown';
+
+/**
+ * Metadata enrichment for a newly created drama, mirroring the web
+ * `POST /api/dramas` path. Returns the queue promise so the watch flow can wait a
+ * bounded time for the movie/tv classification; synchronous failures (queue
+ * module unavailable/misconfigured) resolve to `null` instead of throwing.
+ */
+function enqueueMetadataForNewDrama(dramaId: number): Promise<unknown> | null {
+  try {
+    return enqueueDramaMetadata(dramaId).catch(() => undefined);
+  } catch {
+    /* background enrichment must never affect the reply path */
+    return null;
+  }
+}
+
+/** Bounded metadata wait; overridable for tests (QQ_METADATA_WAIT_MS). */
+function metadataBindWaitMs(): number {
+  const raw = process.env.QQ_METADATA_WAIT_MS;
+  // `Number('')` is 0 — an unset/blank variable must fall back to the default.
+  if (raw === undefined || raw.trim() === '') return DEFAULT_METADATA_BIND_WAIT_MS;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0) return DEFAULT_METADATA_BIND_WAIT_MS;
+  return Math.min(MAX_METADATA_BIND_WAIT_MS, Math.trunc(value));
+}
+
+/**
+ * Wait at most `QQ_METADATA_WAIT_MS` (default 8s) for metadata before binding.
+ * A timeout, provider failure or disabled queue simply continues immediately.
+ */
+async function waitForMetadataBeforeBind(promise: Promise<unknown> | null): Promise<void> {
+  if (!promise) return;
+  const waitMs = metadataBindWaitMs();
+  if (waitMs <= 0) return;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([
+      promise.catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, waitMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+/** Read `dramas.media_type` (read-only); absent/legacy values mean unknown. */
+function readDramaMediaType(dramaId: number): DramaMediaType {
+  const row = get<{ media_type: string | null }>(
+    'SELECT media_type FROM dramas WHERE id = ?',
+    dramaId,
+  );
+  const value = row?.media_type;
+  return value === 'movie' ? 'movie' : value === 'tv' ? 'tv' : 'unknown';
+}
+
+function mediaTypeLabel(mediaType: 'tv' | 'movie'): string {
+  return mediaType === 'movie' ? '电影' : '电视剧';
+}
+
+/**
+ * Persist an auto-detected media type only while the drama is still `unknown`
+ * (CAS: a concurrent/user-set tv/movie is never overwritten). Audited so the
+ * inference can be reviewed later.
+ */
+function backfillInferredMediaType(
+  dramaId: number,
+  inferred: 'tv' | 'movie',
+  bind: BindResult,
+): boolean {
+  try {
+    const updated = run(
+      `UPDATE dramas SET media_type = ?, updated_at = ? WHERE id = ? AND media_type = 'unknown'`,
+      inferred,
+      nowIso(),
+      dramaId,
+    );
+    if (updated.changes === 0) return false;
+    recordEvent({
+      category: 'metadata',
+      refType: 'drama',
+      refId: dramaId,
+      message: `根据来源资源自动识别媒体类型：${mediaTypeLabel(inferred)}`,
+      data: {
+        dramaId,
+        inferred,
+        sourceTitle: bind.sourceTitle,
+        examples: bind.movieHints.flatMap((hint) => hint.examples).slice(0, 3),
+      },
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function bindInputForDrama(
+  drama: { id: number; title: string; aliases: string[]; totalEpisodes: number | null },
+  mediaType: DramaMediaType,
+  settings: ReturnType<typeof getSettings>,
+): BindInput {
+  return {
+    dramaTitle: drama.title,
+    aliases: drama.aliases,
+    totalEpisodes: drama.totalEpisodes,
+    defaultSourceId: settings.qqDefaultSourceId,
+    preferredQuality: settings.qqDefaultQuality as Quality,
+    otherDramaTitles: otherDramaTitles(drama.id),
+    mediaType,
+  };
+}
+
+function bindInputForNewTitle(
+  title: string,
+  mediaType: DramaMediaType,
+  settings: ReturnType<typeof getSettings>,
+): BindInput {
+  return {
+    dramaTitle: title,
+    aliases: [],
+    totalEpisodes: null,
+    defaultSourceId: settings.qqDefaultSourceId,
+    preferredQuality: settings.qqDefaultQuality as Quality,
+    otherDramaTitles: [],
+    mediaType,
+  };
+}
+
+/** Which rule set produced a bind hit (`unknown` when nothing was inferred). */
+function bindMediaType(bind: BindResult): DramaMediaType {
+  return bind.inferredMediaType ?? 'unknown';
+}
+
+/**
+ * No-resource reply. ADR 0004: a watch that finds 0 resources must not create a
+ * drama/subscription/task, so the wording says "没找到" instead of "已经记下".
+ */
+function buildNoMatchLines(
+  title: string,
+  scannedCount: number,
+  failedCount: number,
+  movieHintCount: number,
+): string[] {
+  const lines: string[] = [];
+  if (scannedCount > 0) {
+    lines.push(
+      `没找到《${title}》。我看了现有的 ${scannedCount} 个频道，暂时没找到它；可能是频道还没收录，或剧名不太一样，补充频道后再发「想看 ${title}」试试。`,
+    );
+  } else {
+    lines.push(
+      `没找到《${title}》：还没有可用的频道。请先在网页端「来源管理」添加频道，然后再发「想看 ${title}」。`,
+    );
+  }
+  if (failedCount > 0) {
+    lines.push(`其中 ${failedCount} 个频道暂时打不开，稍后我会再试。`);
+  }
+  if (movieHintCount > 0) {
+    lines.push(
+      `另外发现有 ${movieHintCount} 个没有集号的电影文件。如果《${title}》是电影，请在网页端把它的类型改成「电影」后再发一次。`,
+    );
+  }
+  return lines;
+}
+
+/** `A、B、C` with a stable order; capped so long channel names stay readable. */
+async function handleWatch(
+  ctx: CommandContext,
+  parsed: ParsedQqCommand,
+): Promise<void> {
+  const title = (parsed.dramaTitle ?? '').trim();
+  if (title === '') {
+    await reply(ctx, '用法：想看 <剧名>，例如「想看 繁花」。回复「帮助」查看说明。');
+    updateCommand(ctx.command.id, { command: 'watch', state: 'invalid_args' });
+    return;
+  }
+  // The async entry point already sent this ack before handing the work to the
+  // background queue; the direct/legacy path still acks here.
+  if (ctx.ackSent !== true) {
+    await reply(ctx, `收到：想看《${title}》，我去找一下。`);
+  }
+  updateCommand(ctx.command.id, { command: 'watch', state: 'resolving' });
+
+  const resolved = resolveDramaTitle(title);
+  if (resolved.kind === 'ambiguous') {
+    const lines = ['找到多部可能相关的剧，回复序号继续：'];
+    resolved.candidates.forEach((drama, index) => {
+      lines.push(`${index + 1}) ${drama.title}`);
+    });
+    lines.push('回复：选 1');
+    await reply(ctx, lines.join('\n'));
+    const candidates: ChoiceCandidate[] = resolved.candidates.map((drama) => ({
+      kind: 'drama' as const,
+      dramaId: drama.id,
+      title: drama.title,
+    }));
+    updateCommand(ctx.command.id, {
+      command: 'watch',
+      state: 'awaiting_choice',
+      argsJson: JSON.stringify({ kind: 'drama', candidates } satisfies ChoiceArgs),
+    });
+    return;
+  }
+
+  if (resolved.kind === 'matched') {
+    await continueWatch(ctx, resolved.drama.id);
+    return;
+  }
+
+  await startWatchForNewTitle(ctx, title);
+}
+
+/**
+ * ADR 0004: scan first, persist later. A brand-new title only becomes a drama
+ * after at least one source matched a resource; 0 hits stay zero-side-effect.
+ */
+async function startWatchForNewTitle(ctx: CommandContext, title: string): Promise<void> {
+  const settings = ctx.settings;
+  // 1) Resource discovery against the existing pipeline, before any DB write.
+  const probeInput = bindInputForNewTitle(title, 'unknown', settings);
+  let bind = await bindSourceForDrama(probeInput);
+
+  const scannedCount = bind.candidates.length;
+  if (bind.status === 'no_sources') {
+    await reply(ctx, `没找到《${title}》：还没有可用的频道。请先在网页端「来源管理」添加频道，然后再发「想看 ${title}」。`);
+    updateCommand(ctx.command.id, { state: 'no_source', error: 'no_sources' });
+    return;
+  }
+  if (bind.status === 'no_match' || bind.candidates.length === 0) {
+    const failedCount = bind.candidates.filter(
+      (candidate) => typeof candidate.scanError === 'string' && candidate.scanError !== '',
+    ).length;
+    const movieHintCount = bind.movieHints.reduce((sum, hint) => sum + hint.count, 0);
+    await reply(
+      ctx,
+      buildNoMatchLines(title, scannedCount, failedCount, movieHintCount).join('\n'),
+    );
+    updateCommand(ctx.command.id, { state: 'no_match', error: 'no_match' });
+    return;
+  }
+
+  // 2) Hits exist: now the drama may be created. Enrichment keeps its bounded
+  // wait; a metadata-classified type may require one more bind with that rule set.
+  const created = createDramaForTitle(title, 'QQ 群');
+  updateCommand(ctx.command.id, { dramaId: created.id });
+  await waitForMetadataBeforeBind(enqueueMetadataForNewDrama(created.id));
+
+  const metadataType = readDramaMediaType(created.id);
+  const hitType = bindMediaType(bind);
+  if (
+    metadataType !== 'unknown' &&
+    hitType !== 'unknown' &&
+    metadataType !== hitType
+  ) {
+    bind = await bindSourceForDrama(
+      bindInputForNewTitle(created.title, metadataType, settings),
+    );
+    if (bind.status === 'no_match' || bind.status === 'no_sources') {
+      const failedCount = bind.candidates.filter(
+        (candidate) => typeof candidate.scanError === 'string' && candidate.scanError !== '',
+      ).length;
+      const scanned = bind.candidates.length;
+      await reply(
+        ctx,
+        buildNoMatchLines(created.title, scanned, failedCount, 0).join('\n'),
+      );
+      updateCommand(ctx.command.id, { state: 'no_match', error: 'no_match' });
+      return;
+    }
+  }
+
+  const inferred =
+    bind.inferredMediaType !== null && metadataType === 'unknown'
+      ? bind.inferredMediaType
+      : null;
+  const inferredApplied =
+    inferred !== null ? backfillInferredMediaType(created.id, inferred, bind) : false;
+
+  if (bind.status === 'ambiguous') {
+    await replyWithSourceChoice(ctx, created.title, bind);
+    return;
+  }
+  await startSubscriptionForSource(
+    ctx,
+    created.id,
+    bind,
+    inferredApplied ? inferred : null,
+  );
+}
+
+async function replyWithSourceChoice(
+  ctx: CommandContext,
+  title: string,
+  bind: BindResult,
+): Promise<void> {
+  const lines = [`有多个频道都有《${title}》，回复序号告诉我用哪个：`];
+  bind.candidates.forEach((candidate, index) => {
+    const unit = candidate.movieFiles.length > 0 ? '个版本' : '集';
+    lines.push(`${index + 1}) ${candidate.sourceTitle}（${candidate.matchedEpisodes} ${unit}）`);
+  });
+  lines.push('回复：选 1');
+  await reply(ctx, lines.join('\n'));
+  const candidates = bind.candidates.map(
+    (candidate): ChoiceCandidate => ({
+      kind: 'source',
+      sourceId: candidate.sourceId,
+      title: candidate.sourceTitle,
+      matchedEpisodes: candidate.matchedEpisodes,
+      bestQuality: candidate.bestQuality,
+      qualityFallback: candidate.qualityFallback,
+    }),
+  );
+  updateCommand(ctx.command.id, {
+    state: 'awaiting_source_choice',
+    argsJson: JSON.stringify({ kind: 'source', candidates } satisfies ChoiceArgs),
+  });
+}
+
+async function continueWatch(ctx: CommandContext, dramaId: number): Promise<void> {
+  const drama = getDramaById(dramaId);
+  const settings = ctx.settings;
+  updateCommand(ctx.command.id, { dramaId: drama.id });
+  const mediaType = readDramaMediaType(drama.id);
+
+  // 1) Existing subscription: enable + catch up.
+  const existing = getSubscriptionForDrama(drama.id);
+  if (existing) {
+    const sub = saveSubscription(
+      drama.id,
+      subscriptionInputFrom(existing, {
+        enabled: true,
+        qualityPref: existing.qualityPref ?? settings.qqDefaultQuality,
+      }),
+    );
+    // task-19: keep scanning (fromLatest) so new episodes/resources are found,
+    // then answer from the REAL state instead of a fixed template.
+    const { scan, error } = await scanSafely(sub.id);
+    const stats = candidateStats(sub.id);
+    if (error) {
+      // The sanitized error stays in the command audit; the group sees plain text.
+      const replyInfo = await replyFromDramaFacts(ctx, drama.id, sub, 'scan_failed');
+      updateCommand(ctx.command.id, {
+        state: 'scan_failed',
+        subscriptionId: sub.id,
+        error,
+        argsJson: JSON.stringify({ source: replyInfo.source, action: 'scan_failed' }),
+      });
+      return;
+    }
+    const archivedCount = countArchivedMedia(drama.id);
+    const coverage = computeDramaCoverage(drama.id);
+    const latest = latestDramaTask(drama.id);
+    const tasksCreated = scan?.tasksCreated ?? 0;
+    const complete =
+      mediaType === 'movie'
+        ? archivedCount > 0
+        : coverage.have > 0 && coverage.totalKnown && coverage.missingTotal === 0;
+
+    let action: QqReplyActionTaken;
+    let retriedTaskId: number | null = null;
+    if (complete) {
+      action = 'already_done';
+    } else if (tasksCreated > 0) {
+      action = 'started';
+    } else if (latest !== null && ACTIVE_DOWNLOAD_STATES.has(latest.state)) {
+      action = 'active';
+    } else if (latest !== null && (latest.state === 'failed' || latest.state === 'cancelled')) {
+      // The failed task occupies its idempotency key, so the scan above could not
+      // create a new one (tasksCreated=0). Reuse it via retry (budgets reset).
+      const retried = retryDownloadTask(latest.id);
+      action = retried.ok ? 'retried' : 'retry_failed';
+      if (retried.ok) retriedTaskId = latest.id;
+    } else {
+      action = 'no_candidate';
+    }
+
+    const replyInfo = await replyFromDramaFacts(ctx, drama.id, sub, action);
+    if (stats.needsReview > 0) {
+      await reply(ctx, `还有 ${stats.needsReview} 条我不太确定，之后可以在网页端确认。`);
+    }
+    updateCommand(ctx.command.id, {
+      state: 'done',
+      subscriptionId: sub.id,
+      taskIds: retriedTaskId !== null ? [retriedTaskId] : (scan?.taskIds ?? []),
+      error: null,
+      argsJson: JSON.stringify({
+        source: replyInfo.source,
+        action,
+        archivedCount,
+        latestTaskState: latest?.state ?? null,
+        latestTaskId: latest?.id ?? null,
+        retriedTaskId,
+        tasksCreated,
+      }),
+    });
+    return;
+  }
+
+  // 2) Existing drama but no subscription: bind a source automatically.
+  const bindInput = bindInputForDrama(drama, mediaType, settings);
+  const bind = await bindSourceForDrama(bindInput);
+  // task-11: `unknown` dramas may have been recognized as tv/movie from the
+  // scanned resources. Persist it with a CAS update (never overrides a user-set
+  // type) and keep using this very bind result for the subscription.
+  const inferred =
+    bind.inferredMediaType !== null && mediaType === 'unknown' ? bind.inferredMediaType : null;
+  const inferredApplied =
+    inferred !== null ? backfillInferredMediaType(drama.id, inferred, bind) : false;
+
+  if (bind.status === 'no_sources') {
+    await reply(
+      ctx,
+      `没找到《${drama.title}》：还没有可用的频道。请先在网页端「来源管理」添加频道，然后再发「想看 ${drama.title}」。`,
+    );
+    updateCommand(ctx.command.id, { state: 'no_source', error: 'no_sources' });
+    return;
+  }
+  if (bind.status === 'no_match') {
+    const scanned = bind.candidates;
+    const failed = scanned.filter(
+      (candidate) => typeof candidate.scanError === 'string' && candidate.scanError !== '',
+    );
+    // Fallback explanation for movie-only resources: the `unknown` path already
+    // scanned movie rules inside bind(); explicitly-tv dramas get one extra scan.
+    const hints =
+      bind.movieHints.length > 0
+        ? bind.movieHints
+        : mediaType === 'tv'
+          ? await scanMovieResourceHints(bindInput).catch((): MovieResourceHint[] => [])
+          : [];
+    const movieHintCount = hints.reduce((sum, hint) => sum + hint.count, 0);
+    await reply(
+      ctx,
+      buildNoMatchLines(drama.title, scanned.length, failed.length, movieHintCount).join('\n'),
+    );
+    updateCommand(ctx.command.id, { state: 'no_match', error: 'no_match' });
+    return;
+  }
+  if (bind.status === 'ambiguous') {
+    await replyWithSourceChoice(ctx, drama.title, bind);
+    return;
+  }
+
+  await startSubscriptionForSource(ctx, drama.id, bind, inferredApplied ? inferred : null);
+}
+
+async function startSubscriptionForSource(
+  ctx: CommandContext,
+  dramaId: number,
+  bind: BindResult,
+  inferredMediaType: 'tv' | 'movie' | null = null,
+): Promise<void> {
+  const drama = getDramaById(dramaId);
+  const settings = ctx.settings;
+  if (bind.status !== 'bound' || typeof bind.sourceId !== 'number') {
+    // ADR 0004: no matched resources means no subscription.
+    await reply(ctx, `没找到《${drama.title}》可以下载的资源，暂时不建追剧。`);
+    updateCommand(ctx.command.id, { state: 'no_match', error: 'no_match' });
+    return;
+  }
+  const selected = bind.candidates.find((candidate) => candidate.sourceId === bind.sourceId);
+  const keywords = uniqueKeywords([drama.title, ...drama.aliases]).slice(0, 8);
+  let qualityPref: SubscriptionDTO['qualityPref'] =
+    bind.qualityFallback || selected?.qualityFallback
+      ? null
+      : (settings.qqDefaultQuality as SubscriptionDTO['qualityPref']);
+  let sub = saveSubscription(drama.id, {
+    sourceId: bind.sourceId as number,
+    include: keywords,
+    exclude: [],
+    qualityPref,
+    startEpisode: 1,
+    scheduleIntervalSeconds: settings.schedulerIntervalSeconds,
+    timezone: settings.timezone,
+    enabled: true,
+  });
+
+  let { scan, error } = await scanSafely(sub.id);
+  let stats = candidateStats(sub.id);
+  let fallback = bind.qualityFallback || selected?.qualityFallback || false;
+  let fallbackQuality: string | null = bind.bestQuality ?? selected?.bestQuality ?? null;
+
+  // 4K produced no candidates at scan time → rescan once without a quality
+  // preference and explain the downgrade (research §0 / task requirement).
+  if (!fallback && !error && (scan?.tasksCreated ?? 0) === 0 && stats.matched === 0) {
+    qualityPref = null;
+    sub = saveSubscription(drama.id, subscriptionInputFrom(sub, { qualityPref: null, enabled: true }));
+    // Candidates were judged against the 4K rule; drop them so the rescan can
+    // re-evaluate the same messages without the quality filter.
+    run('DELETE FROM candidates WHERE subscription_id = ?', sub.id);
+    const rescan = await scanSafely(sub.id);
+    scan = rescan.scan;
+    error = rescan.error;
+    stats = candidateStats(sub.id);
+    if ((scan?.tasksCreated ?? 0) > 0) fallback = true;
+  }
+
+  // User-visible wording stays plain: no source names, hit counts, task counts or
+  // media-type jargon (contract §5.3). Technical details live in the audit JSON.
+  const tasksCreated = scan?.tasksCreated ?? 0;
+  const effectiveQuality = fallback ? fallbackQuality : qualityPref;
+  const lines: string[] = [];
+  if (error) {
+    lines.push(`《${drama.title}》找到了，但刚才检查频道时出了点问题，稍后我再试。`);
+  } else if (tasksCreated > 0) {
+    lines.push(
+      `《${drama.title}》找到了，已经开始下载（${qualityLabel(effectiveQuality)} 画质）。`,
+    );
+    if (fallback) lines.push('没找到 4K，先用现有最清楚的版本下载。');
+  } else {
+    // task-19: an empty task count must reflect reality, not "maybe already done".
+    const archivedCount = countArchivedMedia(drama.id);
+    if (archivedCount > 0) {
+      lines.push(`《${drama.title}》已经下载好了，不用再下啦。`);
+    } else {
+      lines.push(`《${drama.title}》还没找到可以下载的新内容，我会继续帮你留意。`);
+    }
+    if (fallback) lines.push('没找到 4K，先用现有最清楚的版本下载。');
+  }
+  if (!error && stats.needsReview > 0) {
+    lines.push(`还有 ${stats.needsReview} 条我不太确定，之后可以在网页端确认。`);
+  }
+  await reply(ctx, lines.join('\n'));
+  updateCommand(ctx.command.id, {
+    state: error ? 'scan_failed' : 'done',
+    subscriptionId: sub.id,
+    taskIds: scan?.taskIds ?? [],
+    error: error ?? null,
+    argsJson: JSON.stringify({
+      sourceId: bind.sourceId,
+      sourceTitle: bind.sourceTitle ?? null,
+      matchedEpisodes: bind.matchedEpisodes,
+      qualityPref,
+      usedDefaultSource: bind.usedDefaultSource,
+      qualityFallback: fallback,
+      fallbackQuality,
+      ...(inferredMediaType === null ? {} : { inferredMediaType }),
+    }),
+  });
+}
+
+/* ----------------------------------------------------------- choice flow */
+
+function parseChoiceArgs(raw: string): ChoiceArgs | null {
+  try {
+    const parsed = JSON.parse(raw) as Partial<ChoiceArgs>;
+    if (!parsed || !Array.isArray(parsed.candidates)) return null;
+    if (parsed.kind !== 'drama' && parsed.kind !== 'source') return null;
+    return { kind: parsed.kind, candidates: parsed.candidates as ChoiceCandidate[] };
+  } catch {
+    return null;
+  }
+}
+
+function findPendingChoice(groupOpenId: string): QqCommandRow | null {
+  return (
+    get<QqCommandRow>(
+      `SELECT * FROM qq_commands
+       WHERE group_openid = ? AND state IN ('awaiting_choice', 'awaiting_source_choice')
+       ORDER BY id DESC LIMIT 1`,
+      groupOpenId,
+    ) ?? null
+  );
+}
+
+/**
+ * Candidate context handed to the LLM so a bare「第一个」/「选一」 can resolve to
+ * the pending drama/source choice. Labels mirror contract §5.1.3.
+ */
+function pendingChoiceContext(
+  groupOpenId: string,
+): { kind: 'drama' | 'source'; labels: string[] } | null {
+  const pending = findPendingChoice(groupOpenId);
+  if (!pending) return null;
+  const choice = parseChoiceArgs(pending.args_json);
+  if (!choice || choice.candidates.length === 0) return null;
+  const labels = choice.candidates.map((candidate, index) => {
+    if (choice.kind === 'source') {
+      const name = candidate.title ?? `来源 #${candidate.sourceId ?? index + 1}`;
+      return `${name}（命中 ${candidate.matchedEpisodes ?? 0} 集）`;
+    }
+    return candidate.title ?? `候选 #${candidate.dramaId ?? index + 1}`;
+  });
+  return { kind: choice.kind, labels: labels.slice(0, 20) };
+}
+
+async function handleChoose(
+  ctx: CommandContext,
+  parsed: ParsedQqCommand,
+  index: number,
+): Promise<void> {
+  const pending = findPendingChoice(ctx.msg.groupOpenId);
+  if (!pending || !PENDING_CHOICE_STATES.includes(pending.state)) {
+    await reply(ctx, '现在没有等待选择的内容。发「想看 <剧名>」开始追剧。');
+    updateCommand(ctx.command.id, { command: 'choose', state: 'nothing_pending' });
+    return;
+  }
+  const choice = parseChoiceArgs(pending.args_json);
+  if (!choice || choice.candidates.length === 0) {
+    updateCommand(pending.id, { state: 'done' });
+    await reply(ctx, '刚才的选择失效了，请重新发「想看 <剧名>」。');
+    updateCommand(ctx.command.id, { command: 'choose', state: 'stale_choice' });
+    return;
+  }
+  const candidate = choice.candidates[index - 1];
+  if (!candidate) {
+    await reply(ctx, `没有第 ${index} 个，请回复 选 1 到 选 ${choice.candidates.length}。`);
+    updateCommand(ctx.command.id, { command: 'choose', state: 'invalid_choice' });
+    return;
+  }
+  updateCommand(pending.id, { state: 'chosen' });
+  updateCommand(ctx.command.id, { command: 'choose', state: 'chosen' });
+
+  if (choice.kind === 'drama') {
+    if (typeof candidate.dramaId !== 'number') {
+      await reply(ctx, '刚才的选择失效了，请重新发「想看 <剧名>」。');
+      updateCommand(ctx.command.id, { state: 'stale_choice' });
+      return;
+    }
+    await continueWatch(ctx, candidate.dramaId);
+    return;
+  }
+
+  // Source choice: bind the selected source and start the subscription.
+  const dramaId = pending.drama_id ?? null;
+  if (dramaId === null) {
+    await reply(ctx, '刚才的选择失效了，请重新发「想看 <剧名>」。');
+    updateCommand(ctx.command.id, { state: 'stale_choice' });
+    return;
+  }
+  const drama = getDramaById(dramaId);
+  if (typeof candidate.sourceId !== 'number') {
+    await reply(ctx, '刚才的选择失效了，请重新发「想看 <剧名>」。');
+    updateCommand(ctx.command.id, { state: 'stale_choice' });
+    return;
+  }
+  const mediaType = readDramaMediaType(drama.id);
+  const bind = await bindToSource(
+    {
+      dramaTitle: drama.title,
+      aliases: drama.aliases,
+      totalEpisodes: drama.totalEpisodes,
+      defaultSourceId: null,
+      preferredQuality: ctx.settings.qqDefaultQuality as Quality,
+      otherDramaTitles: otherDramaTitles(drama.id),
+      mediaType,
+    },
+    candidate.sourceId,
+  );
+  const inferred =
+    bind.inferredMediaType !== null && mediaType === 'unknown' ? bind.inferredMediaType : null;
+  const inferredApplied =
+    inferred !== null ? backfillInferredMediaType(drama.id, inferred, bind) : false;
+  await startSubscriptionForSource(ctx, drama.id, bind, inferredApplied ? inferred : null);
+}
+
+/* ----------------------------------------------------------- status/help */
+
+function latestGroupDramaId(groupOpenId: string): number | null {
+  const row = get<{ drama_id: number | null }>(
+    `SELECT drama_id FROM qq_commands
+     WHERE group_openid = ? AND drama_id IS NOT NULL AND state = 'done'
+     ORDER BY id DESC LIMIT 1`,
+    groupOpenId,
+  );
+  return row?.drama_id ?? null;
+}
+
+async function handleStatus(ctx: CommandContext, parsed: ParsedQqCommand): Promise<void> {
+  updateCommand(ctx.command.id, { command: 'status', state: 'querying' });
+  let dramaId: number | null = null;
+  const query = (parsed.dramaTitle ?? '').trim();
+  if (query !== '') {
+    const resolved = resolveDramaTitle(query);
+    if (resolved.kind === 'ambiguous') {
+      const lines = ['找到多部可能相关的剧，请说得更具体一点：'];
+      resolved.candidates.forEach((drama, index) => lines.push(`${index + 1}) ${drama.title}`));
+      await reply(ctx, lines.join('\n'));
+      updateCommand(ctx.command.id, { state: 'done' });
+      return;
+    }
+    if (resolved.kind === 'new') {
+      await reply(ctx, `还没找到「${query}」这部剧。发「想看 ${query}」就能开始追。`);
+      updateCommand(ctx.command.id, { state: 'done' });
+      return;
+    }
+    dramaId = resolved.drama.id;
+  } else {
+    dramaId = latestGroupDramaId(ctx.msg.groupOpenId);
+  }
+  if (dramaId === null) {
+    await reply(ctx, '这个群还没有追剧记录。发「想看 <剧名>」开始追剧。');
+    updateCommand(ctx.command.id, { state: 'done' });
+    return;
+  }
+  const drama = getDramaById(dramaId);
+  const coverage = computeDramaCoverage(dramaId);
+  const taskRows = all<{ state: string; n: number }>(
+    'SELECT state, COUNT(*) AS n FROM download_tasks WHERE drama_id = ? GROUP BY state',
+    dramaId,
+  );
+  const counts = new Map(taskRows.map((row) => [row.state, Number(row.n)]));
+  const active = LIVE_QUEUE_STATES.reduce((total, state) => total + (counts.get(state) ?? 0), 0);
+  const failed = counts.get('failed') ?? 0;
+  const review = counts.get('needs_review') ?? 0;
+  const latest = get<{ season_number: number; episode_number: number; archived_at: string }>(
+    `SELECT e.season_number, e.episode_number, m.archived_at
+     FROM media_files m JOIN episodes e ON e.id = m.episode_id
+     WHERE m.drama_id = ? AND m.verify_state != 'missing'
+     ORDER BY m.archived_at DESC LIMIT 1`,
+    dramaId,
+  );
+  const lines = [`《${drama.title}》`];
+  lines.push(`已入库：${coverage.have} 集`);
+  if (coverage.totalKnown) lines.push(`缺集：${coverage.missingTotal} 集`);
+  else lines.push('总集数还没登记，暂时算不出缺集。');
+  lines.push(`正在下载：${active} 个`);
+  if (failed > 0) lines.push(`失败：${failed} 个`);
+  if (review > 0) lines.push(`还有 ${review} 条我不太确定，之后可以在网页端确认。`);
+  if (latest) {
+    const label = `S${String(latest.season_number).padStart(2, '0')}E${String(latest.episode_number).padStart(2, '0')}`;
+    lines.push(`最近入库：${label}`);
+  } else {
+    lines.push('最近入库：暂无');
+  }
+  await reply(ctx, lines.join('\n'));
+  updateCommand(ctx.command.id, { state: 'done', dramaId });
+}
+
+/* --------------------------------------------------------------- entry */
+
+function emptyResult(
+  kind: QqCommandKind,
+  ignored: QqWorkflowResult['ignored'],
+): QqWorkflowResult {
+  return { kind, commandId: null, ignored, state: null, replies: [] };
+}
+
+/**
+ * Execute one validated intent through the existing whitelist. Only the six
+ * intent kinds below are reachable: a malicious/incorrect model output cannot
+ * trigger any operation outside the drama-tracking surface (§5.2).
+ */
+async function dispatchIntent(
+  ctx: CommandContext,
+  parsed: ParsedQqCommand,
+  intent: QqIntent,
+): Promise<void> {
+  switch (intent.kind) {
+    case 'watch':
+      await handleWatch(ctx, { ...parsed, kind: 'watch', dramaTitle: intent.dramaTitle });
+      return;
+    case 'status':
+      await handleStatus(ctx, { ...parsed, kind: 'status', dramaTitle: intent.dramaTitle });
+      return;
+    case 'help':
+      updateCommand(ctx.command.id, { command: 'help', state: 'done' });
+      await reply(ctx, QQ_HELP_TEXT);
+      return;
+    case 'choose':
+      if (intent.choiceIndex === null) {
+        updateCommand(ctx.command.id, { command: 'choose', state: 'invalid_args' });
+        await reply(ctx, CHOOSE_FORMAT_REPLY);
+        return;
+      }
+      await handleChoose(
+        ctx,
+        { ...parsed, kind: 'choose', choiceIndex: intent.choiceIndex },
+        intent.choiceIndex,
+      );
+      return;
+    case 'unsupported':
+      updateCommand(ctx.command.id, { command: 'unsupported', state: 'unsupported' });
+      await reply(ctx, UNSUPPORTED_REPLY);
+      return;
+    case 'reject':
+      updateCommand(ctx.command.id, { command: 'reject', state: 'rejected' });
+      await reply(ctx, REJECT_REPLY);
+      return;
+    default: {
+      updateCommand(ctx.command.id, { command: 'unknown', state: 'done' });
+      if (intent.source === 'fallback' && intent.error !== null) {
+        // Explain the real reason in plain words; never echo the raw error text.
+        await reply(
+          ctx,
+          `${humanizeLlmFallbackReason(intent.error)}\n${FALLBACK_ACTIONS}`,
+        );
+      } else {
+        await reply(ctx, UNKNOWN_REPLY);
+      }
+      return;
+    }
+  }
+}
+
+/* --------------------------------------------------------------- entry */
+
+type PreparedCommand =
+  | { kind: 'disabled' }
+  | { kind: 'duplicate' }
+  | {
+      kind: 'ignored';
+      command: QqCommandRow;
+      parsed: ParsedQqCommand;
+      ignored: NonNullable<QqWorkflowResult['ignored']>;
+      state: string;
+    }
+  | {
+      kind: 'rate_limited';
+      command: QqCommandRow;
+      parsed: ParsedQqCommand;
+      settings: ReturnType<typeof getSettings>;
+    }
+  | {
+      kind: 'ready';
+      command: QqCommandRow;
+      parsed: ParsedQqCommand;
+      settings: ReturnType<typeof getSettings>;
+    };
+
+/** Shared validation for both the direct and the async entry points. */
+function prepareCommand(message: QqIncomingMessage): PreparedCommand {
+  const settings = getSettings();
+  if (!settings.qqBotEnabled) return { kind: 'disabled' };
+
+  const group = upsertGroup(message);
+  const { command, duplicate } = insertCommand(message);
+  if (duplicate || !command) return { kind: 'duplicate' };
+
+  const parsed = parseQqCommand(message.text ?? '');
+  const allowlist = settings.qqBotGroupAllowlist ?? [];
+  if (!group.allowed || (allowlist.length > 0 && !allowlist.includes(message.groupOpenId))) {
+    updateCommand(command.id, {
+      command: parsed.kind,
+      state: 'ignored_group',
+      error: '群不在白名单',
+    });
+    return {
+      kind: 'ignored',
+      command,
+      parsed,
+      ignored: group.allowed ? 'group_not_allowed' : 'group_disallowed',
+      state: 'ignored_group',
+    };
+  }
+
+  if (rateLimited(message, settings)) {
+    return { kind: 'rate_limited', command, parsed, settings };
+  }
+  return { kind: 'ready', command, parsed, settings };
+}
+
+/**
+ * Analyse + execute one already validated command. Never throws; a failure is
+ * answered with a plain-language sentence and audited.
+ */
+async function processCommand(
+  ctx: CommandContext,
+  parsed: ParsedQqCommand,
+): Promise<QqCommandKind> {
+  let kind = parsed.kind;
+  try {
+    // Whitelist + rate limit already passed: only now may the LLM be called, so
+    // ignored/throttled messages never cost a request (§5.1).
+    const intent = await analyzeQqText({
+      text: ctx.msg.text ?? '',
+      groupOpenId: ctx.msg.groupOpenId,
+      pendingChoice: pendingChoiceContext(ctx.msg.groupOpenId),
+    });
+    // Audit first: the intent JSON never goes back to the group (§5.1.5).
+    updateCommand(ctx.command.id, {
+      intentSource: intent.source,
+      intentJson: JSON.stringify(intent),
+    });
+    kind = intent.kind;
+    if (intent.source === 'fallback') {
+      // Sanitized error only — never the raw model output (§5.2 note).
+      recordEvent({
+        severity: 'warning',
+        category: 'qq',
+        message: 'QQ 指令 LLM 分析失败，已回退规则解析',
+        refType: 'qq_command',
+        refId: ctx.command.id,
+        data: { error: intent.error },
+      });
+    }
+    await dispatchIntent(ctx, parsed, intent);
+  } catch (error) {
+    const summary = errorSummary(error);
+    updateCommand(ctx.command.id, { state: 'error', error: summary });
+    await reply(ctx, '刚才处理时出了点问题，请稍后再试或发「帮助」。').catch(() => undefined);
+    recordEvent({
+      severity: 'error',
+      category: 'qq',
+      refType: 'qq_command',
+      refId: ctx.command.id,
+      message: `QQ 指令处理失败：${summary}`,
+    });
+  }
+  return kind;
+}
+
+/** Immediate reply (ack / rate limit); falls back to active only on expiry. */
+async function sendImmediateReply(
+  message: QqIncomingMessage,
+  commandId: number,
+  text: string,
+): Promise<boolean> {
+  const clean = sanitizeReplyText(truncateReplyText(String(text ?? '')));
+  if (clean === '') return false;
+  const transport = getQqTransport();
+  let result = await transport
+    .reply({ groupOpenId: message.groupOpenId, messageId: message.messageId }, clean)
+    .catch((error: unknown) => ({ ok: false, passive: true, error: errorSummary(error) }));
+  let kind: 'passive' | 'active' = 'passive';
+  if (!result.ok && isPassiveExpiredResult(result)) {
+    // Expired msg_id: an active message is the only way to reach the group.
+    result = await transport
+      .sendActive(message.groupOpenId, clean)
+      .catch((error: unknown) => ({ ok: false, passive: false, error: errorSummary(error) }));
+    kind = 'active';
+  }
+  const seq = recordReply(
+    commandId,
+    kind,
+    clean,
+    result.ok === true,
+    result.ok ? null : (result.error ?? '发送失败'),
+  );
+  if (kind === 'passive') updateCommand(commandId, { replyCount: seq });
+  return result.ok === true;
+}
+
+export async function handleIncomingMessage(message: QqIncomingMessage): Promise<QqWorkflowResult> {
+  const prepared = prepareCommand(message);
+  if (prepared.kind === 'disabled') return emptyResult('unknown', 'disabled');
+  if (prepared.kind === 'duplicate') return emptyResult('unknown', 'duplicate');
+  if (prepared.kind === 'ignored') {
+    return {
+      kind: prepared.parsed.kind,
+      commandId: prepared.command.id,
+      ignored: prepared.ignored,
+      state: prepared.state,
+      replies: [],
+    };
+  }
+  if (prepared.kind === 'rate_limited') {
+    const ctx: CommandContext = {
+      msg: message,
+      command: prepared.command,
+      settings: prepared.settings,
+      replies: [],
+    };
+    await reply(ctx, '操作太快了，请稍后再试。');
+    updateCommand(prepared.command.id, {
+      command: prepared.parsed.kind,
+      state: 'rate_limited',
+      error: 'rate_limited',
+    });
+    return {
+      kind: prepared.parsed.kind,
+      commandId: prepared.command.id,
+      ignored: 'rate_limited',
+      state: 'rate_limited',
+      replies: ctx.replies,
+    };
+  }
+
+  const ctx: CommandContext = {
+    msg: message,
+    command: prepared.command,
+    settings: prepared.settings,
+    replies: [],
+  };
+  const kind = await processCommand(ctx, prepared.parsed);
+  const fresh = get<QqCommandRow>('SELECT * FROM qq_commands WHERE id = ?', prepared.command.id);
+  return {
+    kind,
+    commandId: prepared.command.id,
+    state: fresh?.state ?? null,
+    replies: ctx.replies,
+  };
+}
+
+/**
+ * Production entry point (runtime): validate + ack immediately, then run the
+ * binding/scanning/task work in a per-group serial queue. The result is pushed
+ * as exactly one active final reply (migration 012 bookkeeping makes it
+ * idempotent and retryable).
+ */
+export async function enqueueIncomingMessage(
+  message: QqIncomingMessage,
+): Promise<QqAsyncDispatchResult> {
+  const prepared = prepareCommand(message);
+  if (prepared.kind === 'disabled') {
+    return { kind: 'unknown', commandId: null, ignored: 'disabled', acked: false, queued: false };
+  }
+  if (prepared.kind === 'duplicate') {
+    return { kind: 'unknown', commandId: null, ignored: 'duplicate', acked: false, queued: false };
+  }
+  if (prepared.kind === 'ignored') {
+    return {
+      kind: prepared.parsed.kind,
+      commandId: prepared.command.id,
+      ignored: prepared.ignored,
+      acked: false,
+      queued: false,
+    };
+  }
+  if (prepared.kind === 'rate_limited') {
+    const acked = await sendImmediateReply(
+      message,
+      prepared.command.id,
+      '操作太快了，请稍后再试。',
+    );
+    updateCommand(prepared.command.id, {
+      command: prepared.parsed.kind,
+      state: 'rate_limited',
+      error: 'rate_limited',
+    });
+    return {
+      kind: prepared.parsed.kind,
+      commandId: prepared.command.id,
+      ignored: 'rate_limited',
+      acked,
+      queued: false,
+    };
+  }
+
+  const { command, parsed, settings } = prepared;
+  const ackText =
+    parsed.kind === 'watch' && parsed.dramaTitle !== null && parsed.dramaTitle.trim() !== ''
+      ? `收到：想看《${parsed.dramaTitle.trim()}》，我去找一下。`
+      : null;
+  const acked = ackText !== null ? await sendImmediateReply(message, command.id, ackText) : false;
+
+  // Keep the ack and the final result separate: the ack is passive/best-effort,
+  // the final result is one active message regardless of how long the scan took.
+  void enqueueForGroup(message.groupOpenId, async () => {
+    const ctx: CommandContext = {
+      msg: message,
+      command,
+      settings,
+      replies: [],
+      collect: true,
+      ackSent: ackText !== null,
+    };
+    updateCommand(command.id, { command: parsed.kind, state: 'processing' });
+    try {
+      await processCommand(ctx, parsed);
+    } catch (error) {
+      updateCommand(command.id, { state: 'error', error: errorSummary(error) });
+      recordEvent({
+        severity: 'error',
+        category: 'qq',
+        refType: 'qq_command',
+        refId: command.id,
+        message: `QQ 指令后台处理失败：${errorSummary(error)}`,
+      });
+    } finally {
+      await finalizeCommand(command.id, ctx.replies);
+    }
+  }).catch((error: unknown) => {
+    recordEvent({
+      severity: 'error',
+      category: 'qq',
+      refType: 'qq_command',
+      refId: command.id,
+      message: `QQ 指令后台任务异常：${errorSummary(error)}`,
+    });
+  });
+
+  return {
+    kind: parsed.kind,
+    commandId: command.id,
+    acked,
+    queued: true,
+  };
+}
+
+/** Latest command rows for a group (used by tests/diagnostics). */
+export function latestCommands(groupOpenId: string, limit = 5): QqCommandRow[] {
+  return all<QqCommandRow>(
+    'SELECT * FROM qq_commands WHERE group_openid = ? ORDER BY id DESC LIMIT ?',
+    groupOpenId,
+    limit,
+  );
+}

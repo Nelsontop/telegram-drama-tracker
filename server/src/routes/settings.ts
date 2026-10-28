@@ -1,0 +1,274 @@
+import path from 'node:path';
+import type { FastifyInstance } from 'fastify';
+import { get, schemaVersion } from '../db/index.ts';
+import { errors } from '../lib/errors.ts';
+import {
+  bodyObject,
+  oneOf,
+  optionalBool,
+  optionalInt,
+  optionalString,
+} from '../lib/validate.ts';
+import { getAdapter } from '../runtime.ts';
+import { alertStatus } from '../services/alerts.ts';
+import { QUALITY_INPUT_HINT, normalizeQuality } from '../services/matcher.ts';
+import {
+  getSettings,
+  probeStorage,
+  updateSettings,
+  type AppSettings,
+  type StorageDiagnosis,
+  type StorageKind,
+} from '../services/settings.ts';
+import { loadTelegramStatus } from '../services/telegram.ts';
+import {
+  buildProxyFromSettings,
+  describeProxy,
+  isValidProxyHost,
+  resolveEffectiveProxy,
+} from '../services/network.ts';
+import { recordEvent } from '../events.ts';
+
+function assertTimezone(timezone: string): void {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: timezone });
+  } catch {
+    throw errors.badRequest('时区不合法');
+  }
+}
+
+function optionalDirectory(
+  body: Record<string, unknown>,
+  field: string,
+  label: string,
+): string | undefined {
+  const raw = optionalString(body, field, { max: 1024, label });
+  if (raw === undefined) return undefined;
+  if (raw === null) throw errors.badRequest(`${label}不能为空`);
+  return path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(raw);
+}
+
+async function diagnoseStorage(
+  settings: Pick<AppSettings, 'downloadsDir' | 'mediaDir'>,
+): Promise<{ downloads: StorageDiagnosis; media: StorageDiagnosis }> {
+  const [downloads, media] = await Promise.all([
+    probeStorage('downloads', settings.downloadsDir),
+    probeStorage('media', settings.mediaDir),
+  ]);
+  return { downloads, media };
+}
+
+export function register(app: FastifyInstance): void {
+  app.get('/api/settings', async () => {
+    const settings = getSettings();
+    const storage = await diagnoseStorage(settings);
+    return { ...settings, storage };
+  });
+
+  /** Read-only system alerts for the settings page (ADR 0005). */
+  app.get('/api/settings/alerts', async () => alertStatus());
+
+  app.put('/api/settings', async (request) => {
+    const body = bodyObject(request.body);
+    const current = getSettings();
+    const patch: Partial<AppSettings> = {};
+
+    const timezone = optionalString(body, 'timezone', { max: 64, label: '时区' });
+    if (timezone !== undefined) {
+      if (timezone === null) throw errors.badRequest('时区不能为空');
+      assertTimezone(timezone);
+      patch.timezone = timezone;
+    }
+
+    const downloadsDir = optionalDirectory(body, 'downloadsDir', '下载目录');
+    if (downloadsDir !== undefined) patch.downloadsDir = downloadsDir;
+    const mediaDir = optionalDirectory(body, 'mediaDir', '媒体目录');
+    if (mediaDir !== undefined) patch.mediaDir = mediaDir;
+
+    const schedulerIntervalSeconds = optionalInt(body, 'schedulerIntervalSeconds', {
+      min: 60,
+      max: 86400,
+      label: '调度间隔',
+    });
+    if (schedulerIntervalSeconds !== undefined && schedulerIntervalSeconds !== null) {
+      patch.schedulerIntervalSeconds = schedulerIntervalSeconds;
+    }
+    const maxTaskAttempts = optionalInt(body, 'maxTaskAttempts', {
+      min: 1,
+      max: 10,
+      label: '最大尝试次数',
+    });
+    if (maxTaskAttempts !== undefined && maxTaskAttempts !== null) {
+      patch.maxTaskAttempts = maxTaskAttempts;
+    }
+    const workerConcurrency = optionalInt(body, 'workerConcurrency', {
+      min: 1,
+      max: 4,
+      label: '并发数',
+    });
+    if (workerConcurrency !== undefined && workerConcurrency !== null) {
+      patch.workerConcurrency = workerConcurrency;
+    }
+
+    // Uniform download floor: 0 disables it, otherwise 1 MiB .. 1 TiB.
+    const minDownloadSizeMb = optionalInt(body, 'minDownloadSizeMb', {
+      min: 0,
+      max: 1024 * 1024,
+      label: '最小文件体积（MB）',
+    });
+    if (minDownloadSizeMb !== undefined && minDownloadSizeMb !== null) {
+      patch.minDownloadSizeMb = minDownloadSizeMb;
+    }
+
+    for (const field of ['autoArchive', 'allowLanAccess'] as const) {
+      const value = optionalBool(body, field, field);
+      if (value !== undefined) patch[field] = value;
+    }
+
+    // Outbound proxy for the Telegram browser adapter, entered as IP + port.
+    const proxyEnabled = optionalBool(body, 'networkProxyEnabled', '网络代理开关');
+    if (proxyEnabled !== undefined) patch.networkProxyEnabled = proxyEnabled;
+    const proxyHost = optionalString(body, 'networkProxyHost', { max: 253, label: '代理地址' });
+    if (proxyHost !== undefined) {
+      if (proxyHost !== null && !isValidProxyHost(proxyHost)) {
+        throw errors.badRequest('代理地址只支持 IP 或主机名，不要带协议前缀或端口');
+      }
+      patch.networkProxyHost = proxyHost ?? '';
+    }
+    const proxyPort = optionalInt(body, 'networkProxyPort', {
+      min: 1,
+      max: 65535,
+      label: '代理端口',
+    });
+    if (proxyPort !== undefined) patch.networkProxyPort = proxyPort;
+    const proxyProtocol = oneOf<'socks5' | 'http'>(
+      body,
+      'networkProxyProtocol',
+      ['socks5', 'http'],
+      '代理协议',
+    );
+    if (proxyProtocol !== undefined) patch.networkProxyProtocol = proxyProtocol;
+
+    // QQ default quality: `4K`/`4k` are accepted input aliases, always stored as
+    // the canonical `2160p` so matcher/QQ/scheduler share one vocabulary.
+    let qualityInput = optionalString(body, 'qqDefaultQuality', {
+      max: 32,
+      label: 'QQ 默认画质',
+    });
+    if (qualityInput === undefined) {
+      qualityInput = optionalString(body, 'defaultQuality', { max: 32, label: 'QQ 默认画质' });
+    }
+    if (qualityInput !== undefined) {
+      if (qualityInput === null) throw errors.badRequest('QQ 默认画质不能为空');
+      const normalizedQuality = normalizeQuality(qualityInput);
+      if (normalizedQuality === null) {
+        throw errors.badRequest(
+          `QQ 默认画质必须是 ${QUALITY_INPUT_HINT} 之一（4K 等价于 2160p）`,
+        );
+      }
+      patch.qqDefaultQuality = normalizedQuality;
+    }
+
+    const merged = { ...current, ...patch };
+    if (merged.networkProxyEnabled) {
+      if (!isValidProxyHost(merged.networkProxyHost)) {
+        throw errors.badRequest('启用网络代理时，代理地址不能为空且只能是 IP 或主机名');
+      }
+      if (!merged.networkProxyPort) {
+        throw errors.badRequest('启用网络代理时，代理端口不能为空');
+      }
+    }
+    // Directory changes are only persisted after a successful probe.
+    if (patch.downloadsDir !== undefined && patch.downloadsDir !== current.downloadsDir) {
+      const diagnosis = await probeStorage('downloads', patch.downloadsDir);
+      if (!diagnosis.ok) {
+        throw errors.unprocessable('下载目录不可用，设置未保存', {
+          kind: 'downloads',
+          diagnosis,
+        });
+      }
+    }
+    if (patch.mediaDir !== undefined && patch.mediaDir !== current.mediaDir) {
+      const diagnosis = await probeStorage('media', patch.mediaDir);
+      if (!diagnosis.ok) {
+        throw errors.unprocessable('媒体目录不可用，设置未保存', {
+          kind: 'media',
+          diagnosis,
+        });
+      }
+    }
+
+    const updated = updateSettings(patch);
+    recordEvent({
+      category: 'settings',
+      message: '应用设置已更新',
+      data: { keys: Object.keys(patch) },
+    });
+    if (proxyEnabled !== undefined || proxyHost !== undefined || proxyPort !== undefined) {
+      const proxy = buildProxyFromSettings(updated);
+      recordEvent({
+        category: 'settings',
+        message: proxy ? `网络代理已配置：${proxy.server}` : '网络代理未启用或不完整',
+        data: { enabled: updated.networkProxyEnabled, server: proxy?.server ?? null },
+      });
+    }
+    const storage = await diagnoseStorage(updated);
+    return { ...updated, storage };
+  });
+
+  app.post('/api/settings/storage/check', async (request) => {
+    const body = bodyObject(request.body);
+    const kind = oneOf<StorageKind>(body, 'kind', ['downloads', 'media'], 'kind');
+    if (kind === undefined) throw errors.badRequest('kind 必须是 downloads / media 之一');
+    const current = getSettings();
+    const requested = optionalString(body, 'path', { max: 1024, label: '路径' });
+    const target = requested
+      ? path.isAbsolute(requested)
+        ? path.normalize(requested)
+        : path.resolve(requested)
+      : kind === 'downloads'
+        ? current.downloadsDir
+        : current.mediaDir;
+    return probeStorage(kind, target);
+  });
+
+  app.get('/api/diagnostics', async () => {
+    const settings = getSettings();
+    const adapter = getAdapter();
+    const status = await loadTelegramStatus();
+    const storage = await diagnoseStorage(settings);
+    const sqliteRow = get<{ v: string }>('SELECT sqlite_version() AS v');
+    const dramas = get<{ n: number }>('SELECT COUNT(*) AS n FROM dramas');
+    const sources = get<{ n: number }>('SELECT COUNT(*) AS n FROM sources');
+    const tasks = get<{ n: number }>('SELECT COUNT(*) AS n FROM download_tasks');
+    const mediaFiles = get<{ n: number }>('SELECT COUNT(*) AS n FROM media_files');
+    return {
+      node: process.version,
+      platform: process.platform,
+      arch: process.arch,
+      sqlite: schemaVersion(),
+      versions: {
+        node: process.version,
+        sqlite: sqliteRow?.v ?? null,
+      },
+      adapter: {
+        mode: adapter.mode,
+        state: status.state,
+        lastError: status.lastError,
+      },
+      networkProxy: {
+        enabled: settings.networkProxyEnabled,
+        effective: describeProxy(resolveEffectiveProxy()),
+        fromSettings: describeProxy(buildProxyFromSettings(settings)),
+        protocol: settings.networkProxyProtocol,
+      },
+      storage,
+      counts: {
+        dramas: Number(dramas?.n ?? 0),
+        sources: Number(sources?.n ?? 0),
+        tasks: Number(tasks?.n ?? 0),
+        mediaFiles: Number(mediaFiles?.n ?? 0),
+      },
+    };
+  });
+}

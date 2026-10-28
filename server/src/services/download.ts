@@ -1,0 +1,1008 @@
+import { mkdir, rm, rmdir, stat } from 'node:fs/promises';
+import path from 'node:path';
+import { get, run } from '../db/index.ts';
+import { recordEvent } from '../events.ts';
+import { sha256File, pathExists } from '../lib/util.ts';
+import { probeMediaFile, archiveExtensionFor } from '../lib/media.ts';
+import { isAdapterError } from '../adapters/types.ts';
+import { getAdapter } from '../runtime.ts';
+import { getSettings } from './settings.ts';
+import {
+  archiveTask,
+  buildMediaRelativePath,
+  sanitizeSegment,
+  type ArchiveOutcome,
+} from './archive.ts';
+import * as queue from './task-queue.ts';
+import type { TaskAttemptRow, TaskRow } from './task-queue.ts';
+
+/**
+ * Download worker: one persistent task → staged file → verification → archive.
+ * Single path per tick (contract §5 worker steps 2–7).
+ */
+
+export const DEFAULT_LEASE_MS = 60_000;
+export const DEFAULT_RETRY_BACKOFF_MS = 10_000;
+const PROGRESS_THROTTLE_MS = 150;
+const LEASE_RENEW_MS = 10_000;
+
+export interface CandidateRow {
+  id: number;
+  subscription_id: number;
+  source_id: number;
+  drama_id: number;
+  message_key: string;
+  message_link: string | null;
+  raw_text: string;
+  parsed_json: string;
+  quality: string | null;
+  size_bytes: number | null;
+  attachment_key: string;
+  attachment_name: string | null;
+  verdict: string;
+  reason: string;
+  review_state: string;
+  season_number: number | null;
+  episode_number: number | null;
+  first_seen_at: string;
+  updated_at: string;
+}
+
+export interface SourceRow {
+  id: number;
+  channel_key: string;
+  title: string;
+  username: string | null;
+  health: string;
+  cursor_json: string | null;
+  last_scan_at: string | null;
+  last_error: string | null;
+}
+
+export interface DramaRow {
+  id: number;
+  title: string;
+  year: number | null;
+  aliases_json: string;
+  total_episodes: number | null;
+  status: string;
+  poster_url: string | null;
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+  /** task-35/36: 'unknown' behaves like tv. */
+  media_type?: string | null;
+}
+
+export interface EpisodeRow {
+  id: number;
+  drama_id: number;
+  season_number: number;
+  episode_number: number;
+  title: string | null;
+}
+
+export interface ProcessOptions {
+  owner: string;
+  leaseMs?: number;
+  now?: () => Date;
+}
+
+export interface ProcessSummary {
+  taskId: number;
+  finalState: queue.TaskState | null;
+}
+
+export function findCandidate(candidateId: number): CandidateRow | null {
+  return (get<CandidateRow>('SELECT * FROM candidates WHERE id = ?', candidateId) ?? null);
+}
+
+export function findSource(sourceId: number): SourceRow | null {
+  return (get<SourceRow>('SELECT * FROM sources WHERE id = ?', sourceId) ?? null);
+}
+
+export function findDrama(dramaId: number): DramaRow | null {
+  return (get<DramaRow>('SELECT * FROM dramas WHERE id = ?', dramaId) ?? null);
+}
+
+export function findEpisode(episodeId: number): EpisodeRow | null {
+  return (get<EpisodeRow>('SELECT * FROM episodes WHERE id = ?', episodeId) ?? null);
+}
+
+/** Idempotently create season/episode rows; returns the episode row. */
+export function ensureEpisode(
+  dramaId: number,
+  seasonNumber: number,
+  episodeNumber: number,
+): EpisodeRow {
+  runInsertSeason(dramaId, seasonNumber);
+  runInsertEpisode(dramaId, seasonNumber, episodeNumber);
+  const row = get<EpisodeRow>(
+    'SELECT * FROM episodes WHERE drama_id = ? AND season_number = ? AND episode_number = ?',
+    dramaId,
+    seasonNumber,
+    episodeNumber,
+  );
+  if (!row) throw new Error(`failed to ensure episode ${dramaId}/${seasonNumber}/${episodeNumber}`);
+  return row;
+}
+
+function runInsertSeason(dramaId: number, seasonNumber: number): void {
+  run('INSERT OR IGNORE INTO seasons (drama_id, number) VALUES (?, ?)', dramaId, seasonNumber);
+}
+
+function runInsertEpisode(dramaId: number, seasonNumber: number, episodeNumber: number): void {
+  run(
+    'INSERT OR IGNORE INTO episodes (drama_id, season_number, episode_number) VALUES (?, ?, ?)',
+    dramaId,
+    seasonNumber,
+    episodeNumber,
+  );
+}
+
+/** Deterministic media target path (also embedded in the task idempotency key). */
+export function candidateRelativeTargetPath(
+  candidate: CandidateRow,
+  drama: DramaRow,
+  seasonNumber: number,
+  episodeNumber: number,
+): string {
+  // task-36: movie mode uses a single-resource name without SxxEyy.
+  if (drama.media_type === 'movie') {
+    return movieRelativeTargetPath(drama, candidate.quality, candidate.attachment_name);
+  }
+  return buildMediaRelativePath({
+    title: drama.title,
+    year: drama.year,
+    season: seasonNumber,
+    episode: episodeNumber,
+    quality: candidate.quality,
+    fileName: candidate.attachment_name,
+  });
+}
+
+/**
+ * task-36 movie naming: `剧名 (年份)/剧名 (年份) - 2160p.ext` (no SxxEyy).
+ * Year is omitted when unknown; quality falls back to `unknown` when the
+ * provider post did not label one.
+ */
+export function movieRelativeTargetPath(
+  drama: DramaRow,
+  quality: string | null,
+  fileName?: string | null,
+): string {
+  const title = sanitizeSegment(drama.title);
+  const yearTag = drama.year ? ` (${drama.year})` : '';
+  const folder = `${title}${yearTag}`;
+  const qualityTag = sanitizeSegment(quality ?? 'unknown', 24);
+  const extension = archiveExtensionFor(fileName ?? '').replace(/^\./, '');
+  return path.posix.join(folder, `${title}${yearTag} - ${qualityTag}.${extension}`);
+}
+
+export function candidateEpisodeNumbers(
+  candidate: CandidateRow,
+  overrides: { season?: number | null; episode?: number | null } = {},
+): { season: number; episode: number } | null {
+  const season = overrides.season ?? candidate.season_number;
+  const episode = overrides.episode ?? candidate.episode_number;
+  if (!Number.isInteger(season) || !Number.isInteger(episode)) return null;
+  if ((season as number) <= 0 || (episode as number) <= 0) return null;
+  return { season: season as number, episode: episode as number };
+}
+
+function safeStagedFileName(attachmentName: string | null, episodeNumber: number | null): string {
+  const ext = archiveExtensionForName(attachmentName);
+  if (!attachmentName) return `episode-${episodeNumber ?? 0}${ext}`;
+  const base = path.basename(attachmentName).replace(/[<>:"/\\|?*\u0000-\u001f]/g, '-');
+  const stem = base.replace(/\.[^.]+$/, '') || `episode-${episodeNumber ?? 0}`;
+  return `${stem.slice(0, 120)}${ext}`;
+}
+
+function archiveExtensionForName(attachmentName: string | null): string {
+  if (!attachmentName) return '.mp4';
+  const ext = path.extname(attachmentName).toLowerCase();
+  if (['.mp4', '.m4v', '.mov', '.mkv', '.webm'].includes(ext)) return ext;
+  return '.mp4';
+}
+
+function isTaskCancelled(taskId: number): boolean {
+  const row = get<{ state: string }>('SELECT state FROM download_tasks WHERE id = ?', taskId);
+  return row?.state === 'cancelled';
+}
+
+function currentTaskRow(taskId: number): TaskRow | null {
+  return queue.getTaskRow(taskId);
+}
+
+function nextRetryIso(delayMs: number): string {
+  return new Date(Date.now() + Math.max(0, delayMs)).toISOString();
+}
+
+interface FailureDisposition {
+  kind: 'network' | 'auth' | 'flood' | 'storage' | 'fatal' | 'review' | 'retry';
+  code: string;
+  message: string;
+  retryAfterMs?: number;
+}
+
+function classifyDownloadError(error: unknown): FailureDisposition {
+  if (isAdapterError(error)) {
+    const message = error.message || error.code;
+    switch (error.code) {
+      case 'network':
+        return { kind: 'network', code: 'network', message };
+      case 'unauthorized':
+        return { kind: 'auth', code: 'unauthorized', message: '授权已失效，等待重新授权' };
+      case 'not_connected':
+        return { kind: 'auth', code: 'not_connected', message: 'Telegram 尚未授权' };
+      case 'flood_wait':
+        return {
+          kind: 'flood',
+          code: 'flood_wait',
+          message,
+          retryAfterMs: (error.retryAfterSeconds ?? 30) * 1000,
+        };
+      case 'storage':
+        return { kind: 'storage', code: 'storage', message };
+      case 'message_deleted':
+        return { kind: 'fatal', code: 'message_deleted', message: '来源消息已删除' };
+      case 'attachment_unavailable':
+        return { kind: 'fatal', code: 'attachment_unavailable', message: '附件不可用或已被删除' };
+      case 'web_changed':
+        return { kind: 'review', code: 'web_changed', message: '网页适配待更新，任务需要人工核对' };
+      default:
+        return { kind: 'retry', code: error.code, message };
+    }
+  }
+  return { kind: 'retry', code: 'download_failed', message: (error as Error)?.message ?? String(error) };
+}
+
+/**
+ * Claim and fully process at most one task. Returns null when the queue is idle.
+ */
+export async function claimAndProcessOne(
+  options: ProcessOptions,
+): Promise<ProcessSummary | null> {
+  const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
+  const now = options.now ?? (() => new Date());
+  const task = queue.claimNextTask(options.owner, leaseMs, now());
+  if (!task) return null;
+  await processTask(task, options);
+  return { taskId: task.id, finalState: currentTaskRow(task.id)?.state ?? null };
+}
+
+/**
+ * task-21: find a complete, verified staged file from an earlier attempt.
+ * Reuse requires the recorded size and a fresh SHA-256 match, so a corrupted or
+ * partial staging file is never treated as resumable.
+ */
+async function findReusableStagedAttempt(
+  taskId: number,
+): Promise<{ stagedPath: string; bytes: number; sha256: string } | null> {
+  const attempt = queue.latestStagedAttempt(taskId);
+  if (!attempt || !attempt.staged_path || !attempt.sha256 || attempt.bytes <= 0) return null;
+  if (!(await pathExists(attempt.staged_path))) return null;
+  try {
+    const info = await stat(attempt.staged_path);
+    if (info.size !== attempt.bytes) return null;
+    const sha = await sha256File(attempt.staged_path);
+    if (sha !== attempt.sha256) return null;
+  } catch {
+    return null;
+  }
+  return { stagedPath: attempt.staged_path, bytes: attempt.bytes, sha256: attempt.sha256 };
+}
+
+export async function processTask(task: TaskRow, options: ProcessOptions): Promise<void> {
+  const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
+  const settings = getSettings();
+  const attemptNo = Math.max(1, task.attempts);
+  const stagingDir = path.join(settings.downloadsDir, `task-${task.id}`, `attempt-${attemptNo}`);
+  const stagedPath = path.join(stagingDir, 'payload.tmp');
+
+  const candidate = task.candidate_id ? findCandidate(task.candidate_id) : null;
+  if (!candidate) {
+    await finalizeFailure(task, null, stagedPath, {
+      kind: 'review',
+      code: 'candidate_missing',
+      message: '任务缺少候选资源，无法定位来源消息',
+    });
+    return;
+  }
+  const source = findSource(candidate.source_id);
+  if (!source) {
+    await finalizeFailure(task, null, stagedPath, {
+      kind: 'review',
+      code: 'source_missing',
+      message: '候选资源所属来源已被删除',
+    });
+    return;
+  }
+  const episode = task.episode_id ? findEpisode(task.episode_id) : null;
+  const stagedFileName = safeStagedFileName(candidate.attachment_name, episode?.episode_number ?? null);
+  const defaultStagedFile = path.join(stagingDir, stagedFileName);
+
+  // task-21: stage-level recovery. If a previous attempt already downloaded AND
+  // verified a complete staged file (size + sha256 match), reuse it verbatim and
+  // skip adapter.download entirely (archive/restart interruption must not cause a
+  // second multi-GB download). Partial downloads are still discarded: Telegram Web
+  // K streams have no byte-range resume.
+  const reusable = await findReusableStagedAttempt(task.id);
+  let stagedFile: string;
+  let attempt: TaskAttemptRow;
+  let download: { bytes: number };
+
+  if (reusable) {
+    stagedFile = reusable.stagedPath;
+    attempt = queue.startAttempt(task.id, attemptNo, stagedFile);
+    download = { bytes: reusable.bytes };
+    queue.updateTaskProgress(task.id, task.generation, reusable.bytes, reusable.bytes);
+    recordEvent({
+      category: 'task',
+      refType: 'task',
+      refId: task.id,
+      message: `任务 #${task.id} 复用已校验暂存文件，跳过重新下载`,
+      data: { bytes: reusable.bytes, stagedFile: path.basename(stagedFile) },
+    });
+  } else {
+    stagedFile = defaultStagedFile;
+    try {
+      await mkdir(stagingDir, { recursive: true });
+    } catch (error) {
+      const message = `无法创建暂存目录: ${(error as Error).message}`;
+      await finalizeFailure(task, null, stagedFile, { kind: 'storage', code: 'staging_unavailable', message });
+      return;
+    }
+    // A fresh attempt always starts from an empty staging directory.
+    await rm(stagedFile, { force: true }).catch(() => undefined);
+
+    attempt = queue.startAttempt(task.id, attemptNo, stagedFile);
+    const controller = new AbortController();
+    let lastProgressWrite = 0;
+    let lastLeaseRenew = Date.now();
+
+    const onProgress = (bytes: number, totalBytes: number | null): void => {
+      const nowMs = Date.now();
+      if (nowMs - lastProgressWrite >= PROGRESS_THROTTLE_MS) {
+        lastProgressWrite = nowMs;
+        queue.updateTaskProgress(task.id, task.generation, bytes, totalBytes);
+      }
+      if (nowMs - lastLeaseRenew >= LEASE_RENEW_MS) {
+        lastLeaseRenew = nowMs;
+        queue.renewLease(task.id, task.generation, leaseMs);
+      }
+      if (isTaskCancelled(task.id)) controller.abort();
+    };
+
+    try {
+      download = await getAdapter().download({
+        channelKey: source.channel_key,
+        messageKey: candidate.message_key,
+        attachmentKey: candidate.attachment_key,
+        destPath: stagedFile,
+        signal: controller.signal,
+        onProgress,
+      });
+    } catch (error) {
+      if (isTaskCancelled(task.id)) {
+        queue.finishAttempt(attempt.id, { state: 'cancelled', errorCode: 'cancelled', errorMessage: '用户取消' });
+        await cleanupStaging(stagedFile);
+        queue.releaseLease(task);
+        recordEvent({
+          category: 'task',
+          severity: 'warning',
+          refType: 'task',
+          refId: task.id,
+          message: `任务 #${task.id} 下载已按取消请求终止`,
+        });
+        return;
+      }
+      await finalizeFailure(task, attempt.id, stagedFile, classifyDownloadError(error));
+      return;
+    }
+  }
+
+  const verifying = queue.transitionTask(task, {
+    state: 'verifying',
+    progressBytes: download.bytes,
+    totalBytes: download.bytes,
+    leaseOwner: options.owner,
+    leaseExpiresAt: new Date(Date.now() + leaseMs).toISOString(),
+  });
+  if (!verifying) {
+    await finishLostOwnership(task, attempt.id, stagedFile);
+    return;
+  }
+
+  let stagedSize: number;
+  try {
+    stagedSize = (await stat(stagedFile)).size;
+  } catch (error) {
+    await finalizeFailure(
+      verifying,
+      attempt.id,
+      stagedFile,
+      { kind: 'retry', code: 'staging_missing', message: `暂存文件不可读: ${(error as Error).message}` },
+    );
+    return;
+  }
+  const stagedSha = await sha256File(stagedFile);
+  if (stagedSize !== download.bytes) {
+    await finalizeFailure(verifying, attempt.id, stagedFile, {
+      kind: 'retry',
+      code: 'truncated',
+      message: `暂存字节数与下载声明不一致（${stagedSize} != ${download.bytes}）`,
+    });
+    return;
+  }
+  const mediaProbe = await probeMediaFile(stagedFile, candidate.attachment_name);
+  if (!mediaProbe.ok || mediaProbe.mismatch) {
+    // Extension/header mismatch and unrecognised media are ambiguous: keep the
+    // task for a human. A known container that merely fails the size threshold
+    // is retried from scratch.
+    const ambiguous = mediaProbe.mismatch || mediaProbe.container === 'unknown';
+    if (!ambiguous) {
+      await finalizeFailure(verifying, attempt.id, stagedFile, {
+        kind: 'retry',
+        code: 'media_too_small',
+        message: mediaProbe.reason ?? '媒体文件大小不符',
+      });
+      return;
+    }
+    queue.finishAttempt(attempt.id, {
+      state: 'needs_review',
+      bytes: stagedSize,
+      totalBytes: download.bytes,
+      sha256: stagedSha,
+      errorCode: 'media_invalid',
+      errorMessage: mediaProbe.reason ?? '媒体头校验失败',
+    });
+    await cleanupStaging(stagedFile);
+    const reviewed = queue.transitionTask(verifying, {
+      state: 'needs_review',
+      errorCode: 'media_invalid',
+      errorMessage: `媒体校验失败：${mediaProbe.reason ?? '未知原因'}`,
+      resultUnknown: false,
+      leaseOwner: null,
+      leaseExpiresAt: null,
+    });
+    if (reviewed) {
+      recordEvent({
+        category: 'task',
+        severity: 'warning',
+        refType: 'task',
+        refId: task.id,
+        message: `任务 #${task.id} 媒体校验失败，进入待核对：${mediaProbe.reason ?? '未知原因'}`,
+        data: { verdict: mediaProbe },
+      });
+    }
+    return;
+  }
+  queue.finishAttempt(attempt.id, {
+    state: 'verified',
+    bytes: stagedSize,
+    totalBytes: download.bytes,
+    sha256: stagedSha,
+  });
+
+  const archiving = queue.transitionTask(verifying, {
+    state: 'archiving',
+    resultUnknown: true,
+    errorCode: null,
+    errorMessage: null,
+    archivePhase: 'copying',
+    archiveProgressBytes: 0,
+    archiveTotalBytes: stagedSize,
+  });
+  if (!archiving) {
+    await finishLostOwnership(verifying, attempt.id, stagedFile);
+    return;
+  }
+  if (!task.episode_id) {
+    await finalizeFailure(archiving, attempt.id, stagedFile, {
+      kind: 'review',
+      code: 'episode_missing',
+      message: '任务缺少集信息，无法归档',
+    });
+    return;
+  }
+  const outcome = await archiveTask(
+    {
+      task: archiving,
+      episodeId: task.episode_id,
+      relativeTargetPath: task.target_path,
+      stagedPath: stagedFile,
+      expectedSize: stagedSize,
+      expectedSha256: stagedSha,
+      quality: task.target_quality,
+    },
+    { now: options.now },
+  );
+  await applyArchiveOutcome(archiving, outcome, {
+    attemptId: attempt.id,
+    stagedPath: stagedFile,
+    leaseMs,
+  });
+}
+
+/**
+ * Resume a task that was parked in waiting_storage: the verified staging file
+ * is still on disk, so no second download is needed (VS07 scenario 3).
+ */
+export async function resumeStagedTask(
+  task: TaskRow,
+  options: ProcessOptions,
+): Promise<ProcessSummary | null> {
+  const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
+  const settings = getSettings();
+  const attempt = queue.latestStagedAttempt(task.id);
+  if (!attempt || !attempt.staged_path || !(await pathExists(attempt.staged_path))) {
+    const requeued = queue.transitionTask(task, {
+      state: 'queued',
+      leaseOwner: null,
+      leaseExpiresAt: null,
+      resultUnknown: false,
+      errorCode: 'staging_missing',
+      errorMessage: '暂存文件已不存在，重新下载',
+    });
+    if (requeued) {
+      recordEvent({
+        category: 'task',
+        severity: 'warning',
+        refType: 'task',
+        refId: task.id,
+        message: `任务 #${task.id} 暂存文件缺失，重新排队下载`,
+      });
+    }
+    return null;
+  }
+  const claimed = queue.claimWaitingTask(task.id, 'waiting_storage', 'archiving', options.owner, leaseMs, (options.now ?? (() => new Date()))());
+  if (!claimed) return null;
+  const withFlag = queue.transitionTask(claimed, {
+    resultUnknown: true,
+    errorCode: null,
+    errorMessage: null,
+    archivePhase: 'copying',
+    archiveProgressBytes: 0,
+    archiveTotalBytes: attempt.bytes,
+  });
+  const archiving = withFlag ?? claimed;
+  try {
+    const size = (await stat(attempt.staged_path)).size;
+    const sha = await sha256File(attempt.staged_path);
+    if (size !== attempt.bytes || sha !== attempt.sha256) {
+      queue.finishAttempt(attempt.id, {
+        state: 'failed',
+        errorCode: 'staging_corrupted',
+        errorMessage: '恢复归档时暂存文件校验失败',
+      });
+      await cleanupStaging(attempt.staged_path);
+      const requeued = queue.transitionTask(archiving, {
+        state: 'queued',
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        resultUnknown: false,
+        errorCode: 'staging_corrupted',
+        errorMessage: '暂存文件校验失败，重新下载',
+      });
+      return requeued ? { taskId: task.id, finalState: 'queued' } : null;
+    }
+    const outcome = await archiveTask(
+      {
+        task: archiving,
+        episodeId: task.episode_id as number,
+        relativeTargetPath: task.target_path,
+        stagedPath: attempt.staged_path,
+        expectedSize: size,
+        expectedSha256: sha,
+        quality: task.target_quality,
+      },
+      { now: options.now },
+    );
+    await applyArchiveOutcome(archiving, outcome, {
+      attemptId: attempt.id,
+      stagedPath: attempt.staged_path,
+      leaseMs,
+    });
+    return { taskId: task.id, finalState: currentTaskRow(task.id)?.state ?? null };
+  } catch (error) {
+    recordEvent({
+      category: 'task',
+      severity: 'error',
+      refType: 'task',
+      refId: task.id,
+      message: `恢复归档失败: ${(error as Error).message}`,
+    });
+    queue.transitionTask(archiving, {
+      state: 'waiting_storage',
+      errorCode: 'storage_unavailable',
+      errorMessage: `恢复归档失败: ${(error as Error).message}`,
+      leaseOwner: null,
+      leaseExpiresAt: null,
+      resultUnknown: false,
+    });
+    queue.clearTaskArchiveProgress(archiving.id, archiving.generation);
+    return null;
+  }
+}
+
+async function applyArchiveOutcome(
+  task: TaskRow,
+  outcome: ArchiveOutcome,
+  input: { attemptId: number | null; stagedPath: string; leaseMs: number },
+): Promise<void> {
+  const current = currentTaskRow(task.id);
+  if (!current) return;
+  switch (outcome.kind) {
+    case 'completed': {
+      if (input.attemptId) {
+        queue.finishAttempt(input.attemptId, {
+          state: 'completed',
+          bytes: current.total_bytes ?? current.progress_bytes,
+          totalBytes: current.total_bytes,
+        });
+      }
+      const completed = queue.transitionTask(current, {
+        state: 'completed',
+        errorCode: null,
+        errorMessage: null,
+        resultUnknown: false,
+        nextRetryAt: null,
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        progressBytes: current.total_bytes ?? current.progress_bytes,
+      });
+      if (completed) {
+        recordEvent({
+          category: 'task',
+          refType: 'task',
+          refId: task.id,
+          message: `任务 #${task.id} 已完成入库`,
+          data: { mediaFileId: outcome.mediaFileId },
+        });
+      }
+      return;
+    }
+    case 'waiting_storage': {
+      if (input.attemptId) {
+        queue.finishAttempt(input.attemptId, {
+          state: 'waiting_storage',
+          errorCode: outcome.errorCode ?? 'storage_unavailable',
+          errorMessage: outcome.errorMessage ?? '媒体目录不可用',
+        });
+      }
+      queue.transitionTask(current, {
+        state: 'waiting_storage',
+        errorCode: outcome.errorCode ?? 'storage_unavailable',
+        errorMessage: outcome.errorMessage ?? '媒体目录不可用',
+        resultUnknown: false,
+        leaseOwner: null,
+        leaseExpiresAt: null,
+      });
+      queue.clearTaskArchiveProgress(current.id, current.generation);
+      return;
+    }
+    case 'needs_review': {
+      if (input.attemptId) {
+        queue.finishAttempt(input.attemptId, {
+          state: 'needs_review',
+          errorCode: outcome.errorCode ?? 'needs_review',
+          errorMessage: outcome.errorMessage ?? '需要人工核对',
+        });
+      }
+      queue.transitionTask(current, {
+        state: 'needs_review',
+        errorCode: outcome.errorCode ?? 'needs_review',
+        errorMessage: outcome.errorMessage ?? '需要人工核对',
+        resultUnknown: false,
+        leaseOwner: null,
+        leaseExpiresAt: null,
+      });
+      queue.clearTaskArchiveProgress(current.id, current.generation);
+      return;
+    }
+    case 'retry_scheduled': {
+      if (input.attemptId) {
+        queue.finishAttempt(input.attemptId, {
+          state: 'failed',
+          errorCode: outcome.errorCode ?? 'archive_failed',
+          errorMessage: outcome.errorMessage ?? '归档失败',
+        });
+      }
+      // task-21: keep the verified staged file so the retry re-archives it
+      // instead of downloading it again (archive copy failures are transient).
+      await scheduleRetryOrFail(current, {
+        kind: 'retry',
+        code: outcome.errorCode ?? 'archive_failed',
+        message: outcome.errorMessage ?? '归档失败',
+        retryAfterMs: outcome.nextRetryAt ? 0 : DEFAULT_RETRY_BACKOFF_MS,
+      });
+      queue.clearTaskArchiveProgress(current.id, current.generation);
+      return;
+    }
+    case 'cancelled': {
+      if (input.attemptId) {
+        queue.finishAttempt(input.attemptId, {
+          state: 'cancelled',
+          errorCode: 'cancelled',
+          errorMessage: '用户取消',
+        });
+      }
+      await cleanupStaging(input.stagedPath);
+      queue.releaseLease(current);
+      queue.clearTaskArchiveProgress(current.id, current.generation);
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+async function finalizeFailure(
+  task: TaskRow,
+  attemptId: number | null,
+  stagedPath: string,
+  disposition: FailureDisposition,
+): Promise<void> {
+  if (attemptId) {
+    queue.finishAttempt(attemptId, {
+      state: 'failed',
+      errorCode: disposition.code,
+      errorMessage: disposition.message,
+    });
+  }
+  // task-21: review states keep the verified staged bytes for a later
+  // archive/manual follow-up; invalid or partial staging is discarded.
+  if (disposition.kind !== 'review') await cleanupStaging(stagedPath);
+  if (disposition.kind === 'network') {
+    // task-14: transient network/stream failures have their own budget and never
+    // consume `max_attempts`; the task stays retryable until the network limit.
+    const current = currentTaskRow(task.id) ?? task;
+    const retries = (current.network_retries ?? 0) + 1;
+    const limit = queue.maxNetworkRetries();
+    if (retries > limit) {
+      const row = queue.transitionTask(current, {
+        state: 'failed',
+        errorCode: 'attempts_exhausted',
+        errorMessage: `${disposition.message}（网络重试 ${retries} 次超过上限 ${limit}）`,
+        nextRetryAt: null,
+        resultUnknown: false,
+        networkRetries: retries,
+        leaseOwner: null,
+        leaseExpiresAt: null,
+      });
+      if (row) {
+        recordEvent({
+          category: 'task',
+          severity: 'error',
+          refType: 'task',
+          refId: task.id,
+          message: `任务 #${task.id} 网络重试次数用尽（${retries}/${limit}），失败：${disposition.message}`,
+          data: { networkRetries: retries },
+        });
+      }
+      return;
+    }
+    const nextRetryAt = nextRetryIso(disposition.retryAfterMs ?? DEFAULT_RETRY_BACKOFF_MS);
+    const row = queue.transitionTask(current, {
+      state: 'waiting_network',
+      errorCode: disposition.code,
+      errorMessage: `${disposition.message}（网络重试第 ${retries}/${limit} 次）`,
+      nextRetryAt,
+      resultUnknown: false,
+      networkRetries: retries,
+      leaseOwner: null,
+      leaseExpiresAt: null,
+    });
+    if (row) {
+      recordEvent({
+        category: 'task',
+        severity: 'warning',
+        refType: 'task',
+        refId: task.id,
+        message: `任务 #${task.id} 等待网络恢复（网络重试第 ${retries}/${limit} 次），将于 ${nextRetryAt} 重试`,
+        data: { networkRetries: retries },
+      });
+    }
+    return;
+  }
+  if (disposition.kind === 'auth') {
+    const row = queue.transitionTask(task, {
+      state: 'waiting_auth',
+      errorCode: disposition.code,
+      errorMessage: disposition.message,
+      nextRetryAt: null,
+      resultUnknown: false,
+      leaseOwner: null,
+      leaseExpiresAt: null,
+    });
+    if (row) {
+      recordEvent({
+        category: 'task',
+        severity: 'warning',
+        refType: 'task',
+        refId: task.id,
+        message: `任务 #${task.id} 等待 Telegram 重新授权`,
+      });
+    }
+    return;
+  }
+  if (disposition.kind === 'storage') {
+    const row = queue.transitionTask(task, {
+      state: 'waiting_storage',
+      errorCode: disposition.code,
+      errorMessage: disposition.message,
+      nextRetryAt: null,
+      resultUnknown: false,
+      leaseOwner: null,
+      leaseExpiresAt: null,
+    });
+    if (row) {
+      recordEvent({
+        category: 'storage',
+        severity: 'warning',
+        refType: 'task',
+        refId: task.id,
+        message: `任务 #${task.id} 等待存储恢复：${disposition.message}`,
+      });
+    }
+    return;
+  }
+  if (disposition.kind === 'fatal') {
+    // task-14: hard failures (attachment truly gone, source message deleted, ...)
+    // are retried until `hard_failures` reaches max_attempts, then failed.
+    const current = currentTaskRow(task.id) ?? task;
+    const hard = (current.hard_failures ?? 0) + 1;
+    const limit = Math.max(1, current.max_attempts);
+    if (hard >= limit) {
+      const row = queue.transitionTask(current, {
+        state: 'failed',
+        errorCode: 'attempts_exhausted',
+        errorMessage: `${disposition.message}（硬失败 ${hard}/${limit} 次）`,
+        nextRetryAt: null,
+        resultUnknown: false,
+        hardFailures: hard,
+        leaseOwner: null,
+        leaseExpiresAt: null,
+      });
+      if (row) {
+        recordEvent({
+          category: 'task',
+          severity: 'error',
+          refType: 'task',
+          refId: task.id,
+          message: `任务 #${task.id} 硬失败次数用尽（${hard}/${limit}），失败：${disposition.message}`,
+          data: { hardFailures: hard },
+        });
+      }
+      return;
+    }
+    const nextRetryAt = nextRetryIso(DEFAULT_RETRY_BACKOFF_MS);
+    const row = queue.transitionTask(current, {
+      state: 'retry_scheduled',
+      errorCode: disposition.code,
+      errorMessage: `${disposition.message}（硬失败第 ${hard}/${limit} 次）`,
+      nextRetryAt,
+      resultUnknown: false,
+      hardFailures: hard,
+      leaseOwner: null,
+      leaseExpiresAt: null,
+    });
+    if (row) {
+      recordEvent({
+        category: 'task',
+        severity: 'warning',
+        refType: 'task',
+        refId: task.id,
+        message: `任务 #${task.id} 计划于 ${nextRetryAt} 重试（${disposition.code}，硬失败第 ${hard}/${limit} 次）`,
+        data: { hardFailures: hard },
+      });
+    }
+    return;
+  }
+  if (disposition.kind === 'review') {
+    const row = queue.transitionTask(task, {
+      state: 'needs_review',
+      errorCode: disposition.code,
+      errorMessage: disposition.message,
+      resultUnknown: false,
+      leaseOwner: null,
+      leaseExpiresAt: null,
+    });
+    if (row) {
+      recordEvent({
+        category: 'task',
+        severity: 'warning',
+        refType: 'task',
+        refId: task.id,
+        message: `任务 #${task.id} 需要人工核对（${disposition.code}）：${disposition.message}`,
+      });
+    }
+    return;
+  }
+  if (disposition.kind === 'flood') {
+    await scheduleRetryOrFail(task, disposition);
+    return;
+  }
+  await scheduleRetryOrFail(task, disposition);
+}
+
+async function scheduleRetryOrFail(
+  task: TaskRow,
+  disposition: FailureDisposition,
+): Promise<void> {
+  // task-14: "other" failures (unknown errors, flood waits, truncation retries)
+  // are hard failures and only exhaust `max_attempts` when hard_failures does.
+  const current = currentTaskRow(task.id) ?? task;
+  const hard = (current.hard_failures ?? 0) + 1;
+  const limit = Math.max(1, current.max_attempts);
+  if (hard >= limit) {
+    const row = queue.transitionTask(current, {
+      state: 'failed',
+      errorCode: 'attempts_exhausted',
+      errorMessage: `${disposition.message}（硬失败 ${hard}/${limit} 次）`,
+      nextRetryAt: null,
+      resultUnknown: false,
+      hardFailures: hard,
+      leaseOwner: null,
+      leaseExpiresAt: null,
+    });
+    if (row) {
+      recordEvent({
+        category: 'task',
+        severity: 'error',
+        refType: 'task',
+        refId: task.id,
+        message: `任务 #${task.id} 硬失败次数用尽（${hard}/${limit}），失败：${disposition.message}`,
+        data: { hardFailures: hard },
+      });
+    }
+    return;
+  }
+  const nextRetryAt = nextRetryIso(disposition.retryAfterMs ?? DEFAULT_RETRY_BACKOFF_MS);
+  const row = queue.transitionTask(current, {
+    state: 'retry_scheduled',
+    errorCode: disposition.code,
+    errorMessage: disposition.message,
+    nextRetryAt,
+    resultUnknown: false,
+    hardFailures: hard,
+    leaseOwner: null,
+    leaseExpiresAt: null,
+  });
+  if (row) {
+    recordEvent({
+      category: 'task',
+      severity: 'warning',
+      refType: 'task',
+      refId: task.id,
+      message: `任务 #${task.id} 计划于 ${nextRetryAt} 重试（${disposition.code}，硬失败第 ${hard}/${limit} 次）`,
+      data: { hardFailures: hard },
+    });
+  }
+}
+
+async function finishLostOwnership(
+  task: TaskRow,
+  attemptId: number,
+  stagedPath: string,
+): Promise<void> {
+  queue.finishAttempt(attemptId, {
+    state: 'lost_lease',
+    errorCode: 'stale_generation',
+    errorMessage: '任务状态已被取消或由新执行者接管',
+  });
+  await cleanupStaging(stagedPath);
+  queue.releaseLease(task);
+}
+
+async function cleanupStaging(stagedPath: string): Promise<void> {
+  const attemptDir = path.dirname(stagedPath);
+  await rm(attemptDir, { recursive: true, force: true }).catch(() => undefined);
+  await rmdir(path.dirname(attemptDir)).catch(() => undefined);
+}
+
+/** Attempt rows for a task, newest attempt last (used by routes). */
+export function attemptsForTask(taskId: number): TaskAttemptRow[] {
+  return queue.listAttempts(taskId);
+}

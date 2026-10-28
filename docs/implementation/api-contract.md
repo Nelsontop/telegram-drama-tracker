@@ -1,0 +1,233 @@
+# 实施契约：API、数据与文件所有权
+
+本文件是 VS01–VS09 并行开发的唯一接口依据。任何跨模块调用先对齐这里；改动需在本文更新。
+
+- 运行时：Node 24（原生 TypeScript strip-only 模式）、Fastify 5、`node:sqlite`、React 19 + Vite。
+- 数据库 schema：`server/src/db/migrations/001_init.sql`（已固定，新增字段用新迁移文件 `002_*.sql` 等）。
+- 测试基座：`server/src/testing/harness.ts`（`createTestApp` / `TestClient` / `seedTelegramFixtures` / `listFileFacts`）。
+- 认证：除下列公共接口外，所有 `/api/*` 均要求管理员会话 Cookie；**所有非 GET 请求必须带请求头 `x-dsh-client: web`**（同源校验，见 `server/src/auth/http.ts`）。
+- 错误格式：`{ "error": { "code": string, "message": string, "details"?: unknown } }`，通过 `server/src/lib/errors.ts` 的 `errors.*` 抛出。
+- 时间：ISO 8601 字符串（UTC）；时区设置只影响调度展示与计算。
+
+## 0. 编码约束（Node strip-only）
+
+- 不要使用 `enum`、`namespace`、构造函数参数属性（`constructor(private x)`）、装饰器、`import =`。
+- 所有相对导入必须带 `.ts` 后缀。
+- 不新增 npm 依赖；需要时先找 Lead。
+- 每个后端域自带 `server/test/NN-<domain>.test.ts`，用 `node --test`；测试串行执行，每个测试 `createTestApp()` 后 `finally` 关闭。
+
+## 1. 公共 / 基础设施接口（已实现，勿改语义）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/health` | 存活：`{status, version, schemaVersion, uptimeSeconds, adapter:{mode}, startedAt}` |
+| GET | `/api/health/ready` | 就绪：`{status, schemaVersion, checks:{database, frontendBuilt, mediaVisible}}` |
+| GET | `/api/events` | SSE，事件体为 `AppEvent`（`server/src/events.ts`） |
+| GET | `/api/events/recent?limit=50` | `{events: AppEvent[]}` |
+| * | `/api/_test/*` | 仅 mock 模式/测试用途；见 `routes/_test.ts` |
+
+`recordEvent()` 用于写事件表并推送 SSE；所有任务状态变化都要记录。
+
+---
+
+## 2. VS01：部署、管理员、设置、存储诊断（owner: backend-access）
+
+### 路由
+
+- `GET /api/setup/status`（公共）→ `{ initialized: boolean, adminUsername?: string }`
+- `POST /api/setup`（公共，仅一次）body `{username, password, timezone?, downloadsDir?, mediaDir?, establishMedia?}` → `201 {admin:{id,username}, settings, storage:{downloads, media}}`；已初始化返回 `409`;
+  - 约束：用户名 3–32 字符，密码 ≥ 8；时区默认 `Asia/Shanghai`；目录默认取 config。
+  - 初始化时：写 admin、settings、`establishMediaIdentity(mediaDir)`（如果 `establishMedia: true`，默认 true）。目录不可写时返回 `422` 并附 `details.diagnosis`，且不写入任何设置（事务式）。
+- `POST /api/auth/login`（公共）body `{username,password}` → `200 {admin}` + Set-Cookie `drama_session`；失败 `401`；连续失败 5 次/分钟 → `429`。
+- `POST /api/auth/logout`（公共）→ `200 {ok:true}` 并清 Cookie。
+- `GET /api/auth/me` → `{admin:{id,username,createdAt}}`；未登录 `401`。
+- `GET /api/settings` → `AppSettings`（`server/src/services/settings.ts`，另外暴露 `storage:{downloads:StorageDiagnosis, media:StorageDiagnosis}`）
+- `PUT /api/settings` body 部分字段（`timezone`, `downloadsDir`, `mediaDir`, `schedulerIntervalSeconds`(60–86400), `maxTaskAttempts`(1–10), `autoArchive`, `workerConcurrency`(1–4), `allowLanAccess`）→ 校验后 `updateSettings`，目录变更需重新诊断（`probeStorage`），不可写则 `422` 且不保存。
+- `POST /api/settings/storage/check` body `{kind:'downloads'|'media', path?}` → `StorageDiagnosis`。
+- `GET /api/diagnostics` → `{node, platform, arch, sqlite:schemaVersion, versions:{node, sqlite, playwright?}, adapter, storage, counts:{dramas,sources,tasks,mediaFiles}}`。
+
+### 测试必须覆盖（`01-access.test.ts`）
+
+空库初始化 → 状态 initialized；重复初始化 409；未登录受保护接口 401；登录 → me；错误密码 401；设置更新持久（重建 app 后一致）；媒体目录不可写 → 422 且不落设置；路径诊断清理探针文件（目录中不残留 `.probe-*`）。
+
+---
+
+## 3. VS02：Telegram 授权与来源（owner: backend-access）
+
+适配器接口见 `server/src/adapters/types.ts`，通过 `getAdapter()` 获取。真实流程：`connect()` → `qr_pending` → 前端轮询 `GET /api/telegram/qr`，用户扫码后（真实环境由页面状态驱动；mock 环境由 `/api/_test/mock/qr-scanned` 驱动）→ 若需两步验证则 `password_pending` → `POST /api/telegram/password` → `ready`。
+
+### 路由
+
+- `GET /api/telegram/status` → `{status: TelegramStatus, profile:{dirLabel, persisted:true}, sources:{count, healthy}}`
+- `POST /api/telegram/connect` → 启动授权，返回 `{status}`
+- `GET /api/telegram/qr` → `{qr:{dataUrl, expiresAt}}`；无二维码 → `404`
+- `POST /api/telegram/password` body `{password}` → `{status}`；错误密码 `401`（不泄露细节）
+- `POST /api/telegram/disconnect` → 管理员显式注销，`{status}`（`sources.health='reauth_required'`，已有媒体保留）
+- `POST /api/telegram/diagnostics` → `{adapter:{ok,reason}, channels:{accessible, inaccessible}, probe}`
+- `GET /api/sources` → `{sources:[{id,channelKey,title,username,health,lastScanAt,lastError,cursor,createdAt}]}`
+- `POST /api/sources` body `{channel:'@name'|'key'|url}` → 通过 `adapter.resolveChannel` 校验可访问；成功 `201`；不可访问 `422` 不建来源；重复添加返回既有来源 `200 {source, duplicate:true}`
+- `DELETE /api/sources/:id` → 204（订阅引用存在时 `409`）
+- `POST /api/sources/:id/scan` → 立即扫描一次（读 adapter.scan，写 cursor/lastScanAt/health，不产生下载）→ `{scanned, messages, cursor, health}`
+
+`services/telegram.ts` 需要：`refreshStatusFromAdapter()`（同步 `telegram_profile` 表）、`ensureReady()`、`markAuthRequired()`。授权状态写入 `telegram_profile`（单行）。
+
+### 测试（`02-telegram.test.ts`）
+
+未授权时状态 disconnected 且扫描 `409/401` 语义（此项目用 `409 conflict` + code `not_connected`）；connect → qr 存在 → mock 扫码 → ready；`requirePassword` 场景（用 env `MOCK_TELEGRAM_REQUIRE_PASSWORD=1` 构造独立 app）→ password_pending → 错误密码 401 → 正确密码 ready；添加可访问频道 201、重复 200 不重复、不可访问 422；删除来源；`/api/_test/mock/revoke` 后状态 disconnected 且来源 health=reauth_required；重建 app（同 dataDir）后 profile 状态保持 ready；日志/响应中不出现 profile 路径细节与密码。
+
+---
+
+## 4. VS03：剧集、规则与候选预览（owner: backend-catalog）
+
+### 数据流
+
+1. `POST /api/dramas` 建剧（title 必填，别名数组、年份、总集数、状态）。
+2. `PUT /api/dramas/:id/subscription` 保存订阅规则草稿（sourceId 必填、include/exclude、qualityPref、startEpisode、scheduleIntervalSeconds、timezone、enabled 默认 false）。
+3. `POST /api/dramas/:id/preview` → 用 `getAdapter().scan()` 读该来源（可用 body 覆盖 `{limit, cursor}` 做跨页），对每条消息的每个附件跑 `services/matcher.ts`，结果落 `candidates` 表（幂等 upsert），返回 `{candidates:[CandidateDTO], scanned:{pages,messages,cursor}, buildFingerprint}`。**不产生下载任务。**
+4. `POST /api/candidates/:id/confirm` body `{season?:number, episode:number, reviewState?}` → 写 `candidates.season_number/episode_number/review_state='confirmed'` 并 `ensureEpisode(dramaId, season, episode)`（创建 episodes 行）。`POST /api/candidates/:id/reject` body `{reason?}` → `review_state='rejected'`。
+
+### 解析规则（`services/matcher.ts`，纯函数 + 测试）
+
+- 中文集数：`第12集`、`第 12 集`、`第十二集`（1–99）、`EP12`、`E12`、`S02E03`、`02x03`。
+- 季：`第2季`、`S02`、`Season 2`；缺省 season=1。
+- 画质：`2160p/4K`→`2160p`、`1080p`、`720p`、`480p`。
+- 包含词/排除词（大小写不敏感、全角转半角）；规则顺序：排除优先 → 包含（空数组视为通过）→ 集数可解析 → 画质偏好（若配置则需匹配）。
+- 判定：`matched`（确定） / `needs_review`（歧义：同名多剧、季号未知、集合附件（episodeRange 或 size 明显多集）、标签与画质冲突） / `excluded`（原因字符串）。
+- `verdict='needs_review'` 时不得自动建任务；`excluded` 保留原因。
+- 每条候选 `reason` 必须可解释（中文短句，说明为何命中/排除），`messageLink` 指向原消息。
+
+### 路由补充
+
+- `GET /api/dramas?status=&q=` → `{dramas:[...]}`；`GET /api/dramas/:id` → 详情含 `seasons/episodes/subscription/candidates/coverage:{have,missing,total}`；
+- `PATCH /api/dramas/:id`、`DELETE /api/dramas/:id`（有媒体文件或任务时 `409`）；
+- `GET /api/dramas/:id/episodes` → `{episodes:[{season,episode,title,hasMedia,mediaFileId}]}`（`hasMedia` 用 `media_files` 关联）
+- `GET /api/dramas/:id/candidates?reviewState=` → `{candidates}`。
+- `POST /api/dramas/:id/coverage/recompute` → 写 `subscriptions.missing_json`（已入库集之外、`startEpisode` 之内、≤ totalEpisodes 的缺集）。
+
+### 手动扫描与手动任务（不等定时调度）
+
+- `POST /api/dramas/:id/scan` body `{queueMissing?: boolean}`（默认 true）→ 立即按订阅规则扫描来源（推进游标、写入候选、重算覆盖率），`queueMissing=true` 时同时为「有 matched/confirmed 候选的缺集」创建任务（`automated=0`，手动来源）。返回 `{scan:{scanned,ingested,tasksCreated,taskIds},subscription:{id,enabled}}`；无订阅规则 409；Telegram 未授权 409；维护态 409。
+- `POST /api/dramas/:id/episodes/:season/:episode/download` body `{candidateId?: number, scan?: boolean}` → 为单集手动创建任务：优先使用已有 matched/confirmed 候选；没有时可自动刷新一次来源再查（`scan=false` 可关闭）；创建幂等键 `subscription:{subId}:episode:{season}x{episode}`，`automated=0`。已入库 409、无候选 409、候选待核对 409。返回 `{task, duplicate, candidate, scan}`（新建 201 / 重复 200）。
+- 手动任务与定时任务共用同一队列、租约与归档链路；暂停订阅后仍可手动扫描/补集（仅不产生自动任务）。
+
+### 测试（`03-catalog.test.ts`）
+
+中文/SxxEyy 解析表驱动；建剧+规则+预览（fixtures 两页、20+ 消息）候选数正确、跨页游标推进；重复预览不重复候选（UNIQUE 幂等，`updated_at` 更新）；排除词生效；同名不同剧/跨季集/集合包 → needs_review；confirm 建 episode 且幂等；reject 后列表过滤；删除有文件的剧 409；预览后 `download_tasks` 仍为 0 行。
+
+---
+
+## 5. VS04–VS07：下载、归档、调度、恢复、NAS（owner: backend-pipeline）
+
+### 任务状态机
+
+`queued → downloading → verifying → archiving → completed`
+等待分支：`waiting_network`、`waiting_storage`、`waiting_auth`、`retry_scheduled`；终态：`failed`、`cancelled`；人工核对：`needs_review`。取消只允许 `queued/downloading/verifying`。
+
+### 表约定
+
+- `download_tasks`：幂等键 `candidate:{candidateId}:{targetPath}`；`automated` 标记订阅自动任务；租约 `lease_owner/lease_expires_at/generation`，认领用条件 UPDATE。
+  **task-14 重试预算（迁移 `008_download_retry_policy.sql`）**：`attempts` 仍是总认领次数（UI/审计/`task_attempts.attempt_no` 不变）；
+  另有三列独立预算：`network_retries`（网络/流中断，默认上限 50，env `DOWNLOAD_MAX_NETWORK_RETRIES`）、
+  `recovery_retries`（进程中断/租约过期恢复，默认上限 10，env `DOWNLOAD_MAX_RECOVERY_RETRIES`）、
+  `hard_failures`（校验/媒体/冲突/未知异常，上限 = `max_attempts`）。网络失败不再消耗 `max_attempts`；
+  只有 `hard_failures >= max_attempts` 才 `failed(attempts_exhausted)`；恢复次数超过上限才 `failed(lease_expired)`。
+  手动 `POST /api/tasks/:id/retry` 会把三个预算清零（`attempts` 继续递增）。
+  **task-23 归档进度（迁移 `009_archive_progress.sql`）**：`archive_phase`（null/'copying'/'verifying'/'publishing'）、
+  `archive_progress_bytes`（copy 已写字节，节流每 2s 落库）、`archive_total_bytes`。归档完成时 phase 清空、
+  progress=total；失败/重试/cancel/needs_review 时 phase+bytes 清零。TaskDTO 对应新增
+  `archivePhase`/`archiveProgressBytes`/`archiveTotalBytes`（历史任务默认 null/0/null）。
+- `task_attempts`：每次尝试一行，记录 `staged_path`、字节、sha256、错误码；暂存目录 `<downloadsDir>/task-<id>/attempt-<n>/`。
+- `archive_operations`：发布意图（先写库后动文件），崩溃对账依据。
+- `media_files`：一个 `(episode_id, path)` 唯一；`sha256` 为本地计算值。
+
+### 路由
+
+- `POST /api/candidates/:id/download` body `{episode?:number, season?:number, quality?}` → `201 {task}`；candidate 需为 confirmed 或 matched（needs_review 未确认 → `409`）；重复请求返回同一任务 `{task, duplicate:true}`。
+- `GET /api/tasks?state=&kind=&limit=` → `{tasks:[TaskDTO]}`；`GET /api/tasks/:id` → `{task, attempts, candidate?, episode?, mediaFile?}`
+- `POST /api/tasks/:id/cancel` → `202 {task}`；不可取消状态 `409`。
+- `POST /api/tasks/:id/retry` → 仅失败/取消/等待态；重置为 `queued`，`attempts` 递增，`network_retries/recovery_retries/hard_failures` 清零，`next_retry_at=null`。
+- `DELETE /api/tasks/:id` → 仅允许删除终态任务（`completed`/`failed`/`cancelled`/`needs_review`）：删除 `download_tasks` 行（`task_attempts`、`archive_operations` 按 FK 级联；`media_files.task_id` 置 NULL），并 best-effort 清理暂存目录 `<downloadsDir>/task-<id>`；**不删除已发布媒体文件**，不改 library。返回 `{ok:true, id}`；排队/执行/等待态 → `409`（「任务正在执行或等待中，请先取消后再删除」）；不存在 → `404`。
+- `GET /api/library` → `{groups:[{dramaId,title,seasons:[{season,episodes:[{episodeNumber,mediaFiles:[...]}]}]}]}`；`GET /api/library/dramas/:id`。
+- `GET /api/home/summary` → `{tracking, completedToday, downloading, needsAttention, storage:{mediaOk,reason}, telegram:{state}, sources:{count,healthy}, missingTotal}`（首页）。
+- `POST /api/storage/check` → 媒体/下载目录诊断（与 VS01 复用 `probeStorage`；如需独立路径返回）。
+
+### worker（`server/src/workers/download-worker.ts` 注册 tick）
+
+每次 tick（间隔 config.workerIntervalMs）：
+
+1. 回收过期租约（task-14）：`state IN ('downloading','verifying','archiving') AND lease_expires_at < now` →
+   先关闭悬挂 attempt、清理死执行的暂存目录与未发布归档 intent/temp（避免重下 'wx'/EEXIST 冲突），
+   再按 `recovery_retries+1` 重新排队为 `retry_scheduled`（事件「任务 #N 在中断后重新排队（第 k 次恢复）」）；
+   只有 `recovery_retries` 超过上限（默认 10）才 `failed(lease_expired)`。不再用 `attempts` 判死。
+2. 认领 `queued` 或到期 `retry_scheduled` 的 1 个任务（单路并发，`workerConcurrency` 可调但默认 1）。
+3. 下载：解析 candidate → `adapter.download({channelKey,messageKey,attachmentKey,destPath:<staging>,signal,onProgress})`；进度写 `progress_bytes`（节流）。
+4. 校验：`stat` 大小 == 下载字节且 > 媒体头阈值（≥ 1024），MP4 `ftyp` 探测（`lib/media.ts`：offset 4 'ftyp' 或 MKV/WebM EBML 头），失败 → 可重试失败；文件头与扩展名冲突 → `needs_review`。
+5. 归档（`services/archive.ts`）：`probeStorage('media')` 失败 → `waiting_storage` + 事件，不创建本地回退目录；写 `archive_operations(state='intent')` → 复制到 `<targetDir>/.drama-tmp-<opId>` → 校验大小+SHA-256 → 发布（见下）→ 写 `media_files` → `archive_operations(state='published')` → 清理暂存 → `completed`。
+   **task-23 归档进度**：进入 archiving 即写 `archive_phase='copying'+archive_total_bytes`；流式 copy 累计字节、
+   节流每 2s 更新 `archive_progress_bytes`；copy 完成 → `verifying`；发布前 → `publishing`；每 30s 写一条
+   `archive` 心跳事件（phase/bytes/total，防止「假死」）；成功后 phase 清空、progress=total。
+6. 发布原语：优先 `fs.link(temp, target)`（同卷、原子、不覆盖）；`EEXIST` → 比较目标 sha256：相同则认领（删 temp），不同则冲突保留（`archive_operations(state='conflict')`，任务 `needs_review`，暂存保留）；`EXDEV/EPERM/ENOTSUP` → 回退 `copyFile(temp, target, COPYFILE_EXCL)` 后 `unlink(temp)`，若仍失败 → 任务 `needs_review` 且错误说明"存储不支持防覆盖发布"（禁止静默覆盖）。
+7. 每个状态变化写 `recordEvent`。
+
+### 启动对账（`services/reconcile.ts`，在 `server/src/index.ts` 与 buildApp 后调用）
+
+顺序（task-21，「已发布目标」优先于重下）：
+1. **已发布目标优先完成**：对过期租约任务，若 `task.target_path` 目标已存在且 size/SHA 与 archive intent
+   （或 verified attempt）一致 → 直接写 `media_files`、关闭 attempt、清理暂存/temp、任务 `completed`，
+   **不 requeue、不重新下载、不覆盖目标**；hash 不符 → `needs_review(archive_conflict)` 并保留暂存。
+2. `archive_operations(state='intent')` 对账：目标存在且匹配 → 补写 media_files 并清理；目标不存在 →
+   删除 intent 并重试（**verified 暂存保留**，重试跳过下载）；temp 残留 → 清理。
+3. `archive_operations(state='published')`：补齐 media_files/任务完成。
+4. 仅对剩余过期租约执行 requeue（见 worker 步骤 1）。
+5. `media_files` 指向的文件缺失 → 标记 `verify_state='missing'` 并写事件（不自动删除记录）。
+
+阶段级恢复：`downloading`（partial）不可续传需重下；`verifying`/`archiving` 的完整 verified 暂存
+（attempt.bytes+sha256 与实际文件 size/SHA 一致）跨重启保留，`processTask` 复用同一 `staged_path`
+并跳过 `adapter.download`（事件「复用已校验暂存文件，跳过重新下载」）；`requeueExpiredLeases` 只删除
+partial 暂存（无 sha / 大小不符 / 文件缺失）。归档 copy/目标缺失等 transient 失败也保留 verified 暂存。
+
+### 调度（`server/src/workers/scheduler.ts`）
+
+每 tick 检查 `subscriptions.enabled=1 AND (next_run_at IS NULL OR next_run_at <= now)`：
+1. 扫描来源（游标推进 + 有限重扫最近 1 页），解析候选（复用 matcher），缺集（`missing_json`）中的集生成自动下载任务（`automated=1`，幂等键 `subscription:{id}:episode:{season}x{episode}`）。
+2. 更新 `last_scan_at`、`next_run_at = now + schedule_interval_seconds`、`missing_json`。
+3. 停机错过只补一次：启动时若 `next_run_at` 已过期 → 立即一次，然后按间隔。
+4. 暂停订阅（enabled=0）不产生新任务；已存在任务保留。
+
+### 测试（`04-download.test.ts` / `05-schedule.test.ts` / `06-recovery.test.ts` / `07-storage.test.ts`）
+
+必须覆盖：手动下载候选 → 媒体目录出现正确文件（字节/hash 与 fixture 一致）→ `media_files` 行 → 暂存清理；重复提交幂等；截断/伪装媒体不发布；同名不同内容冲突保留原件与暂存并 needs_review；同名同内容认领；`_test/tick` 驱动 worker；取消后终态且无正式文件；断网 → waiting_network/retry；网络连续失败 10 次仍重试（attempts 可 > max_attempts）、超过独立网络上限才 failed(attempts_exhausted)；恢复后从头重试成功；限流（faults.floodWaitSeconds）→ 等待且 `next_retry_at` 正确；授权失效 → waiting_auth；租约过期回收无双执行、第 k 次恢复事件、恢复超上限才 failed(lease_expired)、归档中断重排不重复入库；附件不可用按硬失败预算重试后才 failed；归档中媒体目录不可写 → waiting_storage 且无临时残留、恢复后继续；发布后未记库崩溃窗口 → 重启对账补记（直接构造 intent + 文件）；订阅启用 → 只下缺集；重复扫描不重复任务；暂停后不新增；重启补查一次；未知总集数不编造缺集。
+
+> 时间敏感断言请使用可注入的 `now` 或直接把 `next_run_at` 设置为过去时间驱动，不要 sleep 真时钟过久（单测总时长目标 < 60s）。
+
+---
+
+## 6. VS08：旧项目导入（owner: integration）
+
+- `GET /api/import/legacy/preview?dir=`（`dir` 指向包含 4 个旧 JSON 的目录；不传时回退 `APP_LEGACY_DIR`/仓库根。**仓库不再内置旧 JSON 样本**，逐日清理后默认目录为空，应显式传 `dir`）→ dry-run：解析 `config.json`、`episodes.json`、`state.json`、`archive-state.json` + 扫描媒体目录，返回 `{dryRun:true, sources:[], dramas:[], media:[{path,size,sha256|null,verified}], conflicts:[], warnings:[]}`；不写库。
+- `POST /api/import/legacy/run` body `{dir?, dryRun?:boolean, confirm:true}` → 写 `import_batches`（`idempotency_key` 基于目录+文件哈希），幂等；已存在文件认领规则：文件存在且大小一致 + 有可信 sha256 记录（旧 JSON 或现算）→ `media_files`；仅大小一致无哈希 → 待核对（不认领）；路径不存在 → 待核对。返回 `{batchId, summary, mappings}`。
+- `GET /api/import/batches` → 批次列表。
+
+测试（`08-import.test.ts`）：用自建夹具旧目录（与旧项目 JSON 结构一致，不依赖仓库根样本）dry-run 不写库；正式导入建剧/媒体/订阅；重复导入幂等；JSON 冲突与缺文件进入待核对；旧文件哈希不变。
+
+## 7. VS09：备份与恢复（owner: integration）
+
+- `POST /api/backup` → `{backup}`：进入维护态（暂停 worker 认领）→ `VACUUM INTO` 快照 DB → 复制 `browser-profile`（若存在，明确为"冷备，须已停止浏览器"）→ 写 `manifest.json`（版本、schemaVersion、文件清单+sha256、时间、路径映射）→ 完成；恢复 `backups` 行。
+- `GET /api/backups` → 列表；`POST /api/backups/:id/verify` → 校验清单哈希。
+- 恢复通过受支持运维入口：`node scripts/restore-backup.mjs --backup <id|path> --data-dir <dir>`（目标必须为空或显式 `--force`），校验清单后写入 DB/profile，输出 `BROWSER_REAUTH_REQUIRED` 等提示；API 侧 `GET /api/backups/:id` 返回步骤说明。
+- 测试（`09-backup.test.ts`）：备份→校验→恢复 CLI 到空目录→用恢复目录启动 app（同 mock 配置）→ 管理员可登录、订阅/库存记录一致；篡改清单哈希 → verify 失败；目标非空 → 拒绝。
+
+## 8. Docker / 文档（owner: integration）
+
+- `Dockerfile`（多阶段：deps → build web → runtime `node:24-bookworm-slim` + Playwright/Chromium 依赖 + 非 root `node` 用户），`docker-compose.yml`（`/config`、`/browser-profile`、`/downloads`、`/media` 四卷，`APP_DATA_DIR=/config`、`APP_MEDIA_DIR=/media`、`APP_DOWNLOADS_DIR=/downloads`）。
+- `.dockerignore`；`README.md` 增加"新系统运行方式"。
+- `scripts/e2e-controlled.mjs`：受控应用 E2E（真实 HTTP + 真实 SQLite + 真实文件系统 + mock Telegram），逐片输出到 `artifacts/e2e/<VSxx>/<timestamp>/report.json` + `summary.md`，并汇总 `artifacts/e2e/summary.json`。
+- `docs/implementation/verification.md`：证据等级、已通过项、真实环境待验收项（真实 Telegram 扫码、真实 NAS、ARM64 原生、大文件）。
+
+---
+
+## 9. 前端（owner: frontend）
+
+React 19 + Vite，`web/` 目录，API 客户端统一放 `web/src/api.ts`（自动带 `x-dsh-client: web`、cookie）。路由用 `history` 手写简易路由（不新增依赖）。页面：首次初始化、登录、首页、追剧库、剧集详情（规则/预览/候选/集数/文件）、任务中心、来源管理（Telegram 扫码轮询/频道/诊断）、媒体库存、导入、备份、设置。iOS 风格：系统字体、分组列表、大标题、底部 Tab（首页/追剧/任务/设置）、深色模式、44px 触控目标、空状态/错误状态齐全；SSE 进度 + 定时拉取兜底。
+
+构建产物输出到 `public/`（`npm run build:web` 已配置）。前端只读 API；不得直接访问数据库。

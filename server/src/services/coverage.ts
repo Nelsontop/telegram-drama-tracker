@@ -1,0 +1,444 @@
+/**
+ * Coverage + "aired boundary" calculation (VS03/VS05, task-21 v2).
+ *
+ * "已入库" means the episode actually has an archived file (`media_files`), not
+ * merely a confirmed `episodes` row. Rows flagged `verify_state='missing'` do not
+ * count as available.
+ *
+ * Aired boundary (Lead rule v2):
+ *   1. `dramas.aired_episodes` (manual) wins; `0` means "nothing aired yet";
+ *   2. auto-complete: `total_episodes` known and observedMax >= total → boundary =
+ *      total (and `syncAiredCompletion()` persists `status='completed'`);
+ *   3. manual `status='completed'` with total → boundary = total (manual path is
+ *      never auto-reverted);
+ *   4. otherwise (serialized/watching) → boundary = observedMax.
+ *
+ * `observedMax` = max episode number seen in matched/confirmed candidates, the
+ * `episodes` table or archived `media_files`; 0 when nothing was observed.
+ *
+ * Limitation (first version, documented in the task report): observedMax is a
+ * drama-level global maximum and is not split per season; `total_episodes` is
+ * treated as a single-season count. Multi-season boundary handling is future work.
+ */
+
+import { all, get, run } from '../db/index.ts';
+import { recordEvent } from '../events.ts';
+import { nowIso } from '../lib/util.ts';
+
+export interface CoverageEpisodeRef {
+  season: number;
+  episode: number;
+}
+
+export type AiredBoundarySource = 'manual' | 'completed' | 'auto_completed' | 'observed';
+
+export interface AiredBoundaryInfo {
+  /** Highest episode number considered already aired; `0` = nothing aired yet. */
+  boundary: number;
+  source: AiredBoundarySource;
+}
+
+export interface AiredBoundaryInput {
+  /** `dramas.aired_episodes`; manual value wins over every other rule. */
+  airedEpisodes?: number | null;
+  /** `dramas.status`. */
+  status?: string | null;
+  /** `dramas.total_episodes`. */
+  totalEpisodes?: number | null;
+  /** Global max episode number observed in candidates/episodes/media. */
+  observedMaxEpisode?: number | null;
+}
+
+export interface CoverageDTO {
+  /** Episodes with an archived file within the aired range. */
+  have: number;
+  /** Missing *aired* episodes (empty when the total is unknown, per VS05). */
+  missing: CoverageEpisodeRef[];
+  /** Convenience count of `missing` for list/summary UIs. */
+  missingTotal: number;
+  /** Total episodes of the tracked season; equals `have` when unknown. */
+  total: number;
+  /** False when `dramas.total_episodes` is NULL: callers must not invent gaps. */
+  totalKnown: boolean;
+  /** Season this coverage refers to. */
+  season: number;
+  /** Alias of `missing`, kept explicit for API consumers. */
+  missingEpisodes: CoverageEpisodeRef[];
+  /** Aired boundary used for this calculation (`0` = nothing aired yet). */
+  knownAiredEpisode: number;
+  /** How the boundary was derived: manual / completed / auto_completed / observed. */
+  airedBoundarySource: AiredBoundarySource;
+  /**
+   * True only when the boundary came from the *automatic* completion rule
+   * (observedMax >= totalEpisodes). The web UI shows an "自动判定" badge for it.
+   */
+  completedAutoDetected: boolean;
+  /** Episodes beyond the aired boundary but within the total (未播出，不建任务). */
+  upcoming: CoverageEpisodeRef[];
+  upcomingCount: number;
+  /** Aired-but-not-archived episodes. Unlike `missing` this is also populated when
+   * `total_episodes` is unknown (so the UI can show "已播到第 N 集，已知缺集").
+   */
+  airedMissing: CoverageEpisodeRef[];
+  airedMissingCount: number;
+  /** task-36: tv/movie/unknown (movie coverage has no episode semantics). */
+  mediaType: 'tv' | 'movie' | 'unknown';
+  /**
+   * task-36: `'movie'` marks the single-resource mode — `missing`/`upcoming` are
+   * always empty and episode counters must not be shown by the UI.
+   */
+  special: 'movie' | null;
+}
+
+export interface CoverageInput {
+  dramaId: number;
+  totalEpisodes: number | null;
+  startEpisode: number | null;
+  /** Optional explicit season; defaults to the drama's primary season. */
+  season?: number | null;
+  /**
+   * Season-scoped episode numbers that already have archived files. When given
+   * (e.g. by the scheduler, which already knows the media set) the DB lookup is
+   * skipped; when omitted the canonical `media_files` query runs.
+   */
+  archivedEpisodes?: readonly number[];
+  /** Inputs for the aired-boundary rules (see `computeAiredBoundary`). */
+  airedEpisodes?: number | null;
+  status?: string | null;
+  observedMaxEpisode?: number | null;
+  /** Precomputed boundary (callers that already ran `syncAiredCompletion`). */
+  airedBoundary?: number | null;
+  airedBoundarySource?: AiredBoundarySource;
+  /** task-36: override; defaults to `dramas.media_type`. */
+  mediaType?: 'tv' | 'movie' | 'unknown';
+}
+
+function toEpisodeCount(value: unknown, max = 9999): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  const integer = Math.trunc(value);
+  if (integer < 0) return null;
+  return Math.min(integer, max);
+}
+
+/**
+ * task-36: read `dramas.media_type` so every coverage caller (catalog detail,
+ * scheduler, QQ status) becomes movie-aware without changing its signature.
+ */
+function resolveDramaMediaType(dramaId: number): 'tv' | 'movie' | 'unknown' {
+  try {
+    const row = get<{ media_type: string | null }>(
+      'SELECT media_type FROM dramas WHERE id = ?',
+      dramaId,
+    );
+    const value = row?.media_type;
+    return value === 'movie' ? 'movie' : value === 'tv' ? 'tv' : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+/** Pure aired-boundary rule (see module doc); exported for scheduler/route reuse. */
+export function computeAiredBoundary(input: AiredBoundaryInput): AiredBoundaryInfo {
+  const manual = toEpisodeCount(input.airedEpisodes);
+  if (manual !== null) return { boundary: manual, source: 'manual' };
+
+  const total = toEpisodeCount(input.totalEpisodes);
+  const observed = toEpisodeCount(input.observedMaxEpisode) ?? 0;
+  if (total !== null && total > 0 && observed >= total) {
+    return { boundary: total, source: 'auto_completed' };
+  }
+  if (input.status === 'completed' && total !== null) {
+    return { boundary: total, source: 'completed' };
+  }
+  return { boundary: observed, source: 'observed' };
+}
+
+/**
+ * Global max episode number observed for a drama: matched/confirmed candidates,
+ * `episodes` rows and archived media. Returns 0 when nothing was observed.
+ * First version: not split per season (single-season semantic).
+ */
+export function queryObservedMaxEpisode(dramaId: number): number {
+  const row = get<{ max_ep: number | null }>(
+    `SELECT MAX(ep) AS max_ep FROM (
+       SELECT episode_number AS ep FROM candidates
+        WHERE drama_id = ? AND episode_number IS NOT NULL
+          AND (verdict = 'matched' OR review_state = 'confirmed')
+       UNION ALL
+       SELECT episode_number AS ep FROM episodes WHERE drama_id = ?
+       UNION ALL
+       SELECT e.episode_number AS ep FROM media_files m
+         JOIN episodes e ON e.id = m.episode_id
+        WHERE m.drama_id = ?
+     )`,
+    dramaId,
+    dramaId,
+    dramaId,
+  );
+  const value = row?.max_ep;
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0;
+}
+
+/** Lowest season number that already has episodes; 1 when the drama is empty. */
+export function primarySeason(dramaId: number, fallback = 1): number {
+  const row = all<{ season: number | null }>(
+    'SELECT MIN(season_number) AS season FROM episodes WHERE drama_id = ?',
+    dramaId,
+  )[0];
+  const season = row?.season;
+  return typeof season === 'number' && Number.isFinite(season) ? season : fallback;
+}
+
+/** Episodes of `season` that have at least one usable archived file. */
+function queryArchivedEpisodes(dramaId: number, season: number): Set<number> {
+  const rows = all<{ episode_number: number }>(
+    `SELECT e.episode_number AS episode_number
+     FROM episodes e
+     WHERE e.drama_id = ? AND e.season_number = ?
+       AND EXISTS (
+         SELECT 1 FROM media_files m
+         WHERE m.episode_id = e.id AND m.verify_state <> 'missing'
+       )
+     ORDER BY e.episode_number ASC`,
+    dramaId,
+    season,
+  );
+  return new Set(rows.map((row) => Number(row.episode_number)));
+}
+
+interface DramaStateRow {
+  id: number;
+  status: string;
+  total_episodes: number | null;
+  aired_episodes: number | null;
+}
+
+function getDramaState(dramaId: number): DramaStateRow | undefined {
+  return get<DramaStateRow>(
+    'SELECT id, status, total_episodes, aired_episodes FROM dramas WHERE id = ?',
+    dramaId,
+  );
+}
+
+const AUTO_COMPLETED_EVENT_PREFIX = '已自动识别完结';
+const AUTO_REVERT_EVENT_PREFIX = '已自动回退';
+
+/** True when the most recent auto-boundary event says "auto completed" (not reverted). */
+function wasAutoCompleted(dramaId: number): boolean {
+  const row = get<{ message: string }>(
+    `SELECT message FROM events
+      WHERE ref_type = 'drama' AND ref_id = ?
+        AND (message LIKE ? OR message LIKE ?)
+      ORDER BY id DESC LIMIT 1`,
+    String(dramaId),
+    `${AUTO_COMPLETED_EVENT_PREFIX}%`,
+    `${AUTO_REVERT_EVENT_PREFIX}%`,
+  );
+  return row?.message.startsWith(AUTO_COMPLETED_EVENT_PREFIX) === true;
+}
+
+export interface AiredSyncResult {
+  statusChanged: 'watching' | 'completed' | null;
+  observedMaxEpisode: number;
+  totalEpisodes: number | null;
+  boundary: AiredBoundaryInfo;
+}
+
+/**
+ * Persists the *automatic* completion decision (watching → completed) or the
+ * automatic revert when `total_episodes` grew beyond what was observed.
+ *
+ * Idempotent: events are only written when the status actually flips. Manual
+ * completions (no auto-completion event marker) are never auto-reverted.
+ * Callers: scheduler scan, coverage/recompute, manual scan, manual download,
+ * PATCH (total/aired changes). GET detail must NOT call this (read paths use
+ * `deriveAiredBoundary()` without writing).
+ */
+export function syncAiredCompletion(dramaId: number): AiredSyncResult {
+  const drama = getDramaState(dramaId);
+  if (!drama) {
+    return {
+      statusChanged: null,
+      observedMaxEpisode: 0,
+      totalEpisodes: null,
+      boundary: { boundary: 0, source: 'observed' },
+    };
+  }
+  const observed = queryObservedMaxEpisode(dramaId);
+  const total = drama.total_episodes;
+  let status = drama.status;
+  let statusChanged: 'watching' | 'completed' | null = null;
+
+  if (total !== null && total > 0 && observed >= total) {
+    if (status === 'watching') {
+      run(
+        'UPDATE dramas SET status = ?, updated_at = ? WHERE id = ?',
+        'completed',
+        nowIso(),
+        dramaId,
+      );
+      recordEvent({
+        category: 'catalog',
+        refType: 'drama',
+        refId: dramaId,
+        message: `${AUTO_COMPLETED_EVENT_PREFIX}：追踪到第 ${observed} 集 = 总集数 ${total}`,
+        data: { autoCompletion: true, observedMax: observed, totalEpisodes: total },
+      });
+      status = 'completed';
+      statusChanged = 'completed';
+    }
+  } else if (
+    total !== null &&
+    status === 'completed' &&
+    observed < total &&
+    wasAutoCompleted(dramaId)
+  ) {
+    run('UPDATE dramas SET status = ?, updated_at = ? WHERE id = ?', 'watching', nowIso(), dramaId);
+    recordEvent({
+      category: 'catalog',
+      severity: 'warning',
+      refType: 'drama',
+      refId: dramaId,
+      message: `${AUTO_REVERT_EVENT_PREFIX}为连载中：追踪到第 ${observed} 集 < 总集数 ${total}`,
+      data: { autoCompletion: false, observedMax: observed, totalEpisodes: total },
+    });
+    status = 'watching';
+    statusChanged = 'watching';
+  }
+
+  return {
+    statusChanged,
+    observedMaxEpisode: observed,
+    totalEpisodes: total,
+    boundary: computeAiredBoundary({
+      airedEpisodes: drama.aired_episodes,
+      status,
+      totalEpisodes: total,
+      observedMaxEpisode: observed,
+    }),
+  };
+}
+
+/**
+ * Derives the boundary without writing anything: used by read paths (drama
+ * detail) and by callers that already synced the status.
+ */
+export function deriveAiredBoundary(
+  dramaId: number,
+  input: {
+    status?: string | null;
+    totalEpisodes?: number | null;
+    airedEpisodes?: number | null;
+  } = {},
+): AiredSyncResult {
+  const drama = getDramaState(dramaId);
+  const observed = queryObservedMaxEpisode(dramaId);
+  const status = input.status !== undefined ? input.status : (drama?.status ?? null);
+  const total =
+    input.totalEpisodes !== undefined ? input.totalEpisodes : (drama?.total_episodes ?? null);
+  const aired =
+    input.airedEpisodes !== undefined ? input.airedEpisodes : (drama?.aired_episodes ?? null);
+  return {
+    statusChanged: null,
+    observedMaxEpisode: observed,
+    totalEpisodes: total,
+    boundary: computeAiredBoundary({
+      airedEpisodes: aired,
+      status,
+      totalEpisodes: total,
+      observedMaxEpisode: observed,
+    }),
+  };
+}
+
+export function computeCoverage(input: CoverageInput): CoverageDTO {
+  const season = input.season ?? primarySeason(input.dramaId);
+  const archived = input.archivedEpisodes
+    ? new Set(input.archivedEpisodes.map((episode) => Math.trunc(episode)))
+    : queryArchivedEpisodes(input.dramaId, season);
+  const startEpisode = Math.max(1, Math.trunc(input.startEpisode ?? 1));
+  const mediaType = input.mediaType ?? resolveDramaMediaType(input.dramaId);
+
+  // task-36: a movie is a single resource. It has no missing/upcoming episodes and
+  // never participates in aired-boundary accounting; `have` counts archived files
+  // (the internal single-resource anchor) only.
+  if (mediaType === 'movie') {
+    return {
+      have: archived.size,
+      missing: [],
+      missingTotal: 0,
+      total: archived.size,
+      totalKnown: false,
+      season,
+      missingEpisodes: [],
+      knownAiredEpisode: 0,
+      airedBoundarySource: 'observed',
+      completedAutoDetected: false,
+      upcoming: [],
+      upcomingCount: 0,
+      airedMissing: [],
+      airedMissingCount: 0,
+      mediaType: 'movie',
+      special: 'movie',
+    };
+  }
+
+  const boundaryInfo: AiredBoundaryInfo =
+    typeof input.airedBoundary === 'number'
+      ? {
+          boundary: toEpisodeCount(input.airedBoundary) ?? 0,
+          source: input.airedBoundarySource ?? 'observed',
+        }
+      : computeAiredBoundary({
+          airedEpisodes: input.airedEpisodes,
+          status: input.status,
+          totalEpisodes: input.totalEpisodes,
+          observedMaxEpisode: input.observedMaxEpisode,
+        });
+  const aired = boundaryInfo.boundary;
+  const total = toEpisodeCount(input.totalEpisodes);
+  const totalKnown = total !== null;
+
+  // Aired-but-missing range: [startEpisode .. aired] (also used when total unknown).
+  const airedEnd = totalKnown ? Math.min(total, aired) : aired;
+  const airedMissing: CoverageEpisodeRef[] = [];
+  let have = 0;
+  for (let episode = startEpisode; episode <= airedEnd; episode += 1) {
+    if (archived.has(episode)) have += 1;
+    else airedMissing.push({ season, episode });
+  }
+
+  // Unaired range: (aired .. total] — never turned into tasks.
+  const upcoming: CoverageEpisodeRef[] = [];
+  if (totalKnown) {
+    for (
+      let episode = Math.max(startEpisode, Math.max(0, aired) + 1);
+      episode <= total;
+      episode += 1
+    ) {
+      upcoming.push({ season, episode });
+    }
+  }
+
+  // Contract/VS05: unknown total must not invent missing episodes (`missing=[]`).
+  const missing = totalKnown ? airedMissing : [];
+
+  return {
+    have,
+    missing,
+    missingTotal: missing.length,
+    total: totalKnown ? total : archived.size,
+    totalKnown,
+    season,
+    missingEpisodes: missing,
+    knownAiredEpisode: aired,
+    airedBoundarySource: boundaryInfo.source,
+    completedAutoDetected: boundaryInfo.source === 'auto_completed',
+    upcoming,
+    upcomingCount: upcoming.length,
+    airedMissing,
+    airedMissingCount: airedMissing.length,
+    mediaType,
+    special: null,
+  };
+}

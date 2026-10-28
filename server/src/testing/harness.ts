@@ -1,0 +1,329 @@
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import type { FastifyInstance } from 'fastify';
+import { buildApp } from '../app.ts';
+import { loadConfig, type AppConfig } from '../config.ts';
+import { autoloadWorkers } from '../workers/registry.ts';
+import { resetSettingsCache } from '../services/settings.ts';
+
+export interface InjectResult {
+  status: number;
+  body: unknown;
+  headers: Record<string, string | string[] | number | undefined>;
+}
+
+export class TestClient {
+  private cookie: string | null = null;
+  private readonly app: FastifyInstance;
+
+  constructor(app: FastifyInstance) {
+    this.app = app;
+  }
+
+  get authenticated(): boolean {
+    return this.cookie !== null;
+  }
+
+  async request(
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+    url: string,
+    body?: unknown,
+    headers: Record<string, string> = {},
+  ): Promise<InjectResult> {
+    const requestHeaders: Record<string, string> = {
+      'x-dsh-client': 'web',
+      ...headers,
+    };
+    if (this.cookie) requestHeaders.cookie = this.cookie;
+    if (body !== undefined) requestHeaders['content-type'] = 'application/json';
+    const response = await this.app.inject({
+      method,
+      url,
+      headers: requestHeaders,
+      payload: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const setCookie = response.headers['set-cookie'];
+    if (setCookie) {
+      const raw = Array.isArray(setCookie) ? setCookie[0] : setCookie;
+      if (raw) {
+        const pair = raw.split(';')[0] ?? '';
+        if (pair.includes('=') && !pair.endsWith('=')) this.cookie = pair;
+        else this.cookie = null;
+      }
+    }
+    let parsed: unknown = null;
+    const text = response.body;
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
+    }
+    return { status: response.statusCode, body: parsed, headers: response.headers };
+  }
+
+  get(url: string, headers?: Record<string, string>): Promise<InjectResult> {
+    return this.request('GET', url, undefined, headers);
+  }
+
+  post(url: string, body?: unknown, headers?: Record<string, string>): Promise<InjectResult> {
+    return this.request('POST', url, body, headers);
+  }
+
+  put(url: string, body?: unknown): Promise<InjectResult> {
+    return this.request('PUT', url, body);
+  }
+
+  patch(url: string, body?: unknown): Promise<InjectResult> {
+    return this.request('PATCH', url, body);
+  }
+
+  del(url: string): Promise<InjectResult> {
+    return this.request('DELETE', url);
+  }
+
+  async login(username: string, password: string): Promise<InjectResult> {
+    return this.post('/api/auth/login', { username, password });
+  }
+
+  async setupAdmin(
+    username = 'admin',
+    password = 'test-password-123',
+    extra: Record<string, unknown> = {},
+  ): Promise<InjectResult> {
+    return this.post('/api/setup', {
+      username,
+      password,
+      timezone: 'Asia/Shanghai',
+      ...extra,
+    });
+  }
+}
+
+export interface TestApp {
+  app: FastifyInstance;
+  config: AppConfig;
+  dataDir: string;
+  mediaDir: string;
+  downloadsDir: string;
+  client: TestClient;
+  close(): Promise<void>;
+}
+
+export interface CreateTestAppOptions {
+  /** Create administrator via /api/setup (default false). */
+  initialized?: boolean;
+  /** Pre-authorize the mock Telegram account (default false). */
+  telegramReady?: boolean;
+  setupExtra?: Record<string, unknown>;
+  workerIntervalMs?: number;
+}
+
+export async function createTestApp(options: CreateTestAppOptions = {}): Promise<TestApp> {
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'drama-test-'));
+  const config = loadConfig({
+    dataDir,
+    downloadsDir: path.join(dataDir, 'downloads'),
+    mediaDir: path.join(dataDir, 'media'),
+    staticDir: path.join(dataDir, 'no-public'),
+    adapterMode: 'mock',
+    allowTestRoutes: true,
+    workerEnabled: false,
+    workerIntervalMs: 20,
+    logLevel: 'silent',
+    sessionSecret: `test-secret-${dataDir}`,
+  });
+  await mkdir(config.mediaDir, { recursive: true });
+  await mkdir(path.join(dataDir, 'mock', 'telegram', 'media'), { recursive: true });
+  const { app } = await buildApp({ config });
+  await autoloadWorkers();
+  const client = new TestClient(app);
+  if (options.telegramReady) await seedTelegramReadyState(dataDir);
+  if (options.initialized) {
+    const result = await client.setupAdmin('admin', 'test-password-123', options.setupExtra);
+    if (result.status !== 201 && result.status !== 200) {
+      throw new Error(`test setup failed: ${result.status} ${JSON.stringify(result.body)}`);
+    }
+  }
+  return {
+    app,
+    config,
+    dataDir,
+    mediaDir: config.mediaDir,
+    downloadsDir: config.downloadsDir,
+    client,
+    async close() {
+      await app.close();
+      resetSettingsCache();
+      await rm(dataDir, { recursive: true, force: true });
+    },
+  };
+}
+
+export interface MockChannelSpec {
+  channelKey: string;
+  title: string;
+  username?: string | null;
+  accessible?: boolean;
+  reason?: string | null;
+}
+
+export interface MockAttachmentSpec {
+  attachmentKey: string;
+  fileName: string;
+  mimeType?: string | null;
+  sizeBytes?: number;
+  content?: Buffer | string;
+}
+
+export interface MockMessageSpec {
+  messageKey: string;
+  text: string;
+  link?: string | null;
+  postedAt?: string;
+  attachments?: MockAttachmentSpec[];
+}
+
+export interface TelemetryFixtureSpec {
+  channels: MockChannelSpec[];
+  messages: Record<string, MockMessageSpec[]>;
+}
+
+/** Writes channels/messages fixtures plus the referenced media blobs. */
+export async function seedTelegramFixtures(
+  dataDir: string,
+  spec: TelemetryFixtureSpec,
+): Promise<void> {
+  const root = path.join(dataDir, 'mock', 'telegram');
+  await mkdir(path.join(root, 'media'), { recursive: true });
+  const channels = spec.channels.map((channel) => ({
+    channelKey: channel.channelKey,
+    title: channel.title,
+    username: channel.username ?? null,
+    accessible: channel.accessible !== false,
+    reason: channel.reason ?? null,
+  }));
+  const messages: Record<string, unknown[]> = {};
+  for (const [channelKey, items] of Object.entries(spec.messages)) {
+    messages[channelKey] = [];
+    for (const message of items) {
+      const attachments = [];
+      for (const attachment of message.attachments ?? []) {
+        const content =
+          attachment.content ??
+          makeMp4({ episode: 1, paddingBytes: attachment.sizeBytes ?? 2048 });
+        const fileName = attachment.fileName;
+        await writeFile(path.join(root, 'media', fileName), content);
+        attachments.push({
+          attachmentKey: attachment.attachmentKey,
+          fileName,
+          mimeType: attachment.mimeType ?? 'video/mp4',
+          sizeBytes: content.length,
+          mediaFile: path.join('media', fileName),
+        });
+      }
+      (messages[channelKey] as unknown[]).push({
+        messageKey: message.messageKey,
+        link: message.link ?? `https://t.me/${channelKey}/${message.messageKey}`,
+        text: message.text,
+        postedAt: message.postedAt ?? '2026-10-20T12:00:00.000Z',
+        attachments,
+      });
+    }
+  }
+  await writeFile(path.join(root, 'channels.json'), `${JSON.stringify(channels, null, 2)}\n`);
+  await writeFile(path.join(root, 'messages.json'), `${JSON.stringify(messages, null, 2)}\n`);
+}
+
+export async function seedTelegramReadyState(dataDir: string): Promise<void> {
+  const root = path.join(dataDir, 'mock', 'telegram');
+  await mkdir(root, { recursive: true });
+  const state = {
+    state: 'ready',
+    accountLabel: '@mock_channel_owner',
+    accountId: 'mock-account-1',
+    lastError: null,
+    lastStateAt: new Date().toISOString(),
+    qrIssuedAt: null,
+    qrExpiresAt: null,
+    scanned: true,
+  };
+  await writeFile(path.join(root, 'state.json'), `${JSON.stringify(state, null, 2)}\n`);
+}
+
+/** Minimal ftyp-based MP4 container so media probing sees a real video header. */
+export function makeMp4(options: { episode?: number; paddingBytes?: number } = {}): Buffer {
+  const padding = options.paddingBytes ?? 2048;
+  const header = Buffer.alloc(32);
+  header.writeUInt32BE(24, 0);
+  header.write('ftyp', 4, 'ascii');
+  header.write('isom', 8, 'ascii');
+  header.writeUInt32BE(0x200, 12);
+  header.write('isomiso2avc1mp41', 16, 'ascii');
+  const payload = Buffer.alloc(padding);
+  payload.write(`episode-${options.episode ?? 1}`, 0, 'ascii');
+  return Buffer.concat([header, payload]);
+}
+
+export async function writeMediaFile(
+  mediaDir: string,
+  relativePath: string,
+  content: Buffer | string,
+): Promise<string> {
+  const target = path.join(mediaDir, relativePath);
+  await mkdir(path.dirname(target), { recursive: true });
+  await writeFile(target, content);
+  return target;
+}
+
+export interface FileFact {
+  relativePath: string;
+  size: number;
+  sha256: string;
+}
+
+export async function listFileFacts(root: string): Promise<FileFact[]> {
+  const results: FileFact[] = [];
+  async function walk(current: string): Promise<void> {
+    let entries;
+    try {
+      entries = await readdir(current, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const absolute = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        await walk(absolute);
+        continue;
+      }
+      const info = await stat(absolute);
+      const content = await readFile(absolute);
+      results.push({
+        relativePath: path.relative(root, absolute).split(path.sep).join('/'),
+        size: info.size,
+        sha256: createHash('sha256').update(content).digest('hex'),
+      });
+    }
+  }
+  await walk(root);
+  return results.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+}
+
+export async function waitFor<T>(
+  probe: () => Promise<T | null | false | undefined>,
+  options: { timeoutMs?: number; intervalMs?: number; label?: string } = {},
+): Promise<T> {
+  const timeoutMs = options.timeoutMs ?? 5000;
+  const intervalMs = options.intervalMs ?? 25;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = await probe();
+    if (value) return value;
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  throw new Error(`waitFor timed out: ${options.label ?? 'condition not met'}`);
+}

@@ -1,0 +1,128 @@
+/** Adapter contract shared by the mock adapter and the Playwright/web implementation. */
+
+export type AdapterMode = 'mock' | 'playwright';
+
+export type TelegramConnectionState =
+  | 'disconnected'
+  | 'starting'
+  | 'qr_pending'
+  | 'password_pending'
+  | 'ready'
+  | 'error';
+
+export type AdapterErrorCode =
+  | 'not_connected'
+  | 'unauthorized'
+  | 'flood_wait'
+  | 'network'
+  | 'message_deleted'
+  | 'attachment_unavailable'
+  | 'web_changed'
+  | 'unsupported'
+  | 'storage'
+  | 'unknown';
+
+export class AdapterError extends Error {
+  readonly code: AdapterErrorCode;
+  readonly retryAfterSeconds?: number;
+
+  constructor(code: AdapterErrorCode, message: string, retryAfterSeconds?: number) {
+    super(message);
+    this.name = 'AdapterError';
+    this.code = code;
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
+export interface AdapterCapabilities {
+  qrLogin: boolean;
+  scan: boolean;
+  download: boolean;
+  linkProbe: boolean;
+}
+
+export interface TelegramStatus {
+  state: TelegramConnectionState;
+  mode: AdapterMode;
+  accountLabel: string | null;
+  accountId: string | null;
+  lastError: string | null;
+  lastStateAt: string;
+  buildFingerprint: string | null;
+  capabilities: AdapterCapabilities;
+}
+
+export interface QrInfo {
+  dataUrl: string;
+  expiresAt: string;
+}
+
+export interface ChannelInfo {
+  channelKey: string;
+  title: string;
+  username: string | null;
+  accessible: boolean;
+  reason: string | null;
+}
+
+export interface AttachmentInfo {
+  attachmentKey: string;
+  fileName: string;
+  sizeBytes: number | null;
+  mimeType: string | null;
+}
+
+export interface WebMessage {
+  messageKey: string;
+  link: string | null;
+  text: string;
+  postedAt: string;
+  attachments: AttachmentInfo[];
+}
+
+export interface ScanRequest {
+  channelKey: string;
+  cursor: string | null;
+  limit?: number;
+}
+
+export interface ScanPage {
+  messages: WebMessage[];
+  nextCursor: string | null;
+  end: boolean;
+  buildFingerprint: string | null;
+}
+
+export interface DownloadRequest {
+  channelKey: string;
+  messageKey: string;
+  attachmentKey: string;
+  destPath: string;
+  signal?: AbortSignal;
+  onProgress?: (bytes: number, totalBytes: number | null) => void;
+}
+
+export interface DownloadResult {
+  bytes: number;
+  sha256: string;
+  mimeType: string | null;
+}
+
+export interface WebAdapter {
+  readonly mode: AdapterMode;
+  connect(): Promise<TelegramStatus>;
+  disconnect(): Promise<TelegramStatus>;
+  status(): Promise<TelegramStatus>;
+  getQr(): Promise<QrInfo | null>;
+  submitPassword(password: string): Promise<TelegramStatus>;
+  listChannels(): Promise<ChannelInfo[]>;
+  resolveChannel(query: string): Promise<ChannelInfo | null>;
+  scan(request: ScanRequest): Promise<ScanPage>;
+  download(request: DownloadRequest): Promise<DownloadResult>;
+  probe(): Promise<{ ok: boolean; reason: string | null }>;
+  shutdown(): Promise<void>;
+}
+
+export function isAdapterError(error: unknown): error is AdapterError {
+  return error instanceof AdapterError;
+}

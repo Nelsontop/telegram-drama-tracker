@@ -1,0 +1,1148 @@
+/**
+ * VS03 catalog domain: dramas, subscriptions (rule drafts), candidate preview and
+ * human correction. All SQL for the VS03 slice lives here; routes stay thin.
+ *
+ * Contract: docs/implementation/api-contract.md §4.
+ * Preview never creates download tasks — it only upserts `candidates`.
+ */
+
+import { all, get, run, transaction } from '../db/index.ts';
+import { getAdapter } from '../runtime.ts';
+import { isAdapterError, type ScanPage } from '../adapters/types.ts';
+import { AppError, errors } from '../lib/errors.ts';
+import { nowIso, safeJsonParse } from '../lib/util.ts';
+import { recordEvent } from '../events.ts';
+import {
+  QUALITIES,
+  matchMessage,
+  type MatchContext,
+  type MatchRules,
+  type ParsedInfo,
+  type Quality,
+  type Verdict,
+} from './matcher.ts';
+import {
+  computeCoverage,
+  deriveAiredBoundary,
+  syncAiredCompletion,
+  type CoverageDTO,
+} from './coverage.ts';
+
+export const DRAMA_STATUSES = ['watching', 'completed', 'paused', 'dropped', 'planned'] as const;
+export type DramaStatus = (typeof DRAMA_STATUSES)[number];
+
+export const CANDIDATE_REVIEW_STATES = ['auto', 'needs_review', 'confirmed', 'rejected'] as const;
+export type CandidateReviewState = (typeof CANDIDATE_REVIEW_STATES)[number];
+
+const DEFAULT_SCHEDULE_INTERVAL_SECONDS = 3600;
+const MAX_PREVIEW_PAGES = 50;
+const DEFAULT_PAGE_LIMIT = 20;
+
+/* ------------------------------------------------------------------ rows */
+
+interface DramaRow {
+  id: number;
+  title: string;
+  year: number | null;
+  aliases_json: string;
+  total_episodes: number | null;
+  /** Manually known aired episodes (task-21); NULL = derive from observations. */
+  aired_episodes: number | null;
+  status: string;
+  poster_url: string | null;
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface SubscriptionRow {
+  id: number;
+  drama_id: number;
+  source_id: number;
+  include_json: string;
+  exclude_json: string;
+  quality_pref: string | null;
+  start_episode: number | null;
+  schedule_interval_seconds: number;
+  timezone: string;
+  enabled: number;
+  rule_version: number;
+  last_scan_at: string | null;
+  next_run_at: string | null;
+  missing_json: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface SourceRow {
+  id: number;
+  channel_key: string;
+  title: string;
+}
+
+interface CandidateRow {
+  id: number;
+  subscription_id: number;
+  source_id: number;
+  drama_id: number;
+  message_key: string;
+  message_link: string | null;
+  raw_text: string;
+  parsed_json: string;
+  quality: string | null;
+  size_bytes: number | null;
+  attachment_key: string;
+  attachment_name: string | null;
+  verdict: string;
+  reason: string;
+  review_state: string;
+  season_number: number | null;
+  episode_number: number | null;
+  first_seen_at: string;
+  updated_at: string;
+}
+
+interface EpisodeRow {
+  id: number;
+  drama_id: number;
+  season_number: number;
+  episode_number: number;
+  title: string | null;
+  media_file_id?: number | null;
+}
+
+/* ------------------------------------------------------------------ DTOs */
+
+export interface DramaDTO {
+  id: number;
+  title: string;
+  year: number | null;
+  aliases: string[];
+  totalEpisodes: number | null;
+  /** Manually known aired episodes; NULL = server derives it (task-21). */
+  airedEpisodes: number | null;
+  status: string;
+  posterUrl: string | null;
+  notes: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SubscriptionDTO {
+  id: number;
+  dramaId: number;
+  sourceId: number;
+  include: string[];
+  exclude: string[];
+  qualityPref: Quality | null;
+  startEpisode: number | null;
+  scheduleIntervalSeconds: number;
+  timezone: string;
+  enabled: boolean;
+  ruleVersion: number;
+  lastScanAt: string | null;
+  nextRunAt: string | null;
+  missing: { season: number; episode: number }[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CandidateDTO {
+  id: number;
+  dramaId: number;
+  subscriptionId: number;
+  sourceId: number;
+  messageKey: string;
+  messageLink: string | null;
+  rawText: string;
+  attachmentKey: string;
+  attachmentName: string | null;
+  quality: Quality | null;
+  sizeBytes: number | null;
+  verdict: Verdict;
+  reason: string;
+  reviewState: string;
+  season: number | null;
+  episode: number | null;
+  /** Same values as `season`/`episode`, for DTO consumers using the long names. */
+  seasonNumber: number | null;
+  episodeNumber: number | null;
+  parsed: ParsedInfo | null;
+  firstSeenAt: string;
+  updatedAt: string;
+}
+
+export interface EpisodeDTO {
+  id: number;
+  dramaId: number;
+  season: number;
+  episode: number;
+  title: string | null;
+  hasMedia: boolean;
+  mediaFileId: number | null;
+}
+
+export interface SeasonSummary {
+  number: number;
+  episodeCount: number;
+}
+
+export interface DramaDetail {
+  drama: DramaDTO;
+  seasons: SeasonSummary[];
+  episodes: EpisodeDTO[];
+  subscription: SubscriptionDTO | null;
+  candidates: CandidateDTO[];
+  coverage: CoverageDTO;
+}
+
+export interface DramaInput {
+  title: string;
+  aliases: string[];
+  year: number | null;
+  totalEpisodes: number | null;
+  status: string;
+  posterUrl: string | null;
+  notes: string | null;
+}
+
+export interface DramaPatch {
+  title?: string;
+  aliases?: string[];
+  year?: number | null;
+  totalEpisodes?: number | null;
+  /** Manual aired boundary: 0..9999, NULL clears it (derived again). */
+  airedEpisodes?: number | null;
+  status?: string;
+  posterUrl?: string | null;
+  notes?: string | null;
+}
+
+export interface SubscriptionInput {
+  sourceId: number;
+  include: string[];
+  exclude: string[];
+  qualityPref: Quality | null;
+  startEpisode: number | null;
+  scheduleIntervalSeconds: number;
+  timezone: string;
+  enabled: boolean;
+}
+
+export interface PreviewOptions {
+  limit?: number;
+  cursor?: string | null;
+  maxPages?: number;
+}
+
+export interface PreviewResult {
+  candidates: CandidateDTO[];
+  scanned: { pages: number; messages: number; cursor: string | null };
+  buildFingerprint: string | null;
+}
+
+export interface ConfirmResult {
+  candidate: CandidateDTO;
+  episode: EpisodeDTO;
+}
+
+/* --------------------------------------------------------------- mapping */
+
+function parseStringList(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  const parsed = safeJsonParse<unknown>(raw, []);
+  if (!Array.isArray(parsed)) return [];
+  return parsed.filter((item): item is string => typeof item === 'string');
+}
+
+function parseQualityValue(raw: string | null): Quality | null {
+  return QUALITIES.find((quality) => quality === raw) ?? null;
+}
+
+function toDramaDto(row: DramaRow): DramaDTO {
+  return {
+    id: row.id,
+    title: row.title,
+    year: row.year,
+    aliases: parseStringList(row.aliases_json),
+    totalEpisodes: row.total_episodes,
+    airedEpisodes: row.aired_episodes,
+    status: row.status,
+    posterUrl: row.poster_url,
+    notes: row.notes,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function toSubscriptionDto(row: SubscriptionRow): SubscriptionDTO {
+  return {
+    id: row.id,
+    dramaId: row.drama_id,
+    sourceId: row.source_id,
+    include: parseStringList(row.include_json),
+    exclude: parseStringList(row.exclude_json),
+    qualityPref: parseQualityValue(row.quality_pref),
+    startEpisode: row.start_episode,
+    scheduleIntervalSeconds: row.schedule_interval_seconds,
+    timezone: row.timezone,
+    enabled: row.enabled === 1,
+    ruleVersion: row.rule_version,
+    lastScanAt: row.last_scan_at,
+    nextRunAt: row.next_run_at,
+    missing: parseMissing(row.missing_json),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function parseMissing(raw: string): { season: number; episode: number }[] {
+  const parsed = safeJsonParse<unknown>(raw, []);
+  if (!Array.isArray(parsed)) return [];
+  const result: { season: number; episode: number }[] = [];
+  for (const item of parsed) {
+    if (!item || typeof item !== 'object') continue;
+    const record = item as { season?: unknown; episode?: unknown };
+    if (typeof record.season !== 'number' || typeof record.episode !== 'number') continue;
+    result.push({ season: record.season, episode: record.episode });
+  }
+  return result;
+}
+
+function toCandidateDto(row: CandidateRow): CandidateDTO {
+  return {
+    id: row.id,
+    dramaId: row.drama_id,
+    subscriptionId: row.subscription_id,
+    sourceId: row.source_id,
+    messageKey: row.message_key,
+    messageLink: row.message_link,
+    rawText: row.raw_text,
+    attachmentKey: row.attachment_key,
+    attachmentName: row.attachment_name,
+    quality: parseQualityValue(row.quality),
+    sizeBytes: row.size_bytes,
+    verdict: row.verdict as Verdict,
+    reason: row.reason,
+    reviewState: row.review_state,
+    season: row.season_number,
+    episode: row.episode_number,
+    seasonNumber: row.season_number,
+    episodeNumber: row.episode_number,
+    parsed: safeJsonParse<ParsedInfo | null>(row.parsed_json, null),
+    firstSeenAt: row.first_seen_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function toEpisodeDto(row: EpisodeRow): EpisodeDTO {
+  const mediaFileId = row.media_file_id ?? null;
+  return {
+    id: row.id,
+    dramaId: row.drama_id,
+    season: row.season_number,
+    episode: row.episode_number,
+    title: row.title,
+    hasMedia: mediaFileId !== null,
+    mediaFileId,
+  };
+}
+
+/* --------------------------------------------------------------- dramas */
+
+function getDramaRow(id: number): DramaRow | undefined {
+  return get<DramaRow>('SELECT * FROM dramas WHERE id = ?', id);
+}
+
+export function getDramaOrThrow(id: number): DramaDTO {
+  const row = getDramaRow(id);
+  if (!row) throw errors.notFound('剧集不存在');
+  return toDramaDto(row);
+}
+
+export function createDrama(input: DramaInput): DramaDTO {
+  const now = nowIso();
+  const result = run(
+    `INSERT INTO dramas (title, year, aliases_json, total_episodes, status, poster_url, notes, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    input.title,
+    input.year,
+    JSON.stringify(input.aliases),
+    input.totalEpisodes,
+    input.status,
+    input.posterUrl,
+    input.notes,
+    now,
+    now,
+  );
+  const row = getDramaRow(result.lastInsertRowid);
+  if (!row) throw errors.internal('创建剧集失败');
+  recordEvent({
+    category: 'catalog',
+    refType: 'drama',
+    refId: row.id,
+    message: `已创建剧集「${row.title}」`,
+  });
+  return toDramaDto(row);
+}
+
+export interface DramaListFilter {
+  status?: string | null;
+  q?: string | null;
+}
+
+export function listDramas(filter: DramaListFilter = {}): DramaDTO[] {
+  const clauses: string[] = [];
+  const params: (string | number | null)[] = [];
+  if (filter.status) {
+    clauses.push('status = ?');
+    params.push(filter.status);
+  }
+  if (filter.q) {
+    clauses.push('(title LIKE ? OR aliases_json LIKE ?)');
+    params.push(`%${filter.q}%`, `%${filter.q}%`);
+  }
+  const where = clauses.length > 0 ? ` WHERE ${clauses.join(' AND ')}` : '';
+  const rows = all<DramaRow>(
+    `SELECT * FROM dramas${where} ORDER BY updated_at DESC, id DESC`,
+    ...params,
+  );
+  return rows.map(toDramaDto);
+}
+
+export function updateDrama(id: number, patch: DramaPatch): DramaDTO {
+  getDramaOrThrow(id);
+  const assignments: string[] = [];
+  const params: (string | number | null)[] = [];
+  const set = (column: string, value: string | number | null): void => {
+    assignments.push(`${column} = ?`);
+    params.push(value);
+  };
+  if (patch.title !== undefined) set('title', patch.title);
+  if (patch.aliases !== undefined) set('aliases_json', JSON.stringify(patch.aliases));
+  if (patch.year !== undefined) set('year', patch.year);
+  if (patch.totalEpisodes !== undefined) set('total_episodes', patch.totalEpisodes);
+  if (patch.airedEpisodes !== undefined) set('aired_episodes', patch.airedEpisodes);
+  if (patch.status !== undefined) set('status', patch.status);
+  if (patch.posterUrl !== undefined) set('poster_url', patch.posterUrl);
+  if (patch.notes !== undefined) set('notes', patch.notes);
+  if (assignments.length === 0) return getDramaOrThrow(id);
+  set('updated_at', nowIso());
+  params.push(id);
+  run(`UPDATE dramas SET ${assignments.join(', ')} WHERE id = ?`, ...params);
+  // Changing total/aired episodes can auto-complete (or auto-revert) the drama.
+  // Read-only paths never do this; PATCH is an explicit write path.
+  if (patch.totalEpisodes !== undefined || patch.airedEpisodes !== undefined) {
+    syncAiredCompletion(id);
+  }
+  const row = getDramaRow(id);
+  if (!row) throw errors.internal('更新剧集失败');
+  return toDramaDto(row);
+}
+
+function countRows(sql: string, ...params: (string | number | null)[]): number {
+  const row = get<{ total: number }>(sql, ...params);
+  return row ? Number(row.total) : 0;
+}
+
+export function deleteDrama(id: number): void {
+  getDramaOrThrow(id);
+  const mediaCount = countRows('SELECT COUNT(*) AS total FROM media_files WHERE drama_id = ?', id);
+  if (mediaCount > 0) {
+    throw errors.conflict('该剧已有入库媒体文件，不能删除；请先在库存中处理文件');
+  }
+  const taskCount = countRows('SELECT COUNT(*) AS total FROM download_tasks WHERE drama_id = ?', id);
+  if (taskCount > 0) {
+    throw errors.conflict('该剧仍有下载任务，不能删除；请先取消或清理任务');
+  }
+  run('DELETE FROM dramas WHERE id = ?', id);
+  recordEvent({ category: 'catalog', refType: 'drama', refId: id, message: '已删除剧集' });
+}
+
+/* -------------------------------------------------------- subscriptions */
+
+function getSubscriptionRowByDrama(dramaId: number): SubscriptionRow | undefined {
+  return get<SubscriptionRow>(
+    'SELECT * FROM subscriptions WHERE drama_id = ? ORDER BY id ASC LIMIT 1',
+    dramaId,
+  );
+}
+
+function getSubscriptionRow(id: number): SubscriptionRow | undefined {
+  return get<SubscriptionRow>('SELECT * FROM subscriptions WHERE id = ?', id);
+}
+
+export function getSubscriptionForDrama(dramaId: number): SubscriptionDTO | null {
+  const row = getSubscriptionRowByDrama(dramaId);
+  return row ? toSubscriptionDto(row) : null;
+}
+
+function rulesSignature(row: SubscriptionRow | null): string | null {
+  if (!row) return null;
+  return JSON.stringify({
+    include: parseStringList(row.include_json),
+    exclude: parseStringList(row.exclude_json),
+    qualityPref: row.quality_pref,
+    startEpisode: row.start_episode,
+  });
+}
+
+/**
+ * Saves (upserts) the single subscription rule draft of a drama. Rules live in
+ * `include_json` / `exclude_json` / `quality_pref` / `start_episode`; every rule
+ * change bumps `rule_version` and appends a `subscription_revisions` row.
+ */
+export function saveSubscription(dramaId: number, input: SubscriptionInput): SubscriptionDTO {
+  const drama = getDramaRow(dramaId);
+  if (!drama) throw errors.notFound('剧集不存在');
+  const source = get<SourceRow>('SELECT id, channel_key, title FROM sources WHERE id = ?', input.sourceId);
+  if (!source) throw errors.unprocessable('来源不存在，请先在来源页面添加并授权该频道');
+
+  const existing = getSubscriptionRowByDrama(dramaId);
+  const now = nowIso();
+  const rulesJson = JSON.stringify({
+    include: input.include,
+    exclude: input.exclude,
+    qualityPref: input.qualityPref,
+    startEpisode: input.startEpisode,
+  });
+
+  let subscriptionId: number;
+  if (existing) {
+    const signatureBefore = rulesSignature(existing);
+    const signatureAfter = JSON.stringify({
+      include: input.include,
+      exclude: input.exclude,
+      qualityPref: input.qualityPref,
+      startEpisode: input.startEpisode,
+    });
+    const rulesChanged = signatureBefore !== signatureAfter;
+    const ruleVersion = existing.rule_version + (rulesChanged ? 1 : 0);
+    run(
+      `UPDATE subscriptions
+       SET source_id = ?, include_json = ?, exclude_json = ?, quality_pref = ?,
+           start_episode = ?, schedule_interval_seconds = ?, timezone = ?, enabled = ?,
+           rule_version = ?, updated_at = ?
+       WHERE id = ?`,
+      input.sourceId,
+      JSON.stringify(input.include),
+      JSON.stringify(input.exclude),
+      input.qualityPref,
+      input.startEpisode,
+      input.scheduleIntervalSeconds,
+      input.timezone,
+      input.enabled ? 1 : 0,
+      ruleVersion,
+      now,
+      existing.id,
+    );
+    subscriptionId = existing.id;
+    if (rulesChanged) {
+      run(
+        `INSERT INTO subscription_revisions (subscription_id, rule_version, rules_json, created_at)
+         VALUES (?, ?, ?, ?)`,
+        existing.id,
+        ruleVersion,
+        rulesJson,
+        now,
+      );
+    }
+    if (existing.source_id !== input.sourceId) {
+      // Old candidates point at messages of another channel; keep human decisions,
+      // drop machine verdicts so a new preview can rebuild them.
+      run(
+        `DELETE FROM candidates
+         WHERE subscription_id = ? AND review_state IN ('auto', 'needs_review')`,
+        existing.id,
+      );
+    }
+  } else {
+    const inserted = run(
+      `INSERT INTO subscriptions (
+         drama_id, source_id, include_json, exclude_json, quality_pref, start_episode,
+         schedule_interval_seconds, timezone, enabled, rule_version, missing_json,
+         created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, '[]', ?, ?)`,
+      dramaId,
+      input.sourceId,
+      JSON.stringify(input.include),
+      JSON.stringify(input.exclude),
+      input.qualityPref,
+      input.startEpisode,
+      input.scheduleIntervalSeconds,
+      input.timezone,
+      input.enabled ? 1 : 0,
+      now,
+      now,
+    );
+    subscriptionId = inserted.lastInsertRowid;
+    run(
+      `INSERT INTO subscription_revisions (subscription_id, rule_version, rules_json, created_at)
+       VALUES (?, 1, ?, ?)`,
+      subscriptionId,
+      rulesJson,
+      now,
+    );
+  }
+
+  const row = getSubscriptionRow(subscriptionId);
+  if (!row) throw errors.internal('保存订阅规则失败');
+  recordEvent({
+    category: 'subscription',
+    refType: 'subscription',
+    refId: row.id,
+    message: `已保存「${drama.title}」的订阅规则（版本 ${row.rule_version}）`,
+  });
+  return toSubscriptionDto(row);
+}
+
+/* ------------------------------------------------------------- preview */
+
+function mapAdapterError(error: unknown): unknown {
+  if (!isAdapterError(error)) return error;
+  switch (error.code) {
+    case 'not_connected':
+    case 'unauthorized':
+      return new AppError(409, 'not_connected', 'Telegram 尚未授权，请先在来源页面完成授权后重试');
+    case 'flood_wait':
+      return new AppError(
+        429,
+        'rate_limited',
+        `Telegram 请求过于频繁，请 ${error.retryAfterSeconds ?? 60} 秒后重试`,
+        { retryAfterSeconds: error.retryAfterSeconds ?? 60 },
+      );
+    case 'network':
+      return new AppError(503, 'service_unavailable', '读取 Telegram 消息失败：网络不可用');
+    case 'web_changed':
+      return new AppError(503, 'service_unavailable', 'Telegram Web 适配待更新，暂时无法读取消息');
+    default:
+      return new AppError(503, 'service_unavailable', `读取 Telegram 消息失败：${error.message}`);
+  }
+}
+
+interface CandidateWrite {
+  messageKey: string;
+  messageLink: string | null;
+  rawText: string;
+  parsed: ParsedInfo;
+  quality: Quality | null;
+  sizeBytes: number | null;
+  attachmentKey: string;
+  attachmentName: string | null;
+  verdict: Verdict;
+  reason: string;
+  reviewState: string;
+  seasonNumber: number | null;
+  episodeNumber: number | null;
+}
+
+function upsertCandidate(subscriptionId: number, sourceId: number, dramaId: number, write: CandidateWrite): void {
+  const now = nowIso();
+  run(
+    `INSERT INTO candidates (
+       subscription_id, source_id, drama_id, message_key, message_link, raw_text, parsed_json,
+       quality, size_bytes, attachment_key, attachment_name, verdict, reason, review_state,
+       season_number, episode_number, first_seen_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(subscription_id, message_key, attachment_key) DO UPDATE SET
+       message_link = excluded.message_link,
+       raw_text = excluded.raw_text,
+       parsed_json = excluded.parsed_json,
+       quality = excluded.quality,
+       size_bytes = excluded.size_bytes,
+       attachment_name = excluded.attachment_name,
+       verdict = excluded.verdict,
+       reason = excluded.reason,
+       review_state = CASE
+         WHEN candidates.review_state = 'auto' THEN excluded.review_state
+         ELSE candidates.review_state
+       END,
+       season_number = CASE
+         WHEN candidates.review_state IN ('confirmed', 'rejected') THEN candidates.season_number
+         ELSE excluded.season_number
+       END,
+       episode_number = CASE
+         WHEN candidates.review_state IN ('confirmed', 'rejected') THEN candidates.episode_number
+         ELSE excluded.episode_number
+       END,
+       updated_at = excluded.updated_at`,
+    subscriptionId,
+    sourceId,
+    dramaId,
+    write.messageKey,
+    write.messageLink,
+    write.rawText,
+    JSON.stringify(write.parsed),
+    write.quality,
+    write.sizeBytes,
+    write.attachmentKey,
+    write.attachmentName,
+    write.verdict,
+    write.reason,
+    write.reviewState,
+    write.seasonNumber,
+    write.episodeNumber,
+    now,
+    now,
+  );
+}
+
+function buildMatchContext(drama: DramaRow, subscription: SubscriptionRow): MatchContext {
+  const otherDramaTitles = all<{ title: string; aliases_json: string }>(
+    'SELECT title, aliases_json FROM dramas WHERE id <> ? ORDER BY id ASC',
+    drama.id,
+  ).flatMap((row) => [row.title, ...parseStringList(row.aliases_json)]);
+  const knownSeasons = all<{ number: number }>(
+    'SELECT number FROM seasons WHERE drama_id = ? ORDER BY number ASC',
+    drama.id,
+  ).map((row) => Number(row.number));
+  const rules: MatchRules = {
+    include: parseStringList(subscription.include_json),
+    exclude: parseStringList(subscription.exclude_json),
+    qualityPref: parseQualityValue(subscription.quality_pref),
+    startEpisode: subscription.start_episode,
+    totalEpisodes: drama.total_episodes,
+  };
+  return {
+    dramaTitle: drama.title,
+    aliases: parseStringList(drama.aliases_json),
+    rules,
+    knownSeasons,
+    otherDramaTitles,
+  };
+}
+
+function listCandidatesBySubscription(subscriptionId: number): CandidateDTO[] {
+  return all<CandidateRow>(
+    'SELECT * FROM candidates WHERE subscription_id = ? ORDER BY id ASC',
+    subscriptionId,
+  ).map(toCandidateDto);
+}
+
+/**
+ * Reads the subscription's source through the adapter (跨页 until end / cursor),
+ * matches every message×attachment and upserts candidates. Never writes tasks.
+ */
+export async function previewCandidates(
+  dramaId: number,
+  options: PreviewOptions = {},
+): Promise<PreviewResult> {
+  const drama = getDramaRow(dramaId);
+  if (!drama) throw errors.notFound('剧集不存在');
+  const subscription = getSubscriptionRowByDrama(dramaId);
+  if (!subscription) throw errors.conflict('该剧尚未保存订阅规则，请先保存规则再预览');
+  const source = get<SourceRow>(
+    'SELECT id, channel_key, title FROM sources WHERE id = ?',
+    subscription.source_id,
+  );
+  if (!source) throw errors.conflict('订阅引用的来源不存在，请重新选择来源');
+
+  const context = buildMatchContext(drama, subscription);
+  const adapter = getAdapter();
+  const limit = Math.max(1, Math.min(100, options.limit ?? DEFAULT_PAGE_LIMIT));
+  const maxPages = Math.max(1, options.maxPages ?? MAX_PREVIEW_PAGES);
+
+  let cursor = options.cursor ?? null;
+  let pages = 0;
+  let messageCount = 0;
+  let buildFingerprint: string | null = null;
+  const seenCursors = new Set<string>();
+
+  for (;;) {
+    if (pages >= maxPages) break;
+    let page: ScanPage;
+    try {
+      page = await adapter.scan({ channelKey: source.channel_key, cursor, limit });
+    } catch (error) {
+      throw mapAdapterError(error);
+    }
+    pages += 1;
+    messageCount += page.messages.length;
+    if (page.buildFingerprint) buildFingerprint = page.buildFingerprint;
+
+    const writes: CandidateWrite[] = [];
+    for (const message of page.messages) {
+      // Real adapters may omit `link`; keep a stable reference to the source message.
+      const messageLink =
+        message.link ?? `https://t.me/${source.channel_key}/${message.messageKey}`;
+      for (const attachment of message.attachments) {
+        const decision = matchMessage(
+          context,
+          {
+            messageKey: message.messageKey,
+            link: message.link,
+            text: message.text,
+            attachments: message.attachments,
+          },
+          attachment,
+        );
+        writes.push({
+          messageKey: message.messageKey,
+          messageLink,
+          rawText: message.text,
+          parsed: decision.parsed,
+          quality: decision.quality,
+          sizeBytes: attachment.sizeBytes,
+          attachmentKey: attachment.attachmentKey,
+          attachmentName: attachment.fileName,
+          verdict: decision.verdict,
+          reason: decision.reason,
+          reviewState: decision.verdict === 'needs_review' ? 'needs_review' : 'auto',
+          seasonNumber: decision.seasonNumber,
+          episodeNumber: decision.episodeNumber,
+        });
+      }
+    }
+    if (writes.length > 0) {
+      transaction(() => {
+        for (const write of writes) {
+          upsertCandidate(subscription.id, source.id, drama.id, write);
+        }
+      });
+    }
+
+    cursor = page.nextCursor;
+    if (page.end || cursor === null) break;
+    if (seenCursors.has(cursor)) break;
+    seenCursors.add(cursor);
+  }
+
+  const candidates = listCandidatesBySubscription(subscription.id);
+  recordEvent({
+    category: 'catalog',
+    refType: 'drama',
+    refId: drama.id,
+    message: `预演完成：「${drama.title}」扫描 ${messageCount} 条消息，共 ${candidates.length} 条候选`,
+    data: { pages, messages: messageCount },
+  });
+  return {
+    candidates,
+    scanned: { pages, messages: messageCount, cursor },
+    buildFingerprint,
+  };
+}
+
+/* ----------------------------------------------------------- candidates */
+
+export function listCandidates(dramaId: number, reviewState?: string | null): CandidateDTO[] {
+  getDramaOrThrow(dramaId);
+  const rows = reviewState
+    ? all<CandidateRow>(
+        'SELECT * FROM candidates WHERE drama_id = ? AND review_state = ? ORDER BY id ASC',
+        dramaId,
+        reviewState,
+      )
+    : all<CandidateRow>('SELECT * FROM candidates WHERE drama_id = ? ORDER BY id ASC', dramaId);
+  return rows.map(toCandidateDto);
+}
+
+function getCandidateRow(id: number): CandidateRow {
+  const row = get<CandidateRow>('SELECT * FROM candidates WHERE id = ?', id);
+  if (!row) throw errors.notFound('候选不存在或已被清理');
+  return row;
+}
+
+export function ensureEpisode(
+  dramaId: number,
+  season: number,
+  episode: number,
+  title: string | null = null,
+): number {
+  run(
+    'INSERT INTO seasons (drama_id, number) VALUES (?, ?) ON CONFLICT(drama_id, number) DO NOTHING',
+    dramaId,
+    season,
+  );
+  run(
+    `INSERT INTO episodes (drama_id, season_number, episode_number, title)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(drama_id, season_number, episode_number) DO NOTHING`,
+    dramaId,
+    season,
+    episode,
+    title,
+  );
+  const row = get<{ id: number }>(
+    'SELECT id FROM episodes WHERE drama_id = ? AND season_number = ? AND episode_number = ?',
+    dramaId,
+    season,
+    episode,
+  );
+  if (!row) throw errors.internal('创建集数记录失败');
+  return Number(row.id);
+}
+
+function getEpisodeRow(id: number): EpisodeRow {
+  const row = get<EpisodeRow>(
+    `SELECT e.*, (
+       SELECT m.id FROM media_files m WHERE m.episode_id = e.id ORDER BY m.id ASC LIMIT 1
+     ) AS media_file_id
+     FROM episodes e WHERE e.id = ?`,
+    id,
+  );
+  if (!row) throw errors.internal('读取集数记录失败');
+  return row;
+}
+
+export interface ConfirmInput {
+  season: number | null;
+  episode: number;
+  reviewState?: 'confirmed';
+}
+
+/** Confirms the human season/episode mapping and idempotently creates the episode row. */
+export function confirmCandidate(candidateId: number, input: ConfirmInput): ConfirmResult {
+  const candidate = getCandidateRow(candidateId);
+  const season = input.season ?? candidate.season_number ?? 1;
+  const episode = input.episode;
+  if (!Number.isInteger(season) || season < 1 || season > 99) {
+    throw errors.badRequest('季号必须是 1–99 的整数');
+  }
+  if (!Number.isInteger(episode) || episode < 1 || episode > 9999) {
+    throw errors.badRequest('集号必须是 1–9999 的整数');
+  }
+
+  const episodeId = transaction(() => {
+    const id = ensureEpisode(candidate.drama_id, season, episode);
+    run(
+      `UPDATE candidates
+       SET season_number = ?, episode_number = ?, review_state = 'confirmed', updated_at = ?
+       WHERE id = ?`,
+      season,
+      episode,
+      nowIso(),
+      candidate.id,
+    );
+    return id;
+  });
+
+  recordEvent({
+    category: 'catalog',
+    refType: 'candidate',
+    refId: candidate.id,
+    message: `候选已确认：第 ${season} 季第 ${episode} 集`,
+  });
+  return {
+    candidate: toCandidateDto(getCandidateRow(candidate.id)),
+    episode: toEpisodeDto(getEpisodeRow(episodeId)),
+  };
+}
+
+/** Human rejection: keeps the machine reason traceable and marks the candidate rejected. */
+export function rejectCandidate(candidateId: number, reason: string | null): CandidateDTO {
+  const candidate = getCandidateRow(candidateId);
+  const trimmed = (reason ?? '').trim();
+  const humanReason = trimmed === '' ? '人工排除（未填写原因）' : `人工排除：${trimmed}`;
+  run(
+    `UPDATE candidates SET review_state = 'rejected', reason = ?, updated_at = ? WHERE id = ?`,
+    humanReason,
+    nowIso(),
+    candidate.id,
+  );
+  recordEvent({
+    category: 'catalog',
+    refType: 'candidate',
+    refId: candidate.id,
+    message: `候选已排除：${trimmed === '' ? '未填写原因' : trimmed}`,
+  });
+  return toCandidateDto(getCandidateRow(candidate.id));
+}
+
+/* ------------------------------------------------------------- episodes */
+
+export function listEpisodes(dramaId: number): EpisodeDTO[] {
+  getDramaOrThrow(dramaId);
+  const rows = all<EpisodeRow>(
+    `SELECT e.*, (
+       SELECT m.id FROM media_files m WHERE m.episode_id = e.id ORDER BY m.id ASC LIMIT 1
+     ) AS media_file_id
+     FROM episodes e
+     WHERE e.drama_id = ?
+     ORDER BY e.season_number ASC, e.episode_number ASC`,
+    dramaId,
+  );
+  return rows.map(toEpisodeDto);
+}
+
+function seasonSummaries(dramaId: number, episodes: EpisodeDTO[]): SeasonSummary[] {
+  const counts = new Map<number, number>();
+  for (const row of all<{ number: number }>(
+    'SELECT number FROM seasons WHERE drama_id = ? ORDER BY number ASC',
+    dramaId,
+  )) {
+    counts.set(Number(row.number), 0);
+  }
+  for (const episode of episodes) {
+    counts.set(episode.season, (counts.get(episode.season) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .map(([number, episodeCount]) => ({ number, episodeCount }))
+    .sort((left, right) => left.number - right.number);
+}
+
+/* ------------------------------------------------------------- coverage */
+
+export function computeDramaCoverage(dramaId: number, season?: number | null): CoverageDTO {
+  const drama = getDramaRow(dramaId);
+  if (!drama) throw errors.notFound('剧集不存在');
+  const subscription = getSubscriptionRowByDrama(dramaId);
+  // Read-only: derive the boundary (auto-completed display included) without
+  // persisting status or writing events (Lead rule v2, point 3).
+  const boundary = deriveAiredBoundary(dramaId);
+  return computeCoverage({
+    dramaId,
+    totalEpisodes: drama.total_episodes,
+    startEpisode: subscription?.start_episode ?? null,
+    season: season ?? null,
+    airedBoundary: boundary.boundary.boundary,
+    airedBoundarySource: boundary.boundary.source,
+  });
+}
+
+export type CoverageHintCode = 'total_episodes_unknown' | 'no_episode_records' | 'ok';
+
+/**
+ * Actionable feedback for the "重算缺集" button. `coverage` semantics are
+ * unchanged (the contract forbids inventing gaps when `total_episodes` is NULL);
+ * the hint explains *why* an empty result happened, the aired boundary and how
+ * many episodes are still upcoming (unaired, never queued as tasks).
+ */
+export interface CoverageHint {
+  code: CoverageHintCode;
+  message: string;
+  suggestion?: string;
+  /** Episodes beyond the aired boundary (unaired) — never turned into tasks. */
+  upcomingCount?: number;
+  /** Aired boundary used by this calculation (`0` = nothing aired yet). */
+  knownAiredEpisode?: number;
+  /** manual / completed / auto_completed / observed. */
+  airedBoundarySource?: string;
+}
+
+export interface CoverageRecomputeResult {
+  coverage: CoverageDTO;
+  hint: CoverageHint;
+}
+
+const SET_TOTAL_EPISODES_SUGGESTION = '在剧集详情页点「编辑剧集」，填写总集数（如 24）后再次重算缺集';
+
+function upcomingHintSuffix(coverage: CoverageDTO): string {
+  if (coverage.upcomingCount === 0) return '';
+  const boundary = coverage.knownAiredEpisode;
+  return `；第 ${boundary + 1}–${coverage.total} 集尚未播出，暂不计入缺集（${coverage.upcomingCount} 集）`;
+}
+
+function buildCoverageHint(drama: DramaRow, coverage: CoverageDTO): CoverageHint {
+  const boundaryFields = {
+    knownAiredEpisode: coverage.knownAiredEpisode,
+    airedBoundarySource: coverage.airedBoundarySource,
+  };
+  if (drama.total_episodes === null) {
+    const episodeCount = countRows(
+      'SELECT COUNT(*) AS total FROM episodes WHERE drama_id = ?',
+      drama.id,
+    );
+    if (episodeCount === 0) {
+      return {
+        code: 'no_episode_records',
+        message:
+          '未设置总集数，且目前还没有任何集数记录，无法判断缺哪几集；请先填写总集数（如 24）后再重算',
+        suggestion: SET_TOTAL_EPISODES_SUGGESTION,
+        ...boundaryFields,
+      };
+    }
+    const airedSuffix =
+      coverage.knownAiredEpisode > 0
+        ? `已播到第 ${coverage.knownAiredEpisode} 集，其中已知缺 ${coverage.airedMissingCount} 集`
+        : '尚未观察到已播出集数';
+    return {
+      code: 'total_episodes_unknown',
+      message: `未设置总集数，按现有规则不会推断未播集数（${airedSuffix}，已入库 ${coverage.have} 集）；请先填写总集数（如 24）后再重算`,
+      suggestion: SET_TOTAL_EPISODES_SUGGESTION,
+      ...boundaryFields,
+    };
+  }
+  return {
+    code: 'ok',
+    message:
+      `缺集计算完成：总集数 ${coverage.total}，已播到第 ${coverage.knownAiredEpisode} 集，` +
+      `已入库 ${coverage.have} 集，缺 ${coverage.missingTotal} 集${upcomingHintSuffix(coverage)}`,
+    ...(coverage.upcomingCount > 0
+      ? { suggestion: `自动补集只处理已播出的集；未播出的 ${coverage.upcomingCount} 集会等更新后再补` }
+      : {}),
+    upcomingCount: coverage.upcomingCount,
+    ...boundaryFields,
+  };
+}
+
+/** Recomputes missing episodes, persists them to `subscriptions.missing_json`. */
+export function recomputeCoverage(dramaId: number, season?: number | null): CoverageRecomputeResult {
+  if (!getDramaRow(dramaId)) throw errors.notFound('剧集不存在');
+  const subscription = getSubscriptionRowByDrama(dramaId);
+  if (!subscription) throw errors.conflict('该剧尚未保存订阅规则，无法计算缺集');
+  // Write path: may persist `status='completed'` when the auto-completion rule fires.
+  const sync = syncAiredCompletion(dramaId);
+  const drama = getDramaRow(dramaId);
+  if (!drama) throw errors.notFound('剧集不存在');
+  const coverage = computeCoverage({
+    dramaId,
+    totalEpisodes: drama.total_episodes,
+    startEpisode: subscription.start_episode,
+    season: season ?? null,
+    airedBoundary: sync.boundary.boundary,
+    airedBoundarySource: sync.boundary.source,
+  });
+  run(
+    'UPDATE subscriptions SET missing_json = ? WHERE id = ?',
+    JSON.stringify(coverage.missingEpisodes),
+    subscription.id,
+  );
+  const hint = buildCoverageHint(drama, coverage);
+  recordEvent({
+    category: 'catalog',
+    refType: 'subscription',
+    refId: subscription.id,
+    message: `缺集已重算：已有 ${coverage.have} 集，缺 ${coverage.missingTotal} 集（已播到第 ${coverage.knownAiredEpisode} 集，未播出 ${coverage.upcomingCount} 集）`,
+    data: {
+      total: coverage.total,
+      totalKnown: coverage.totalKnown,
+      hint: hint.code,
+      knownAiredEpisode: coverage.knownAiredEpisode,
+      airedBoundarySource: coverage.airedBoundarySource,
+      upcomingCount: coverage.upcomingCount,
+    },
+  });
+  return { coverage, hint };
+}
+
+/* --------------------------------------------------------------- detail */
+
+export function getDramaDetail(dramaId: number): DramaDetail {
+  const row = getDramaRow(dramaId);
+  if (!row) throw errors.notFound('剧集不存在');
+  // Read path: derive (not persist) the auto-completed status so the UI shows
+  // "已完结" as soon as the boundary is reached. No DB writes/events here.
+  const boundary = deriveAiredBoundary(dramaId);
+  const drama = toDramaDto(row);
+  if (boundary.boundary.source === 'auto_completed' && drama.status === 'watching') {
+    drama.status = 'completed';
+  }
+  const episodes = listEpisodes(dramaId);
+  const subscription = getSubscriptionRowByDrama(dramaId);
+  return {
+    drama,
+    seasons: seasonSummaries(dramaId, episodes),
+    episodes,
+    subscription: subscription ? toSubscriptionDto(subscription) : null,
+    candidates: listCandidatesBySubscription(subscription?.id ?? -1),
+    coverage: computeCoverage({
+      dramaId,
+      totalEpisodes: row.total_episodes,
+      startEpisode: subscription?.start_episode ?? null,
+      airedBoundary: boundary.boundary.boundary,
+      airedBoundarySource: boundary.boundary.source,
+    }),
+  };
+}
+
+export { DEFAULT_SCHEDULE_INTERVAL_SECONDS };

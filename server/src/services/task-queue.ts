@@ -1,0 +1,1045 @@
+import path from 'node:path';
+import { rm, stat } from 'node:fs/promises';
+import { all, get, run } from '../db/index.ts';
+import { publishEvent, recordEvent } from '../events.ts';
+import { nowIso, pathExists, safeUnlink } from '../lib/util.ts';
+import { getSettings } from './settings.ts';
+
+/**
+ * Persistent download task queue: state machine, idempotency keys, leases and
+ * attempt history (contract §5 "任务状态机" / "表约定").
+ *
+ * All state writes are conditional on `generation`, which is bumped whenever a
+ * worker/tick takes ownership. A stale worker that lost its lease can never
+ * overwrite the state of the new owner.
+ */
+
+export const TASK_STATES = [
+  'queued',
+  'downloading',
+  'verifying',
+  'archiving',
+  'waiting_network',
+  'waiting_storage',
+  'waiting_auth',
+  'retry_scheduled',
+  'failed',
+  'cancelled',
+  'needs_review',
+  'awaiting_manual',
+  'completed',
+] as const;
+
+export type TaskState = (typeof TASK_STATES)[number];
+
+/* ------------------------------------------------- task-14 retry policies */
+
+/**
+ * Network/stream failures are expected for large Telegram Web downloads (the
+ * page may stop producing bytes for tens of seconds). They no longer share the
+ * `max_attempts` budget: they have their own limit (default 50). Restart/lease
+ * recovery has its own limit too (default 10). Both are env-overridable so tests
+ * (and operators) can tune them without a rebuild.
+ */
+export const DEFAULT_MAX_NETWORK_RETRIES = 50;
+export const DEFAULT_MAX_RECOVERY_RETRIES = 10;
+
+function envLimit(name: string, fallback: number, max: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0) return fallback;
+  return Math.min(max, Math.trunc(value));
+}
+
+export function maxNetworkRetries(): number {
+  return envLimit('DOWNLOAD_MAX_NETWORK_RETRIES', DEFAULT_MAX_NETWORK_RETRIES, 100_000);
+}
+
+export function maxRecoveryRetries(): number {
+  return envLimit('DOWNLOAD_MAX_RECOVERY_RETRIES', DEFAULT_MAX_RECOVERY_RETRIES, 10_000);
+}
+
+/** States in which a task holds a lease and may be writing files. */
+export const ACTIVE_TASK_STATES: TaskState[] = ['downloading', 'verifying', 'archiving'];
+
+/** Contract: users may only cancel queued/downloading/verifying tasks. */
+export const CANCELLABLE_TASK_STATES: TaskState[] = ['queued', 'downloading', 'verifying'];
+
+/** States a user may retry from. `needs_review` is included so conflicts can be
+ * resolved from the UI after the operator fixes the media volume. */
+export const RETRYABLE_TASK_STATES: TaskState[] = [
+  'failed',
+  'cancelled',
+  'waiting_network',
+  'waiting_storage',
+  'waiting_auth',
+  'needs_review',
+  'awaiting_manual',
+];
+
+export interface TaskRow {
+  id: number;
+  idempotency_key: string;
+  kind: string;
+  candidate_id: number | null;
+  episode_id: number | null;
+  drama_id: number | null;
+  target_path: string;
+  target_quality: string | null;
+  state: TaskState;
+  priority: number;
+  attempts: number;
+  max_attempts: number;
+  /** task-14: independent retry budgets (see migration 008). */
+  network_retries: number;
+  recovery_retries: number;
+  hard_failures: number;
+  /** Package 1: scheduler-driven rebuilds of a failed task (migration 010). */
+  scheduler_rebuilds: number;
+  /** task-23: archive-stage progress (see migration 009). */
+  archive_phase: string | null;
+  archive_progress_bytes: number;
+  archive_total_bytes: number | null;
+  lease_owner: string | null;
+  lease_expires_at: string | null;
+  generation: number;
+  next_retry_at: string | null;
+  progress_bytes: number;
+  total_bytes: number | null;
+  error_code: string | null;
+  error_message: string | null;
+  result_unknown: number;
+  automated: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskDTO {
+  id: number;
+  idempotencyKey: string;
+  kind: string;
+  candidateId: number | null;
+  episodeId: number | null;
+  dramaId: number | null;
+  targetPath: string;
+  targetQuality: string | null;
+  state: TaskState;
+  priority: number;
+  attempts: number;
+  maxAttempts: number;
+  networkRetries: number;
+  recoveryRetries: number;
+  hardFailures: number;
+  schedulerRebuilds: number;
+  archivePhase: string | null;
+  archiveProgressBytes: number;
+  archiveTotalBytes: number | null;
+  progressBytes: number;
+  totalBytes: number | null;
+  /** Bytes/second, measured from consecutive progress writes; null when idle. */
+  speedBytesPerSec: number | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  resultUnknown: boolean;
+  automated: boolean;
+  nextRetryAt: string | null;
+  leaseOwner: string | null;
+  leaseExpiresAt: string | null;
+  generation: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TaskAttemptRow {
+  id: number;
+  task_id: number;
+  attempt_no: number;
+  state: string;
+  staged_path: string | null;
+  bytes: number;
+  total_bytes: number | null;
+  sha256: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  started_at: string;
+  ended_at: string | null;
+}
+
+export interface TaskAttemptDTO {
+  id: number;
+  attemptNo: number;
+  state: string;
+  stagedPath: string | null;
+  bytes: number;
+  totalBytes: number | null;
+  sha256: string | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  startedAt: string;
+  endedAt: string | null;
+}
+
+export function isTaskState(value: string): value is TaskState {
+  return (TASK_STATES as readonly string[]).includes(value);
+}
+
+/**
+ * VS09 maintenance marker (`settings` key `maintenance`, JSON
+ * `{active, reason, startedAt, updatedAt}`; written by `services/backup.ts`).
+ * Read directly from settings so worker/scheduler do not depend on the backup
+ * service module (avoids an import cycle). While active, workers must not claim
+ * tasks or change task state; the next tick after the backup finishes resumes
+ * automatically.
+ */
+export function isMaintenanceActive(): boolean {
+  const row = get<{ value_json: string }>(
+    "SELECT value_json FROM settings WHERE key = 'maintenance'",
+  );
+  if (!row) return false;
+  try {
+    const parsed = JSON.parse(row.value_json) as { active?: unknown };
+    return parsed.active === true;
+  } catch {
+    return false;
+  }
+}
+
+export function taskToDto(row: TaskRow): TaskDTO {
+  return {
+    id: row.id,
+    idempotencyKey: row.idempotency_key,
+    kind: row.kind,
+    candidateId: row.candidate_id,
+    episodeId: row.episode_id,
+    dramaId: row.drama_id,
+    targetPath: row.target_path,
+    targetQuality: row.target_quality,
+    state: row.state,
+    priority: row.priority,
+    attempts: row.attempts,
+    maxAttempts: row.max_attempts,
+    networkRetries: row.network_retries ?? 0,
+    recoveryRetries: row.recovery_retries ?? 0,
+    hardFailures: row.hard_failures ?? 0,
+    schedulerRebuilds: row.scheduler_rebuilds ?? 0,
+    archivePhase: row.archive_phase ?? null,
+    archiveProgressBytes: row.archive_progress_bytes ?? 0,
+    archiveTotalBytes: row.archive_total_bytes ?? null,
+    progressBytes: row.progress_bytes,
+    totalBytes: row.total_bytes,
+    speedBytesPerSec: taskSpeed(row.id, row.state),
+    errorCode: row.error_code,
+    errorMessage: row.error_message,
+    resultUnknown: row.result_unknown === 1,
+    automated: row.automated === 1,
+    nextRetryAt: row.next_retry_at,
+    leaseOwner: row.lease_owner,
+    leaseExpiresAt: row.lease_expires_at,
+    generation: row.generation,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function attemptToDto(row: TaskAttemptRow): TaskAttemptDTO {
+  return {
+    id: row.id,
+    attemptNo: row.attempt_no,
+    state: row.state,
+    stagedPath: row.staged_path,
+    bytes: row.bytes,
+    totalBytes: row.total_bytes,
+    sha256: row.sha256,
+    errorCode: row.error_code,
+    errorMessage: row.error_message,
+    startedAt: row.started_at,
+    endedAt: row.ended_at,
+  };
+}
+
+export function getTaskRow(id: number): TaskRow | null {
+  return (get<TaskRow>('SELECT * FROM download_tasks WHERE id = ?', id) ?? null);
+}
+
+export function getTaskByIdempotencyKey(key: string): TaskRow | null {
+  return (
+    get<TaskRow>('SELECT * FROM download_tasks WHERE idempotency_key = ?', key) ?? null
+  );
+}
+
+export function listTaskRows(filter: {
+  state?: TaskState | null;
+  kind?: string | null;
+  limit?: number;
+}): TaskRow[] {
+  const clauses: string[] = [];
+  const params: (string | number | null)[] = [];
+  if (filter.state) {
+    clauses.push('state = ?');
+    params.push(filter.state);
+  }
+  if (filter.kind) {
+    clauses.push('kind = ?');
+    params.push(filter.kind);
+  }
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const limit = Math.min(Math.max(filter.limit ?? 50, 1), 200);
+  return all<TaskRow>(
+    `SELECT * FROM download_tasks ${where} ORDER BY
+       CASE state WHEN 'downloading' THEN 0 WHEN 'verifying' THEN 1 WHEN 'archiving' THEN 2 ELSE 3 END,
+       priority DESC, id DESC
+     LIMIT ?`,
+    ...params,
+    limit,
+  );
+}
+
+export interface CreateTaskInput {
+  idempotencyKey: string;
+  kind?: string;
+  candidateId?: number | null;
+  episodeId?: number | null;
+  dramaId?: number | null;
+  targetPath: string;
+  targetQuality?: string | null;
+  priority?: number;
+  automated?: boolean;
+  state?: TaskState;
+  maxAttempts?: number;
+}
+
+export interface CreateTaskResult {
+  task: TaskDTO;
+  duplicate: boolean;
+}
+
+export function createTask(input: CreateTaskInput): CreateTaskResult {
+  const existing = getTaskByIdempotencyKey(input.idempotencyKey);
+  if (existing) return { task: taskToDto(existing), duplicate: true };
+  // Cross-key guard: a manual and an automated task may use different
+  // idempotency keys for the same target file. Never download a target twice
+  // while an earlier live task still exists (VS05 scenario 2).
+  const sameTarget = get<TaskRow>(
+    `SELECT * FROM download_tasks
+     WHERE target_path = ? AND state NOT IN ('failed', 'cancelled')
+     ORDER BY id ASC LIMIT 1`,
+    input.targetPath,
+  );
+  if (sameTarget) return { task: taskToDto(sameTarget), duplicate: true };
+  const created = nowIso();
+  const maxAttempts = input.maxAttempts ?? getSettings().maxTaskAttempts;
+  const result = run(
+    `INSERT INTO download_tasks
+       (idempotency_key, kind, candidate_id, episode_id, drama_id, target_path, target_quality,
+        state, priority, attempts, max_attempts, generation, progress_bytes, result_unknown,
+        automated, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 0, 0, ?, ?, ?)
+     ON CONFLICT(idempotency_key) DO NOTHING`,
+    input.idempotencyKey,
+    input.kind ?? 'download',
+    input.candidateId ?? null,
+    input.episodeId ?? null,
+    input.dramaId ?? null,
+    input.targetPath,
+    input.targetQuality ?? null,
+    input.state ?? 'queued',
+    input.priority ?? 0,
+    maxAttempts,
+    input.automated ? 1 : 0,
+    created,
+    created,
+  );
+  const row = getTaskByIdempotencyKey(input.idempotencyKey);
+  if (!row) throw new Error(`failed to persist task ${input.idempotencyKey}`);
+  if (result.changes > 0) {
+    recordEvent({
+      category: 'task',
+      refType: 'task',
+      refId: row.id,
+      message: `任务 #${row.id} 已创建（${input.automated ? '自动' : '手动'}，${input.targetPath}）`,
+      data: { state: row.state, automated: row.automated === 1 },
+    });
+  }
+  return { task: taskToDto(row), duplicate: result.changes === 0 };
+}
+
+export interface TaskPatch {
+  state?: TaskState;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  nextRetryAt?: string | null;
+  progressBytes?: number;
+  totalBytes?: number | null;
+  resultUnknown?: boolean;
+  leaseOwner?: string | null;
+  leaseExpiresAt?: string | null;
+  /** task-14: independent retry budgets. */
+  networkRetries?: number;
+  recoveryRetries?: number;
+  hardFailures?: number;
+  /** Package 1: count of scheduler-driven rebuilds (migration 010). */
+  schedulerRebuilds?: number;
+  /** task-23: archive-stage progress. */
+  archivePhase?: string | null;
+  archiveProgressBytes?: number;
+  archiveTotalBytes?: number | null;
+}
+
+/**
+ * Conditional update: only the holder of the current generation may write.
+ * Returns the new row, or null when the task moved on (cancel/new owner/...).
+ */
+export function transitionTask(
+  task: TaskRow,
+  patch: TaskPatch,
+  options: { eventMessage?: string } = {},
+): TaskRow | null {
+  const sets: string[] = [];
+  const params: (string | number | null)[] = [];
+  if (patch.state !== undefined) {
+    sets.push('state = ?');
+    params.push(patch.state);
+  }
+  if (patch.errorCode !== undefined) {
+    sets.push('error_code = ?');
+    params.push(patch.errorCode);
+  }
+  if (patch.errorMessage !== undefined) {
+    sets.push('error_message = ?');
+    params.push(patch.errorMessage);
+  }
+  if (patch.nextRetryAt !== undefined) {
+    sets.push('next_retry_at = ?');
+    params.push(patch.nextRetryAt);
+  }
+  if (patch.progressBytes !== undefined) {
+    sets.push('progress_bytes = ?');
+    params.push(patch.progressBytes);
+  }
+  if (patch.totalBytes !== undefined) {
+    sets.push('total_bytes = ?');
+    params.push(patch.totalBytes);
+  }
+  if (patch.resultUnknown !== undefined) {
+    sets.push('result_unknown = ?');
+    params.push(patch.resultUnknown ? 1 : 0);
+  }
+  if (patch.leaseOwner !== undefined) {
+    sets.push('lease_owner = ?');
+    params.push(patch.leaseOwner);
+  }
+  if (patch.leaseExpiresAt !== undefined) {
+    sets.push('lease_expires_at = ?');
+    params.push(patch.leaseExpiresAt);
+  }
+  if (patch.networkRetries !== undefined) {
+    sets.push('network_retries = ?');
+    params.push(Math.max(0, Math.trunc(patch.networkRetries)));
+  }
+  if (patch.recoveryRetries !== undefined) {
+    sets.push('recovery_retries = ?');
+    params.push(Math.max(0, Math.trunc(patch.recoveryRetries)));
+  }
+  if (patch.hardFailures !== undefined) {
+    sets.push('hard_failures = ?');
+    params.push(Math.max(0, Math.trunc(patch.hardFailures)));
+  }
+  if (patch.schedulerRebuilds !== undefined) {
+    sets.push('scheduler_rebuilds = ?');
+    params.push(Math.max(0, Math.trunc(patch.schedulerRebuilds)));
+  }
+  if (patch.archivePhase !== undefined) {
+    sets.push('archive_phase = ?');
+    params.push(patch.archivePhase);
+  }
+  if (patch.archiveProgressBytes !== undefined) {
+    sets.push('archive_progress_bytes = ?');
+    params.push(Math.max(0, Math.trunc(patch.archiveProgressBytes)));
+  }
+  if (patch.archiveTotalBytes !== undefined) {
+    sets.push('archive_total_bytes = ?');
+    params.push(
+      patch.archiveTotalBytes === null ? null : Math.max(0, Math.trunc(patch.archiveTotalBytes)),
+    );
+  }
+  sets.push('updated_at = ?');
+  params.push(nowIso());
+  params.push(task.id, task.generation);
+  const result = run(
+    `UPDATE download_tasks SET ${sets.join(', ')} WHERE id = ? AND generation = ?`,
+    ...params,
+  );
+  if (result.changes === 0) return null;
+  const row = getTaskRow(task.id);
+  if (row && patch.state !== undefined && patch.state !== task.state) {
+    recordEvent({
+      category: 'task',
+      refType: 'task',
+      refId: task.id,
+      message:
+        options.eventMessage ??
+        `任务 #${task.id} 状态 ${task.state} → ${patch.state}`,
+      data: {
+        from: task.state,
+        to: patch.state,
+        errorCode: patch.errorCode ?? row.error_code,
+      },
+    });
+  }
+  return row;
+}
+
+/**
+ * In-memory download rate sampling. `updateTaskProgress` is called every ~150ms
+ * by the download worker, which is a good signal source for a smoothed rate —
+ * no extra queries, no schema change, and nothing to clean up on restart.
+ */
+interface RateSample {
+  bytes: number;
+  atMs: number;
+  speed: number;
+}
+
+const rateSamples = new Map<number, RateSample>();
+const lastProgressBroadcast = new Map<number, number>();
+/** At most one SSE refresh hint per second per task. */
+const PROGRESS_BROADCAST_MS = 1_000;
+/** Older samples mean the task stopped writing progress: report no rate. */
+const RATE_STALE_MS = 10_000;
+/** Ignore windows shorter than this: the delta would be pure noise. */
+const RATE_MIN_WINDOW_MS = 250;
+/** Exponential smoothing so the displayed rate does not jump around. */
+const RATE_SMOOTHING = 0.4;
+
+function noteRate(taskId: number, bytes: number): void {
+  const atMs = Date.now();
+  const previous = rateSamples.get(taskId);
+  if (!previous) {
+    rateSamples.set(taskId, { bytes, atMs, speed: 0 });
+    return;
+  }
+  const elapsed = atMs - previous.atMs;
+  if (elapsed < RATE_MIN_WINDOW_MS) return;
+  const delta = Math.max(0, bytes - previous.bytes);
+  const instant = (delta * 1000) / elapsed;
+  const speed =
+    previous.speed <= 0 ? instant : previous.speed * (1 - RATE_SMOOTHING) + instant * RATE_SMOOTHING;
+  rateSamples.set(taskId, { bytes, atMs, speed });
+}
+
+/** Current smoothed rate for a task, or null when it is not actively downloading. */
+function taskSpeed(taskId: number, state: string): number | null {
+  if (state !== 'downloading') return null;
+  const sample = rateSamples.get(taskId);
+  if (!sample || sample.speed <= 0) return null;
+  if (Date.now() - sample.atMs > RATE_STALE_MS) return null;
+  return Math.round(sample.speed);
+}
+
+/**
+ * Progress writes are throttled to ~150ms, which is too chatty for the event
+ * stream; one hint per second is enough for the tasks page to repaint. The
+ * hint is broadcast-only (never persisted) so the activity log stays readable.
+ */
+function broadcastProgress(taskId: number, progressBytes: number, totalBytes: number | null): void {
+  const nowMs = Date.now();
+  if (nowMs - (lastProgressBroadcast.get(taskId) ?? 0) < PROGRESS_BROADCAST_MS) return;
+  lastProgressBroadcast.set(taskId, nowMs);
+  try {
+    publishEvent({
+      category: 'task.progress',
+      refType: 'task',
+      refId: taskId,
+      message: 'task.progress',
+      data: {
+        taskId,
+        progressBytes,
+        totalBytes,
+        speedBytesPerSec: taskSpeed(taskId, 'downloading'),
+      },
+    });
+  } catch {
+    /* the refresh hint must never break the download */
+  }
+}
+
+/** Throttled progress write; ignored when the generation is stale. */
+export function updateTaskProgress(
+  taskId: number,
+  generation: number,
+  progressBytes: number,
+  totalBytes: number | null,
+  state: TaskState = 'downloading',
+): void {
+  const result = run(
+    `UPDATE download_tasks SET progress_bytes = ?, total_bytes = COALESCE(?, total_bytes), updated_at = ?
+     WHERE id = ? AND generation = ? AND state = ?`,
+    Math.max(0, Math.trunc(progressBytes)),
+    totalBytes === null ? null : Math.max(0, Math.trunc(totalBytes)),
+    nowIso(),
+    taskId,
+    generation,
+    state,
+  );
+  // A stale generation (or a task that already left the state) changes nothing.
+  if (result.changes === 0) return;
+  noteRate(taskId, Math.max(0, Math.trunc(progressBytes)));
+  broadcastProgress(taskId, Math.max(0, Math.trunc(progressBytes)), totalBytes);
+}
+
+/** task-23: archive sub-phase shown while state='archiving'. */
+export type ArchivePhase = 'copying' | 'verifying' | 'publishing' | 'done';
+
+/**
+ * task-23: throttled archive-progress write (copying bytes / total / phase).
+ * Ignored when the generation is stale so a dead worker cannot overwrite.
+ */
+export function setTaskArchiveProgress(
+  taskId: number,
+  generation: number,
+  patch: { phase?: ArchivePhase | null; progressBytes?: number; totalBytes?: number | null },
+): void {
+  const sets: string[] = [];
+  const params: (string | number | null)[] = [];
+  if (patch.phase !== undefined) {
+    sets.push('archive_phase = ?');
+    params.push(patch.phase);
+  }
+  if (patch.progressBytes !== undefined) {
+    sets.push('archive_progress_bytes = ?');
+    params.push(Math.max(0, Math.trunc(patch.progressBytes)));
+  }
+  if (patch.totalBytes !== undefined) {
+    sets.push('archive_total_bytes = ?');
+    params.push(patch.totalBytes === null ? null : Math.max(0, Math.trunc(patch.totalBytes)));
+  }
+  sets.push('updated_at = ?');
+  params.push(nowIso());
+  params.push(taskId, generation);
+  const result = run(
+    `UPDATE download_tasks SET ${sets.join(', ')} WHERE id = ? AND generation = ?`,
+    ...params,
+  );
+  // Archiving also drives the bar; reuse the download refresh hint (1/s).
+  if (result.changes === 0 || patch.progressBytes === undefined) return;
+  broadcastProgress(taskId, Math.max(0, Math.trunc(patch.progressBytes)), patch.totalBytes ?? null);
+}
+
+/** task-23: clear archive progress on failure/retry (no stale phase in the UI). */
+export function clearTaskArchiveProgress(taskId: number, generation: number): void {
+  run(
+    `UPDATE download_tasks
+        SET archive_phase = NULL, archive_progress_bytes = 0, archive_total_bytes = NULL, updated_at = ?
+      WHERE id = ? AND generation = ?`,
+    nowIso(),
+    taskId,
+    generation,
+  );
+}
+
+/**
+ * Claim the next runnable task. Single worker path: one task per tick.
+ * Runnable = `queued`, or `retry_scheduled` whose next_retry_at is due.
+ */
+export function claimNextTask(
+  owner: string,
+  leaseMs: number,
+  now: Date = new Date(),
+): TaskRow | null {
+  if (isMaintenanceActive()) return null;
+  const nowIsoStr = now.toISOString();
+  const expiry = new Date(now.getTime() + leaseMs).toISOString();
+  const candidates = all<TaskRow>(
+    `SELECT * FROM download_tasks
+     WHERE state = 'queued'
+        OR (state = 'retry_scheduled' AND (next_retry_at IS NULL OR next_retry_at <= ?))
+     ORDER BY priority DESC, id ASC
+     LIMIT 5`,
+    nowIsoStr,
+  );
+  for (const candidate of candidates) {
+    const result = run(
+      `UPDATE download_tasks
+          SET state = 'downloading', lease_owner = ?, lease_expires_at = ?,
+              generation = generation + 1, attempts = attempts + 1,
+              progress_bytes = 0, total_bytes = NULL, next_retry_at = NULL,
+              error_code = NULL, error_message = NULL, result_unknown = 0, updated_at = ?
+        WHERE id = ? AND state = ? AND generation = ?
+          AND (next_retry_at IS NULL OR next_retry_at <= ?)`,
+      owner,
+      expiry,
+      nowIsoStr,
+      candidate.id,
+      candidate.state,
+      candidate.generation,
+      nowIsoStr,
+    );
+    if (result.changes === 1) {
+      const row = getTaskRow(candidate.id);
+      if (row) {
+        recordEvent({
+          category: 'task',
+          refType: 'task',
+          refId: row.id,
+          message: `任务 #${row.id} 已被 worker 认领（第 ${row.attempts} 次尝试）`,
+          data: { generation: row.generation, owner },
+        });
+        return row;
+      }
+    }
+  }
+  return null;
+}
+
+/** Take ownership of a waiting task (storage/auth/network recovered). */
+export function claimWaitingTask(
+  taskId: number,
+  expectedState: TaskState,
+  nextState: TaskState,
+  owner: string,
+  leaseMs: number,
+  now: Date = new Date(),
+): TaskRow | null {
+  if (isMaintenanceActive()) return null;
+  const expiry = new Date(now.getTime() + leaseMs).toISOString();
+  const result = run(
+    `UPDATE download_tasks
+        SET state = ?, lease_owner = ?, lease_expires_at = ?, generation = generation + 1,
+            updated_at = ?
+      WHERE id = ? AND state = ?`,
+    nextState,
+    owner,
+    expiry,
+    now.toISOString(),
+    taskId,
+    expectedState,
+  );
+  if (result.changes !== 1) return null;
+  const row = getTaskRow(taskId);
+  if (row) {
+    recordEvent({
+      category: 'task',
+      refType: 'task',
+      refId: taskId,
+      message: `任务 #${taskId} 已恢复：${expectedState} → ${nextState}`,
+      data: { generation: row.generation, owner },
+    });
+  }
+  return row;
+}
+
+export function renewLease(taskId: number, generation: number, leaseMs: number): void {
+  run(
+    'UPDATE download_tasks SET lease_expires_at = ? WHERE id = ? AND generation = ?',
+    new Date(Date.now() + leaseMs).toISOString(),
+    taskId,
+    generation,
+  );
+}
+
+export function releaseLease(task: TaskRow): void {
+  run(
+    'UPDATE download_tasks SET lease_owner = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ? AND generation = ?',
+    nowIso(),
+    task.id,
+    task.generation,
+  );
+}
+
+export function expiredLeaseTasks(now: Date = new Date()): TaskRow[] {
+  return all<TaskRow>(
+    `SELECT * FROM download_tasks
+     WHERE state IN ('downloading', 'verifying', 'archiving')
+       AND lease_expires_at IS NOT NULL AND lease_expires_at < ?
+     ORDER BY id ASC`,
+    now.toISOString(),
+  );
+}
+
+/**
+ * task-14: requeue tasks whose lease expired because the process died/restarted.
+ *
+ * The old behavior failed a task once `attempts >= max_attempts`, so a big file
+ * interrupted after a few network retries was declared dead. Network retries now
+ * live in `network_retries`; interruptions are counted in `recovery_retries`
+ * (default limit 10) and are *never* failed while that budget remains. Only the
+ * (limit+1)th recovery marks the task failed(lease_expired).
+ *
+ * Before requeueing we close dangling attempt rows, delete the dead attempt's
+ * staging tree and drop unfinished archiving intents + their temp files, so the
+ * re-download cannot collide with stale bytes ('wx'/EEXIST) or publish twice.
+ * Existing published targets are still protected by the link/EEXIST publish path.
+ */
+export async function requeueExpiredLeases(now: Date = new Date()): Promise<number> {
+  const tasks = expiredLeaseTasks(now);
+  let requeued = 0;
+  for (const expired of tasks) {
+    const current = getTaskRow(expired.id);
+    // Re-read: startup reconciliation may have completed this task from an
+    // already-published target before we got here (task-21). Never requeue over it.
+    if (!current || !ACTIVE_TASK_STATES.includes(current.state)) continue;
+    const preparation = await prepareInterruptedTask(current);
+    if (preparation.preservedStaging) {
+      recordEvent({
+        category: 'recovery',
+        refType: 'task',
+        refId: current.id,
+        message: `任务 #${current.id} 保留已校验暂存，恢复后直接归档（跳过重新下载）`,
+        data: {
+          stagedFile: preparation.stagedPath ? path.basename(preparation.stagedPath) : null,
+        },
+      });
+    }
+    const retries = (current.recovery_retries ?? 0) + 1;
+    const limit = maxRecoveryRetries();
+    if (retries > limit) {
+      const row = transitionTask(current, {
+        state: 'failed',
+        errorCode: 'lease_expired',
+        errorMessage: `任务在中断后已恢复 ${limit} 次仍失败（第 ${retries} 次超过恢复上限）`,
+        nextRetryAt: null,
+        resultUnknown: false,
+        recoveryRetries: retries,
+        archivePhase: null,
+        archiveProgressBytes: 0,
+        archiveTotalBytes: null,
+        leaseOwner: null,
+        leaseExpiresAt: null,
+      });
+      if (row) {
+        requeued += 1;
+        recordEvent({
+          category: 'recovery',
+          severity: 'error',
+          refType: 'task',
+          refId: current.id,
+          message: `任务 #${current.id} 中断恢复次数超过上限 ${limit}，标记失败（lease_expired）`,
+          data: { recoveryRetries: retries, previousState: current.state },
+        });
+      }
+      continue;
+    }
+    const row = transitionTask(
+      current,
+      {
+        state: 'retry_scheduled',
+        errorCode: 'lease_expired',
+        errorMessage: `执行者中断（租约过期），第 ${retries} 次恢复重新排队`,
+        nextRetryAt: now.toISOString(),
+        resultUnknown: false,
+        recoveryRetries: retries,
+        archivePhase: null,
+        archiveProgressBytes: 0,
+        archiveTotalBytes: null,
+        leaseOwner: null,
+        leaseExpiresAt: null,
+      },
+      {
+        eventMessage: `任务 #${current.id} 在中断后重新排队（第 ${retries} 次恢复）`,
+      },
+    );
+    if (row) {
+      requeued += 1;
+      recordEvent({
+        category: 'recovery',
+        severity: 'warning',
+        refType: 'task',
+        refId: current.id,
+        message: `任务 #${current.id} 在中断后重新排队（第 ${retries} 次恢复）`,
+        data: { recoveryRetries: retries, previousState: current.state },
+      });
+    }
+  }
+  return requeued;
+}
+
+/** Close dangling attempts + clean staging/archiving residue before a requeue. */
+interface RequeuePreparation {
+  /** A complete verified staged file was kept for a download-free retry. */
+  preservedStaging: boolean;
+  stagedPath: string | null;
+}
+
+async function prepareInterruptedTask(task: TaskRow): Promise<RequeuePreparation> {
+  const now = nowIso();
+  run(
+    `UPDATE task_attempts
+        SET state = 'lease_expired', ended_at = ?,
+            error_code = COALESCE(error_code, 'lease_expired'),
+            error_message = COALESCE(error_message, '执行者中断（租约过期）')
+      WHERE task_id = ? AND ended_at IS NULL`,
+    now,
+    task.id,
+  );
+  // task-21: a verified staged file is expensive (GBs; Telegram Web K has no
+  // byte-range resume). Keep it so the retry goes straight to verify/archive;
+  // only partial downloads (no sha / size mismatch / missing file) are removed.
+  const attempts = listAttempts(task.id);
+  const latest = [...attempts].reverse().find((attempt) => attempt.staged_path);
+  let preservedStaging = false;
+  if (latest?.staged_path) {
+    let complete = false;
+    if (latest.bytes > 0 && typeof latest.sha256 === 'string' && latest.sha256 !== '') {
+      try {
+        const info = await stat(latest.staged_path);
+        complete = info.size === latest.bytes && (await pathExists(latest.staged_path));
+      } catch {
+        complete = false;
+      }
+    }
+    if (complete) {
+      preservedStaging = true;
+    } else {
+      const taskStagingDir = path.dirname(path.dirname(latest.staged_path));
+      await rm(taskStagingDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+  // Archiving interrupted before publish: drop the pending intent + its temp
+  // file. Published targets are untouched (publish is link/EEXIST-guarded).
+  const ops = all<{ id: string; temp_path: string; state: string }>(
+    'SELECT id, temp_path, state FROM archive_operations WHERE task_id = ?',
+    task.id,
+  );
+  for (const op of ops) {
+    if (op.state !== 'intent') continue;
+    await safeUnlink(op.temp_path);
+    run("UPDATE archive_operations SET state = 'failed', updated_at = ? WHERE id = ?", now, op.id);
+  }
+  return { preservedStaging, stagedPath: latest?.staged_path ?? null };
+}
+
+export interface CancelResult {
+  ok: boolean;
+  task: TaskRow | null;
+  reason?: 'not_found' | 'not_cancellable';
+}
+
+export function cancelTask(taskId: number): CancelResult {
+  const current = getTaskRow(taskId);
+  if (!current) return { ok: false, task: null, reason: 'not_found' };
+  const result = run(
+    `UPDATE download_tasks
+        SET state = 'cancelled', lease_owner = NULL, lease_expires_at = NULL,
+            next_retry_at = NULL, updated_at = ?
+      WHERE id = ? AND state IN ('queued', 'downloading', 'verifying')`,
+    nowIso(),
+    taskId,
+  );
+  if (result.changes !== 1) {
+    return { ok: false, task: current, reason: 'not_cancellable' };
+  }
+  const row = getTaskRow(taskId);
+  recordEvent({
+    category: 'task',
+    severity: 'warning',
+    refType: 'task',
+    refId: taskId,
+    message: `任务 #${taskId} 已取消`,
+    data: { from: current.state },
+  });
+  return { ok: true, task: row };
+}
+
+export function retryTask(taskId: number): CancelResult {
+  const current = getTaskRow(taskId);
+  if (!current) return { ok: false, task: null, reason: 'not_found' };
+  if (!RETRYABLE_TASK_STATES.includes(current.state)) {
+    return { ok: false, task: current, reason: 'not_cancellable' };
+  }
+  const result = run(
+    `UPDATE download_tasks
+        SET state = 'queued', attempts = attempts + 1, next_retry_at = NULL,
+            progress_bytes = 0, result_unknown = 0, error_code = NULL, error_message = NULL,
+            network_retries = 0, recovery_retries = 0, hard_failures = 0,
+            scheduler_rebuilds = 0,
+            lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
+      WHERE id = ? AND state = ?`,
+    nowIso(),
+    taskId,
+    current.state,
+  );
+  if (result.changes !== 1) {
+    return { ok: false, task: getTaskRow(taskId), reason: 'not_cancellable' };
+  }
+  const row = getTaskRow(taskId);
+  recordEvent({
+    category: 'task',
+    refType: 'task',
+    refId: taskId,
+    message: `任务 #${taskId} 已重新排队（手动重试）`,
+    data: { from: current.state, attempts: row?.attempts },
+  });
+  return { ok: true, task: row };
+}
+
+export function startAttempt(taskId: number, attemptNo: number, stagedPath: string): TaskAttemptRow {
+  const startedAt = nowIso();
+  const result = run(
+    `INSERT INTO task_attempts (task_id, attempt_no, state, staged_path, bytes, started_at)
+     VALUES (?, ?, 'started', ?, 0, ?)`,
+    taskId,
+    attemptNo,
+    stagedPath,
+    startedAt,
+  );
+  return {
+    id: result.lastInsertRowid,
+    task_id: taskId,
+    attempt_no: attemptNo,
+    state: 'started',
+    staged_path: stagedPath,
+    bytes: 0,
+    total_bytes: null,
+    sha256: null,
+    error_code: null,
+    error_message: null,
+    started_at: startedAt,
+    ended_at: null,
+  };
+}
+
+export interface AttemptPatch {
+  state: string;
+  bytes?: number;
+  totalBytes?: number | null;
+  sha256?: string | null;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+}
+
+export function finishAttempt(attemptId: number, patch: AttemptPatch): void {
+  run(
+    `UPDATE task_attempts
+        SET state = ?, bytes = COALESCE(?, bytes), total_bytes = COALESCE(?, total_bytes),
+            sha256 = COALESCE(?, sha256), error_code = ?, error_message = ?, ended_at = ?
+      WHERE id = ?`,
+    patch.state,
+    patch.bytes ?? null,
+    patch.totalBytes ?? null,
+    patch.sha256 ?? null,
+    patch.errorCode ?? null,
+    patch.errorMessage ?? null,
+    nowIso(),
+    attemptId,
+  );
+}
+
+export function listAttempts(taskId: number): TaskAttemptRow[] {
+  return all<TaskAttemptRow>(
+    'SELECT * FROM task_attempts WHERE task_id = ? ORDER BY attempt_no ASC, id ASC',
+    taskId,
+  );
+}
+
+/** Most recent attempt that still owns a complete staged file (for storage recovery). */
+export function latestStagedAttempt(taskId: number): TaskAttemptRow | null {
+  return (
+    get<TaskAttemptRow>(
+      `SELECT * FROM task_attempts
+       WHERE task_id = ? AND staged_path IS NOT NULL AND sha256 IS NOT NULL
+       ORDER BY attempt_no DESC, id DESC LIMIT 1`,
+      taskId,
+    ) ?? null
+  );
+}

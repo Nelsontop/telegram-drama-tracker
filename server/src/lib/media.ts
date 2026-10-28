@@ -1,0 +1,137 @@
+import { open, stat } from 'node:fs/promises';
+import path from 'node:path';
+
+/**
+ * Media container probing for the download/archive pipeline (contract §5 step 4).
+ *
+ * The first bytes of a real video file identify its container:
+ *  - MP4 / MOV families carry an ISO-BMFF box header: 4-byte size then `ftyp`.
+ *  - Matroska / WebM start with the EBML magic number 1A 45 DF A3.
+ *
+ * This is deliberately shallow: it is a guard against HTML error pages,
+ * truncated downloads and re-labelled files, not a full media parser.
+ */
+
+export type MediaContainer = 'mp4' | 'matroska' | 'unknown';
+export type MediaExtensionFamily = 'mp4' | 'matroska' | null;
+
+/** Contract: a published file below this threshold is never trusted as media. */
+export const MIN_MEDIA_BYTES = 1024;
+
+const HEADER_BYTES = 32;
+
+const MP4_EXTENSIONS = ['.mp4', '.m4v', '.mov'];
+const MATROSKA_EXTENSIONS = ['.mkv', '.webm'];
+
+export interface MediaProbe {
+  ok: boolean;
+  container: MediaContainer;
+  extensionFamily: MediaExtensionFamily;
+  /** Header container contradicts the file extension. */
+  mismatch: boolean;
+  reason: string | null;
+}
+
+export function extensionOf(fileName: string): string {
+  return path.extname(fileName).toLowerCase();
+}
+
+export function familyForExtension(extension: string): MediaExtensionFamily {
+  const ext = extension.startsWith('.') ? extension.toLowerCase() : `.${extension.toLowerCase()}`;
+  if (MP4_EXTENSIONS.includes(ext)) return 'mp4';
+  if (MATROSKA_EXTENSIONS.includes(ext)) return 'matroska';
+  return null;
+}
+
+/** Best-effort extension for new archive targets; defaults to `.mp4`. */
+export function archiveExtensionFor(fileName: string | null | undefined): string {
+  const ext = fileName ? extensionOf(fileName) : '';
+  return familyForExtension(ext) ? ext : '.mp4';
+}
+
+export function detectContainer(header: Buffer): MediaContainer {
+  if (header.length >= 12) {
+    const brand = header.toString('latin1', 4, 8);
+    if (brand === 'ftyp') return 'mp4';
+  }
+  if (
+    header.length >= 4 &&
+    header[0] === 0x1a &&
+    header[1] === 0x45 &&
+    header[2] === 0xdf &&
+    header[3] === 0xa3
+  ) {
+    return 'matroska';
+  }
+  return 'unknown';
+}
+
+export async function readHeader(filePath: string): Promise<Buffer> {
+  const handle = await open(filePath, 'r');
+  try {
+    const buffer = Buffer.alloc(HEADER_BYTES);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    return bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead);
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Probe an existing file: size threshold + container header + extension sanity. */
+export async function probeMediaFile(
+  filePath: string,
+  originalName?: string | null,
+): Promise<MediaProbe> {
+  let size: number;
+  try {
+    size = (await stat(filePath)).size;
+  } catch {
+    return {
+      ok: false,
+      container: 'unknown',
+      extensionFamily: null,
+      mismatch: false,
+      reason: '文件不存在或不可读',
+    };
+  }
+  const header = await readHeader(filePath);
+  return probeMediaBytes(header, size, originalName ?? filePath);
+}
+
+export function probeMediaBytes(
+  header: Buffer,
+  size: number,
+  fileName: string,
+): MediaProbe {
+  const container = detectContainer(header);
+  const extensionFamily = familyForExtension(extensionOf(fileName));
+  const mismatch = container !== 'unknown' && extensionFamily !== null && container !== extensionFamily;
+  if (size < MIN_MEDIA_BYTES) {
+    return {
+      ok: false,
+      container,
+      extensionFamily,
+      mismatch,
+      reason: `文件过小（${size} 字节），低于媒体阈值 ${MIN_MEDIA_BYTES}`,
+    };
+  }
+  if (container === 'unknown') {
+    return {
+      ok: false,
+      container,
+      extensionFamily,
+      mismatch: false,
+      reason: '无法识别媒体头（非 MP4 ftyp / MKV EBML）',
+    };
+  }
+  if (mismatch) {
+    return {
+      ok: false,
+      container,
+      extensionFamily,
+      mismatch: true,
+      reason: `媒体容器 ${container} 与扩展名 ${extensionOf(fileName)} 不一致`,
+    };
+  }
+  return { ok: true, container, extensionFamily, mismatch: false, reason: null };
+}

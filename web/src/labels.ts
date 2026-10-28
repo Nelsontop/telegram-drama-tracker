@@ -1,0 +1,137 @@
+/** Chinese labels + semantic tones for server state machine values. */
+
+export type Tone = 'blue' | 'green' | 'orange' | 'red' | 'gray' | 'purple' | 'teal';
+
+export interface StatusMeta {
+  label: string;
+  tone: Tone;
+}
+
+function pick(map: Record<string, StatusMeta>, value?: string | null, fallback = '未知'): StatusMeta {
+  if (value && map[value]) return map[value];
+  return { label: value ?? fallback, tone: 'gray' };
+}
+
+const TASK_STATES: Record<string, StatusMeta> = {
+  queued: { label: '排队中', tone: 'blue' },
+  downloading: { label: '下载中', tone: 'blue' },
+  verifying: { label: '校验中', tone: 'teal' },
+  archiving: { label: '入库中', tone: 'purple' },
+  completed: { label: '已入库', tone: 'green' },
+  waiting_network: { label: '等待网络', tone: 'orange' },
+  waiting_storage: { label: '等待存储', tone: 'orange' },
+  waiting_auth: { label: '等待授权', tone: 'orange' },
+  retry_scheduled: { label: '稍后重试', tone: 'orange' },
+  failed: { label: '失败', tone: 'red' },
+  cancelled: { label: '已取消', tone: 'gray' },
+  needs_review: { label: '待核对', tone: 'purple' },
+};
+
+export function taskStateMeta(value?: string | null): StatusMeta {
+  return pick(TASK_STATES, value);
+}
+
+const TELEGRAM_STATES: Record<string, StatusMeta> = {
+  disconnected: { label: '未连接', tone: 'gray' },
+  starting: { label: '启动中', tone: 'blue' },
+  qr_pending: { label: '等待扫码', tone: 'blue' },
+  password_pending: { label: '等待两步验证', tone: 'orange' },
+  ready: { label: '已连接', tone: 'green' },
+  error: { label: '连接异常', tone: 'red' },
+};
+
+export function telegramStateMeta(value?: string | null): StatusMeta {
+  return pick(TELEGRAM_STATES, value);
+}
+
+const SOURCE_HEALTH: Record<string, StatusMeta> = {
+  healthy: { label: '正常', tone: 'green' },
+  ok: { label: '正常', tone: 'green' },
+  reauth_required: { label: '需重新授权', tone: 'orange' },
+  error: { label: '异常', tone: 'red' },
+  degraded: { label: '受限', tone: 'orange' },
+  unknown: { label: '未知', tone: 'gray' },
+};
+
+export function sourceHealthMeta(value?: string | null): StatusMeta {
+  return pick(SOURCE_HEALTH, value);
+}
+
+const VERDICTS: Record<string, StatusMeta> = {
+  matched: { label: '已匹配', tone: 'green' },
+  needs_review: { label: '待核对', tone: 'orange' },
+  excluded: { label: '已排除', tone: 'gray' },
+};
+
+export function verdictMeta(value?: string | null): StatusMeta {
+  return pick(VERDICTS, value);
+}
+
+const REVIEW_STATES: Record<string, StatusMeta> = {
+  auto: { label: '自动判定', tone: 'blue' },
+  confirmed: { label: '已确认', tone: 'green' },
+  rejected: { label: '已排除', tone: 'gray' },
+};
+
+export function reviewStateMeta(value?: string | null): StatusMeta {
+  return pick(REVIEW_STATES, value);
+}
+
+const DRAMA_STATUS: Record<string, StatusMeta> = {
+  watching: { label: '追更中', tone: 'green' },
+  completed: { label: '已看完', tone: 'blue' },
+  paused: { label: '已暂停', tone: 'orange' },
+  dropped: { label: '已弃剧', tone: 'gray' },
+  planned: { label: '待开播', tone: 'blue' },
+};
+
+export function dramaStatusMeta(value?: string | null): StatusMeta {
+  return pick(DRAMA_STATUS, value);
+}
+
+const BACKUP_STATES: Record<string, StatusMeta> = {
+  completed: { label: '已完成', tone: 'green' },
+  verified: { label: '已校验', tone: 'green' },
+  running: { label: '备份中', tone: 'blue' },
+  verifying: { label: '校验中', tone: 'blue' },
+  failed: { label: '失败', tone: 'red' },
+  pending: { label: '等待中', tone: 'orange' },
+};
+
+export function backupStateMeta(value?: string | null): StatusMeta {
+  return pick(BACKUP_STATES, value);
+}
+
+const IMPORT_STATES: Record<string, StatusMeta> = {
+  completed: { label: '已完成', tone: 'green' },
+  running: { label: '导入中', tone: 'blue' },
+  failed: { label: '失败', tone: 'red' },
+  dry_run: { label: '预览', tone: 'blue' },
+  pending: { label: '等待中', tone: 'orange' },
+};
+
+export function importStateMeta(value?: string | null): StatusMeta {
+  return pick(IMPORT_STATES, value);
+}
+
+const SEVERITIES: Record<string, StatusMeta> = {
+  info: { label: '信息', tone: 'blue' },
+  warning: { label: '提醒', tone: 'orange' },
+  error: { label: '错误', tone: 'red' },
+};
+
+export function severityMeta(value?: string | null): StatusMeta {
+  return pick(SEVERITIES, value, '信息');
+}
+
+const VERIFY_STATES: Record<string, StatusMeta> = {
+  verified: { label: '已校验', tone: 'green' },
+  unverified: { label: '未校验', tone: 'orange' },
+  missing: { label: '文件缺失', tone: 'red' },
+  conflict: { label: '冲突', tone: 'red' },
+  pending: { label: '待校验', tone: 'orange' },
+};
+
+export function verifyStateMeta(value?: string | null): StatusMeta {
+  return pick(VERIFY_STATES, value);
+}

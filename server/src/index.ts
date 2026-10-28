@@ -1,0 +1,138 @@
+import { buildApp } from './app.ts';
+import { loadConfig } from './config.ts';
+import { recordEvent } from './events.ts';
+import { startWorkerLoop, stopWorkerLoop } from './workers/registry.ts';
+import { restoreTelegramSessionOnStartup } from './services/telegram-restore.ts';
+import { startQqRuntime, stopQqRuntime } from './services/qq/runtime.ts';
+import {
+  acquireInstanceLock,
+  installAlertEventBridge,
+  notifyLockConflict,
+  notifyStartupFailure,
+  releaseInstanceLock,
+  startAlertScheduler,
+  stopAlertScheduler,
+} from './services/alerts.ts';
+
+async function main(): Promise<void> {
+  const config = loadConfig();
+  const { app } = await buildApp({ config });
+
+  // Package 2: database-backed single-instance lock. Acquire it before any
+  // worker starts, so a second process on another port or in another container
+  // sharing the same data directory cannot download/archive/reply twice.
+  const lock = acquireInstanceLock();
+  if (!lock.acquired) {
+    recordEvent({
+      severity: 'error',
+      category: 'instance.lock_conflict',
+      message: '实例锁被占用，本进程停止启动（未运行 worker）',
+      data: {
+        pid: process.pid,
+        holderPid: lock.current?.pid ?? null,
+        holderHost: lock.current?.hostname ?? null,
+        holderStartedAt: lock.current?.startedAt ?? null,
+      },
+    });
+    app.log.error(
+      {
+        holderPid: lock.current?.pid,
+        holderHost: lock.current?.hostname,
+        heartbeatAt: lock.current?.heartbeatAt,
+      },
+      'instance lock is held by another process; refusing to start workers',
+    );
+    await notifyLockConflict(lock.current);
+    await app.close();
+    process.exit(1);
+  }
+  const ownerId = lock.ownerId as string;
+  // Best-effort release on every process exit. Windows SIGTERM/SIGKILL may not
+  // run the graceful shutdown handler, so the PID-death check in
+  // acquireInstanceLock is the primary takeover path; this handler covers
+  // normal exits where the database is still open.
+  process.on('exit', () => {
+    try {
+      releaseInstanceLock(ownerId);
+    } catch {
+      /* database may already be closed during shutdown */
+    }
+  });
+  installAlertEventBridge();
+  startAlertScheduler({ ownerId });
+  if (lock.tookOver) {
+    app.log.warn('instance lock heartbeat was stale; this process took over');
+  }
+
+  if (config.workerEnabled) {
+    await startWorkerLoop(config.workerIntervalMs);
+  }
+  const address = await app.listen({ host: config.host, port: config.port });
+  app.log.info(
+    { address, dataDir: config.dataDir, adapter: config.adapterMode },
+    'drama tracker started',
+  );
+
+  // Restore the persisted Telegram browser session in the background so a
+  // container/NAS restart does not look like an authorization loss.
+  void restoreTelegramSessionOnStartup().then((result) => {
+    if (!result.restored) {
+      app.log.info({ reason: result.reason }, 'telegram session not restored automatically');
+    } else {
+      app.log.info('telegram session restored from persisted browser profile');
+    }
+  });
+
+  // QQ bot trigger entry (QQ01): start after HTTP is listening so a slow/absent
+  // QQ connection never blocks the web UI. Failures are logged, never fatal.
+  void startQqRuntime()
+    .then((status) => {
+      app.log.info(
+        {
+          enabled: status.enabled,
+          state: status.transport.state,
+          modules: status.modules,
+          note: status.note,
+        },
+        'qq runtime started',
+      );
+    })
+    .catch((error: unknown) => {
+      app.log.error({ err: error }, 'qq runtime failed to start');
+    });
+
+  let shuttingDown = false;
+  const shutdown = (signal: string): void => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    app.log.info({ signal }, 'shutting down gracefully');
+    stopWorkerLoop();
+    stopAlertScheduler();
+    const timer = setTimeout(() => process.exit(1), 20_000);
+    timer.unref?.();
+    void (async () => {
+      try {
+        await stopQqRuntime();
+      } catch (error) {
+        app.log.error({ err: error }, 'qq runtime shutdown failed');
+      }
+      try {
+        // Release before app.close(): onClose closes the database handle.
+        releaseInstanceLock(ownerId);
+        await app.close();
+        process.exit(0);
+      } catch (error) {
+        app.log.error({ err: error }, 'shutdown failed');
+        process.exit(1);
+      }
+    })();
+  };
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+}
+
+main().catch(async (error: unknown) => {
+  console.error('failed to start drama tracker:', error);
+  await notifyStartupFailure(error);
+  process.exit(1);
+});

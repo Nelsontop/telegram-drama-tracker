@@ -1,0 +1,295 @@
+import { mkdir, readFile, rm, stat, statfs, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { getConfig } from '../runtime.ts';
+import { getDb } from '../db/index.ts';
+import { nowIso } from '../lib/util.ts';
+
+/** Quality vocabulary shared with the catalog matcher (kept local to avoid cycles). */
+export type QqQualityPreference = '2160p' | '1080p' | '720p' | '480p';
+
+export const QQ_QUALITY_PREFERENCES: readonly QqQualityPreference[] = [
+  '2160p',
+  '1080p',
+  '720p',
+  '480p',
+];
+
+export interface AppSettings {
+  timezone: string;
+  downloadsDir: string;
+  mediaDir: string;
+  mediaIdentityLabel: string | null;
+  schedulerIntervalSeconds: number;
+  maxTaskAttempts: number;
+  autoArchive: boolean;
+  workerConcurrency: number;
+  /**
+   * Uniform download floor: attachments smaller than this are skipped (previews,
+   * samples, broken uploads). `0` disables the check. Stored in MiB because that
+   * is how the settings page asks for it.
+   */
+  minDownloadSizeMb: number;
+  allowLanAccess: boolean;
+  /** Outbound proxy for the Telegram browser adapter (IP + port only). */
+  networkProxyEnabled: boolean;
+  networkProxyHost: string;
+  networkProxyPort: number | null;
+  networkProxyProtocol: 'socks5' | 'http';
+  /** QQ official bot trigger entry (QQ01). Secrets live in qq_credentials. */
+  qqBotEnabled: boolean;
+  qqBotProvider: 'official';
+  /** Non-secret mirror of qq_credentials.app_id for display/diagnostics. */
+  qqBotAppId: string;
+  /** group_openid allowlist; empty means "no restriction configured yet". */
+  qqBotGroupAllowlist: string[];
+  qqDefaultSourceId: number | null;
+  qqDefaultQuality: QqQualityPreference;
+  qqNotifyEnabled: boolean;
+  qqRateLimitPerUserPerMinute: number;
+  qqRateLimitPerGroupPerMinute: number;
+  /**
+   * Natural-language intent analysis (LLM). The API key is NEVER stored here:
+   * it lives as ciphertext in `qq_llm_credentials` (or QQ_LLM_API_KEY env).
+   * Contract: docs/implementation/qq-llm-intent.md §4.1.
+   */
+  qqLlmEnabled: boolean;
+  qqLlmBaseUrl: string;
+  qqLlmModel: string;
+  qqLlmTimeoutMs: number;
+}
+
+const SETTINGS_KEY = 'app';
+
+const DEFAULT_QQ_LLM_BASE_URL = 'https://api.deepseek.com/v1';
+const DEFAULT_QQ_LLM_MODEL = 'deepseek-chat';
+const DEFAULT_QQ_LLM_TIMEOUT_MS = 6000;
+export const QQ_LLM_TIMEOUT_MIN_MS = 1000;
+export const QQ_LLM_TIMEOUT_MAX_MS = 15000;
+
+let cache: AppSettings | null = null;
+
+function boolEnv(name: string, fallback: boolean): boolean {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return fallback;
+  return ['1', 'true', 'yes', 'on'].includes(raw.trim().toLowerCase());
+}
+
+function envString(name: string, fallback: string): string {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return fallback;
+  return raw.trim();
+}
+
+/** Clamp QQ_LLM_TIMEOUT_MS into the documented 1000..15000 range. */
+function envQqLlmTimeoutMs(): number {
+  const raw = Number(process.env.QQ_LLM_TIMEOUT_MS ?? '');
+  if (!Number.isFinite(raw) || raw <= 0) return DEFAULT_QQ_LLM_TIMEOUT_MS;
+  return Math.min(QQ_LLM_TIMEOUT_MAX_MS, Math.max(QQ_LLM_TIMEOUT_MIN_MS, Math.trunc(raw)));
+}
+
+export function defaultSettings(): AppSettings {
+  const config = getConfig();
+  return {
+    timezone: process.env.APP_TIMEZONE ?? 'Asia/Shanghai',
+    downloadsDir: config.downloadsDir,
+    mediaDir: config.mediaDir,
+    mediaIdentityLabel: null,
+    schedulerIntervalSeconds: 3600,
+    maxTaskAttempts: 3,
+    autoArchive: true,
+    workerConcurrency: 1,
+    minDownloadSizeMb: 500,
+    allowLanAccess: true,
+    networkProxyEnabled: false,
+    networkProxyHost: '',
+    networkProxyPort: null,
+    networkProxyProtocol: 'socks5',
+    qqBotEnabled: false,
+    qqBotProvider: 'official',
+    qqBotAppId: '',
+    qqBotGroupAllowlist: [],
+    qqDefaultSourceId: null,
+    qqDefaultQuality: '2160p',
+    qqNotifyEnabled: true,
+    qqRateLimitPerUserPerMinute: 5,
+    qqRateLimitPerGroupPerMinute: 20,
+    qqLlmEnabled: boolEnv('QQ_LLM_ENABLED', false),
+    qqLlmBaseUrl: envString('QQ_LLM_BASE_URL', DEFAULT_QQ_LLM_BASE_URL).replace(/\/+$/, ''),
+    qqLlmModel: envString('QQ_LLM_MODEL', DEFAULT_QQ_LLM_MODEL),
+    qqLlmTimeoutMs: envQqLlmTimeoutMs(),
+  };
+}
+
+export function getSettings(): AppSettings {
+  if (cache) return cache;
+  const row = getDb().prepare('SELECT value_json FROM settings WHERE key = ?').get(SETTINGS_KEY) as
+    | { value_json: string }
+    | undefined;
+  const stored = row ? (JSON.parse(row.value_json) as Record<string, unknown>) : {};
+  const defaults = defaultSettings();
+  // Only known settings are read back. Legacy keys (e.g. notifyEnabled /
+  // notifyWebhookUrl) are ignored instead of being re-exposed or breaking the
+  // parse of an existing production settings document.
+  const merged = { ...defaults } as Record<string, unknown>;
+  for (const key of Object.keys(defaults)) {
+    if (stored[key] !== undefined) merged[key] = stored[key];
+  }
+  cache = merged as unknown as AppSettings;
+  return cache;
+}
+
+/** Bytes floor for downloads; `0` means "no floor". Tolerates stale/bad values. */
+export function minDownloadSizeBytes(settings: AppSettings = getSettings()): number {
+  const mb = Number(settings.minDownloadSizeMb);
+  if (!Number.isFinite(mb) || mb <= 0) return 0;
+  return Math.trunc(mb) * 1024 * 1024;
+}
+
+export function updateSettings(patch: Partial<AppSettings>): AppSettings {
+  const current = getSettings();
+  const next: AppSettings = { ...current };
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined) continue;
+    (next as unknown as Record<string, unknown>)[key] = value;
+  }
+  getDb()
+    .prepare(
+      `INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+    )
+    .run(SETTINGS_KEY, JSON.stringify(next), nowIso());
+  cache = next;
+  return next;
+}
+
+export function resetSettingsCache(): void {
+  cache = null;
+}
+
+export type StorageKind = 'downloads' | 'media';
+
+export interface StorageDiagnosis {
+  path: string;
+  kind: StorageKind;
+  ok: boolean;
+  writable: boolean;
+  readable: boolean;
+  identityLabel: string | null;
+  identityMatches: boolean;
+  freeBytes: number | null;
+  reason: string | null;
+  checkedAt: string;
+}
+
+const IDENTITY_FILE = '.drama-storage-id';
+
+export async function probeStorage(kind: StorageKind, target: string): Promise<StorageDiagnosis> {
+  const settings = getSettings();
+  const diagnosis: StorageDiagnosis = {
+    path: target,
+    kind,
+    ok: false,
+    writable: false,
+    readable: false,
+    identityLabel: null,
+    identityMatches: false,
+    freeBytes: null,
+    reason: null,
+    checkedAt: nowIso(),
+  };
+  try {
+    const info = await stat(target);
+    if (!info.isDirectory()) {
+      diagnosis.reason = '路径存在但不是目录';
+      return diagnosis;
+    }
+  } catch {
+    if (kind === 'downloads') {
+      // The download staging area belongs to the app; create it if absent.
+      try {
+        await mkdir(target, { recursive: true });
+      } catch (error) {
+        diagnosis.reason = `无法创建目录: ${(error as Error).message}`;
+        return diagnosis;
+      }
+    } else {
+      diagnosis.reason = '媒体目录不存在（不会自动创建，请修复挂载或初始化配置）';
+      return diagnosis;
+    }
+  }
+  try {
+    const probeName = path.join(target, `.probe-${process.pid}-${Date.now()}`);
+    await writeFile(probeName, 'probe');
+    diagnosis.writable = true;
+    await rm(probeName, { force: true });
+  } catch (error) {
+    diagnosis.reason = `目录不可写: ${(error as Error).message}`;
+  }
+  try {
+    await readFile(path.join(target, IDENTITY_FILE), 'utf8');
+    diagnosis.readable = true;
+    const label = await readFile(path.join(target, IDENTITY_FILE), 'utf8');
+    diagnosis.identityLabel = label.trim();
+    diagnosis.identityMatches = settings.mediaIdentityLabel
+      ? diagnosis.identityLabel === settings.mediaIdentityLabel
+      : kind === 'downloads';
+  } catch {
+    diagnosis.readable = diagnosis.writable;
+    diagnosis.identityLabel = null;
+    if (kind === 'media') {
+      diagnosis.identityMatches = false;
+      if (!settings.mediaIdentityLabel) {
+        // First-time check before setup: no identity established yet.
+        diagnosis.identityMatches = true;
+      } else {
+        diagnosis.reason ??= '存储标识缺失，介质可能已更换或未挂载';
+      }
+    } else {
+      diagnosis.identityMatches = true;
+    }
+  }
+  diagnosis.freeBytes = await freeBytes(target);
+  diagnosis.ok = diagnosis.writable && diagnosis.readable && diagnosis.identityMatches;
+  return diagnosis;
+}
+
+/**
+ * Available bytes on the storage volume (not total capacity).
+ *
+ * `statfs` (`bavail * bsize`) is tried first: it works on SMB/UNC shares, where
+ * Windows `fs.stat` exposes no bsize/blocks (which is why network paths used to
+ * report `freeBytes: null` / "剩余空间 —"). If statfs is unavailable the legacy
+ * `stat().bsize * blocks` shape is tried, and `null` means "unknown" — the UI
+ * must render that as unknown rather than as 0 bytes free.
+ */
+async function freeBytes(target: string): Promise<number | null> {
+  try {
+    const stats = await statfs(target);
+    const available = Number(stats.bavail) * Number(stats.bsize);
+    if (Number.isFinite(available) && available >= 0) return available;
+  } catch {
+    /* fall through to the legacy stat() shape */
+  }
+  try {
+    const stats = await stat(target);
+    const legacy = stats as unknown as { bsize?: number; blocks?: number };
+    return legacy.bsize ? legacy.bsize * (legacy.blocks ?? 0) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Establish the media-volume identity marker during initialization (plan §8.2). */
+export async function establishMediaIdentity(target: string): Promise<string> {
+  const label = `drama-${createHash('sha256').update(`${target}:${Date.now()}:${process.pid}`).digest('hex').slice(0, 16)}`;
+  await mkdir(target, { recursive: true });
+  await writeFile(path.join(target, IDENTITY_FILE), `${label}\n`, 'utf8');
+  updateSettings({ mediaIdentityLabel: label });
+  return label;
+}
+
+export async function mediaPathFor(relative: string): Promise<string> {
+  const settings = getSettings();
+  return path.join(settings.mediaDir, relative);
+}
