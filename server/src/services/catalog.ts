@@ -51,6 +51,8 @@ interface DramaRow {
   status: string;
   poster_url: string | null;
   notes: string | null;
+  /** tv | movie | unknown (schema 007); read-only here, used for progress totals. */
+  media_type?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -113,6 +115,18 @@ interface EpisodeRow {
 
 /* ------------------------------------------------------------------ DTOs */
 
+/**
+ * Library-card ingestion progress. One aggregate query per list request (no N+1):
+ * `have` is the number of distinct episodes with an archived media file.
+ */
+export interface DramaProgressDTO {
+  have: number;
+  /** `total_episodes`; movies without a total count as a single resource (1); else null. */
+  total: number | null;
+  /** `MAX(media_files.archived_at)` — null when nothing is archived yet. */
+  latestArchivedAt: string | null;
+}
+
 export interface DramaDTO {
   id: number;
   title: string;
@@ -124,6 +138,8 @@ export interface DramaDTO {
   status: string;
   posterUrl: string | null;
   notes: string | null;
+  /** Present on list responses; null when the path does not aggregate media. */
+  progress: DramaProgressDTO | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -259,7 +275,7 @@ function parseQualityValue(raw: string | null): Quality | null {
   return QUALITIES.find((quality) => quality === raw) ?? null;
 }
 
-function toDramaDto(row: DramaRow): DramaDTO {
+function toDramaDto(row: DramaRow, progress: DramaProgressDTO | null = null): DramaDTO {
   return {
     id: row.id,
     title: row.title,
@@ -270,6 +286,7 @@ function toDramaDto(row: DramaRow): DramaDTO {
     status: row.status,
     posterUrl: row.poster_url,
     notes: row.notes,
+    progress,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -391,6 +408,30 @@ export interface DramaListFilter {
   q?: string | null;
 }
 
+/**
+ * Total for the card progress bar: the configured episode count, or 1 for a
+ * single-resource movie without one. NULL means "unknown" (no denominator).
+ */
+function resolveProgressTotal(row: DramaRow): number | null {
+  if (typeof row.total_episodes === 'number' && row.total_episodes > 0) return row.total_episodes;
+  if (row.media_type === 'movie') return 1;
+  return null;
+}
+
+/** One aggregate query for every drama — avoids N+1 on the library grid. */
+function archiveProgressByDrama(): Map<number, { have: number; latest: string | null }> {
+  const rows = all<{ drama_id: number; have: number; latest: string | null }>(
+    `SELECT drama_id, COUNT(DISTINCT episode_id) AS have, MAX(archived_at) AS latest
+     FROM media_files
+     GROUP BY drama_id`,
+  );
+  const byDrama = new Map<number, { have: number; latest: string | null }>();
+  for (const row of rows) {
+    byDrama.set(Number(row.drama_id), { have: Number(row.have), latest: row.latest ?? null });
+  }
+  return byDrama;
+}
+
 export function listDramas(filter: DramaListFilter = {}): DramaDTO[] {
   const clauses: string[] = [];
   const params: (string | number | null)[] = [];
@@ -407,7 +448,15 @@ export function listDramas(filter: DramaListFilter = {}): DramaDTO[] {
     `SELECT * FROM dramas${where} ORDER BY updated_at DESC, id DESC`,
     ...params,
   );
-  return rows.map(toDramaDto);
+  const archived = archiveProgressByDrama();
+  return rows.map((row) => {
+    const aggregate = archived.get(row.id);
+    return toDramaDto(row, {
+      have: aggregate?.have ?? 0,
+      total: resolveProgressTotal(row),
+      latestArchivedAt: aggregate?.latest ?? null,
+    });
+  });
 }
 
 export function updateDrama(id: number, patch: DramaPatch): DramaDTO {

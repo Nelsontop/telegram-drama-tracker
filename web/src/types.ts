@@ -425,6 +425,14 @@ export interface MetadataRefreshResponse {
   message?: string | null;
 }
 
+/** Library-card ingestion progress (list responses). Null = not aggregated here. */
+export interface DramaProgressDTO {
+  have: number;
+  /** Episode total; movies without one count as 1; null = unknown. */
+  total: number | null;
+  latestArchivedAt: string | null;
+}
+
 export interface DramaDTO {
   id: number;
   title: string;
@@ -437,6 +445,8 @@ export interface DramaDTO {
   /** tv | movie | unknown (missing on old backends → treat as tv UI). */
   mediaType?: MediaType;
   posterUrl?: string | null;
+  /** Ingestion progress on list responses; undefined on old backends. */
+  progress?: DramaProgressDTO | null;
   metadataProvider?: MetadataProvider | null;
   metadataConfidence?: number | null;
   metadataFetchedAt?: string | null;

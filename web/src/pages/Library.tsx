@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react';
 import { api, dramaPosterSrc, toApiError } from '../api.ts';
 import { dramaStatusMeta } from '../labels.ts';
-import { initialOf } from '../format.ts';
+import { formatRelative, initialOf, percent } from '../format.ts';
 import { useAsyncData, useDebouncedValue, useFlash } from '../hooks.ts';
-import { Link } from '../router.tsx';
-import type { DramaCreatePayload, DramaDTO } from '../types.ts';
+import { Link, useEnumSearchParam, useSearchParam } from '../router.tsx';
+import type { DramaCreatePayload, DramaDTO, DramaProgressDTO } from '../types.ts';
 import {
   AsyncSection,
   Button,
@@ -85,8 +85,12 @@ function optionalInt(text: string): number | undefined {
 }
 
 export function LibraryPage() {
-  const [status, setStatus] = useState<StatusFilter>('all');
-  const [query, setQuery] = useState('');
+  const [status, setStatus] = useEnumSearchParam<StatusFilter>(
+    'status',
+    ['all', 'watching', 'completed', 'paused'],
+    'all',
+  );
+  const [query, setQuery] = useSearchParam('q');
   const debouncedQuery = useDebouncedValue(query, 300);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [form, setForm] = useState<CreateFormState>(EMPTY_FORM);
@@ -303,21 +307,30 @@ function DramaCard({ drama }: { drama: DramaDTO }) {
   const statusMeta = dramaStatusMeta(drama.status);
   const typeMeta = mediaTypeMeta(drama.mediaType);
   const [posterFailed, setPosterFailed] = useState(false);
+  const [widePoster, setWidePoster] = useState(false);
   const posterSrc = dramaPosterSrc(drama);
   useEffect(() => {
     setPosterFailed(false);
+    setWidePoster(false);
   }, [drama.posterUrl]);
   const meta: string[] = [];
   if (typeof drama.year === 'number') meta.push(String(drama.year));
-  if (typeof drama.totalEpisodes === 'number') meta.push(`共 ${drama.totalEpisodes} 集`);
   return (
     <Link className="drama-card" to={`/dramas/${drama.id}`}>
-      <span className="poster">
+      <span className={widePoster ? 'poster is-wide' : 'poster'}>
         {posterSrc && !posterFailed ? (
           <img
             src={posterSrc}
             alt={`${drama.title} 海报`}
             loading="lazy"
+            onLoad={(event) => {
+              // Landscape stills (e.g. 536×354 movie posters) would lose faces
+              // under `cover`; letterbox them inside the 2:3 frame instead.
+              const image = event.currentTarget;
+              if (image.naturalHeight > 0 && image.naturalWidth / image.naturalHeight > 1.2) {
+                setWidePoster(true);
+              }
+            }}
             onError={() => setPosterFailed(true)}
           />
         ) : (
@@ -332,11 +345,38 @@ function DramaCard({ drama }: { drama: DramaDTO }) {
       <span className="drama-info">
         <span className="drama-title">{drama.title}</span>
         <span className="drama-meta">
-          {meta.length > 0 ? meta.join(' · ') : '资料未完善'}
+          {meta.length > 0 ? <span>{meta.join(' · ')}</span> : null}
           {typeMeta ? <Pill meta={typeMeta} dot={false} /> : null}
           {drama.status ? <Pill meta={statusMeta} dot={false} /> : null}
         </span>
+        <DramaProgress progress={drama.progress} />
       </span>
     </Link>
+  );
+}
+
+function DramaProgress({ progress }: { progress?: DramaProgressDTO | null }) {
+  if (!progress) return null;
+  const { have, total, latestArchivedAt } = progress;
+  const counted = total !== null && total > 1;
+  const ratio = counted ? percent(have, total) : null;
+  let label: string;
+  if (counted) label = `已入库 ${have}/${total}`;
+  else if (total !== null) label = have > 0 ? '已入库' : '未入库';
+  else label = have > 0 ? `已入库 ${have} 集` : '未入库';
+  return (
+    <>
+      <span className="drama-progress">
+        <span className="drama-progress-label">{label}</span>
+        {ratio !== null ? (
+          <span className="progress" aria-hidden="true">
+            <span className="progress-fill" style={{ width: `${ratio}%` }} />
+          </span>
+        ) : null}
+      </span>
+      {have > 0 && latestArchivedAt ? (
+        <span className="drama-archived">最近入库 {formatRelative(latestArchivedAt)}</span>
+      ) : null}
+    </>
   );
 }

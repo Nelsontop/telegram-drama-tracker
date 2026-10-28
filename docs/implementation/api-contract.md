@@ -98,7 +98,7 @@
 
 ### 路由补充
 
-- `GET /api/dramas?status=&q=` → `{dramas:[...]}`；`GET /api/dramas/:id` → 详情含 `seasons/episodes/subscription/candidates/coverage:{have,missing,total}`；
+- `GET /api/dramas?status=&q=` → `{dramas:[...]}`；列表项额外带 `progress:{have,total,latestArchivedAt}`（`have` 为有媒体文件的不同集数，`total` 为 `totalEpisodes` 或电影的 `1`，无媒体为 `{have:0,total,latestArchivedAt:null}`）；`GET /api/dramas/:id` → 详情含 `seasons/episodes/subscription/candidates/coverage:{have,missing,total}`；
 - `PATCH /api/dramas/:id`、`DELETE /api/dramas/:id`（有媒体文件或任务时 `409`）；
 - `GET /api/dramas/:id/episodes` → `{episodes:[{season,episode,title,hasMedia,mediaFileId}]}`（`hasMedia` 用 `media_files` 关联）
 - `GET /api/dramas/:id/candidates?reviewState=` → `{candidates}`。

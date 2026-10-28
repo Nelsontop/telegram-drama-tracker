@@ -93,6 +93,15 @@ export function truncate(text?: string | null, max = 160): string {
   return text.length > max ? `${text.slice(0, max)}…` : text;
 }
 
+/**
+ * Shortens long hex identifiers (Telegram group ids, hashes) to six characters
+ * plus an ellipsis, keeping the surrounding sentence readable.
+ */
+export function shortenEventIds(text: string): string {
+  if (!text) return '';
+  return text.replace(/[0-9a-fA-F]{16,}/g, (match) => `${match.slice(0, 6)}…`);
+}
+
 export function formatUptime(seconds?: number | null): string {
   if (typeof seconds !== 'number' || !Number.isFinite(seconds)) return '—';
   const days = Math.floor(seconds / 86400);

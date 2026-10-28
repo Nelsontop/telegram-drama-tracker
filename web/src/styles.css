@@ -1651,8 +1651,17 @@ a.stat:hover {
 
 .drama-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(142px, 1fr));
+  /* auto-fit (not auto-fill): the last row's cards stretch across the content
+     width instead of leaving empty columns on the right. */
+  grid-template-columns: repeat(auto-fit, minmax(142px, 1fr));
   gap: 14px;
+}
+
+@media (max-width: 520px) {
+  /* Phones keep exactly two columns, whatever the viewport. */
+  .drama-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 .drama-card {
@@ -1692,6 +1701,12 @@ a.stat:hover {
   object-fit: cover;
 }
 
+/* Landscape stills inside the 2:3 frame: show the whole image instead of
+   cropping faces off the sides (background comes from `.poster`). */
+.poster.is-wide img {
+  object-fit: contain;
+}
+
 .poster-fallback {
   display: grid;
   place-items: center;
@@ -1728,6 +1743,33 @@ a.stat:hover {
   flex-wrap: wrap;
   font-size: 12px;
   color: var(--text-2);
+}
+
+.drama-progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.drama-progress-label {
+  flex: 0 0 auto;
+  font-size: 13px;
+  line-height: 1.2;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.drama-progress .progress {
+  flex: 1 1 auto;
+  min-width: 24px;
+  height: 5px;
+}
+
+.drama-archived {
+  font-size: 13px;
+  line-height: 1.2;
+  color: var(--text-3);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2789,7 +2831,7 @@ button.episode-cell:disabled {
   }
 
   .drama-grid {
-    grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
   }
 
   .page-title {
@@ -3534,4 +3576,255 @@ button.episode-cell:disabled {
 
 .qq-llm-result-error {
   color: var(--red-text);
+}
+
+/* ------------------------------------------------------------------ */
+/* B3 · compact mobile stats, scrollable filters, touch targets        */
+/* ------------------------------------------------------------------ */
+
+/* Phones: four (or three) stat tiles in one row instead of a 2×2 block.
+   The value line never wraps so every tile shares one label baseline. */
+@media (max-width: 559px) {
+  .stat-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .stat-grid-three {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .stat-grid,
+  .stat-grid-three {
+    gap: 6px;
+  }
+
+  /* Import / diagnostics use `.stat-grid` only as a base class; keep their
+     auto-fit mini-stat rows exactly as they were. */
+  .stat-grid-four,
+  .stat-grid-five {
+    grid-template-columns: repeat(auto-fit, minmax(86px, 1fr));
+    gap: 10px;
+  }
+
+  .stat {
+    gap: 2px;
+    padding: 9px 8px;
+  }
+
+  .stat-icon {
+    width: 22px;
+    height: 22px;
+  }
+
+  .stat-value {
+    font-size: 18px;
+    line-height: 1.15;
+    white-space: nowrap;
+    overflow-wrap: normal;
+  }
+
+  .stat-label {
+    font-size: 12px;
+    line-height: 1.3;
+    white-space: nowrap;
+  }
+
+  .stat-hint {
+    display: none;
+  }
+
+  /* Filter rows long enough to scroll on a phone: fade the trailing edge so a
+     half-visible tab reads as "more to the right". The matching right padding
+     parks the last tab outside the fade once scrolled to the end. */
+  .segmented:has(> button:nth-child(5)) {
+    padding-right: 22px;
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent);
+    -webkit-mask-size: 100% 100%;
+    mask-size: 100% 100%;
+    -webkit-mask-repeat: no-repeat;
+    mask-repeat: no-repeat;
+  }
+}
+
+@media (max-width: 900px) {
+  .segmented {
+    scroll-snap-type: x proximity;
+    scroll-padding-inline: 2px;
+    overscroll-behavior-x: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .segmented button {
+    min-height: 44px;
+    scroll-snap-align: start;
+  }
+
+  /* Touch targets. Sizes keep the desktop look on ≥901px; visual boxes stay
+     put where a larger box would destabilise dense rows. */
+  .btn-sm {
+    min-height: 44px;
+  }
+
+  .btn-sm.btn-icon-only {
+    width: 44px;
+    min-width: 44px;
+  }
+
+  .search-field {
+    min-height: 44px;
+  }
+
+  .search-input {
+    height: 44px;
+  }
+
+  .search-clear {
+    position: relative;
+    width: 28px;
+    height: 28px;
+  }
+
+  /* 28px box → 44×44 real hit area; the ring stays invisible. */
+  .search-clear::after {
+    content: '';
+    position: absolute;
+    inset: -8px;
+    border-radius: 50%;
+  }
+
+  .info-tip-trigger {
+    position: relative;
+    width: 28px;
+    height: 28px;
+    margin: -5px -8px -5px 4px;
+  }
+
+  /* Hit area only: the tooltip bubble is a sibling with z-index 40 and
+     pointer-events: none, so it still paints above and never eats clicks. */
+  .info-tip-trigger::after {
+    content: '';
+    position: absolute;
+    inset: -8px;
+    border-radius: 50%;
+  }
+
+  .inline-link {
+    padding-block: 13.5px;
+    margin-block: -13.5px;
+  }
+
+  .metadata-line .btn {
+    min-height: 44px;
+    /* −8px keeps the row's outer height at 28px, so nothing below shifts. */
+    margin-block: -8px;
+  }
+
+  /* 51×31 switch → 65×45 hit area; ::before only, ::after stays the knob. */
+  .toggle {
+    position: relative;
+  }
+
+  .toggle::before {
+    content: '';
+    position: absolute;
+    inset: -7px;
+    border-radius: 999px;
+  }
+
+  .notice-close {
+    width: 36px;
+    height: 36px;
+    margin: -9px -9px -9px 0;
+  }
+
+  .back-link {
+    min-height: 44px;
+  }
+
+  .group-header-link {
+    padding-block: 12px;
+    margin-block: -12px;
+  }
+
+  .synopsis-toggle,
+  .qq-replies-toggle {
+    min-height: 44px;
+  }
+
+  .synopsis-toggle {
+    padding-inline: 9px;
+    margin-inline: -9px;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* home events                                                        */
+/* ------------------------------------------------------------------ */
+
+.event-panel {
+  padding: 2px 16px 14px 58px;
+}
+
+.event-panel + .row {
+  border-top: 1px solid var(--sep);
+}
+
+.event-detail-message {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.event-detail-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.event-detail-link {
+  color: var(--tint);
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.event-detail-link:hover {
+  text-decoration: underline;
+}
+
+.event-detail-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 260px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.event-detail-item + .event-detail-item {
+  border-top: 1px solid var(--sep);
+  padding-top: 10px;
+}
+
+.event-detail-time {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+@media (max-width: 360px) {
+  .event-panel {
+    padding-left: 16px;
+  }
 }

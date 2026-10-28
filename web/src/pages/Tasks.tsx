@@ -14,6 +14,7 @@ import {
 } from '../format.ts';
 import { taskStateMeta } from '../labels.ts';
 import { useAsyncData, useFlash } from '../hooks.ts';
+import { useEnumSearchParam, useSearchParam } from '../router.tsx';
 import type { TaskAttemptDTO, TaskDTO } from '../types.ts';
 import {
   AsyncSection,
@@ -222,8 +223,12 @@ export function TasksPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<ApiError | null>(null);
   const [live, setLive] = useState<LiveMode>('connecting');
-  const [filter, setFilter] = useState<TaskFilter>('all');
-  const [query, setQuery] = useState('');
+  const [filter, setFilter] = useEnumSearchParam<TaskFilter>(
+    'state',
+    ['all', 'active', 'waiting', 'error', 'manual', 'completed'],
+    'all',
+  );
+  const [query, setQuery] = useSearchParam('q');
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
   const [expandedAttempts, setExpandedAttempts] = useState<Set<number>>(new Set());
   const [actionId, setActionId] = useState<number | null>(null);
@@ -455,10 +460,10 @@ export function TasksPage() {
       ) : null}
 
       <div className="stat-grid">
-        <StatTile to="/tasks" icon="download" tone="teal" value={counts.active} label="进行中" />
-        <StatTile to="/tasks" icon="clock" tone="orange" value={counts.waiting} label="等待" />
-        <StatTile to="/tasks" icon="alert" tone="red" value={counts.error} label="失败" />
-        <StatTile to="/tasks" icon="checkCircle" tone="green" value={counts.completed} label="已完成" />
+        <StatTile to="/tasks?state=active" icon="download" tone="teal" value={counts.active} label="进行中" />
+        <StatTile to="/tasks?state=waiting" icon="clock" tone="orange" value={counts.waiting} label="等待" />
+        <StatTile to="/tasks?state=error" icon="alert" tone="red" value={counts.error} label="失败" />
+        <StatTile to="/tasks?state=completed" icon="checkCircle" tone="green" value={counts.completed} label="已完成" />
       </div>
 
       <Toolbar>

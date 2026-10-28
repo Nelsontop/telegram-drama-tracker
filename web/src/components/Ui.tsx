@@ -136,6 +136,8 @@ export interface RowProps {
   chevron?: boolean;
   className?: string;
   disabled?: boolean;
+  /** Set on the clickable (button) branch only, e.g. for expandable rows. */
+  ariaExpanded?: boolean;
 }
 
 export function Row({
@@ -148,6 +150,7 @@ export function Row({
   chevron = Boolean(onClick || href),
   className,
   disabled,
+  ariaExpanded,
 }: RowProps) {
   const body = (
     <>
@@ -174,7 +177,13 @@ export function Row({
   }
   if (onClick) {
     return (
-      <button type="button" className={classes} onClick={onClick} disabled={disabled}>
+      <button
+        type="button"
+        className={classes}
+        onClick={onClick}
+        disabled={disabled}
+        aria-expanded={ariaExpanded}
+      >
         {body}
       </button>
     );

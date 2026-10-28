@@ -135,3 +135,38 @@ const VERIFY_STATES: Record<string, StatusMeta> = {
 export function verifyStateMeta(value?: string | null): StatusMeta {
   return pick(VERIFY_STATES, value);
 }
+
+const EVENT_CATEGORIES: Record<string, string> = {
+  alert: '告警',
+  telegram: 'Telegram',
+  qq: 'QQ',
+  task: '任务',
+  archive: '归档',
+  scheduler: '调度',
+  source: '来源',
+  sources: '来源',
+  subscription: '订阅',
+  metadata: '元数据',
+  recovery: '恢复',
+  reconcile: '对账',
+  storage: '存储',
+  import: '导入',
+  backup: '备份',
+  settings: '设置',
+  setup: '初始化',
+  adapter: '适配器',
+  worker: 'Worker',
+  instance: '实例',
+  catalog: '目录',
+  maintenance: '维护',
+};
+
+/**
+ * Human label for an event category. Only the root segment is translated:
+ * `alert.failed` reads as `告警`, never as the raw dotted string.
+ */
+export function eventCategoryLabel(value?: string | null): string {
+  if (!value) return '系统';
+  const root = value.split('.')[0] ?? value;
+  return EVENT_CATEGORIES[root] ?? root;
+}
