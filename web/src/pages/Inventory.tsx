@@ -1,157 +1,281 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api.ts';
-import { episodeLabel, formatBytes, formatDate } from '../format.ts';
+import { formatBytes, formatDate, qualityLabel } from '../format.ts';
 import { verifyStateMeta } from '../labels.ts';
-import { useAsyncData, useDebouncedValue } from '../hooks.ts';
-import { libraryFileRefs, libraryFileCount, libraryTotalBytes } from '../dto.ts';
-import { Link, useSearchParam } from '../router.tsx';
-import type { LibraryEpisodeDTO, LibraryGroupDTO } from '../types.ts';
+import { useAsyncData } from '../hooks.ts';
+import { libraryFileCount, libraryTotalBytes } from '../dto.ts';
+import { Link, useEnumSearchParam, useSearchParam } from '../router.tsx';
+import type { LibraryGroupDTO, LibrarySeasonDTO, MediaFileDTO } from '../types.ts';
 import {
   AsyncSection,
   Button,
   Card,
+  CopyButton,
   EmptyState,
   PageHeader,
   Pill,
-  Row,
-  RowIcon,
+  SegmentedControl,
+  Select,
   StatTile,
   Toolbar,
 } from '../components/Ui.tsx';
 import { Icon } from '../components/Icons.tsx';
 
-/** One page of the expanded drama, counted in episodes (all files of an episode stay together). */
-const PAGE_SIZE = 20;
+const VERIFY_FILTERS = ['all', 'verified', 'unverified', 'pending', 'missing', 'conflict'] as const;
+type VerifyFilter = (typeof VERIFY_FILTERS)[number];
 
-interface FlatEpisode {
-  season: number;
-  episode: LibraryEpisodeDTO;
+const SORT_OPTIONS = ['recent', 'size', 'title'] as const;
+type SortOption = (typeof SORT_OPTIONS)[number];
+
+const VERIFY_FILTER_LABELS: Record<VerifyFilter, string> = {
+  all: '全部状态',
+  verified: '已校验',
+  unverified: '未校验',
+  pending: '待校验',
+  missing: '文件缺失',
+  conflict: '冲突',
+};
+
+const SORT_LABELS: Record<SortOption, string> = {
+  recent: '最近归档',
+  size: '占用空间',
+  title: '剧名',
+};
+
+interface LibraryView {
+  dramaId: number;
+  title: string;
+  seasons: LibrarySeasonDTO[];
+  episodeCount: number;
+  fileCount: number;
+  bytes: number;
+  latestArchivedAt: string | null;
+  badCount: number;
+  pendingCount: number;
 }
 
-interface PageSeason {
-  season: number;
-  episodes: FlatEpisode[];
+function verifyKey(state?: string | null): string {
+  const value = state?.trim();
+  return value ? value : 'unverified';
 }
 
-function fileCount(group: LibraryGroupDTO): number {
-  return libraryFileCount(group);
+function isBadState(state: string): boolean {
+  return state === 'missing' || state === 'conflict';
 }
 
-function totalBytes(group: LibraryGroupDTO): number {
-  return libraryFileRefs(group).reduce((sum, ref) => sum + (ref.file.sizeBytes ?? 0), 0);
+function isPendingState(state: string): boolean {
+  return state === 'unverified' || state === 'pending';
 }
 
-function flattenEpisodes(group: LibraryGroupDTO): FlatEpisode[] {
-  return (group.seasons ?? []).flatMap((season) =>
-    (season.episodes ?? []).map((episode) => ({ season: season.season, episode })),
-  );
+function timeOf(value?: string | null): number {
+  if (!value) return 0;
+  const time = Date.parse(value);
+  return Number.isNaN(time) ? 0 : time;
 }
 
-/** Keeps the season heading in place while its episodes continue across a page. */
-function groupBySeason(episodes: FlatEpisode[]): PageSeason[] {
-  const result: PageSeason[] = [];
-  for (const item of episodes) {
-    const last = result[result.length - 1];
-    if (last && last.season === item.season) last.episodes.push(item);
-    else result.push({ season: item.season, episodes: [item] });
+/** Filters one drama at file level and rebuilds its season/episode tree. */
+function filterGroup(
+  group: LibraryGroupDTO,
+  keyword: string,
+  verify: VerifyFilter,
+  quality: string,
+): LibraryView | null {
+  const titleMatches = keyword.length > 0 && group.title.toLowerCase().includes(keyword);
+  const seasons: LibrarySeasonDTO[] = [];
+  let episodeCount = 0;
+  let fileCount = 0;
+  let bytes = 0;
+  let latestArchivedAt: string | null = null;
+  let badCount = 0;
+  let pendingCount = 0;
+
+  for (const season of group.seasons ?? []) {
+    const episodes: NonNullable<LibrarySeasonDTO['episodes']> = [];
+    for (const episode of season.episodes ?? []) {
+      const mediaFiles = (episode.mediaFiles ?? []).filter((file: MediaFileDTO) => {
+        const state = verifyKey(file.verifyState);
+        if (verify !== 'all' && state !== verify) return false;
+        if (quality !== 'all' && (file.quality ?? '') !== quality) return false;
+        if (keyword && !titleMatches && !file.path.toLowerCase().includes(keyword)) return false;
+        return true;
+      });
+      if (mediaFiles.length === 0) continue;
+
+      episodes.push({ episodeNumber: episode.episodeNumber, mediaFiles });
+      episodeCount += 1;
+      for (const file of mediaFiles) {
+        fileCount += 1;
+        bytes += file.sizeBytes ?? 0;
+        if (timeOf(file.archivedAt) > timeOf(latestArchivedAt)) {
+          latestArchivedAt = file.archivedAt ?? null;
+        }
+        const state = verifyKey(file.verifyState);
+        if (isBadState(state)) badCount += 1;
+        else if (isPendingState(state)) pendingCount += 1;
+      }
+    }
+    if (episodes.length > 0) seasons.push({ season: season.season, episodes });
   }
-  return result;
+
+  if (seasons.length === 0) return null;
+  return {
+    dramaId: group.dramaId,
+    title: group.title,
+    seasons,
+    episodeCount,
+    fileCount,
+    bytes,
+    latestArchivedAt,
+    badCount,
+    pendingCount,
+  };
+}
+
+function sortViews(views: LibraryView[], sort: SortOption): LibraryView[] {
+  const sorted = [...views];
+  if (sort === 'size') {
+    sorted.sort((a, b) => b.bytes - a.bytes);
+  } else if (sort === 'title') {
+    sorted.sort((a, b) => a.title.localeCompare(b.title, 'zh-CN'));
+  } else {
+    sorted.sort((a, b) => timeOf(b.latestArchivedAt) - timeOf(a.latestArchivedAt));
+  }
+  return sorted;
+}
+
+function badgeOf(view: LibraryView): { label: string; tone: 'red' | 'orange' } | null {
+  if (view.badCount > 0) return { label: `异常 ${view.badCount}`, tone: 'red' };
+  if (view.pendingCount > 0) return { label: `待校验 ${view.pendingCount}`, tone: 'orange' };
+  return null;
+}
+
+function useIsDesktop(): boolean {
+  const [isDesktop, setIsDesktop] = useState(
+    () => typeof window !== 'undefined' && window.matchMedia('(min-width: 900px)').matches,
+  );
+  useEffect(() => {
+    const query = window.matchMedia('(min-width: 900px)');
+    const sync = () => setIsDesktop(query.matches);
+    sync();
+    query.addEventListener('change', sync);
+    return () => query.removeEventListener('change', sync);
+  }, []);
+  return isDesktop;
+}
+
+function findSeason(view: LibraryView | null, value: string): LibrarySeasonDTO | null {
+  if (!view) return null;
+  const requested = Number.parseInt(value, 10);
+  if (Number.isFinite(requested)) {
+    const hit = view.seasons.find((season) => season.season === requested);
+    if (hit) return hit;
+  }
+  return view.seasons[0] ?? null;
+}
+
+function findEpisode(season: LibrarySeasonDTO | null, value: string): number | null {
+  if (!season) return null;
+  const episodes = season.episodes ?? [];
+  const requested = Number.parseInt(value, 10);
+  if (Number.isFinite(requested) && episodes.some((episode) => episode.episodeNumber === requested)) {
+    return requested;
+  }
+  return episodes[0]?.episodeNumber ?? null;
 }
 
 export function InventoryPage() {
   const library = useAsyncData(() => api.getLibrary(), []);
-  const [query, setQuery] = useState('');
-  const debouncedQuery = useDebouncedValue(query, 250);
-  const [openParam, setOpenParam] = useSearchParam('open');
-  const [pageParam, setPageParam] = useSearchParam('page');
-  // Remembers an auto-expanded single search hit the user has collapsed again.
-  const [autoCollapsed, setAutoCollapsed] = useState<string | null>(null);
+  const isDesktop = useIsDesktop();
+
+  const [query, setQuery] = useSearchParam('q');
+  const [verify, setVerify] = useEnumSearchParam<VerifyFilter>('verify', VERIFY_FILTERS, 'all');
+  const [sort, setSort] = useEnumSearchParam<SortOption>('sort', SORT_OPTIONS, 'recent');
+  const [qualityParam, setQualityParam] = useSearchParam('quality');
+  const [dramaParam, setDramaParam] = useSearchParam('drama');
+  const [seasonParam, setSeasonParam] = useSearchParam('season');
+  const [episodeParam, setEpisodeParam] = useSearchParam('episode');
+
   const groups = library.data ?? [];
-  const keyword = debouncedQuery.trim().toLowerCase();
+  const keyword = query.trim().toLowerCase();
 
-  const filtered = useMemo(() => {
-    if (!keyword) return groups;
-    return groups
-      .map((group) => {
-        const titleMatches = group.title.toLowerCase().includes(keyword);
-        const seasons = (group.seasons ?? [])
-          .map((season) => ({
-            ...season,
-            episodes: (season.episodes ?? []).filter(
-              (episode) =>
-                titleMatches ||
-                (episode.mediaFiles ?? []).some((file) => file.path.toLowerCase().includes(keyword)),
-            ),
-          }))
-          .filter((season) => (season.episodes?.length ?? 0) > 0);
-        return { ...group, seasons };
-      })
-      .filter((group) => (group.seasons?.length ?? 0) > 0);
-  }, [groups, keyword]);
+  const qualities = useMemo(() => {
+    const found = new Set<string>();
+    for (const group of groups) {
+      for (const season of group.seasons ?? []) {
+        for (const episode of season.episodes ?? []) {
+          for (const file of episode.mediaFiles ?? []) {
+            if (file.quality) found.add(file.quality);
+          }
+        }
+      }
+    }
+    return [...found].sort((a, b) => {
+      const left = Number.parseInt(a, 10);
+      const right = Number.parseInt(b, 10);
+      if (Number.isFinite(left) && Number.isFinite(right) && left !== right) return right - left;
+      return a.localeCompare(b);
+    });
+  }, [groups]);
 
-  const explicitOpen = useMemo(
-    () => filtered.find((group) => String(group.dramaId) === openParam) ?? null,
-    [filtered, openParam],
-  );
-  const autoOpen =
-    keyword && filtered.length === 1 && autoCollapsed !== String(filtered[0].dramaId)
-      ? filtered[0]
-      : null;
-  const activeGroup = explicitOpen ?? autoOpen;
+  const quality = qualityParam && qualities.includes(qualityParam) ? qualityParam : 'all';
 
-  const activeEpisodes = activeGroup ? flattenEpisodes(activeGroup) : [];
-  const totalEpisodes = activeEpisodes.length;
-  const totalPages = Math.max(1, Math.ceil(totalEpisodes / PAGE_SIZE));
-  const requestedPage = Number.parseInt(pageParam, 10);
-  const currentPage =
-    Number.isFinite(requestedPage) && requestedPage > 0
-      ? Math.min(requestedPage, totalPages)
-      : 1;
-  const pageStart = (currentPage - 1) * PAGE_SIZE;
-  const pageEpisodes = activeEpisodes.slice(pageStart, pageStart + PAGE_SIZE);
-  const pageSeasons = groupBySeason(pageEpisodes);
+  const views = useMemo(() => {
+    const result: LibraryView[] = [];
+    for (const group of groups) {
+      const view = filterGroup(group, keyword, verify, quality);
+      if (view) result.push(view);
+    }
+    return sortViews(result, sort);
+  }, [groups, keyword, verify, quality, sort]);
 
   const totals = useMemo(
     () => ({
       dramas: groups.length,
-      files: groups.reduce((sum, group) => sum + fileCount(group), 0),
+      files: groups.reduce((sum, group) => sum + libraryFileCount(group), 0),
       bytes: libraryTotalBytes(groups),
     }),
     [groups],
   );
 
-  const updateQuery = (next: string) => {
-    setQuery(next);
-    setAutoCollapsed(null);
-    // A page number belongs to the previous result set; start new searches at 1.
-    setPageParam('');
+  const requestedView = views.find((view) => String(view.dramaId) === dramaParam) ?? null;
+  const selectedView = requestedView ?? (isDesktop ? (views[0] ?? null) : null);
+  const selectedSeason = findSeason(selectedView, seasonParam);
+  const selectedEpisode = findEpisode(selectedSeason, episodeParam);
+  const selectedEpisodeFiles =
+    selectedSeason?.episodes?.find((episode) => episode.episodeNumber === selectedEpisode)?.mediaFiles ?? [];
+
+  const selectDrama = (dramaId: number) => {
+    setDramaParam(String(dramaId));
+    setSeasonParam('');
+    setEpisodeParam('');
   };
 
-  const toggleGroup = (dramaId: number) => {
-    const id = String(dramaId);
-    if (activeGroup && String(activeGroup.dramaId) === id) {
-      if (openParam === id) {
-        setOpenParam('');
-      } else {
-        setAutoCollapsed(id);
-      }
-      setPageParam('');
-      return;
-    }
-    setOpenParam(id);
-    setPageParam('');
-    setAutoCollapsed(null);
+  const selectSeason = (season: number) => {
+    setSeasonParam(String(season));
+    setEpisodeParam('');
   };
 
-  const goToPage = (next: number) => {
-    const clamped = Math.min(Math.max(next, 1), totalPages);
-    setPageParam(clamped <= 1 ? '' : String(clamped));
+  const backToList = () => {
+    setDramaParam('');
+    setSeasonParam('');
+    setEpisodeParam('');
   };
+
+  const clearFilters = () => {
+    setQuery('');
+    setVerify('all');
+    setQualityParam('');
+    setDramaParam('');
+    setSeasonParam('');
+    setEpisodeParam('');
+  };
+
+  const showDetail = selectedView !== null;
 
   return (
     <>
       <PageHeader
-        title="媒体库存"
+        title="媒体库"
         actions={
           <Button variant="plain" icon="refresh" onClick={library.reload}>
             刷新
@@ -165,7 +289,7 @@ export function InventoryPage() {
         <StatTile icon="database" tone="purple" value={formatBytes(totals.bytes)} label="占用空间" />
       </div>
 
-      <Toolbar>
+      <Toolbar className="media-toolbar">
         <div className="search-field">
           <Icon name="search" size={17} />
           <input
@@ -173,127 +297,65 @@ export function InventoryPage() {
             type="search"
             value={query}
             placeholder="搜索剧名或文件路径"
-            aria-label="搜索媒体文件"
-            onChange={(event) => updateQuery(event.target.value)}
+            aria-label="搜索剧名或文件路径"
+            onChange={(event) => setQuery(event.target.value)}
           />
           {query ? (
-            <button type="button" className="search-clear" aria-label="清除搜索" onClick={() => updateQuery('')}>
+            <button
+              type="button"
+              className="search-clear"
+              aria-label="清除搜索"
+              onClick={() => setQuery('')}
+            >
               <Icon name="close" size={14} />
             </button>
           ) : null}
         </div>
+        <Select
+          className="media-filter"
+          aria-label="校验状态"
+          value={verify}
+          onChange={(event) => setVerify(event.target.value as VerifyFilter)}
+        >
+          {VERIFY_FILTERS.map((option) => (
+            <option key={option} value={option}>
+              {VERIFY_FILTER_LABELS[option]}
+            </option>
+          ))}
+        </Select>
+        <Select
+          className="media-filter"
+          aria-label="画质"
+          value={quality}
+          onChange={(event) => setQualityParam(event.target.value === 'all' ? '' : event.target.value)}
+        >
+          <option value="all">全部画质</option>
+          {qualities.map((option) => (
+            <option key={option} value={option}>
+              {qualityLabel(option)}
+            </option>
+          ))}
+        </Select>
+        <Select
+          className="media-filter"
+          aria-label="排序"
+          value={sort}
+          onChange={(event) => setSort(event.target.value as SortOption)}
+        >
+          {SORT_OPTIONS.map((option) => (
+            <option key={option} value={option}>
+              {SORT_LABELS[option]}
+            </option>
+          ))}
+        </Select>
       </Toolbar>
 
       <AsyncSection loading={library.loading} error={library.error} onRetry={library.reload}>
-        {filtered.length > 0 ? (
-          filtered.map((group) => {
-            const isOpen = activeGroup?.dramaId === group.dramaId;
-            const episodeCount = flattenEpisodes(group).length;
-            const panelId = `inventory-panel-${group.dramaId}`;
-            const pageCount = Math.max(1, Math.ceil(episodeCount / PAGE_SIZE));
-            return (
-              <section className="group" key={group.dramaId}>
-                <h2 className="group-header inventory-group-header">
-                  <button
-                    type="button"
-                    className="inventory-toggle"
-                    aria-expanded={isOpen}
-                    aria-controls={panelId}
-                    onClick={() => toggleGroup(group.dramaId)}
-                  >
-                    <span className="inventory-toggle-text">
-                      <span className="inventory-title">{group.title}</span>
-                      <span className="inventory-stats">
-                        {' · '}
-                        {episodeCount} 集 · {fileCount(group)} 个文件 · {formatBytes(totalBytes(group))}
-                      </span>
-                    </span>
-                    <span className="inventory-chevron" data-open={isOpen || undefined} aria-hidden="true">
-                      <Icon name="chevronDown" size={17} />
-                    </span>
-                  </button>
-                  <Link
-                    to={`/dramas/${group.dramaId}`}
-                    className="inventory-detail-link"
-                    aria-label={`查看《${group.title}》剧集详情`}
-                  >
-                    <Icon name="external" size={17} />
-                  </Link>
-                </h2>
-                <div className="group-body" id={panelId} hidden={!isOpen}>
-                  {isOpen
-                    ? pageSeasons.map((season) => (
-                        <div className="inventory-season" key={`${group.dramaId}-${season.season}`}>
-                          <p className="inventory-season-title">第 {season.season} 季</p>
-                          {season.episodes.map(({ episode }) =>
-                            (episode.mediaFiles ?? []).map((file, index) => (
-                              <Row
-                                key={`${episode.episodeNumber}-${file.path}-${index}`}
-                                leading={<RowIcon name="film" tone="green" />}
-                                title={`${episodeLabel(season.season, episode.episodeNumber)}${
-                                  file.quality ? ` · ${file.quality}` : ''
-                                }`}
-                                subtitle={
-                                  <>
-                                    <span className="mono wrap-anywhere">{file.path}</span>
-                                    <span className="row-sub-extra">
-                                      归档于 {formatDate(file.archivedAt)}
-                                      {file.sha256 ? (
-                                        <span className="mono"> · sha256 {file.sha256.slice(0, 10)}…</span>
-                                      ) : null}
-                                    </span>
-                                  </>
-                                }
-                                trailing={
-                                  <span className="trailing-stack">
-                                    <span>{formatBytes(file.sizeBytes)}</span>
-                                    <Pill meta={verifyStateMeta(file.verifyState)} dot={false} />
-                                  </span>
-                                }
-                              />
-                            )),
-                          )}
-                        </div>
-                      ))
-                    : null}
-                  {isOpen && pageCount > 1 ? (
-                    <div className="inventory-pager">
-                      <Button
-                        size="sm"
-                        variant="plain"
-                        disabled={currentPage <= 1}
-                        onClick={() => goToPage(currentPage - 1)}
-                      >
-                        上一页
-                      </Button>
-                      <span className="inventory-page-count">
-                        <span>
-                          第 {currentPage} / {pageCount} 页
-                        </span>
-                        <span>
-                          {pageStart + 1}–{Math.min(pageStart + PAGE_SIZE, episodeCount)} / {episodeCount} 集
-                        </span>
-                      </span>
-                      <Button
-                        size="sm"
-                        variant="plain"
-                        disabled={currentPage >= pageCount}
-                        onClick={() => goToPage(currentPage + 1)}
-                      >
-                        下一页
-                      </Button>
-                    </div>
-                  ) : null}
-                </div>
-              </section>
-            );
-          })
-        ) : groups.length === 0 ? (
+        {groups.length === 0 ? (
           <Card>
             <EmptyState
               icon="inventory"
-              title="媒体库存为空"
-              description="归档完成后文件会显示在这里。"
+              title="媒体库为空"
               action={
                 <Link className="btn btn-secondary" to="/import">
                   导入旧项目
@@ -301,18 +363,159 @@ export function InventoryPage() {
               }
             />
           </Card>
-        ) : (
+        ) : views.length === 0 ? (
           <Card>
             <EmptyState
               icon="search"
-              title="没有匹配的文件"
+              title="没有匹配的媒体"
               action={
-                <Button variant="secondary" onClick={() => updateQuery('')}>
-                  清除搜索
+                <Button variant="secondary" onClick={clearFilters}>
+                  清除筛选
                 </Button>
               }
             />
           </Card>
+        ) : (
+          <div className="media-browser" data-mobile-view={isDesktop ? 'split' : showDetail ? 'detail' : 'list'}>
+            {isDesktop || !showDetail ? (
+              <Card className="media-list-card" padded={false}>
+                <div className="media-list" role="group" aria-label="剧集">
+                  {views.map((view) => {
+                    const selected = selectedView?.dramaId === view.dramaId;
+                    const badge = badgeOf(view);
+                    return (
+                      <button
+                        key={view.dramaId}
+                        type="button"
+                        className="media-item"
+                        data-selected={selected || undefined}
+                        aria-current={selected ? 'true' : undefined}
+                        onClick={() => selectDrama(view.dramaId)}
+                      >
+                        <span className="media-item-head">
+                          <span className="media-item-title">{view.title}</span>
+                          {badge ? <Pill meta={badge} dot={false} /> : null}
+                          <span className="media-item-chevron" aria-hidden="true">
+                            <Icon name="chevronRight" size={16} />
+                          </span>
+                        </span>
+                        <span className="media-item-meta">
+                          {view.episodeCount} 集 · {view.fileCount} 文件 · {formatBytes(view.bytes)}
+                        </span>
+                        <span className="media-item-meta">
+                          最近归档 {formatDate(view.latestArchivedAt)}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </Card>
+            ) : null}
+
+            {showDetail && selectedView ? (
+              <Card className="media-detail">
+                {!isDesktop ? (
+                  <Button
+                    variant="plain"
+                    icon="chevronLeft"
+                    className="media-back"
+                    onClick={backToList}
+                  >
+                    返回列表
+                  </Button>
+                ) : null}
+
+                <div className="media-detail-head">
+                  <div className="media-detail-title-row">
+                    <h2 className="media-detail-title">{selectedView.title}</h2>
+                    <Link
+                      className="btn btn-secondary btn-sm"
+                      to={`/dramas/${selectedView.dramaId}`}
+                    >
+                      剧集详情
+                    </Link>
+                  </div>
+                  <p className="media-detail-meta">
+                    {selectedView.episodeCount} 集 · {selectedView.fileCount} 文件 ·{' '}
+                    {formatBytes(selectedView.bytes)} · 最近归档{' '}
+                    {formatDate(selectedView.latestArchivedAt)}
+                  </p>
+                </div>
+
+                {selectedView.seasons.length > 1 ? (
+                  <SegmentedControl
+                    className="media-seasons"
+                    options={selectedView.seasons.map((season) => ({
+                      value: String(season.season),
+                      label: `第 ${season.season} 季`,
+                    }))}
+                    value={String(selectedSeason?.season ?? '')}
+                    onChange={(value) => selectSeason(Number.parseInt(value, 10))}
+                  />
+                ) : null}
+
+                {selectedSeason ? (
+                  <div
+                    className="episode-grid"
+                    role="group"
+                    aria-label={`第 ${selectedSeason.season} 季 集数`}
+                  >
+                    {(selectedSeason.episodes ?? []).map((episode) => {
+                      const active = episode.episodeNumber === selectedEpisode;
+                      return (
+                        <button
+                          key={episode.episodeNumber}
+                          type="button"
+                          className="episode-cell have"
+                          data-selected={active || undefined}
+                          aria-pressed={active}
+                          aria-label={`第 ${episode.episodeNumber} 集`}
+                          onClick={() => setEpisodeParam(String(episode.episodeNumber))}
+                        >
+                          {episode.episodeNumber}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
+
+                {selectedSeason && selectedEpisode !== null ? (
+                  <div className="media-files">
+                    <p className="media-files-title">
+                      第 {selectedEpisode} 集 · {selectedEpisodeFiles.length} 个文件
+                    </p>
+                    {selectedEpisodeFiles.map((file, index) => {
+                      const sha = file.sha256 ?? '';
+                      return (
+                        <div className="media-file" key={`${file.path}-${index}`}>
+                          <div className="media-file-main">
+                            <span className="media-file-top">
+                              {file.quality ? qualityLabel(file.quality) : '未知'}
+                              <span className="media-file-size">{formatBytes(file.sizeBytes)}</span>
+                              <Pill meta={verifyStateMeta(file.verifyState)} dot={false} />
+                            </span>
+                            <span className="media-file-path mono wrap-anywhere">{file.path}</span>
+                            <span className="media-file-meta">
+                              归档 {formatDate(file.archivedAt)}
+                              {sha ? (
+                                <>
+                                  {' · sha256 '}
+                                  <span className="mono" title={sha}>
+                                    {sha.slice(0, 12)}
+                                  </span>
+                                </>
+                              ) : null}
+                            </span>
+                          </div>
+                          <CopyButton text={file.path} label="复制路径" />
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </Card>
+            ) : null}
+          </div>
         )}
       </AsyncSection>
     </>

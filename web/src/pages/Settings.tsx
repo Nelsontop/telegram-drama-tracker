@@ -1719,7 +1719,7 @@ export function SettingsPage() {
 
       <Group header="管理" className="mobile-only">
         <Row href="/sources" leading={<RowIcon name="sources" tone="blue" />} title="来源管理" subtitle="Telegram 授权与频道" />
-        <Row href="/inventory" leading={<RowIcon name="inventory" tone="green" />} title="媒体库存" subtitle="已归档文件" />
+        <Row href="/inventory" leading={<RowIcon name="inventory" tone="green" />} title="媒体库" />
         <Row href="/import" leading={<RowIcon name="import" tone="purple" />} title="导入旧项目" subtitle="迁移旧数据" />
         <Row href="/backup" leading={<RowIcon name="backup" tone="orange" />} title="备份与恢复" subtitle="一致性快照" />
       </Group>

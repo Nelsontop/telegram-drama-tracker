@@ -50,7 +50,7 @@ function routeTitle(path: string): string {
   if (path.startsWith('/dramas/')) return '剧集详情';
   if (path === '/tasks') return '任务';
   if (path === '/sources') return '来源';
-  if (path === '/inventory') return '媒体库存';
+  if (path === '/inventory') return '媒体库';
   if (path === '/import') return '导入';
   if (path === '/backup') return '备份';
   if (path === '/settings') return '设置';

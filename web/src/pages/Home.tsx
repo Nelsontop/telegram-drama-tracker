@@ -321,7 +321,7 @@ export function HomePage() {
 
       <Group header="管理" className="mobile-only">
         <Row href="/sources" leading={<RowIcon name="sources" tone="blue" />} title="来源管理" />
-        <Row href="/inventory" leading={<RowIcon name="inventory" tone="green" />} title="媒体库存" />
+        <Row href="/inventory" leading={<RowIcon name="inventory" tone="green" />} title="媒体库" />
         <Row href="/import" leading={<RowIcon name="import" tone="purple" />} title="导入旧项目" />
         <Row href="/backup" leading={<RowIcon name="backup" tone="orange" />} title="备份与恢复" />
       </Group>
