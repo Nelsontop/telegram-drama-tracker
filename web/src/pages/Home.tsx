@@ -208,7 +208,7 @@ export function HomePage() {
             href="/sources"
             leading={<RowIcon name="sources" tone="blue" />}
             title="Telegram 连接"
-            subtitle={data?.telegram?.state ? `状态：${telegram.label}` : '尚未获取状态'}
+            subtitle={data?.telegram?.state ? undefined : '尚未获取状态'}
             trailing={<Pill meta={telegram} />}
           />
           <Row
@@ -225,7 +225,7 @@ export function HomePage() {
             trailing={<Pill meta={mediaPill} dot={false} />}
           />
           <Row
-            href="/library"
+            href="/library?missing=1"
             leading={<RowIcon name="film" tone="orange" />}
             title="缺失单集"
             trailing={`${formatCount(data?.missingTotal)} 集`}

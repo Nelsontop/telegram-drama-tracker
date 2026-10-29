@@ -135,15 +135,7 @@ export function BackupPage() {
               );
             })
           ) : (
-            <EmptyState
-              icon="backup"
-              title="还没有备份"
-              action={
-                <Button variant="secondary" icon="backup" loading={creating} onClick={() => void handleCreate()}>
-                  创建备份
-                </Button>
-              }
-            />
+            <EmptyState icon="backup" title="还没有备份" />
           )}
         </AsyncSection>
       </Group>

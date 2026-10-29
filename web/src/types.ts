@@ -431,6 +431,8 @@ export interface DramaProgressDTO {
   /** Episode total; movies without one count as 1; null = unknown. */
   total: number | null;
   latestArchivedAt: string | null;
+  /** Missing episodes across enabled subscriptions; 0 when there is none. */
+  missing: number;
 }
 
 export interface DramaDTO {
@@ -555,6 +557,13 @@ export interface TaskDTO {
   drama?: { id?: number; title?: string } | null;
   candidate?: CandidateDTO | null;
   episode?: EpisodeDTO | null;
+}
+
+/** Paginated task list: `total`/`counts` describe the server-side filtered set. */
+export interface TaskPageDTO {
+  tasks: TaskDTO[];
+  total: number;
+  counts: Record<string, number>;
 }
 
 /** Result of a user-triggered scan (no need to wait for the scheduler). */

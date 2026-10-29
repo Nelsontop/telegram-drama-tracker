@@ -269,7 +269,6 @@ export function SourcesPage() {
 
   const stateMeta = telegramStateMeta(telegram?.status.state);
   const sourceCount = sources.data?.length;
-  const healthyCount = telegram?.sources?.healthy ?? sources.data?.filter((source) => source.health === 'healthy').length;
 
   return (
     <>
@@ -505,17 +504,6 @@ export function SourcesPage() {
           )}
         </AsyncSection>
       </Group>
-
-      <Card>
-        <div className="card-head">
-          <div>
-            <h2 className="card-title">频道健康</h2>
-            <p className="card-sub">
-              来源 {typeof sourceCount === 'number' ? sourceCount : '—'} 个 · 健康 {typeof healthyCount === 'number' ? healthyCount : '—'} 个
-            </p>
-          </div>
-        </div>
-      </Card>
 
       <Sheet
         open={addOpen}

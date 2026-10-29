@@ -2,6 +2,7 @@ import {
   Fragment,
   useEffect,
   useId,
+  useRef,
   useState,
   type ButtonHTMLAttributes,
   type InputHTMLAttributes,
@@ -668,6 +669,15 @@ export function CodeBlock({ children }: { children: string }) {
 /* modal sheet                                                       */
 /* ------------------------------------------------------------------ */
 
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function focusableWithin(root: HTMLElement): HTMLElement[] {
+  return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (element) => element.getClientRects().length > 0 && element.getAttribute('aria-hidden') !== 'true',
+  );
+}
+
 export function Sheet({
   open,
   onClose,
@@ -683,10 +693,57 @@ export function Sheet({
   footer?: ReactNode;
   wide?: boolean;
 }) {
+  const sheetRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  // Capture the trigger during the render that flips `open` to true: by the
+  // time effects run, autoFocus has already moved focus into the sheet.
+  if (open !== wasOpenRef.current) {
+    if (open) {
+      const active = document.activeElement;
+      triggerRef.current = active instanceof HTMLElement && active !== document.body ? active : null;
+    }
+    wasOpenRef.current = open;
+  }
+
   useEffect(() => {
     if (!open) return;
+    const sheet = sheetRef.current;
+    if (!sheet) return;
+    // autoFocus already moved focus during commit; only claim focus when the
+    // dialog itself has not received it.
+    if (!sheet.contains(document.activeElement)) {
+      focusableWithin(sheet)[0]?.focus();
+    }
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
+      if (event.key === 'Escape') {
+        onCloseRef.current();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const items = focusableWithin(sheet);
+      if (items.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      const current = document.activeElement;
+      if (!(current instanceof HTMLElement) || !sheet.contains(current)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+        return;
+      }
+      if (event.shiftKey && current === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && current === last) {
+        event.preventDefault();
+        first.focus();
+      }
     };
     document.addEventListener('keydown', onKey);
     const previous = document.body.style.overflow;
@@ -694,8 +751,11 @@ export function Sheet({
     return () => {
       document.removeEventListener('keydown', onKey);
       document.body.style.overflow = previous;
+      const trigger = triggerRef.current;
+      triggerRef.current = null;
+      if (trigger && trigger.isConnected) trigger.focus();
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
   return (
@@ -706,7 +766,13 @@ export function Sheet({
         if (event.target === event.currentTarget) onClose();
       }}
     >
-      <div className={['sheet', wide ? 'sheet-wide' : ''].filter(Boolean).join(' ')} role="dialog" aria-modal="true" aria-label={title}>
+      <div
+        ref={sheetRef}
+        className={['sheet', wide ? 'sheet-wide' : ''].filter(Boolean).join(' ')}
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+      >
         <div className="sheet-head">
           <h2 className="sheet-title">{title}</h2>
           <button type="button" className="btn btn-ghost btn-icon-only" aria-label="关闭" onClick={onClose}>
@@ -717,6 +783,58 @@ export function Sheet({
         {footer ? <div className="sheet-foot">{footer}</div> : null}
       </div>
     </div>
+  );
+}
+
+/**
+ * In-app confirmation for destructive or irreversible actions. `description`
+ * must state the consequence; no extra always-visible copy belongs here.
+ */
+export function ConfirmDialog({
+  open,
+  title,
+  description,
+  confirmLabel = '确认',
+  cancelLabel = '取消',
+  tone = 'danger',
+  loading = false,
+  onConfirm,
+  onCancel,
+}: {
+  open: boolean;
+  title: string;
+  description: ReactNode;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  tone?: 'danger' | 'primary';
+  loading?: boolean;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  return (
+    <Sheet
+      open={open}
+      onClose={() => {
+        if (!loading) onCancel();
+      }}
+      title={title}
+      footer={
+        <>
+          <Button variant="plain" onClick={onCancel} disabled={loading}>
+            {cancelLabel}
+          </Button>
+          <Button
+            variant={tone === 'danger' ? 'destructive' : 'primary'}
+            loading={loading}
+            onClick={onConfirm}
+          >
+            {confirmLabel}
+          </Button>
+        </>
+      }
+    >
+      <p>{description}</p>
+    </Sheet>
   );
 }
 

@@ -268,13 +268,12 @@ export function getTaskByIdempotencyKey(key: string): TaskRow | null {
   );
 }
 
-export function listTaskRows(filter: {
-  state?: TaskState | null;
-  kind?: string | null;
-  limit?: number;
-}): TaskRow[] {
+function taskFilter(filter: { state?: TaskState | null; kind?: string | null }): {
+  where: string;
+  params: (string | number)[];
+} {
   const clauses: string[] = [];
-  const params: (string | number | null)[] = [];
+  const params: (string | number)[] = [];
   if (filter.state) {
     clauses.push('state = ?');
     params.push(filter.state);
@@ -283,16 +282,47 @@ export function listTaskRows(filter: {
     clauses.push('kind = ?');
     params.push(filter.kind);
   }
-  const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-  const limit = Math.min(Math.max(filter.limit ?? 50, 1), 200);
+  return { where: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '', params };
+}
+
+export function listTaskRows(filter: {
+  state?: TaskState | null;
+  kind?: string | null;
+  limit?: number;
+  offset?: number;
+}): TaskRow[] {
+  const { where, params } = taskFilter(filter);
+  const limit = Math.min(Math.max(filter.limit ?? 50, 1), 1000);
+  const offset = Math.min(Math.max(Math.trunc(filter.offset ?? 0), 0), 100000);
+  // The ORDER BY is stable (priority, then descending id), so offset pagination
+  // never repeats or skips rows while the set of tasks is unchanged.
   return all<TaskRow>(
     `SELECT * FROM download_tasks ${where} ORDER BY
        CASE state WHEN 'downloading' THEN 0 WHEN 'verifying' THEN 1 WHEN 'archiving' THEN 2 ELSE 3 END,
        priority DESC, id DESC
-     LIMIT ?`,
+     LIMIT ? OFFSET ?`,
     ...params,
     limit,
+    offset,
   );
+}
+
+/** Total rows matching the list filter (ignores limit/offset). */
+export function countTaskRows(filter: { state?: TaskState | null; kind?: string | null }): number {
+  const { where, params } = taskFilter(filter);
+  const row = get<{ n: number }>(`SELECT COUNT(*) AS n FROM download_tasks ${where}`, ...params);
+  return Number(row?.n ?? 0);
+}
+
+/** Per-state row counts. `kind` narrows the set; the state filter is not applied. */
+export function taskStateCounts(kind?: string | null): Record<string, number> {
+  const rows = all<{ state: string; n: number }>(
+    `SELECT state, COUNT(*) AS n FROM download_tasks ${kind ? 'WHERE kind = ?' : ''} GROUP BY state`,
+    ...(kind ? [kind] : []),
+  );
+  const counts: Record<string, number> = {};
+  for (const row of rows) counts[row.state] = Number(row.n);
+  return counts;
 }
 
 export interface CreateTaskInput {

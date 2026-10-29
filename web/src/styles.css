@@ -27,7 +27,7 @@
 
   --text: #1c1c1e;
   --text-2: #6c6c70;
-  --text-3: #a1a1a6;
+  --text-3: #6e6e72;
 
   --sep: rgba(60, 60, 67, 0.14);
   --sep-strong: rgba(60, 60, 67, 0.28);
@@ -36,6 +36,7 @@
   --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 10px 30px rgba(0, 0, 0, 0.04);
 
   --tint: #007aff;
+  --tint-text: #0066d6;
   --tint-soft: rgba(0, 122, 255, 0.12);
   --green: #34c759;
   --green-text: #1b7a35;
@@ -73,7 +74,7 @@
 
     --text: #f2f2f7;
     --text-2: #aeaeb2;
-    --text-3: #6c6c70;
+    --text-3: #8a8a8f;
 
     --sep: rgba(84, 84, 88, 0.56);
     --sep-strong: rgba(118, 118, 128, 0.64);
@@ -82,6 +83,7 @@
     --card-shadow: none;
 
     --tint: #0a84ff;
+    --tint-text: #0a84ff;
     --tint-soft: rgba(10, 132, 255, 0.2);
     --green: #30d158;
     --green-text: #30d158;
@@ -120,7 +122,7 @@ body {
 }
 
 a {
-  color: var(--tint);
+  color: var(--tint-text);
   text-decoration: none;
 }
 
@@ -524,7 +526,7 @@ button {
 }
 
 .group-header-link:hover {
-  color: var(--tint);
+  color: var(--tint-text);
 }
 
 .group-body {
@@ -1151,7 +1153,7 @@ input[type='search']::-webkit-search-decoration {
   gap: 2px;
   min-height: 36px;
   margin-bottom: 2px;
-  color: var(--tint);
+  color: var(--tint-text);
   font-size: 15px;
   font-weight: 500;
   width: fit-content;
@@ -1586,7 +1588,7 @@ a.stat:hover {
 .link-button {
   border: 0;
   background: none;
-  color: var(--tint);
+  color: var(--tint-text);
   font-size: 14px;
   font-weight: 500;
   min-height: 44px;
@@ -1655,6 +1657,20 @@ a.stat:hover {
      width instead of leaving empty columns on the right. */
   grid-template-columns: repeat(auto-fit, minmax(142px, 1fr));
   gap: 14px;
+}
+
+.library-sort {
+  width: auto;
+  min-width: 124px;
+  flex: 0 0 auto;
+}
+
+/* 缺集 + 排序 stay on one line when the toolbar wraps on a phone. */
+.library-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
 }
 
 @media (max-width: 520px) {
@@ -1748,6 +1764,7 @@ a.stat:hover {
 .drama-progress {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   min-width: 0;
 }
@@ -1760,8 +1777,14 @@ a.stat:hover {
   font-variant-numeric: tabular-nums;
 }
 
+.drama-missing {
+  flex: 0 0 auto;
+  padding: 1px 7px;
+}
+
 .drama-progress .progress {
-  flex: 1 1 auto;
+  flex: 1 1 40px;
+  width: auto;
   min-width: 24px;
   height: 5px;
 }
@@ -2013,7 +2036,7 @@ a.stat:hover {
 }
 
 .inline-link {
-  color: var(--tint);
+  color: var(--tint-text);
   font-weight: 500;
 }
 
@@ -3211,6 +3234,12 @@ button.episode-cell:disabled {
   gap: 10px;
 }
 
+.task-load-more {
+  display: flex;
+  justify-content: center;
+  margin-top: 12px;
+}
+
 .task-group {
   background: var(--surface);
   border: 1px solid var(--card-border);
@@ -3743,8 +3772,8 @@ button.episode-cell:disabled {
   }
 
   .group-header-link {
-    padding-block: 12px;
-    margin-block: -12px;
+    padding-block: 13px;
+    margin-block: -13px;
   }
 
   .synopsis-toggle,
@@ -3789,7 +3818,7 @@ button.episode-cell:disabled {
 }
 
 .event-detail-link {
-  color: var(--tint);
+  color: var(--tint-text);
   font-size: 12px;
   font-weight: 600;
   text-decoration: none;

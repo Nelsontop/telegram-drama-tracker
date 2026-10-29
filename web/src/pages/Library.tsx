@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { api, dramaPosterSrc, toApiError } from '../api.ts';
 import { dramaStatusMeta } from '../labels.ts';
 import { formatRelative, initialOf, percent } from '../format.ts';
@@ -25,12 +25,21 @@ import {
 import { Icon } from '../components/Icons.tsx';
 
 type StatusFilter = 'all' | 'watching' | 'completed' | 'paused';
+type SortKey = 'updated' | 'progress' | 'title';
 
 const STATUS_OPTIONS: ReadonlyArray<{ value: StatusFilter; label: string }> = [
   { value: 'all', label: '全部' },
   { value: 'watching', label: '追更中' },
   { value: 'completed', label: '已看完' },
   { value: 'paused', label: '已暂停' },
+];
+
+const SORT_KEYS = ['updated', 'progress', 'title'] as const;
+
+const SORT_OPTIONS: ReadonlyArray<{ value: SortKey; label: string }> = [
+  { value: 'updated', label: '最近更新' },
+  { value: 'progress', label: '进度' },
+  { value: 'title', label: '标题' },
 ];
 
 const POSTER_GRADIENTS = [
@@ -84,6 +93,26 @@ function optionalInt(text: string): number | undefined {
   return Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
+function updatedTimestamp(drama: DramaDTO): number {
+  const parsed = Date.parse(drama.updatedAt ?? '');
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function ingestedRatio(drama: DramaDTO): number {
+  const progress = drama.progress;
+  if (!progress) return 0;
+  return progress.have / (progress.total || 1);
+}
+
+function compareDramas(left: DramaDTO, right: DramaDTO, sort: SortKey): number {
+  if (sort === 'progress') {
+    const delta = ingestedRatio(right) - ingestedRatio(left);
+    return delta !== 0 ? delta : updatedTimestamp(right) - updatedTimestamp(left);
+  }
+  if (sort === 'title') return left.title.localeCompare(right.title, 'zh-CN');
+  return updatedTimestamp(right) - updatedTimestamp(left);
+}
+
 export function LibraryPage() {
   const [status, setStatus] = useEnumSearchParam<StatusFilter>(
     'status',
@@ -91,6 +120,9 @@ export function LibraryPage() {
     'all',
   );
   const [query, setQuery] = useSearchParam('q');
+  const [missingParam, setMissingParam] = useSearchParam('missing');
+  const [sort, setSort] = useEnumSearchParam<SortKey>('sort', SORT_KEYS, 'updated');
+  const missingOnly = missingParam === '1';
   const debouncedQuery = useDebouncedValue(query, 300);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [form, setForm] = useState<CreateFormState>(EMPTY_FORM);
@@ -106,6 +138,13 @@ export function LibraryPage() {
       }),
     [status, debouncedQuery],
   );
+
+  const visibleDramas = useMemo(() => {
+    const items = (dramas.data ?? []).filter(
+      (drama) => !missingOnly || (drama.progress?.missing ?? 0) > 0,
+    );
+    return items.sort((left, right) => compareDramas(left, right, sort));
+  }, [dramas.data, missingOnly, sort]);
 
   const openSheet = () => {
     setForm(EMPTY_FORM);
@@ -181,12 +220,34 @@ export function LibraryPage() {
           ) : null}
         </div>
         <SegmentedControl options={STATUS_OPTIONS} value={status} onChange={setStatus} />
+        <div className="library-actions">
+          <Button
+            size="sm"
+            variant={missingOnly ? 'secondary' : 'plain'}
+            aria-pressed={missingOnly}
+            onClick={() => setMissingParam(missingOnly ? '' : '1')}
+          >
+            缺集
+          </Button>
+          <Select
+            className="library-sort"
+            aria-label="排序"
+            value={sort}
+            onChange={(event) => setSort(event.target.value as SortKey)}
+          >
+            {SORT_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </Select>
+        </div>
       </Toolbar>
 
       <AsyncSection loading={dramas.loading} error={dramas.error} onRetry={dramas.reload}>
-        {dramas.data && dramas.data.length > 0 ? (
+        {visibleDramas.length > 0 ? (
           <div className="drama-grid">
-            {dramas.data.map((drama) => (
+            {visibleDramas.map((drama) => (
               <DramaCard key={drama.id} drama={drama} />
             ))}
           </div>
@@ -194,10 +255,14 @@ export function LibraryPage() {
           <Group>
             <EmptyState
               icon="library"
-              title={query ? '没有匹配的剧集' : '追剧库还是空的'}
-              description={query ? undefined : '先添加一部剧，再配置来源订阅。'}
+              title={missingOnly ? '没有缺集' : query ? '没有匹配的剧集' : '追剧库还是空的'}
+              description={missingOnly || query ? undefined : '先添加一部剧，再配置来源订阅。'}
               action={
-                query ? (
+                missingOnly ? (
+                  <Button variant="secondary" onClick={() => setMissingParam('')}>
+                    显示全部
+                  </Button>
+                ) : query ? (
                   <Button variant="secondary" onClick={() => setQuery('')}>
                     清除搜索
                   </Button>
@@ -357,7 +422,7 @@ function DramaCard({ drama }: { drama: DramaDTO }) {
 
 function DramaProgress({ progress }: { progress?: DramaProgressDTO | null }) {
   if (!progress) return null;
-  const { have, total, latestArchivedAt } = progress;
+  const { have, total, latestArchivedAt, missing } = progress;
   const counted = total !== null && total > 1;
   const ratio = counted ? percent(have, total) : null;
   let label: string;
@@ -368,6 +433,7 @@ function DramaProgress({ progress }: { progress?: DramaProgressDTO | null }) {
     <>
       <span className="drama-progress">
         <span className="drama-progress-label">{label}</span>
+        {missing > 0 ? <span className="pill pill-orange drama-missing">缺 {missing} 集</span> : null}
         {ratio !== null ? (
           <span className="progress" aria-hidden="true">
             <span className="progress-fill" style={{ width: `${ratio}%` }} />

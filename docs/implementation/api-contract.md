@@ -98,7 +98,7 @@
 
 ### 路由补充
 
-- `GET /api/dramas?status=&q=` → `{dramas:[...]}`；列表项额外带 `progress:{have,total,latestArchivedAt}`（`have` 为有媒体文件的不同集数，`total` 为 `totalEpisodes` 或电影的 `1`，无媒体为 `{have:0,total,latestArchivedAt:null}`）；`GET /api/dramas/:id` → 详情含 `seasons/episodes/subscription/candidates/coverage:{have,missing,total}`；
+- `GET /api/dramas?status=&q=` → `{dramas:[...]}`；列表项额外带 `progress:{have,total,latestArchivedAt,missing}`（`have` 为有媒体文件的不同集数，`total` 为 `totalEpisodes` 或电影的 `1`，`missing` 为启用订阅 `missing_json` 的条目数之和，无媒体为 `{have:0,total,latestArchivedAt:null,missing:0}`）；`GET /api/dramas/:id` → 详情含 `seasons/episodes/subscription/candidates/coverage:{have,missing,total}`；
 - `PATCH /api/dramas/:id`、`DELETE /api/dramas/:id`（有媒体文件或任务时 `409`）；
 - `GET /api/dramas/:id/episodes` → `{episodes:[{season,episode,title,hasMedia,mediaFileId}]}`（`hasMedia` 用 `media_files` 关联）
 - `GET /api/dramas/:id/candidates?reviewState=` → `{candidates}`。
@@ -143,7 +143,7 @@
 ### 路由
 
 - `POST /api/candidates/:id/download` body `{episode?:number, season?:number, quality?}` → `201 {task}`；candidate 需为 confirmed 或 matched（needs_review 未确认 → `409`）；重复请求返回同一任务 `{task, duplicate:true}`。
-- `GET /api/tasks?state=&kind=&limit=` → `{tasks:[TaskDTO]}`；`GET /api/tasks/:id` → `{task, attempts, candidate?, episode?, mediaFile?}`
+- `GET /api/tasks?state=&kind=&limit=&offset=` → `{tasks:[TaskDTO], total, counts:{[state]:number}}`（`limit` 1–1000，`offset` ≥0；`total` 受 state+kind 过滤，`counts` 仅受 kind 过滤）；`GET /api/tasks/:id` → `{task, attempts, candidate?, episode?, mediaFile?}`
 - `POST /api/tasks/:id/cancel` → `202 {task}`；不可取消状态 `409`。
 - `POST /api/tasks/:id/retry` → 仅失败/取消/等待态；重置为 `queued`，`attempts` 递增，`network_retries/recovery_retries/hard_failures` 清零，`next_retry_at=null`。
 - `DELETE /api/tasks/:id` → 仅允许删除终态任务（`completed`/`failed`/`cancelled`/`needs_review`）：删除 `download_tasks` 行（`task_attempts`、`archive_operations` 按 FK 级联；`media_files.task_id` 置 NULL），并 best-effort 清理暂存目录 `<downloadsDir>/task-<id>`；**不删除已发布媒体文件**，不改 library。返回 `{ok:true, id}`；排队/执行/等待态 → `409`（「任务正在执行或等待中，请先取消后再删除」）；不存在 → `404`。

@@ -187,13 +187,26 @@ export function register(app: FastifyInstance): void {
   });
 
   app.get('/api/tasks', async (request) => {
-    const query = request.query as { state?: unknown; kind?: unknown; limit?: unknown };
+    const query = request.query as {
+      state?: unknown;
+      kind?: unknown;
+      limit?: unknown;
+      offset?: unknown;
+    };
     const state = parseTaskStateQuery(query.state);
     const kind = typeof query.kind === 'string' && query.kind.trim() !== '' ? query.kind.trim() : null;
     const limitRaw = Number(query.limit ?? 50);
-    const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(Math.trunc(limitRaw), 1), 200) : 50;
-    const rows = queue.listTaskRows({ state, kind, limit });
-    return { tasks: rows.map(taskWithDramaTitle) };
+    const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(Math.trunc(limitRaw), 1), 1000) : 50;
+    const offsetRaw = Number(query.offset ?? 0);
+    const offset = Number.isFinite(offsetRaw)
+      ? Math.min(Math.max(Math.trunc(offsetRaw), 0), 100000)
+      : 0;
+    const rows = queue.listTaskRows({ state, kind, limit, offset });
+    return {
+      tasks: rows.map(taskWithDramaTitle),
+      total: queue.countTaskRows({ state, kind }),
+      counts: queue.taskStateCounts(kind),
+    };
   });
 
   app.get('/api/tasks/:id', async (request) => {

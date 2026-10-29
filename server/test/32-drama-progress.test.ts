@@ -2,11 +2,13 @@
  * B2: library-card ingestion progress on `GET /api/dramas`.
  *
  * Contract: every listed drama carries
- *   progress = { have, total, latestArchivedAt }
+ *   progress = { have, total, latestArchivedAt, missing }
  * where `have` is COUNT(DISTINCT media_files.episode_id), `total` is
- * `total_episodes` (1 for a movie without one), and `latestArchivedAt` is
- * MAX(media_files.archived_at). The aggregate must be one extra query for the
- * whole list (no N+1), and the field is present even when nothing is archived.
+ * `total_episodes` (1 for a movie without one), `latestArchivedAt` is
+ * MAX(media_files.archived_at), and `missing` sums the `missing_json` array
+ * lengths of the drama's enabled subscriptions (same accounting as
+ * `/api/home/summary`). Both aggregates are bulk queries for the whole list
+ * (no N+1), and the fields are present even when nothing is archived.
  *
  * Run: node --test server/test/32-drama-progress.test.ts
  */
@@ -69,6 +71,54 @@ function listedProgress(dramas: DramaDTO[], dramaId: number): DramaDTO['progress
   const drama = dramas.find((item) => item.id === dramaId);
   assert.ok(drama, `drama ${dramaId} missing from listDramas()`);
   return drama.progress;
+}
+
+let sourceSeq = 0;
+
+function insertSource(): number {
+  sourceSeq += 1;
+  const now = nowIso();
+  return run(
+    `INSERT INTO sources (channel_key, title, health, created_at, updated_at)
+     VALUES (?, ?, 'healthy', ?, ?)`,
+    `progress-fixture-${sourceSeq}`,
+    `进度测试频道 ${sourceSeq}`,
+    now,
+    now,
+  ).lastInsertRowid;
+}
+
+function insertSubscription(
+  dramaId: number,
+  missing: unknown,
+  options: { enabled?: boolean; rawMissing?: string } = {},
+): number {
+  const now = nowIso();
+  return run(
+    `INSERT INTO subscriptions (
+       drama_id, source_id, include_json, exclude_json, quality_pref, start_episode,
+       schedule_interval_seconds, timezone, enabled, rule_version, missing_json,
+       created_at, updated_at
+     ) VALUES (?, ?, '[]', '[]', NULL, NULL, 3600, 'Asia/Shanghai', ?, 1, ?, ?, ?)`,
+    dramaId,
+    insertSource(),
+    options.enabled === false ? 0 : 1,
+    options.rawMissing ?? JSON.stringify(missing),
+    now,
+    now,
+  ).lastInsertRowid;
+}
+
+function insertMissingDrama(title: string): number {
+  return run(
+    `INSERT INTO dramas (
+       title, year, aliases_json, total_episodes, status, poster_url, notes,
+       media_type, created_at, updated_at
+     ) VALUES (?, 2026, '[]', 40, 'watching', NULL, NULL, 'tv', ?, ?)`,
+    title,
+    nowIso(),
+    nowIso(),
+  ).lastInsertRowid;
 }
 
 /* ------------------------------------------------------------------ */
@@ -181,6 +231,69 @@ test('同一集的多个媒体文件只算一集（COUNT DISTINCT）', async () 
 });
 
 /* ------------------------------------------------------------------ */
+/* missing-episode aggregation                                        */
+/* ------------------------------------------------------------------ */
+
+test('启用订阅的 missing_json 长度进入 progress.missing', async () => {
+  const t = await createTestApp();
+  try {
+    const dramaId = insertMissingDrama('尚公主');
+    insertSubscription(dramaId, [
+      { season: 1, episode: 3 },
+      { season: 1, episode: 7 },
+      { season: 1, episode: 9 },
+    ]);
+
+    const progress = listedProgress(listDramas(), dramaId);
+    assert.ok(progress);
+    assert.equal(progress.missing, 3);
+    assert.equal(progress.total, 40);
+    assert.equal(progress.have, 0);
+  } finally {
+    await t.close();
+  }
+});
+
+test('多订阅按 drama 求和，disabled 订阅不计入', async () => {
+  const t = await createTestApp();
+  try {
+    const first = insertMissingDrama('多订阅剧 A');
+    const second = insertMissingDrama('多订阅剧 B');
+    insertSubscription(first, [
+      { season: 1, episode: 1 },
+      { season: 1, episode: 2 },
+    ]);
+    insertSubscription(first, [{ season: 1, episode: 5 }]);
+    insertSubscription(first, [{ season: 1, episode: 6 }], { enabled: false });
+    insertSubscription(second, [{ season: 2, episode: 4 }]);
+
+    const dramas = listDramas();
+    assert.equal(listedProgress(dramas, first)?.missing, 3);
+    assert.equal(listedProgress(dramas, second)?.missing, 1);
+  } finally {
+    await t.close();
+  }
+});
+
+test('无订阅、disabled 订阅或非法 missing_json 时 missing=0', async () => {
+  const t = await createTestApp();
+  try {
+    const noSubscription = insertMissingDrama('无订阅剧');
+    const disabledOnly = insertMissingDrama('禁用订阅剧');
+    insertSubscription(disabledOnly, [{ season: 1, episode: 1 }], { enabled: false });
+    const malformed = insertMissingDrama('脏数据剧');
+    insertSubscription(malformed, null, { rawMissing: '{not json' });
+
+    const dramas = listDramas();
+    assert.equal(listedProgress(dramas, noSubscription)?.missing, 0);
+    assert.equal(listedProgress(dramas, disabledOnly)?.missing, 0);
+    assert.equal(listedProgress(dramas, malformed)?.missing, 0);
+  } finally {
+    await t.close();
+  }
+});
+
+/* ------------------------------------------------------------------ */
 /* HTTP surface                                                       */
 /* ------------------------------------------------------------------ */
 
@@ -223,6 +336,36 @@ test('GET /api/dramas 返回 progress 字段且既有排序/字段不变', async
     const filtered = await t.client.get('/api/dramas?status=paused');
     assert.equal(filtered.status, 200);
     assert.equal((filtered.body as { dramas: DramaDTO[] }).dramas.length, 0);
+  } finally {
+    await t.close();
+  }
+});
+
+test('GET /api/dramas 返回 progress.missing', async () => {
+  const t = await createTestApp({ initialized: true });
+  try {
+    const login = await t.client.login('admin', 'test-password-123');
+    assert.equal(login.status, 200, JSON.stringify(login.body));
+
+    const created = await t.client.post('/api/dramas', {
+      title: '缺集接口剧',
+      totalEpisodes: 24,
+      year: 2026,
+      mediaType: 'tv',
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const dramaId = (created.body as { drama: DramaDTO }).drama.id;
+    insertSubscription(dramaId, [
+      { season: 1, episode: 2 },
+      { season: 1, episode: 11 },
+    ]);
+
+    const response = await t.client.get('/api/dramas');
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    const body = response.body as { dramas: DramaDTO[] };
+    const drama = body.dramas.find((item) => item.id === dramaId);
+    assert.ok(drama?.progress);
+    assert.equal(drama.progress.missing, 2);
   } finally {
     await t.close();
   }

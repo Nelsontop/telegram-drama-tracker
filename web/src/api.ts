@@ -64,6 +64,7 @@ import type {
   TaskDTO,
   TaskDeleteResult,
   TaskDetailDTO,
+  TaskPageDTO,
   TelegramDiagnostics,
   TelegramQr,
   TelegramStatusResponse,
@@ -663,6 +664,7 @@ interface ListTasksQuery {
   state?: string;
   kind?: string;
   limit?: number;
+  offset?: number;
 }
 
 /** Task rows carry numbers, while older JSON dumps used numeric strings. */
@@ -700,9 +702,29 @@ function normaliseTask(value: unknown): TaskDTO {
 async function listTasks(query: ListTasksQuery = {}): Promise<TaskDTO[]> {
   const data = await request<unknown>(
     'GET',
-    `/api/tasks${buildQuery({ state: query.state, kind: query.kind, limit: query.limit })}`,
+    `/api/tasks${buildQuery({ state: query.state, kind: query.kind, limit: query.limit, offset: query.offset })}`,
   );
   return unwrapList<unknown>(data, ['tasks']).map(normaliseTask);
+}
+
+/** Paginated variant: keeps `total` and server-computed per-state `counts`. */
+async function listTasksPage(query: ListTasksQuery = {}): Promise<TaskPageDTO> {
+  const data = await request<unknown>(
+    'GET',
+    `/api/tasks${buildQuery({ state: query.state, kind: query.kind, limit: query.limit, offset: query.offset })}`,
+  );
+  const record = asRecord(data);
+  const tasks = unwrapList<unknown>(record, ['tasks']).map(normaliseTask);
+  const counts: Record<string, number> = {};
+  for (const [state, value] of Object.entries(asRecord(record.counts))) {
+    const n = asNumber(value);
+    if (n !== undefined) counts[state] = n;
+  }
+  return {
+    tasks,
+    total: asNumber(record.total) ?? tasks.length,
+    counts,
+  };
 }
 
 async function getTask(id: number): Promise<TaskDetailDTO> {
@@ -1175,6 +1197,7 @@ export const api = {
   downloadMovieResource,
   // tasks / library / home
   listTasks,
+  listTasksPage,
   getTask,
   cancelTask,
   retryTask,

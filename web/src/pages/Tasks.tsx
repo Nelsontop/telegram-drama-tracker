@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, dramaPosterSrc, openEventStream, toApiError, type ApiError } from '../api.ts';
 import {
   basename,
@@ -20,6 +20,7 @@ import {
   AsyncSection,
   Button,
   Card,
+  ConfirmDialog,
   EmptyState,
   ErrorState,
   FlashBar,
@@ -37,6 +38,10 @@ import { Icon } from '../components/Icons.tsx';
 
 type TaskFilter = 'all' | 'active' | 'waiting' | 'error' | 'manual' | 'completed';
 type LiveMode = 'connecting' | 'sse' | 'polling';
+
+/** One page holds 100 tasks; refreshing after SSE keeps every loaded page. */
+const PAGE_SIZE = 100;
+const MAX_TASKS = 1000;
 
 const ACTIVE_STATES = new Set(['queued', 'downloading', 'verifying', 'archiving']);
 const WAITING_STATES = new Set([
@@ -220,7 +225,10 @@ function taskArchiveText(task: TaskDTO): string | null {
 
 export function TasksPage() {
   const [tasks, setTasks] = useState<TaskDTO[]>([]);
+  const [total, setTotal] = useState(0);
+  const [serverCounts, setServerCounts] = useState<Record<string, number>>({});
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
   const [live, setLive] = useState<LiveMode>('connecting');
   const [filter, setFilter] = useEnumSearchParam<TaskFilter>(
@@ -232,17 +240,51 @@ export function TasksPage() {
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
   const [expandedAttempts, setExpandedAttempts] = useState<Set<number>>(new Set());
   const [actionId, setActionId] = useState<number | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<TaskDTO | null>(null);
   const { flash, showFlash } = useFlash();
+  const loadedRef = useRef(0);
 
+  useEffect(() => {
+    loadedRef.current = tasks.length;
+  }, [tasks]);
+
+  /** Re-read the first N rows, where N keeps every already loaded page. */
   const load = useCallback(async (silent: boolean) => {
+    const limit = Math.min(Math.max(PAGE_SIZE, loadedRef.current), MAX_TASKS);
     try {
-      const list = await api.listTasks({ limit: 500 });
-      setTasks(list);
+      const page = await api.listTasksPage({ limit, offset: 0 });
+      setTasks(page.tasks);
+      setTotal(page.total);
+      setServerCounts(page.counts);
       setError(null);
     } catch (reason) {
       setError(toApiError(reason));
     } finally {
       if (!silent) setLoading(false);
+    }
+  }, []);
+
+  /** Manual refresh starts over from one page. */
+  const refresh = useCallback(async () => {
+    loadedRef.current = PAGE_SIZE;
+    await load(false);
+  }, [load]);
+
+  const loadMore = useCallback(async () => {
+    setLoadingMore(true);
+    try {
+      const page = await api.listTasksPage({ limit: PAGE_SIZE, offset: loadedRef.current });
+      setTasks((previous) => {
+        const seen = new Set(previous.map((task) => task.id));
+        return [...previous, ...page.tasks.filter((task) => !seen.has(task.id))];
+      });
+      setTotal(page.total);
+      setServerCounts(page.counts);
+      setError(null);
+    } catch (reason) {
+      setError(toApiError(reason));
+    } finally {
+      setLoadingMore(false);
     }
   }, []);
 
@@ -327,17 +369,23 @@ export function TasksPage() {
     };
   }, [load]);
 
-  const counts = useMemo(
-    () => ({
-      all: tasks.length,
-      active: tasks.filter((task) => ACTIVE_STATES.has(task.state)).length,
-      waiting: tasks.filter((task) => WAITING_STATES.has(task.state)).length,
-      error: tasks.filter((task) => ERROR_STATES.has(task.state)).length,
-      manual: tasks.filter((task) => MANUAL_STATES.has(task.state)).length,
-      completed: tasks.filter((task) => task.state === 'completed').length,
-    }),
-    [tasks],
-  );
+  // Tab counters come from the server (whole filtered set), not from the rows
+  // currently loaded — otherwise a tab would undercount before "load more".
+  const counts = useMemo(() => {
+    let active = 0;
+    let waiting = 0;
+    let failed = 0;
+    let manual = 0;
+    let completed = 0;
+    for (const [state, count] of Object.entries(serverCounts)) {
+      if (ACTIVE_STATES.has(state)) active += count;
+      else if (WAITING_STATES.has(state)) waiting += count;
+      else if (ERROR_STATES.has(state)) failed += count;
+      else if (MANUAL_STATES.has(state)) manual += count;
+      else if (state === 'completed') completed += count;
+    }
+    return { all: total, active, waiting, error: failed, manual, completed };
+  }, [serverCounts, total]);
 
   const visibleGroups = useMemo(() => {
     const keyword = query.trim().toLowerCase();
@@ -385,12 +433,6 @@ export function TasksPage() {
 
   const runTaskAction = async (task: TaskDTO, action: 'cancel' | 'retry' | 'delete') => {
     if (actionId !== null) return;
-    if (action === 'delete') {
-      const confirmed = window.confirm(
-        `只删除任务记录，不会删除已下载文件。确定删除任务 #${task.id}？`,
-      );
-      if (!confirmed) return;
-    }
     setActionId(task.id);
     try {
       if (action === 'cancel') await api.cancelTask(task.id);
@@ -416,6 +458,7 @@ export function TasksPage() {
       );
     } finally {
       setActionId(null);
+      if (action === 'delete') setDeleteTarget(null);
     }
   };
 
@@ -427,6 +470,8 @@ export function TasksPage() {
     { value: 'manual' as const, label: '待人工', count: counts.manual },
     { value: 'completed' as const, label: '已完成', count: counts.completed },
   ];
+
+  const canLoadMore = tasks.length < Math.min(total, MAX_TASKS);
 
   return (
     <>
@@ -446,7 +491,7 @@ export function TasksPage() {
               <span className="live-dot" aria-hidden="true" />
               {live === 'sse' ? '实时更新' : live === 'polling' ? '轮询兜底' : '连接中'}
             </span>
-            <Button variant="plain" icon="refresh" onClick={() => void load(false)}>
+            <Button variant="plain" icon="refresh" onClick={() => void refresh()}>
               刷新
             </Button>
           </>
@@ -488,7 +533,7 @@ export function TasksPage() {
 
       <div className="task-toolbar">
         <span className="muted">
-          共 {visibleGroups.length} 部剧 · {visibleGroups.reduce((sum, group) => sum + group.tasks.length, 0)} 个任务
+          共 {visibleGroups.length} 部剧 · {total} 个任务
         </span>
         <Button
           size="sm"
@@ -507,7 +552,7 @@ export function TasksPage() {
         </Card>
       ) : error ? (
         <Card>
-          <ErrorState error={error} onRetry={() => void load(false)} />
+          <ErrorState error={error} onRetry={() => void refresh()} />
         </Card>
       ) : visibleGroups.length > 0 ? (
         <div className="task-groups">
@@ -523,7 +568,7 @@ export function TasksPage() {
               onToggleAttempts={toggleAttempts}
               onCancel={(task) => void runTaskAction(task, 'cancel')}
               onRetry={(task) => void runTaskAction(task, 'retry')}
-              onDelete={(task) => void runTaskAction(task, 'delete')}
+              onDelete={setDeleteTarget}
             />
           ))}
         </div>
@@ -549,6 +594,26 @@ export function TasksPage() {
           />
         </Card>
       )}
+
+      {!loading && !error && canLoadMore ? (
+        <div className="task-load-more">
+          <Button variant="secondary" loading={loadingMore} onClick={() => void loadMore()}>
+            加载更多
+          </Button>
+        </div>
+      ) : null}
+
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        title="删除任务"
+        description="只删除任务记录，不会删除已下载文件。任务正在执行时需先取消。"
+        confirmLabel="删除"
+        loading={actionId !== null}
+        onConfirm={() => {
+          if (deleteTarget) void runTaskAction(deleteTarget, 'delete');
+        }}
+        onCancel={() => setDeleteTarget(null)}
+      />
     </>
   );
 }

@@ -110,7 +110,7 @@ export function ImportPage() {
           </div>
         </div>
         <div className="form-grid">
-          <Field label="旧项目目录" hint="留空使用默认目录">
+          <Field label="旧项目目录">
             <TextInput
               value={dir}
               autoComplete="off"

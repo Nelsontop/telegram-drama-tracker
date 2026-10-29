@@ -1,6 +1,7 @@
 import { existsSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import fastifyStatic, { type SetHeadersResponse } from '@fastify/static';
 import { loadConfig, type AppConfig } from './config.ts';
@@ -95,6 +96,38 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       return;
     }
     request.admin = admin;
+  });
+
+  /**
+   * Compress JSON API payloads on the fly (>=1 KiB, GET/HEAD only). Static
+   * assets are already pre-compressed by @fastify/static, and SSE hijacks the
+   * reply so it never reaches this hook.
+   */
+  app.addHook('onSend', async (request: FastifyRequest, reply: FastifyReply, payload: unknown) => {
+    if (request.method !== 'GET' && request.method !== 'HEAD') return payload;
+    const contentType = reply.getHeader('content-type');
+    if (typeof contentType !== 'string' || !contentType.toLowerCase().startsWith('application/json')) {
+      return payload;
+    }
+    if (reply.getHeader('content-encoding')) return payload;
+    if (typeof payload !== 'string' && !Buffer.isBuffer(payload)) return payload;
+    const raw = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
+    if (raw.length < 1024) return payload;
+
+    const accepted = String(request.headers['accept-encoding'] ?? '').toLowerCase();
+    const encoding = /\bbr\b/.test(accepted) ? 'br' : /\bgzip\b/.test(accepted) ? 'gzip' : null;
+    if (!encoding) return payload;
+
+    const compressed =
+      encoding === 'br'
+        ? brotliCompressSync(raw, {
+            params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 },
+          })
+        : gzipSync(raw, { level: 6 });
+    void reply.header('content-encoding', encoding);
+    void reply.header('vary', 'Accept-Encoding');
+    void reply.header('content-length', compressed.length);
+    return compressed;
   });
 
   app.setErrorHandler((error: unknown, request: FastifyRequest, reply: FastifyReply) => {

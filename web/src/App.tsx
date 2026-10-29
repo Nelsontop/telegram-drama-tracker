@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import { api, isUnauthorized, setUnauthorizedHandler, toApiError } from './api.ts';
 import { AppShell } from './components/AppShell.tsx';
 import { Button, EmptyState, PageHeader, Spinner } from './components/Ui.tsx';
@@ -6,17 +6,36 @@ import { Icon } from './components/Icons.tsx';
 import { RouterProvider, useRouter } from './router.tsx';
 import { SessionContext, type SessionValue } from './session.ts';
 import type { AdminDTO, SetupStatus } from './types.ts';
-import { BackupPage } from './pages/Backup.tsx';
-import { DramaDetailPage } from './pages/DramaDetail.tsx';
-import { HomePage } from './pages/Home.tsx';
-import { ImportPage } from './pages/Import.tsx';
-import { InventoryPage } from './pages/Inventory.tsx';
-import { LibraryPage } from './pages/Library.tsx';
 import { LoginPage } from './pages/Login.tsx';
-import { SettingsPage } from './pages/Settings.tsx';
 import { SetupPage } from './pages/Setup.tsx';
-import { SourcesPage } from './pages/Sources.tsx';
-import { TasksPage } from './pages/Tasks.tsx';
+
+// Authenticated pages are route-level chunks: the shell, login and setup stay
+// in the main bundle so first paint never waits for a page module.
+const HomePage = lazy(() => import('./pages/Home.tsx').then((module) => ({ default: module.HomePage })));
+const LibraryPage = lazy(() =>
+  import('./pages/Library.tsx').then((module) => ({ default: module.LibraryPage })),
+);
+const DramaDetailPage = lazy(() =>
+  import('./pages/DramaDetail.tsx').then((module) => ({ default: module.DramaDetailPage })),
+);
+const TasksPage = lazy(() =>
+  import('./pages/Tasks.tsx').then((module) => ({ default: module.TasksPage })),
+);
+const SourcesPage = lazy(() =>
+  import('./pages/Sources.tsx').then((module) => ({ default: module.SourcesPage })),
+);
+const InventoryPage = lazy(() =>
+  import('./pages/Inventory.tsx').then((module) => ({ default: module.InventoryPage })),
+);
+const ImportPage = lazy(() =>
+  import('./pages/Import.tsx').then((module) => ({ default: module.ImportPage })),
+);
+const BackupPage = lazy(() =>
+  import('./pages/Backup.tsx').then((module) => ({ default: module.BackupPage })),
+);
+const SettingsPage = lazy(() =>
+  import('./pages/Settings.tsx').then((module) => ({ default: module.SettingsPage })),
+);
 
 type BootState =
   | { phase: 'loading' }
@@ -80,7 +99,15 @@ function AuthedApp() {
   }, [path]);
   return (
     <AppShell>
-      <RouteContent path={path} />
+      <Suspense
+        fallback={
+          <div className="state" role="status">
+            <Spinner size="lg" />
+          </div>
+        }
+      >
+        <RouteContent path={path} />
+      </Suspense>
     </AppShell>
   );
 }

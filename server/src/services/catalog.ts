@@ -116,8 +116,9 @@ interface EpisodeRow {
 /* ------------------------------------------------------------------ DTOs */
 
 /**
- * Library-card ingestion progress. One aggregate query per list request (no N+1):
- * `have` is the number of distinct episodes with an archived media file.
+ * Library-card ingestion progress. Aggregated for the whole list in bulk (no N+1):
+ * `have` is the number of distinct episodes with an archived media file and
+ * `missing` sums `subscriptions.missing_json` of the drama's enabled subscriptions.
  */
 export interface DramaProgressDTO {
   have: number;
@@ -125,6 +126,8 @@ export interface DramaProgressDTO {
   total: number | null;
   /** `MAX(media_files.archived_at)` — null when nothing is archived yet. */
   latestArchivedAt: string | null;
+  /** Missing-episode count of enabled subscriptions; 0 without a subscription. */
+  missing: number;
 }
 
 export interface DramaDTO {
@@ -432,6 +435,25 @@ function archiveProgressByDrama(): Map<number, { have: number; latest: string | 
   return byDrama;
 }
 
+/**
+ * Missing episodes of every drama with at least one enabled subscription.
+ * Same accounting as `/api/home/summary` `missingTotal`: raw array length of
+ * `missing_json` (malformed JSON contributes 0).
+ */
+function missingByDrama(): Map<number, number> {
+  const rows = all<{ drama_id: number; missing_json: string }>(
+    'SELECT drama_id, missing_json FROM subscriptions WHERE enabled = 1',
+  );
+  const byDrama = new Map<number, number>();
+  for (const row of rows) {
+    const parsed = safeJsonParse<unknown>(row.missing_json, []);
+    if (!Array.isArray(parsed)) continue;
+    const dramaId = Number(row.drama_id);
+    byDrama.set(dramaId, (byDrama.get(dramaId) ?? 0) + parsed.length);
+  }
+  return byDrama;
+}
+
 export function listDramas(filter: DramaListFilter = {}): DramaDTO[] {
   const clauses: string[] = [];
   const params: (string | number | null)[] = [];
@@ -449,12 +471,14 @@ export function listDramas(filter: DramaListFilter = {}): DramaDTO[] {
     ...params,
   );
   const archived = archiveProgressByDrama();
+  const missing = missingByDrama();
   return rows.map((row) => {
     const aggregate = archived.get(row.id);
     return toDramaDto(row, {
       have: aggregate?.have ?? 0,
       total: resolveProgressTotal(row),
       latestArchivedAt: aggregate?.latest ?? null,
+      missing: missing.get(row.id) ?? 0,
     });
   });
 }
