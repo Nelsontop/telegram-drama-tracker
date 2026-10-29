@@ -73,6 +73,10 @@ interface SubscriptionRow {
   last_scan_at: string | null;
   next_run_at: string | null;
   missing_json: string;
+  /** 'primary' (drama rule) or 'fallback' (per-episode helper, migration 015). */
+  kind: string;
+  /** JSON `[{season,episode}]`; only meaningful for `kind='fallback'`. */
+  fallback_episodes_json: string;
   created_at: string;
   updated_at: string;
 }
@@ -476,8 +480,10 @@ function archiveProgressByDrama(): Map<number, { have: number; latest: string | 
  * `missing_json` (malformed JSON contributes 0).
  */
 function missingByDrama(): Map<number, number> {
+  // Fallbacks carry `missing_json='[]'`; filtering by kind keeps the totals
+  // primary-only even if a legacy row still holds a value.
   const rows = all<{ drama_id: number; missing_json: string }>(
-    'SELECT drama_id, missing_json FROM subscriptions WHERE enabled = 1',
+    "SELECT drama_id, missing_json FROM subscriptions WHERE enabled = 1 AND kind = 'primary'",
   );
   const byDrama = new Map<number, number>();
   for (const row of rows) {
@@ -571,7 +577,7 @@ export function deleteDrama(id: number): void {
 
 function getSubscriptionRowByDrama(dramaId: number): SubscriptionRow | undefined {
   return get<SubscriptionRow>(
-    'SELECT * FROM subscriptions WHERE drama_id = ? ORDER BY id ASC LIMIT 1',
+    "SELECT * FROM subscriptions WHERE drama_id = ? AND kind = 'primary' ORDER BY id ASC LIMIT 1",
     dramaId,
   );
 }
@@ -614,6 +620,90 @@ export function saveSubscription(dramaId: number, input: SubscriptionInput): Sub
     qualityPref: input.qualityPref,
     startEpisode: input.startEpisode,
   });
+  const requestedSignature = JSON.stringify({
+    include: input.include,
+    exclude: input.exclude,
+    qualityPref: input.qualityPref,
+    startEpisode: input.startEpisode,
+  });
+
+  // Source switch to a channel that already has a per-episode fallback row
+  // (migration 015): swap the two rows' roles in one transaction instead of
+  // rewriting `source_id`, which would violate UNIQUE(drama_id, source_id).
+  // Candidates and tasks stay attached to their original subscription row.
+  if (existing && existing.source_id !== input.sourceId) {
+    const promotedId = transaction(() => {
+      // Re-read inside the transaction so a concurrent switch cannot corrupt
+      // the pair (the loser sees a row that is no longer primary/fallback).
+      const currentPrimary = getSubscriptionRow(existing.id);
+      const target = get<SubscriptionRow>(
+        'SELECT * FROM subscriptions WHERE drama_id = ? AND source_id = ?',
+        dramaId,
+        input.sourceId,
+      );
+      if (
+        !currentPrimary ||
+        currentPrimary.kind !== 'primary' ||
+        !target ||
+        target.kind !== 'fallback'
+      ) {
+        return null;
+      }
+      const rulesChanged = rulesSignature(target) !== requestedSignature;
+      const ruleVersion = target.rule_version + (rulesChanged ? 1 : 0);
+      run(
+        `UPDATE subscriptions
+            SET kind = 'fallback', enabled = 0, fallback_episodes_json = '[]', updated_at = ?
+          WHERE id = ? AND kind = 'primary'`,
+        now,
+        currentPrimary.id,
+      );
+      const promoted = run(
+        `UPDATE subscriptions
+            SET kind = 'primary', source_id = ?, include_json = ?, exclude_json = ?,
+                quality_pref = ?, start_episode = ?, schedule_interval_seconds = ?,
+                timezone = ?, enabled = ?, rule_version = ?, updated_at = ?
+          WHERE id = ? AND kind = 'fallback'`,
+        input.sourceId,
+        JSON.stringify(input.include),
+        JSON.stringify(input.exclude),
+        input.qualityPref,
+        input.startEpisode,
+        input.scheduleIntervalSeconds,
+        input.timezone,
+        input.enabled ? 1 : 0,
+        ruleVersion,
+        now,
+        target.id,
+      );
+      if (promoted.changes !== 1) {
+        throw errors.internal('切换主订阅失败，请重试');
+      }
+      if (rulesChanged) {
+        run(
+          `INSERT INTO subscription_revisions (subscription_id, rule_version, rules_json, created_at)
+           VALUES (?, ?, ?, ?)`,
+          target.id,
+          ruleVersion,
+          rulesJson,
+          now,
+        );
+      }
+      return target.id;
+    });
+    if (promotedId !== null) {
+      const row = getSubscriptionRow(promotedId);
+      if (!row) throw errors.internal('保存订阅规则失败');
+      recordEvent({
+        category: 'subscription',
+        refType: 'subscription',
+        refId: row.id,
+        message: `已保存「${drama.title}」的订阅规则并切换主来源到「${source.title}」（版本 ${row.rule_version}）`,
+      });
+      return toSubscriptionDto(row);
+    }
+    // No fallback row to swap with: fall through to the regular source change.
+  }
 
   let subscriptionId: number;
   if (existing) {

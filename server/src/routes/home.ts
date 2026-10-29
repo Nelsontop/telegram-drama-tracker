@@ -44,8 +44,10 @@ export function register(app: FastifyInstance): void {
       telegramState = 'error';
     }
 
+    // Fallback subscriptions (migration 015) never contribute: coverage is the
+    // primary subscription's view (avoids double-counting the same episode).
     const missingTotal = all<{ missing_json: string }>(
-      'SELECT missing_json FROM subscriptions WHERE enabled = 1',
+      "SELECT missing_json FROM subscriptions WHERE enabled = 1 AND kind = 'primary'",
     ).reduce((total, row) => {
       try {
         const parsed = JSON.parse(row.missing_json) as unknown;

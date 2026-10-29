@@ -50,11 +50,21 @@ export interface SubscriptionRow {
   last_scan_at: string | null;
   next_run_at: string | null;
   missing_json: string;
+  /** 'primary' (drama rule) or 'fallback' (per-episode helper, migration 015). */
+  kind: string;
+  /** JSON `[{season,episode}]`; only meaningful for `kind='fallback'`. */
+  fallback_episodes_json: string;
   created_at: string;
   updated_at: string;
 }
 
 export interface MissingEpisode {
+  season: number;
+  episode: number;
+}
+
+/** Target episode of a fallback subscription. */
+interface FallbackEpisodeTarget {
   season: number;
   episode: number;
 }
@@ -97,6 +107,30 @@ function clampEnvInt(name: string, fallback: number, min: number, max: number): 
   const value = Number(raw);
   if (!Number.isFinite(value)) return fallback;
   return Math.min(max, Math.max(min, Math.trunc(value)));
+}
+
+/** Other sources a retired episode may be retried from (default 2). */
+function fallbackMaxSources(): number {
+  return clampEnvInt('FALLBACK_MAX_SOURCES', 2, 1, 5);
+}
+
+/** Parse `subscriptions.fallback_episodes_json`, dropping malformed entries. */
+function parseFallbackEpisodes(json: string | null | undefined): FallbackEpisodeTarget[] {
+  const parsed = safeJsonParse<unknown>(json ?? '[]', []);
+  if (!Array.isArray(parsed)) return [];
+  const targets: FallbackEpisodeTarget[] = [];
+  const seen = new Set<string>();
+  for (const item of parsed) {
+    if (typeof item !== 'object' || item === null) continue;
+    const { season, episode } = item as { season?: unknown; episode?: unknown };
+    if (typeof season !== 'number' || typeof episode !== 'number') continue;
+    if (!Number.isFinite(season) || !Number.isFinite(episode)) continue;
+    const key = `${season}x${episode}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    targets.push({ season: Math.trunc(season), episode: Math.trunc(episode) });
+  }
+  return targets;
 }
 
 /**
@@ -617,17 +651,22 @@ async function runSubscription(
     persistInitialCatchupRemaining(subscription.id, catchUpFinished ? 0 : catchUpRemainingAfter);
   }
 
+  // Fallbacks never publish drama coverage: `missing_json` stays empty so the
+  // home/list missing totals keep counting the primary subscription only.
   run(
     `UPDATE subscriptions
         SET last_scan_at = ?, next_run_at = ?, missing_json = ?, updated_at = ?
       WHERE id = ?`,
     now.toISOString(),
     nextRunAt,
-    JSON.stringify(coverage.missing),
+    subscription.kind === 'fallback' ? '[]' : JSON.stringify(coverage.missing),
     nowIso(),
     subscription.id,
   );
   persistSourceScanState(source.id, now);
+  // Hand-off to the task queue: the fallback has done its job as soon as every
+  // target episode has media or a live task.
+  completeFallbackIfSatisfied(subscription, drama, now);
 
   const matchedCandidates = countMatchedCandidates(subscription.id);
   const scanPrefix = options.manual ? '手动' : '订阅';
@@ -756,6 +795,252 @@ function taskEpisodeRef(task: TaskRow): { season: number | null; episode: number
   return { season: row?.season_number ?? null, episode: row?.episode_number ?? null };
 }
 
+const FALLBACK_EVENT_CATEGORY = 'episode.fallback';
+
+function fallbackTargetKey(target: FallbackEpisodeTarget): string {
+  return `${target.season}x${target.episode}`;
+}
+
+function fallbackTargetLabel(target: FallbackEpisodeTarget): string {
+  return `S${String(target.season).padStart(2, '0')}E${String(target.episode).padStart(2, '0')}`;
+}
+
+/**
+ * `true` when this source already failed for the episode: it has no usable
+ * candidate and at least one retired (rejected/excluded) candidate. A source
+ * with no candidate at all is not written off — it may simply not have been
+ * scanned yet or may post the episode later.
+ */
+function sourceExhaustedForTarget(
+  dramaId: number,
+  sourceId: number,
+  target: FallbackEpisodeTarget,
+): boolean {
+  const rows = all<{ review_state: string; verdict: string }>(
+    `SELECT review_state, verdict FROM candidates
+      WHERE drama_id = ? AND source_id = ? AND episode_number = ?
+        AND COALESCE(season_number, 1) = ?`,
+    dramaId,
+    sourceId,
+    target.episode,
+    target.season,
+  );
+  if (rows.length === 0) return false;
+  const usable = rows.some((row) => row.verdict === 'matched' || row.review_state === 'confirmed');
+  if (usable) return false;
+  return rows.some((row) => row.review_state === 'rejected' || row.verdict === 'excluded');
+}
+
+/**
+ * Per-episode automatic source fallback (docs/implementation/episode-fallback-plan.md).
+ *
+ * Called after an exhausted task was retired. The primary subscription is never
+ * touched: up to `FALLBACK_MAX_SOURCES` other configured sources get a short-lived
+ * `kind='fallback'` subscription that only tracks the failed episode. A source
+ * whose only candidate for this episode was already retired is never revived, so
+ * the chain always shrinks and cannot loop.
+ */
+function ensureFallbackSubscriptions(
+  task: TaskRow,
+  candidate: CandidateRow | undefined,
+  ref: { season: number | null; episode: number | null },
+  now: Date,
+): void {
+  if (task.drama_id === null || ref.season === null || ref.episode === null) return;
+  const drama = findDrama(task.drama_id);
+  // A movie is a single resource, not an episode gap.
+  if (!drama || drama.media_type === 'movie') return;
+  const primary = get<SubscriptionRow>(
+    "SELECT * FROM subscriptions WHERE drama_id = ? AND kind = 'primary' ORDER BY id ASC LIMIT 1",
+    drama.id,
+  );
+  if (!primary) return;
+
+  const target: FallbackEpisodeTarget = { season: ref.season, episode: ref.episode };
+  const targetLabel = fallbackTargetLabel(target);
+  const failedSourceId = candidate?.source_id ?? null;
+
+  // The failing source must stop scanning: a retired fallback is disabled and
+  // loses its targets so the next retirement can never re-enable it.
+  if (candidate) {
+    const failed = get<SubscriptionRow>(
+      'SELECT * FROM subscriptions WHERE id = ?',
+      candidate.subscription_id,
+    );
+    if (failed && failed.kind === 'fallback' && failed.enabled === 1) {
+      run(
+        `UPDATE subscriptions
+            SET enabled = 0, fallback_episodes_json = '[]', updated_at = ?
+          WHERE id = ? AND kind = 'fallback'`,
+        nowIso(),
+        failed.id,
+      );
+      recordEvent({
+        category: FALLBACK_EVENT_CATEGORY,
+        severity: 'warning',
+        refType: 'subscription',
+        refId: failed.id,
+        message: `备用订阅 #${failed.id} 补集失败，已停用（来源 #${failed.source_id}）`,
+        data: { subscriptionId: failed.id, dramaId: drama.id, ...target },
+      });
+    }
+  }
+
+  // The episode may have been filled by another source (or a manual task) while
+  // this task was retrying: no fallback is needed then.
+  if (
+    hasMedia(drama.id, target.season, target.episode) ||
+    hasLiveTask(drama.id, target.season, target.episode)
+  ) {
+    return;
+  }
+
+  const sources = all<{ id: number; title: string }>(
+    'SELECT id, title FROM sources WHERE id != ? AND id != ? ORDER BY id ASC',
+    primary.source_id,
+    failedSourceId ?? -1,
+  ).slice(0, fallbackMaxSources());
+
+  const enabledSources: { id: number; title: string }[] = [];
+  for (const source of sources) {
+    const existing = get<SubscriptionRow>(
+      'SELECT * FROM subscriptions WHERE drama_id = ? AND source_id = ?',
+      drama.id,
+      source.id,
+    );
+    if (existing) {
+      const targets = parseFallbackEpisodes(existing.fallback_episodes_json);
+      // A source whose only candidate for this episode was rejected by an
+      // earlier retirement has already failed: reviving it would recreate the
+      // loop the disable prevents. A source that merely stopped scanning
+      // (another subscription held a live task, or it finished) stays eligible.
+      if (sourceExhaustedForTarget(drama.id, source.id, target)) continue;
+      if (!targets.some((item) => fallbackTargetKey(item) === fallbackTargetKey(target))) {
+        targets.push(target);
+      }
+      run(
+        `UPDATE subscriptions
+            SET kind = 'fallback', enabled = 1, fallback_episodes_json = ?,
+                include_json = ?, exclude_json = ?, quality_pref = ?, start_episode = ?,
+                schedule_interval_seconds = ?, timezone = ?, next_run_at = NULL, updated_at = ?
+          WHERE id = ?`,
+        JSON.stringify(targets),
+        primary.include_json,
+        primary.exclude_json,
+        primary.quality_pref,
+        primary.start_episode,
+        primary.schedule_interval_seconds,
+        primary.timezone,
+        nowIso(),
+        existing.id,
+      );
+    } else {
+      run(
+        `INSERT INTO subscriptions
+           (drama_id, source_id, include_json, exclude_json, quality_pref, start_episode,
+            schedule_interval_seconds, timezone, enabled, rule_version, last_scan_at,
+            next_run_at, missing_json, kind, fallback_episodes_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 1, NULL, NULL, '[]', 'fallback', ?, ?, ?)`,
+        drama.id,
+        source.id,
+        primary.include_json,
+        primary.exclude_json,
+        primary.quality_pref,
+        primary.start_episode,
+        primary.schedule_interval_seconds,
+        primary.timezone,
+        JSON.stringify([target]),
+        nowIso(),
+        nowIso(),
+      );
+    }
+    enabledSources.push(source);
+  }
+
+  if (enabledSources.length === 0) {
+    recordEvent({
+      category: FALLBACK_EVENT_CATEGORY,
+      severity: 'warning',
+      refType: 'task',
+      refId: task.id,
+      message: `任务 #${task.id} 退休（${targetLabel}）无可用的备用源`,
+      data: { taskId: task.id, dramaId: drama.id, ...target, failedSourceId },
+    });
+    return;
+  }
+  recordEvent({
+    category: FALLBACK_EVENT_CATEGORY,
+    severity: 'warning',
+    refType: 'task',
+    refId: task.id,
+    message: `任务 #${task.id} 退休，已自动开启备用源补集：来源 ${enabledSources.map((source) => source.title).join('/')}，目标 ${targetLabel}`,
+    data: {
+      taskId: task.id,
+      dramaId: drama.id,
+      ...target,
+      primarySourceId: primary.source_id,
+      failedSourceId,
+      fallbackSourceIds: enabledSources.map((source) => source.id),
+      fallbackSourceNames: enabledSources.map((source) => source.title),
+    },
+  });
+}
+
+/**
+ * Disable a fallback subscription once every target episode has media or a live
+ * task. Tasks download independently, so a live task is a complete hand-off.
+ */
+function completeFallbackIfSatisfied(
+  subscription: SubscriptionRow,
+  drama: DramaRow,
+  now: Date,
+): void {
+  if (subscription.kind !== 'fallback') return;
+  const targets = parseFallbackEpisodes(subscription.fallback_episodes_json);
+  if (targets.length === 0) return;
+  const satisfied = targets.every(
+    (target) =>
+      hasMedia(drama.id, target.season, target.episode) ||
+      hasLiveTask(drama.id, target.season, target.episode),
+  );
+  if (!satisfied) return;
+  const result = run(
+    `UPDATE subscriptions
+        SET enabled = 0, fallback_episodes_json = '[]', updated_at = ?
+      WHERE id = ? AND kind = 'fallback'`,
+    nowIso(),
+    subscription.id,
+  );
+  if (result.changes !== 1) return;
+  recordEvent({
+    category: FALLBACK_EVENT_CATEGORY,
+    severity: 'info',
+    refType: 'subscription',
+    refId: subscription.id,
+    message: `备用订阅 #${subscription.id} 目标集已全部有任务/媒体，已自动停用`,
+    data: { subscriptionId: subscription.id, dramaId: drama.id, targets },
+  });
+}
+
+/**
+ * A fallback stops scanning as soon as its target has a live task, but that
+ * task can still fail. Subscription-driven retirement only runs while a
+ * subscription scans, so disabled fallbacks get a small sweep here: their failed
+ * tasks follow the same backoff → retire loop, and an exhausted one advances the
+ * episode to the next source (`ensureFallbackSubscriptions`).
+ */
+function sweepDisabledFallbackTasks(now: Date): void {
+  const rows = all<TaskRow>(
+    `SELECT t.* FROM download_tasks t
+       JOIN candidates c ON c.id = t.candidate_id
+       JOIN subscriptions s ON s.id = c.subscription_id
+      WHERE t.state = 'failed' AND s.kind = 'fallback' AND s.enabled = 0
+      ORDER BY t.id ASC
+      LIMIT 20`,
+  );
+  for (const task of rows) rebuildFailedTaskOrEscalate(task, now);
+}
+
 /** Candidate reason written when an exhausted task's auto candidate is retired. */
 export const RETIRED_CANDIDATE_REASON = '自动重试 3 次仍失败，已停用该候选（等待新的候选/来源）';
 
@@ -821,6 +1106,9 @@ function retireExhaustedTask(task: TaskRow, now: Date): boolean {
       candidateRetired: candidate !== undefined,
     },
   });
+  // Per-episode fallback (migration 015): a retired TV episode is retried from
+  // other configured sources; the primary subscription stays untouched.
+  ensureFallbackSubscriptions(task, candidate, ref, now);
   return true;
 }
 
@@ -910,12 +1198,21 @@ export function computeMissingEpisodes(
      ORDER BY season_number ASC, episode_number ASC`,
     subscription.id,
   );
+  // A fallback subscription exists only for the episodes recorded on it: any
+  // other candidate it happens to ingest must never become a task.
+  const fallbackTargets =
+    subscription.kind === 'fallback'
+      ? new Set(
+          parseFallbackEpisodes(subscription.fallback_episodes_json).map(fallbackTargetKey),
+        )
+      : null;
   const seen = new Set<string>();
   const missing: MissingEpisode[] = [];
   for (const candidate of rows) {
     const season = candidate.season_number ?? 1;
     const episode = candidate.episode_number as number;
     const key = `${season}x${episode}`;
+    if (fallbackTargets && !fallbackTargets.has(key)) continue;
     if (seen.has(key)) continue;
     seen.add(key);
     if (subscription.start_episode !== null && episode < subscription.start_episode) continue;
@@ -1269,6 +1566,8 @@ export async function tickScheduler(
       });
     }
   }
+  // Disabled fallbacks no longer scan, so their failed tasks are advanced here.
+  sweepDisabledFallbackTasks(now);
   return result;
 }
 
@@ -1295,7 +1594,7 @@ export interface ManualScanResult {
 
 export function findSubscriptionByDrama(dramaId: number): SubscriptionRow | undefined {
   return get<SubscriptionRow>(
-    'SELECT * FROM subscriptions WHERE drama_id = ? ORDER BY id ASC LIMIT 1',
+    "SELECT * FROM subscriptions WHERE drama_id = ? AND kind = 'primary' ORDER BY id ASC LIMIT 1",
     dramaId,
   );
 }
