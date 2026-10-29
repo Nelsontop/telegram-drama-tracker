@@ -225,6 +225,9 @@ interface Scene {
 async function createScene(spec: FixtureSpec): Promise<Scene> {
   const t = await createTestApp({ initialized: true, telegramReady: true });
   updateSettings({
+    // Synthetic MP4 fixtures are a few KB; the production 500 MiB floor would
+    // reject every candidate as "too small" and watch would answer no_match.
+    minDownloadSizeMb: 0,
     qqBotEnabled: true,
     qqBotGroupAllowlist: [],
     qqDefaultSourceId: null,

@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { createAdmin, createSession } from '../src/auth/store.ts';
 import { getDb } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
+import { updateSettings } from '../src/services/settings.ts';
 import {
   createTestApp,
   listFileFacts,
@@ -155,6 +156,9 @@ async function createScene(
   options: { totalEpisodes?: number | null } = {},
 ): Promise<Scene> {
   const t = await createTestApp({ telegramReady: true });
+  // Synthetic MP4 fixtures are a few KB; the production 500 MiB floor would
+  // reject every candidate as "too small" before the download path runs.
+  updateSettings({ minDownloadSizeMb: 0 });
   const admin = createAdmin('admin', PASSWORD);
   const session = createSession(admin.id);
   const cookie = `drama_session=${encodeURIComponent(session.token)}`;

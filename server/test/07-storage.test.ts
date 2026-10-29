@@ -9,6 +9,7 @@ import { nowIso } from '../src/lib/util.ts';
 import { buildMediaRelativePath } from '../src/services/archive.ts';
 import { ensureEpisode } from '../src/services/download.ts';
 import { reconcileOnStartup } from '../src/services/reconcile.ts';
+import { updateSettings } from '../src/services/settings.ts';
 import {
   createTestApp,
   listFileFacts,
@@ -137,6 +138,9 @@ function insertArchiveOp(input: {
 
 async function createScene(content: Buffer = makeMp4({ episode: 1, paddingBytes: 4096 })): Promise<Scene> {
   const t = await createTestApp({ telegramReady: true });
+  // Synthetic MP4 fixtures are a few KB; the production 500 MiB floor would
+  // reject every candidate as "too small" before the download path runs.
+  updateSettings({ minDownloadSizeMb: 0 });
   const admin = createAdmin('admin', PASSWORD);
   const session = createSession(admin.id);
   const cookie = `drama_session=${encodeURIComponent(session.token)}`;

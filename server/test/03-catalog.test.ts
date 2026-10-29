@@ -425,14 +425,23 @@ test('matcher 判定 matched / needs_review / excluded 且理由可解释', () =
   assert.equal(overTotal.verdict, 'excluded');
   assert.ok(overTotal.reason.includes('总集数'));
 
-  // 画质偏好：不符排除、未标注待核对、正文/文件名冲突待核对。
-  const qualityMiss = decide(
+  // 画质偏好是上限 + 降级顺序：低于偏好仍匹配并注明降级，未标注待核对，
+  // 高于上限排除，正文/文件名冲突待核对。
+  const qualityDowngrade = decide(
     matchContext({ qualityPref: '2160p' }),
     '庆余年 第二季 第12集 1080p',
   );
-  assert.equal(qualityMiss.verdict, 'excluded');
-  assert.ok(qualityMiss.reason.includes('1080p'));
-  assert.ok(qualityMiss.reason.includes('2160p'));
+  assert.equal(qualityDowngrade.verdict, 'matched');
+  assert.equal(qualityDowngrade.quality, '1080p');
+  assert.ok(qualityDowngrade.reason.includes('1080p'));
+  assert.ok(qualityDowngrade.reason.includes('2160p'));
+  assert.ok(qualityDowngrade.reason.includes('低于偏好') || qualityDowngrade.reason.includes('降级'));
+  const qualityAboveCeiling = decide(
+    matchContext({ qualityPref: '1080p' }),
+    '庆余年 第二季 第12集 2160p',
+  );
+  assert.equal(qualityAboveCeiling.verdict, 'excluded');
+  assert.ok(qualityAboveCeiling.reason.includes('高于画质偏好上限'));
   const qualityUnknown = decide(matchContext({ qualityPref: '2160p' }), '庆余年 第二季 第12集');
   assert.equal(qualityUnknown.verdict, 'needs_review');
   assert.ok(qualityUnknown.reason.includes('未标注画质'));
@@ -448,6 +457,39 @@ test('matcher 判定 matched / needs_review / excluded 且理由可解释', () =
   });
   assert.equal(episodeConflict.verdict, 'needs_review');
   assert.ok(episodeConflict.reason.includes('不一致'));
+});
+
+test('matcher 最小体积下限：小于下限排除，下限为 0/未知体积不排除', () => {
+  const text = '庆余年 第二季 第12集 2160p';
+  const smallSize = 256 * 1024;
+  const floor = 1024 * 1024;
+
+  // 正下限 + 小附件 → 直接排除，理由说明最小体积限制。
+  const belowFloor = decide(matchContext({}, { minFileSizeBytes: floor }), text, {
+    sizeBytes: smallSize,
+  });
+  assert.equal(belowFloor.verdict, 'excluded');
+  assert.ok(
+    belowFloor.reason.includes('最小下载限制') || belowFloor.reason.includes('体积'),
+    belowFloor.reason,
+  );
+
+  // 下限为 0 → 不因体积排除，走正常匹配。
+  const noFloor = decide(matchContext({}, { minFileSizeBytes: 0 }), text, {
+    sizeBytes: smallSize,
+  });
+  assert.equal(noFloor.verdict, 'matched');
+  assert.equal(noFloor.episodeNumber, 12);
+
+  // 下限未设置（undefined）→ 同样不因体积排除。
+  const unsetFloor = decide(matchContext(), text, { sizeBytes: smallSize });
+  assert.equal(unsetFloor.verdict, 'matched');
+
+  // 未知体积 + 正下限 → 不猜测，不因体积排除。
+  const unknownSize = decide(matchContext({}, { minFileSizeBytes: floor }), text, {
+    sizeBytes: null,
+  });
+  assert.equal(unknownSize.verdict, 'matched');
 });
 
 /* ------------------------------------------------------------------ */
@@ -773,7 +815,7 @@ test('包含词生效：修改规则后候选判定随之变化', async () => {
   }
 });
 
-test('画质偏好：不符排除、未标注待核对', async () => {
+test('画质偏好：低于偏好按降级匹配、未标注待核对', async () => {
   const harness = await setupCatalog();
   const { t } = harness;
   try {
@@ -786,21 +828,25 @@ test('画质偏好：不符排除、未标注待核对', async () => {
     assert.equal(findCandidate(result.candidates, 'm009').verdict, 'matched'); // 2160p
 
     const low1080 = findCandidate(result.candidates, 'm002');
-    assert.equal(low1080.verdict, 'excluded');
+    assert.equal(low1080.verdict, 'matched');
     assert.ok((low1080.reason ?? '').includes('1080p'));
-    assert.ok((low1080.reason ?? '').includes('偏好'));
+    assert.ok((low1080.reason ?? '').includes('2160p'));
+    assert.ok(
+      (low1080.reason ?? '').includes('低于偏好') || (low1080.reason ?? '').includes('降级'),
+    );
 
     const low720 = findCandidate(result.candidates, 'm012');
-    assert.equal(low720.verdict, 'excluded');
+    assert.equal(low720.verdict, 'matched');
     assert.ok((low720.reason ?? '').includes('720p'));
+    assert.ok((low720.reason ?? '').includes('2160p'));
 
     const unknownQuality = findCandidate(result.candidates, 'm004');
     assert.equal(unknownQuality.verdict, 'needs_review');
     assert.ok((unknownQuality.reason ?? '').includes('未标注画质'));
 
-    assert.equal(verdictCount(result.candidates, 'matched'), 3);
+    assert.equal(verdictCount(result.candidates, 'matched'), 21);
     assert.equal(verdictCount(result.candidates, 'needs_review'), 2);
-    assert.equal(verdictCount(result.candidates, 'excluded'), 20);
+    assert.equal(verdictCount(result.candidates, 'excluded'), 2);
   } finally {
     await t.close();
   }

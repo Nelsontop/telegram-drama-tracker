@@ -452,6 +452,8 @@ export interface RunSubscriptionOptions {
 interface RunSubscriptionOutcome {
   scanned: number;
   ingested: number;
+  /** All matched candidates of this subscription (not just new/changed rows). */
+  matchedCandidates: number;
   tasksCreated: number;
   taskIds: number[];
   upcomingCount: number;
@@ -702,6 +704,7 @@ async function runSubscription(
     return {
       scanned: scanMessages.length,
       ingested,
+      matchedCandidates,
       tasksCreated: queued.created,
       taskIds: queued.taskIds,
       upcomingCount: 0,
@@ -797,6 +800,7 @@ async function runSubscription(
   return {
     scanned: scanMessages.length,
     ingested,
+    matchedCandidates,
     tasksCreated,
     taskIds: queued.taskIds,
     upcomingCount: coverage.upcomingCount,
@@ -1671,6 +1675,12 @@ export async function tickScheduler(
 export interface ManualScanResult {
   scanned: number;
   ingested: number;
+  /**
+   * Matched candidates this subscription already holds (new + existing rows).
+   * `ingested` only counts new/changed rows, so a repeat scan of an already
+   * matched channel reports `0` there while this stays non-zero.
+   */
+  matchedCandidates: number;
   tasksCreated: number;
   taskIds: number[];
   /** Episodes beyond the aired boundary (unaired); never queued as tasks. */
@@ -1759,6 +1769,7 @@ export async function scanSubscriptionNow(
   return {
     scanned: outcome.scanned,
     ingested: outcome.ingested,
+    matchedCandidates: outcome.matchedCandidates,
     tasksCreated: outcome.tasksCreated,
     taskIds: outcome.taskIds,
     upcomingCount: outcome.upcomingCount,

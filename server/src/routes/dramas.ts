@@ -160,7 +160,9 @@ function buildScanHint(scan: ManualScanResult): ScanHint | null {
   // "缺集".
   if (scan.mediaType === 'movie') {
     if (scan.tasksCreated > 0) return null;
-    if (scan.ingested === 0) {
+    // `ingested` only counts new/changed rows: a repeat scan of an already
+    // matched movie has 0 there but still holds a candidate.
+    if (scan.ingested === 0 && scan.matchedCandidates === 0) {
       return {
         code: 'no_candidates_matched',
         message: `本次读取到 ${scan.scanned} 条消息，但没有匹配到电影资源：请检查剧名/别名与画质偏好`,
@@ -169,11 +171,13 @@ function buildScanHint(scan: ManualScanResult): ScanHint | null {
     }
     return {
       code: 'no_missing_to_queue',
-      message: `已发现 ${scan.ingested} 条电影候选，但未创建任务（可能已入库或已有进行中的任务）`,
+      message: `已发现 ${Math.max(scan.ingested, scan.matchedCandidates)} 条电影候选，但未创建任务（可能已入库或已有进行中的任务）`,
       suggestion: '如需重新下载，请先在任务中心确认现有任务状态',
     };
   }
-  if (scan.ingested === 0) {
+  // `ingested === 0` alone is not "no match": an unchanged channel re-scan
+  // re-reports the candidates that are already stored (matchedCandidates).
+  if (scan.ingested === 0 && scan.matchedCandidates === 0) {
     return {
       code: 'no_candidates_matched',
       message: `本次读取到 ${scan.scanned} 条消息，但没有匹配到新候选：请检查剧名/别名、包含/排除词与画质偏好`,
@@ -187,7 +191,7 @@ function buildScanHint(scan: ManualScanResult): ScanHint | null {
         : '';
     return {
       code: 'no_missing_to_queue',
-      message: `已发现 ${scan.ingested} 条候选，但没有可补的缺集（可能已入库或不在订阅范围内）${upcomingNote}`,
+      message: `已发现 ${Math.max(scan.ingested, scan.matchedCandidates)} 条候选，但没有可补的缺集（可能已入库或不在订阅范围内）${upcomingNote}`,
       suggestion:
         scan.upcomingCount > 0
           ? '未播出的集会等来源更新（或手动设置已播集数）后再补；可在「编辑剧集」填写已播集数'

@@ -91,7 +91,7 @@
 - 中文集数：`第12集`、`第 12 集`、`第十二集`（1–99）、`EP12`、`E12`、`S02E03`、`02x03`。
 - 季：`第2季`、`S02`、`Season 2`；缺省 season=1。
 - 画质：`2160p/4K`→`2160p`、`1080p`、`720p`、`480p`。
-- 包含词/排除词（大小写不敏感、全角转半角）；规则顺序：排除优先 → 包含（空数组视为通过）→ 集数可解析 → 画质偏好（若配置则需匹配）。
+- 包含词/排除词（大小写不敏感、全角转半角）；规则顺序：排除优先 → 包含（空数组视为通过）→ 集数可解析 → 画质偏好。画质偏好是**上限 + 降级顺序**：低于偏好的画质仍判定 `matched`（`reason` 注明「低于偏好 X，按降级顺序选用」，仅在无更高画质时选用）；高于偏好上限的画质 `excluded`；未标注画质且配置了偏好时 `needs_review`。
 - 判定：`matched`（确定） / `needs_review`（歧义：同名多剧、季号未知、集合附件（episodeRange 或 size 明显多集）、标签与画质冲突） / `excluded`（原因字符串）。
 - `verdict='needs_review'` 时不得自动建任务；`excluded` 保留原因。
 - 每条候选 `reason` 必须可解释（中文短句，说明为何命中/排除），`messageLink` 指向原消息。
@@ -118,7 +118,7 @@
 
 ### 手动扫描与手动任务（不等定时调度）
 
-- `POST /api/dramas/:id/scan` body `{queueMissing?: boolean}`（默认 true）→ 立即按订阅规则扫描来源（推进游标、写入候选、重算覆盖率），`queueMissing=true` 时同时为「有 matched/confirmed 候选的缺集」创建任务（`automated=0`，手动来源）。返回 `{scan:{scanned,ingested,tasksCreated,taskIds},subscription:{id,enabled}}`；无订阅规则 409；Telegram 未授权 409；维护态 409。
+- `POST /api/dramas/:id/scan` body `{queueMissing?: boolean}`（默认 true）→ 立即按订阅规则扫描来源（推进游标、写入候选、重算覆盖率），`queueMissing=true` 时同时为「有 matched/confirmed 候选的缺集」创建任务（`automated=0`，手动来源）。返回 `{scan:{scanned,ingested,matchedCandidates,tasksCreated,taskIds},subscription:{id,enabled}}`；无订阅规则 409；Telegram 未授权 409；维护态 409。`ingested` 只计本次新增/变化的候选行，`matchedCandidates` 是订阅已有 `verdict='matched'` 候选总数（只读、加法字段），用于区分「频道无命中」与「重复扫描无新行」。
 - `POST /api/dramas/:id/episodes/:season/:episode/download` body `{candidateId?: number, scan?: boolean}` → 为单集手动创建任务：优先使用已有 matched/confirmed 候选；没有时可自动刷新一次来源再查（`scan=false` 可关闭）；创建幂等键 `subscription:{subId}:episode:{season}x{episode}`，`automated=0`。已入库 409、无候选 409、候选待核对 409。返回 `{task, duplicate, candidate, scan}`（新建 201 / 重复 200）。
 - 手动任务与定时任务共用同一队列、租约与归档链路；暂停订阅后仍可手动扫描/补集（仅不产生自动任务）。
 

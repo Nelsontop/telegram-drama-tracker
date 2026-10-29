@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { all, get, run } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
 import { createTestApp, seedTelegramFixtures, type TestApp } from '../src/testing/harness.ts';
+import { updateSettings } from '../src/services/settings.ts';
 
 function channelFixture() {
   return {
@@ -27,6 +28,9 @@ function channelFixture() {
 }
 
 async function setupDrama(t: TestApp) {
+  // Synthetic MP4 fixtures are a few KB; the production 500 MiB floor would
+  // reject every candidate as "too small" before any task can be created.
+  updateSettings({ minDownloadSizeMb: 0 });
   const login = await t.client.login('admin', 'test-password-123');
   assert.equal(login.status, 200);
   const source = await t.client.post('/api/sources', { channel: '@test_channel' });

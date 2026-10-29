@@ -25,6 +25,7 @@ import {
 } from '../src/testing/harness.ts';
 import { all, get, run } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
+import { updateSettings } from '../src/services/settings.ts';
 import type { DramaDTO } from '../src/services/catalog.ts';
 import type { CoverageDTO } from '../src/services/coverage.ts';
 
@@ -69,6 +70,9 @@ interface DetailBody {
 
 async function createAuthedApp(): Promise<TestApp> {
   const t = await createTestApp({ initialized: true, telegramReady: true });
+  // Synthetic MP4 fixtures are a few KB; the production 500 MiB floor would
+  // reject every candidate as "too small" and observed episodes would stay 0.
+  updateSettings({ minDownloadSizeMb: 0 });
   const login = await t.client.login('admin', 'test-password-123');
   assert.equal(login.status, 200, JSON.stringify(login.body));
   return t;

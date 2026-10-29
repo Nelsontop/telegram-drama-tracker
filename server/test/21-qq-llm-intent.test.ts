@@ -8,7 +8,7 @@
  */
 
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { afterEach, test } from 'node:test';
 import { all, get, run } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
 import {
@@ -24,12 +24,14 @@ import {
   analyzeQqText,
   buildQqUserReplyTemplate,
   composeQqUserReply,
+  QQ_LLM_SYSTEM_PROMPT,
   resetQqLlmForTests,
   saveQqLlmApiKey,
   setQqLlmFetchForTests,
   type QqLlmFetch,
   type QqReplyFacts,
 } from '../src/services/qq/llm.ts';
+import { TITLE_TRANSLATION_SYSTEM_PROMPT, resetTitleTranslationCacheForTests } from '../src/services/qq/translate.ts';
 import {
   resetQqTransportForTests,
   setQqTransportForTests,
@@ -340,8 +342,15 @@ interface SceneOptions {
 }
 
 async function createScene(options: SceneOptions = {}): Promise<Scene> {
+  // Every test must start with an empty 24h title-translation cache: fake
+  // translations that return valid keywords would otherwise be served from
+  // cache and make LLM call-count assertions order-dependent.
+  resetTitleTranslationCacheForTests();
   const t = await createTestApp({ initialized: true, telegramReady: true });
   updateSettings({
+    // Synthetic MP4 fixtures are a few KB; the production 500 MiB floor would
+    // reject every candidate as "too small" and watch would answer no_match.
+    minDownloadSizeMb: 0,
     qqBotEnabled: true,
     qqBotGroupAllowlist: options.allowlist ?? [],
     qqDefaultSourceId: null,
@@ -375,6 +384,7 @@ async function createScene(options: SceneOptions = {}): Promise<Scene> {
     dispatch: (text, overrides) => handleIncomingMessage(nextMessage(text, overrides)),
     async close() {
       resetQqLlmForTests();
+      resetTitleTranslationCacheForTests();
       resetQqTransportForTests();
       await stopQqRuntime().catch(() => undefined);
       await t.close();
@@ -383,6 +393,10 @@ async function createScene(options: SceneOptions = {}): Promise<Scene> {
 }
 
 /* ================================================================== 1. 默认关闭 */
+
+afterEach(() => {
+  resetTitleTranslationCacheForTests();
+});
 
 test('LLM 默认关闭：规则解析、零模型调用、审计 source=rules', async () => {
   const scene = await createScene({ llmEnabled: false });
@@ -615,9 +629,10 @@ test('LLM watch：自然语言 → 建剧/订阅/任务，intent_source=llm 且 
     assert.equal(intent.error, null);
     assert.equal(typeof intent.latencyMs, 'number');
 
-    // 请求形态：单次 chat/completions，key 只在 Authorization 头。
-    assert.equal(scene.llm.calls.length, 1);
-    const call = scene.llm.lastCall();
+    // 请求形态：意图分类一次 + 搜索优先的译名关键词一次（slice 4），key 只在
+    // Authorization 头，两次都走同一个 chat/completions 端点。
+    assert.equal(scene.llm.calls.length, 2);
+    const call = scene.llm.calls[0]!;
     assert.equal(call.url, `${DEFAULT_BASE_URL}/chat/completions`);
     assert.equal(call.headers.Authorization, `Bearer ${LLM_KEY}`);
     assert.ok(!call.body.includes(LLM_KEY), 'key 不得出现在请求体中');
@@ -627,9 +642,22 @@ test('LLM watch：自然语言 → 建剧/订阅/任务，intent_source=llm 且 
     assert.equal(call.payload.stream, false);
     const messages = llmMessages(call);
     assert.equal(messages[0]?.role, 'system');
+    assert.equal(messages[0]?.content, QQ_LLM_SYSTEM_PROMPT, '第一次调用必须是意图分类');
     assert.equal(messages[1]?.role, 'user');
     assert.match(messages[1]?.content ?? '', /群消息：我想追一下测试剧/);
     assert.match(messages[1]?.content ?? '', /无待选候选/);
+
+    const translation = scene.llm.calls[1]!;
+    assert.equal(translation.url, `${DEFAULT_BASE_URL}/chat/completions`);
+    assert.equal(translation.headers.Authorization, `Bearer ${LLM_KEY}`);
+    assert.ok(!translation.body.includes(LLM_KEY), 'key 不得出现在请求体中');
+    const translationMessages = llmMessages(translation);
+    assert.equal(
+      translationMessages[0]?.content,
+      TITLE_TRANSLATION_SYSTEM_PROMPT,
+      '第二次调用是搜索关键词译名',
+    );
+    assert.match(translationMessages[1]?.content ?? '', /剧名：测试剧/);
 
     // 指令日志接口返回 intentSource + 解析后的 intent。
     const login = await scene.t.client.login('admin', 'test-password-123');
@@ -888,7 +916,11 @@ test('LLM 重试：第一次输出非法、第二次合法 → source=llm（只�
     const result = await scene.dispatch('我想看测试剧');
     assert.equal(result.kind, 'watch');
     assert.equal(result.state, 'done', JSON.stringify(result));
-    assert.equal(scene.llm.calls.length, 2, '非法输出后应重试一次');
+    // 分类调用共 2 次（非法输出后重试一次）；搜索优先的译名调用不计入重试预算。
+    const intentCalls = scene.llm.calls.filter(
+      (call) => llmMessages(call)[0]?.content === QQ_LLM_SYSTEM_PROMPT,
+    );
+    assert.equal(intentCalls.length, 2, '非法输出后应重试一次');
     const audit = latestCommand();
     assert.equal(audit.intent_source, 'llm');
     const intent = intentOf(audit);

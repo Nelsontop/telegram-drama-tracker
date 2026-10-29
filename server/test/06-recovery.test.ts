@@ -7,7 +7,7 @@ import { buildApp } from '../src/app.ts';
 import { createAdmin, createSession } from '../src/auth/store.ts';
 import { getDb } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
-import { resetSettingsCache } from '../src/services/settings.ts';
+import { resetSettingsCache, updateSettings } from '../src/services/settings.ts';
 import { createArchiveProgressReporter } from '../src/services/archive.ts';
 import { autoloadWorkers } from '../src/workers/registry.ts';
 import {
@@ -66,6 +66,9 @@ function getTask(taskId: number): any {
 
 async function createScene(content: Buffer = video(1)): Promise<Scene> {
   const t = await createTestApp({ telegramReady: true });
+  // Synthetic MP4 fixtures are a few KB; the production 500 MiB floor would
+  // reject every candidate as "too small" before the download path runs.
+  updateSettings({ minDownloadSizeMb: 0 });
   const admin = createAdmin('admin', PASSWORD);
   const session = createSession(admin.id);
   const cookie = `drama_session=${encodeURIComponent(session.token)}`;
@@ -327,10 +330,11 @@ test('VS06/task14: 恢复次数超过上限 → failed(lease_expired)', async ()
 test('VS06: 重启后回收过期租约（同 dataDir 重建 app）', async () => {
   const content = video(1);
   const scene = await createScene(content);
-  const taskId = await createTaskFor(scene);
   const dataDir = scene.t.dataDir;
   const config = scene.t.config;
+  let taskId = 0;
   try {
+    taskId = await createTaskFor(scene);
     // Crash window: an attempt was started, staging partially written.
     const stagingDir = path.join(config.downloadsDir, `task-${taskId}`, 'attempt-1');
     await mkdir(stagingDir, { recursive: true });
@@ -375,6 +379,9 @@ test('VS06: 重启后回收过期租约（同 dataDir 重建 app）', async () =
     }
   } finally {
     resetSettingsCache();
+    // The app is closed mid-test and rebuilt; a failure before that point must
+    // not leave this scene's app holding the module-global DB open.
+    await scene.t.app.close().catch(() => undefined);
     await rm(dataDir, { recursive: true, force: true });
   }
 });
@@ -712,10 +719,11 @@ test('VS06/task21: 归档 intent+temp 中断、目标未发布 → 复用暂存�
 test('VS06/task21: 已发布目标但 DB 未更新 + 重启 → 启动对账直接完成（不重下、不覆盖）', async () => {
   const content = video(1);
   const scene = await createScene(content);
-  const taskId = await createTaskFor(scene);
   const dataDir = scene.t.dataDir;
   const config = scene.t.config;
+  let taskId = 0;
   try {
+    taskId = await createTaskFor(scene);
     const taskRow = getTask(taskId);
     assert.ok(taskRow.episode_id);
     const { stagedPath } = await writeVerifiedStagingFor(config, taskId, content);
@@ -767,6 +775,9 @@ test('VS06/task21: 已发布目标但 DB 未更新 + 重启 → 启动对账直�
     }
   } finally {
     resetSettingsCache();
+    // The app is closed mid-test and rebuilt; a failure before that point must
+    // not leave this scene's app holding the module-global DB open.
+    await scene.t.app.close().catch(() => undefined);
     await rm(dataDir, { recursive: true, force: true });
   }
 });

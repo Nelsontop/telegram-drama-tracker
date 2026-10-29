@@ -22,6 +22,7 @@ import {
 } from '../src/testing/harness.ts';
 import { get, run } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
+import { updateSettings } from '../src/services/settings.ts';
 import type { DramaDTO } from '../src/services/catalog.ts';
 import type { CoverageDTO } from '../src/services/coverage.ts';
 
@@ -41,7 +42,13 @@ interface RecomputeBody {
 }
 
 interface ScanBody {
-  scan: { scanned: number; ingested: number; tasksCreated: number; taskIds: number[] };
+  scan: {
+    scanned: number;
+    ingested: number;
+    matchedCandidates: number;
+    tasksCreated: number;
+    taskIds: number[];
+  };
   subscription: { id: number; enabled: boolean };
   hint?: HintLike;
 }
@@ -50,6 +57,9 @@ async function createAuthedApp(
   options: Parameters<typeof createTestApp>[0] = {},
 ): Promise<TestApp> {
   const t = await createTestApp({ initialized: true, ...options });
+  // Synthetic MP4 fixtures are a few KB; the production 500 MiB floor would
+  // reject every candidate as "too small" and no task could ever be created.
+  updateSettings({ minDownloadSizeMb: 0 });
   const login = await t.client.login('admin', 'test-password-123');
   assert.equal(login.status, 200, JSON.stringify(login.body));
   return t;
@@ -304,6 +314,7 @@ test('立即扫描 hint：读到消息但没有候选命中 → no_candidates_ma
     const body = response.body as ScanBody;
     assert.equal(body.scan.scanned, 1);
     assert.equal(body.scan.ingested, 0);
+    assert.equal(body.scan.matchedCandidates, 0, '首次扫描零命中时没有已存候选');
     assert.ok(body.hint);
     assert.equal(body.hint.code, 'no_candidates_matched');
     assert.ok(body.hint.message.includes('1 条消息'), body.hint.message);
@@ -338,6 +349,84 @@ test('立即扫描 hint：正常创建任务时不返回 hint', async () => {
       dbCount('SELECT COUNT(*) AS total FROM download_tasks WHERE drama_id = ?', drama.id),
       1,
     );
+  } finally {
+    await t.close();
+  }
+});
+
+test('立即扫描 hint：重复扫描已有匹配候选 → no_missing_to_queue（不是 no_candidates_matched）', async () => {
+  const t = await createAuthedApp({ telegramReady: true });
+  try {
+    await seedTelegramFixtures(
+      t.dataDir,
+      singleMessageFixtures('repeat-channel', [
+        attachedMessage('m-r1', '庆余年 第01集 1080p'),
+        attachedMessage('m-r2', '庆余年 第02集 1080p'),
+      ]),
+    );
+    const sourceId = insertSource('repeat-channel');
+    const drama = await createDrama(t, { title: '庆余年', totalEpisodes: 4 });
+    await saveSubscription(t, drama.id, sourceId, { startEpisode: 1 });
+
+    const first = await t.client.post(`/api/dramas/${drama.id}/scan`, { queueMissing: true });
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    const firstBody = first.body as ScanBody;
+    assert.equal(firstBody.scan.ingested, 2);
+    assert.equal(firstBody.scan.tasksCreated, 2);
+    assert.equal(firstBody.hint, undefined);
+
+    // Repeat scan: the stored candidates are unchanged, so `ingested` is 0 —
+    // but they are still matched candidates, not "no match".
+    const repeat = await t.client.post(`/api/dramas/${drama.id}/scan`, { queueMissing: true });
+    assert.equal(repeat.status, 200, JSON.stringify(repeat.body));
+    const body = repeat.body as ScanBody;
+    assert.equal(body.scan.ingested, 0, '重复扫描没有新增/变化行');
+    assert.equal(body.scan.matchedCandidates, 2, '新增只读字段：订阅已有匹配候选总数');
+    assert.equal(body.scan.tasksCreated, 0);
+    assert.ok(body.hint, '无任务可建时应给出 hint');
+    assert.equal(body.hint.code, 'no_missing_to_queue');
+    assert.ok(!body.hint.message.includes('没有匹配到新候选'), body.hint.message);
+    assert.ok(body.hint.message.includes('已发现 2 条候选'), body.hint.message);
+    assert.ok(body.hint.message.includes('尚未播出'), body.hint.message);
+  } finally {
+    await t.close();
+  }
+});
+
+test('立即扫描 hint：电影重复扫描已有候选 → no_missing_to_queue（不是 no_candidates_matched）', async () => {
+  const t = await createAuthedApp({ telegramReady: true });
+  try {
+    await seedTelegramFixtures(
+      t.dataDir,
+      singleMessageFixtures('repeat-movie-channel', [
+        attachedMessage('m-mv1', '尚公主 2160p'),
+      ]),
+    );
+    const sourceId = insertSource('repeat-movie-channel');
+    const drama = await createDrama(t, {
+      title: '尚公主',
+      year: 2026,
+      totalEpisodes: 1,
+      mediaType: 'movie',
+    });
+    await saveSubscription(t, drama.id, sourceId);
+
+    const first = await t.client.post(`/api/dramas/${drama.id}/scan`, { queueMissing: true });
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    const firstBody = first.body as ScanBody;
+    assert.equal(firstBody.scan.tasksCreated, 1);
+    assert.equal(firstBody.hint, undefined);
+
+    const repeat = await t.client.post(`/api/dramas/${drama.id}/scan`, { queueMissing: true });
+    assert.equal(repeat.status, 200, JSON.stringify(repeat.body));
+    const body = repeat.body as ScanBody;
+    assert.equal(body.scan.ingested, 0);
+    assert.equal(body.scan.matchedCandidates, 1);
+    assert.equal(body.scan.tasksCreated, 0);
+    assert.ok(body.hint);
+    assert.equal(body.hint.code, 'no_missing_to_queue');
+    assert.ok(!body.hint.message.includes('没有匹配到电影资源'), body.hint.message);
+    assert.ok(body.hint.message.includes('已发现 1 条电影候选'), body.hint.message);
   } finally {
     await t.close();
   }

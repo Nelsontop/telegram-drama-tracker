@@ -14,6 +14,7 @@ import { createTestApp, makeMp4, seedTelegramFixtures, type TestApp } from '../s
 import { matchMessage, type MatchContext } from '../src/services/matcher.ts';
 import { computeCoverage } from '../src/services/coverage.ts';
 import { candidateRelativeTargetPath, movieRelativeTargetPath } from '../src/services/download.ts';
+import { updateSettings } from '../src/services/settings.ts';
 import type { DramaDTO } from '../src/services/catalog.ts';
 
 const CHANNEL_KEY = 'moviechannel';
@@ -54,6 +55,9 @@ interface Scene {
 
 async function createScene(): Promise<Scene> {
   const t = await createTestApp({ initialized: true, telegramReady: true });
+  // Synthetic MP4 fixtures are a few KB; drop the production 500 MiB floor so the
+  // E2E scenes exercise scanning/downloading instead of the size guard.
+  updateSettings({ minDownloadSizeMb: 0 });
   await seedTelegramFixtures(t.dataDir, {
     channels: [{ channelKey: CHANNEL_KEY, title: '电影频道', username: '@moviechannel' }],
     messages: {
@@ -144,12 +148,16 @@ test('电影匹配：无集号仍 matched（说明电影资源），大小/集�
   assert.match(matched.reason, /电影资源/);
   assert.equal(matched.quality, '2160p');
 
-  const mismatch = matchMessage(
+  const downgrade = matchMessage(
     movieContext({ rules: { ...movieContext().rules, qualityPref: '2160p' } }),
     { ...message, text: '尚公主 1080p' },
     { ...attachment, fileName: 'shang-gongzhu-1080p.mp4' },
   );
-  assert.equal(mismatch.verdict, 'excluded');
+  assert.equal(downgrade.verdict, 'matched');
+  assert.equal(downgrade.quality, '1080p');
+  assert.match(downgrade.reason, /1080p/);
+  assert.match(downgrade.reason, /2160p/);
+  assert.match(downgrade.reason, /低于偏好|降级/);
 
   const pack = matchMessage(movieContext(), { ...message, text: '尚公主 电影合集 2160p' }, attachment);
   assert.equal(pack.verdict, 'needs_review');

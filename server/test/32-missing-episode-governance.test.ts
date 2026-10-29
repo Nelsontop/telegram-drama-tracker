@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import { createAdmin, createSession } from '../src/auth/store.ts';
 import { getDb } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
+import { updateSettings } from '../src/services/settings.ts';
 import {
   maybeRunDailyReconcile,
   promoteWaitingTasks,
@@ -73,6 +74,9 @@ function insertSource(channelKey = CHANNEL_KEY): number {
 
 async function createScene(messages: MessageSpec[], channelKey = CHANNEL_KEY): Promise<Scene> {
   const t = await createTestApp({ telegramReady: true });
+  // Synthetic MP4 fixtures are a few KB; the production 500 MiB floor would
+  // reject every candidate as "too small" before the download path runs.
+  updateSettings({ minDownloadSizeMb: 0 });
   const admin = createAdmin('admin', PASSWORD);
   const session = createSession(admin.id);
   const cookie = `drama_session=${encodeURIComponent(session.token)}`;
@@ -186,6 +190,21 @@ test('包一/风险1: 同源两个订阅交替扫描，各自都能看到全部�
   try {
     const dramaA = scene.addDrama({ title: '剧A', totalEpisodes: 5, include: ['剧A'] });
     const dramaB = scene.addDrama({ title: '剧B', totalEpisodes: 10, include: ['剧B'] });
+    // Pre-migration cursor rows (no first-creation catch-up budget): this test
+    // isolates the per-subscription *one-page-per-tick* backfill model, not the
+    // initial 5-page sweep that would read page 3 on the very first tick.
+    const stamp = nowIso();
+    for (const subscriptionId of [dramaA.subscriptionId, dramaB.subscriptionId]) {
+      getDb()
+        .prepare(
+          `INSERT INTO subscription_cursors
+             (subscription_id, latest_cursor, latest_scanned_at, backfill_cursor,
+              backfill_scanned_at, backfill_done, backfill_pages,
+              initial_catchup_remaining, created_at, updated_at)
+           VALUES (?, NULL, NULL, NULL, NULL, 0, 0, 0, ?, ?)`,
+        )
+        .run(subscriptionId, stamp, stamp);
+    }
     const now = new Date();
     const future = new Date(now.getTime() + 3600_000);
     const past = new Date(now.getTime() - 60_000);
