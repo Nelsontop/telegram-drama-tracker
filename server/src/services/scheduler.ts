@@ -1,4 +1,6 @@
-import { all, get, run } from '../db/index.ts';
+import { rmSync } from 'node:fs';
+import path from 'node:path';
+import { all, get, run, transaction } from '../db/index.ts';
 import { recordEvent } from '../events.ts';
 import { nowIso, safeJsonParse } from '../lib/util.ts';
 import { getAdapter } from '../runtime.ts';
@@ -13,7 +15,7 @@ import {
   type MatchRules,
   type Quality,
 } from './matcher.ts';
-import { minDownloadSizeBytes } from './settings.ts';
+import { getSettings, minDownloadSizeBytes } from './settings.ts';
 import {
   candidateRelativeTargetPath,
   ensureEpisode,
@@ -754,16 +756,85 @@ function taskEpisodeRef(task: TaskRow): { season: number | null; episode: number
   return { season: row?.season_number ?? null, episode: row?.episode_number ?? null };
 }
 
+/** Candidate reason written when an exhausted task's auto candidate is retired. */
+export const RETIRED_CANDIDATE_REASON = '自动重试 3 次仍失败，已停用该候选（等待新的候选/来源）';
+
+/**
+ * Retire a task whose scheduler rebuild budget is exhausted.
+ *
+ * User policy (2026-10-29): an automatically-managed task that failed more than
+ * `SCHEDULER_REBUILD_HARD_CAP` times is deleted so it can never block the
+ * episode forever, and the candidate that fed it is disabled so the next scan
+ * does not immediately rebuild the same bad attachment.
+ *
+ * Human decisions win: a candidate the operator confirmed (`review_state` other
+ * than `auto`) is never disabled and the task keeps the `awaiting_manual` path.
+ * Returns `true` when the task was retired.
+ */
+function retireExhaustedTask(task: TaskRow, now: Date): boolean {
+  const candidate =
+    task.candidate_id === null
+      ? undefined
+      : get<CandidateRow>('SELECT * FROM candidates WHERE id = ?', task.candidate_id);
+  if (candidate && candidate.review_state !== 'auto') return false;
+  const ref = taskEpisodeRef(task);
+  const rebuilds = task.scheduler_rebuilds ?? 0;
+  const deleted = transaction(() => {
+    if (candidate) {
+      run(
+        `UPDATE candidates
+            SET verdict = 'excluded', review_state = 'rejected', reason = ?, updated_at = ?
+          WHERE id = ? AND review_state = 'auto'`,
+        RETIRED_CANDIDATE_REASON,
+        now.toISOString(),
+        candidate.id,
+      );
+    }
+    return run('DELETE FROM download_tasks WHERE id = ? AND state = ?', task.id, task.state);
+  });
+  if (deleted.changes !== 1) return false;
+  // The staging directory belongs to the task; its removal is best-effort (an
+  // operator may have mounted it read-only) and must never fail the scan.
+  try {
+    rmSync(path.join(getSettings().downloadsDir, `task-${task.id}`), {
+      recursive: true,
+      force: true,
+    });
+  } catch {
+    /* best effort */
+  }
+  recordEvent({
+    category: 'task.retired',
+    severity: 'warning',
+    refType: 'task',
+    refId: task.id,
+    message: candidate
+      ? `任务 #${task.id} 自动重试 ${rebuilds} 次仍失败，已自动删除并停用候选（等待新的候选/来源）`
+      : `任务 #${task.id} 自动重试 ${rebuilds} 次仍失败，已自动删除（无候选，等待新的候选/来源）`,
+    data: {
+      taskId: task.id,
+      dramaId: task.drama_id,
+      season: ref.season,
+      episode: ref.episode,
+      rebuilds,
+      candidateId: candidate?.id ?? null,
+      candidateRetired: candidate !== undefined,
+    },
+  });
+  return true;
+}
+
 /**
  * Re-queue one `failed` task with backoff, or escalate it to `awaiting_manual`
- * once the rebuild budget is exhausted. Awaiting-manual tasks are intentionally
- * left alone afterwards (they are not "live" for the download worker, but they
- * are also not rebuilt automatically).
+ * once the rebuild budget is exhausted. An exhausted task with an auto candidate
+ * is retired instead (see `retireExhaustedTask`); one with a human-confirmed
+ * candidate is intentionally left in manual handling.
  */
 function rebuildFailedTaskOrEscalate(task: TaskRow, now: Date): void {
   if (task.state !== 'failed') return;
   const rebuilds = task.scheduler_rebuilds ?? 0;
   if (rebuilds >= SCHEDULER_REBUILD_HARD_CAP) {
+    if (retireExhaustedTask(task, now)) return;
     const ref = taskEpisodeRef(task);
     const row = transitionTask(task, {
       state: 'awaiting_manual',
@@ -852,15 +923,27 @@ export function computeMissingEpisodes(
     if (episode > airedBoundary) continue;
     if (drama.total_episodes !== null && episode > drama.total_episodes) continue;
     if (hasMedia(drama.id, season, episode)) continue;
-    if (hasLiveTask(drama.id, season, episode)) continue;
     const idempotencyKey = `subscription:${subscription.id}:episode:${season}x${episode}`;
     const existingTask = get<TaskRow>(
       'SELECT * FROM download_tasks WHERE idempotency_key = ?',
       idempotencyKey,
     );
+    // Legacy cleanup (plan §3.2): `hasLiveTask` counts `awaiting_manual` as live,
+    // so an exhausted legacy task would keep the episode tracked forever. Retire
+    // it once its rebuild budget is spent; a human-confirmed candidate keeps the
+    // task in manual handling.
+    if (
+      existingTask?.state === 'awaiting_manual' &&
+      (existingTask.scheduler_rebuilds ?? 0) >= SCHEDULER_REBUILD_HARD_CAP
+    ) {
+      retireExhaustedTask(existingTask, now);
+      // Never queue in the scan that retired (or preserved) the task.
+      continue;
+    }
+    if (hasLiveTask(drama.id, season, episode)) continue;
     if (existingTask) {
-      // `failed` is retryable now; every other state (queued/downloading/.../
-      // awaiting_manual) already represents a tracked episode.
+      // `failed` is retryable now; every other state (queued/downloading/...)
+      // already represents a tracked episode.
       rebuildFailedTaskOrEscalate(existingTask, now);
       continue;
     }

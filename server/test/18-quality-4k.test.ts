@@ -19,8 +19,11 @@ import { get, run } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
 import {
   QUALITIES,
+  matchMessage,
   normalizeQuality,
   parseQualities,
+  parseQuality,
+  type MatchContext,
   type Quality,
 } from '../src/services/matcher.ts';
 import type { DramaDTO, SubscriptionDTO } from '../src/services/catalog.ts';
@@ -195,4 +198,60 @@ test('设置 qqDefaultQuality 接受 4K 别名并以 2160p 入库/回显', async
   } finally {
     await t.close();
   }
+});
+
+/* ------------------------------------------------------------------ */
+/* 裸 #画质标签（无 p 后缀）                                          */
+/* ------------------------------------------------------------------ */
+
+test('matcher.parseQuality：识别 #1080/#720/#480/#2160 话题标签，且不误吃连续数字', () => {
+  // 线上真实样本：source 1 的正文只带 `#1080`。
+  const liveText = '《恋爱博士》第二集02 #1080 #恋爱博士 #韩剧';
+  assert.equal(parseQuality(liveText), '1080p');
+  assert.deepEqual(parseQualities(liveText), ['1080p']);
+
+  assert.equal(parseQuality('第03集 #720'), '720p');
+  assert.equal(parseQuality('第03集 #480'), '480p');
+  assert.equal(parseQuality('第03集 #2160'), '2160p');
+  assert.equal(parseQuality('第03集 #4K'), '2160p');
+
+  // 只有带 `#` 的才当画质；裸数字（集号等）和更长的数字串都不是。
+  assert.equal(parseQuality('第1080集'), null);
+  assert.deepEqual(parseQualities('第1080集'), []);
+  assert.equal(parseQuality('第01集 #10801'), null);
+  assert.equal(parseQuality('第1080集 #1080'), '1080p');
+});
+
+test('matcher.matchMessage：#1080 低于 2160p 偏好时按降级规则 matched，而非 needs_review', () => {
+  const context: MatchContext = {
+    dramaTitle: '恋爱博士',
+    aliases: [],
+    rules: {
+      include: [],
+      exclude: [],
+      qualityPref: '2160p',
+      startEpisode: 1,
+      totalEpisodes: null,
+    },
+    knownSeasons: [1],
+    otherDramaTitles: [],
+  };
+  const message = {
+    messageKey: 'live-1080',
+    link: null,
+    text: '《恋爱博士》第二集02 #1080 #恋爱博士 #韩剧',
+    attachments: [],
+  };
+  const attachment = {
+    attachmentKey: 'live-1080-a1',
+    fileName: '恋爱博士-02.mp4',
+    sizeBytes: 200 * 1024 * 1024,
+  };
+
+  const decision = matchMessage(context, message, attachment);
+  assert.equal(decision.verdict, 'matched', JSON.stringify(decision));
+  assert.equal(decision.quality, '1080p');
+  assert.equal(decision.episodeNumber, 2);
+  assert.match(decision.reason, /低于偏好 2160p，按降级顺序选用/);
+  assert.doesNotMatch(decision.reason, /未标注画质/);
 });

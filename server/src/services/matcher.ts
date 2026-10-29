@@ -309,10 +309,13 @@ export function parseSeason(text: string): number | null {
 }
 
 const QUALITY_PATTERNS: { quality: Quality; pattern: RegExp }[] = [
-  { quality: '2160p', pattern: /2160p|4k|uhd/g },
-  { quality: '1080p', pattern: /1080p|fhd/g },
-  { quality: '720p', pattern: /720p/g },
-  { quality: '480p', pattern: /480p/g },
+  // Hashtag forms (`#1080`) are common on Telegram/QQ posts; `(?!\d)` keeps
+  // `#10801` from being read as a quality. Bare numbers without `#` (e.g.
+  // `第1080集`) stay non-qualities.
+  { quality: '2160p', pattern: /2160p|4k|uhd|#2160(?!\d)/g },
+  { quality: '1080p', pattern: /1080p|fhd|#1080(?!\d)/g },
+  { quality: '720p', pattern: /720p|#720(?!\d)/g },
+  { quality: '480p', pattern: /480p|#480(?!\d)/g },
 ];
 
 /** All distinct qualities in the text, ordered by their first occurrence. */

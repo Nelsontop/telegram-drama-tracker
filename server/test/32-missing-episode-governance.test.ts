@@ -511,7 +511,12 @@ test('包一/风险2: failed 任务按 10m→1h→6h 退避重建，超限转 aw
       );
     }
 
-    // One more failure exhausts the rebuild budget.
+    // One more failure exhausts the rebuild budget. The candidate is confirmed
+    // by the operator first: a human decision keeps the awaiting_manual path
+    // (auto candidates are retired instead — see 39-task-retirement.test.ts).
+    getDb()
+      .prepare("UPDATE candidates SET review_state = 'confirmed' WHERE subscription_id = ?")
+      .run(subscriptionId);
     failTask();
     const finalNow = new Date(expectedNow.getTime() + 60_000);
     scene.setNextRun(subscriptionId, new Date(finalNow.getTime() - 60_000));

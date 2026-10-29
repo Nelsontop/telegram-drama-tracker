@@ -803,6 +803,18 @@ function reconcileSubscriptionWindow(
       }
       if (!eligible) continue;
 
+      // Retired-candidate tombstone (scheduler task retirement): after the
+      // rebuild budget is exhausted the scheduler deletes the task and marks the
+      // candidate `review_state='rejected'` / `verdict='excluded'`. Reconciliation
+      // must not resurrect a task from that same attachment; a new attachment or
+      // source (different attachment_key) builds a fresh candidate and is not
+      // affected. Checked before the movie/episode dedupe so a rejected
+      // attachment cannot shadow a newer one for the same episode. Rejected
+      // attachments also do not count as gaps, so the daily reconcile stops
+      // re-alerting an episode the operator already retired.
+      const candidate = candidateKey(subscription.id, message.messageKey, attachment.attachmentKey);
+      if (candidate?.review_state === 'rejected' || candidate?.verdict === 'excluded') continue;
+
       if (isMovie) {
         if (movieHandled) continue;
         if (hasArchivedEpisode(drama.id, 1, 1)) continue;
@@ -810,7 +822,6 @@ function reconcileSubscriptionWindow(
         const idempotencyKey = `subscription:${subscription.id}:movie`;
         const existing = queue.getTaskByIdempotencyKey(idempotencyKey);
         if (existing && isTrackedTask(existing.state)) continue;
-        const candidate = candidateKey(subscription.id, message.messageKey, attachment.attachmentKey);
         recordGap({
           subscriptionId: subscription.id,
           sourceId,
@@ -847,7 +858,6 @@ function reconcileSubscriptionWindow(
       const idempotencyKey = `subscription:${subscription.id}:episode:${episodeKey}`;
       const existing = queue.getTaskByIdempotencyKey(idempotencyKey);
       if (existing && isTrackedTask(existing.state)) continue;
-      const candidate = candidateKey(subscription.id, message.messageKey, attachment.attachmentKey);
       recordGap({
         subscriptionId: subscription.id,
         sourceId,
