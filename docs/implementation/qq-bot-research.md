@@ -150,14 +150,14 @@ server/src/services/qq/
   超时/失败/队列不可用都继续向下走），这样元数据识别出的 movie/tv 能在**首次绑定前**生效。
   复用已有剧集不等待、不重复入队，也不会覆盖用户已编辑的元数据。
 - **媒体类型透传与自动识别回填（2026-10-27，task-11）**：`bind.ts` 的 `BindInput.mediaType` 传给
-  matcher（`movie` → 电影规则；`unknown`/`tv` → 剧集规则）。`unknown` 时先按 tv 规则扫描，
-  0 命中才对同一批来源跑 movie 规则（每源仍 ≤2 页/50 条，仅该兜底路径）；识别成功后用 CAS
-  `UPDATE dramas SET media_type=? WHERE id=? AND media_type='unknown'` 回填（**绝不覆盖用户手动设置**），
-  记 `metadata` 审计事件，并直接复用本次绑定结果建订阅（movie 走 scheduler 现有 movie 模式，只建一个
-  电影任务）。**类型回填只用于内部调度/审计，用户回复不再出现「自动识别/回填媒体类型」等技术说明。**
-  movie 剧只按 movie 规则绑定：带集号的文件视为电视剧，不误绑；显式 tv 的剧若只有电影整片文件，
-  no_match 用口语提示「另外发现有 N 个没有集号的电影文件…把类型改成电影」。复用已有剧（matched）且
-  类型仍为 unknown 时同样走识别+回填。
+  matcher（`movie` → 电影规则；`unknown`/`tv` → 剧集规则）。`unknown` 时先按 tv 规则做关键词搜索，
+  全部查询 0 命中才回退最近 2 页 × 50 条历史扫描；仍 0 命中才对同一批来源跑 movie 规则（同样搜索优先），
+  识别成功后用 CAS `UPDATE dramas SET media_type=? WHERE id=? AND media_type='unknown'` 回填
+  （**绝不覆盖用户手动设置**），记 `metadata` 审计事件，并直接复用本次绑定结果建订阅（movie 走
+  scheduler 现有 movie 模式，只建一个电影任务）。**类型回填只用于内部调度/审计，用户回复不再出现
+  「自动识别/回填媒体类型」等技术说明。** movie 剧只按 movie 规则绑定：带集号的文件视为电视剧，不误绑；
+  显式 tv 的剧若只有电影整片文件，no_match 用口语提示「另外发现有 N 个没有集号的电影文件…把类型改成
+  电影」。复用已有剧（matched）且类型仍为 unknown 时同样走识别+回填。
 - **立即扫描 fromLatest（2026-10-27，task-12）**：QQ 新建订阅后的立即扫描与「已有订阅重发」都调用
   `scanSubscriptionNow(subId, { fromLatest: true })`：本次从 `cursor=null`（**最新页**）开始扫描，仍受
   ≤2 页/50 条限制，ingest 最新候选并建任务；扫描结束**不覆盖 `sources.cursor_json`**（历史 backfill
@@ -212,13 +212,20 @@ server/src/services/qq/
 3. **已有订阅**：该剧已有 `subscription` → 直接启用并按现有规则扫描补集（回复“已存在，已启动补集”）。
 4. **来源匹配**（需求里的“查询现有订阅源”）：
    - 若设置里有 `defaultSourceId` → 优先；
-   - 否则对**已配置来源**各取最近 1–2 页（或复用最近一次扫描的候选），用现成 `matcher` 以 `include=[剧名+别名]` 统计 `matched` 候选数与可识别集数；
+   - 否则对**已配置来源**先做关键词搜索：按「剧名/别名 tagged + plain → LLM 翻译词 tagged + plain」的
+     顺序调用 `adapter.search`，命中交给现成 `matcher`（本查询关键词加入 include/别名）统计 `matched`
+     集数/可识别电影文件。每源有总预算（14 次调用 / 600 条消息 / 30s），主关键词阶段另有调用/消息/时间
+     上限（8 次 / 400 条 / 20s），翻译查询使用保留额度，但仍受总预算约束；达到上限的主关键词查询会被
+     跳过且不写入审计；
+   - **仅当所有查询都 0 命中**时才回退到最近 2 页 × 50 条的历史 `scan`；回退路径仍启用首次建剧的
+     100 页回补；
    - 选命中集数最多的来源；并列且差异明显不足时回复“找到 2 个可能来源：1) 频道A（3 集） 2) 频道B（2 集），回复 `选 2`”，不盲目绑定。
-5. **绑定与启动**：创建/更新 `subscription`（启用、默认画质取设置、`startEpisode=1`、调度间隔取默认）→ 调 `scanSubscriptionNow(subscriptionId, {queueMissing:true, fromLatest:true})`（**最新页扫描、不推进历史 cursor**，见 §3.3.1 task-12）→ `matched` 候选自动建任务（`needs_review` 不自动，汇总提示“有 N 条待人工确认”）。
+5. **绑定与启动**：创建/更新 `subscription`（启用、默认画质取设置、`startEpisode=1`、调度间隔取默认）→ 调 `scanSubscriptionNow(subscriptionId, {queueMissing:true, fromLatest:true})`（**最新页扫描、不推进历史 cursor**，见 §3.3.1 task-12）→ `matched` 候选自动建任务（`needs_review` 不自动，汇总提示“有 N 条待人工确认”）。真实搜索命中会把命中消息/关键词作为候选种子返回，供后续切片直接建候选并**跳过 100 页首次回补**；只有走历史回退路径时才保留 100 页回补。
 6. **无来源**：仍建剧但订阅不启用，回复“现有来源中没匹配到该剧，请先在网页添加频道/绑定来源”。
 7. **媒体类型与 no_match 说明（2026-10-27，task-11/13）**：绑定前读取 `dramas.media_type` 传给 matcher；
-   `unknown` 时先 tv 规则、0 命中再 movie 规则识别并 CAS 回填（见 §3.3.1，回填对用户不可见）。
-   逐个来源真实扫描后仍无命中时，回复用口语列出已看过的频道数量（`已经记下《X》，但我看了现有的 N 个
+   `unknown` 时先按 tv 规则做关键词搜索，0 命中再回退 2 页历史扫描，仍 0 命中才对同一批来源跑 movie
+   规则（同样搜索优先），识别成功后 CAS 回填（见 §3.3.1，回填对用户不可见）。
+   逐个来源关键词搜索（含历史回退）后仍无命中时，回复用口语列出已看过的频道数量（`已经记下《X》，但我看了现有的 N 个
    频道，暂时没找到它…`），有 `scanError` 时用「其中 K 个频道暂时打不开」概述（不出现错误码）；显式 tv
    的剧若 movie 规则能找到整片文件，追加「另外发现有 N 个没有集号的电影文件…」（不自动改类型、不自动建订阅）。
 

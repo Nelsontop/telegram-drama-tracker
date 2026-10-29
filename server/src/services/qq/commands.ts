@@ -76,6 +76,9 @@ export function stripMentions(text: string): string {
 function cleanInlineTitle(value: string): string {
   let title = normalizeCommandText(value);
   title = title.replace(QUOTE_CHARS, ' ');
+  // Users may type the hashtag form directly (`想看 #繁花`): the tag marker is
+  // not part of the title.
+  title = title.replace(/^[\s#]+/, '');
   title = title.replace(EDGE_PUNCT, ' ');
   return title.replace(/\s+/g, ' ').trim();
 }

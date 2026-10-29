@@ -120,6 +120,11 @@ export interface ScanArg {
   cachePrefix: string;
 }
 
+export interface SearchArg extends ScanArg {
+  /** Non-empty keyword; `inputFilter` + `searchType:'uncached'` are added by the probe. */
+  query: string;
+}
+
 export interface ScanAttachmentRow {
   attachmentKey: string;
   fileName: string;
@@ -944,6 +949,202 @@ export async function scanMessagesInPage(arg: ScanArg): Promise<ScanResult> {
     source: messageSource,
     historyCount,
     missingCount,
+  };
+}
+
+/**
+ * Search one page of channel messages by keyword and cache the raw messages for
+ * downloads.
+ *
+ * This probe is deliberately self-contained (no module-scope helpers): Playwright
+ * serialises the function body into the page, so any outer reference would be
+ * undefined there. The message/attachment mapping therefore duplicates the shape
+ * used by `scanMessagesInPage` on purpose.
+ *
+ * The known-working Web K call is
+ * `getHistory({ peerId, query, inputFilter: {_: 'inputMessagesFilterEmpty'}, searchType: 'uncached', limit, offsetId })`,
+ * which returns full message objects in `result.messages`. Unlike the history
+ * scan there is no `history`-mid fallback: if the page reports matches
+ * (`count > 0`) but yields no message objects, this fails closed instead of
+ * reporting a successful empty page.
+ */
+export async function searchMessagesInPage(arg: SearchArg): Promise<ScanResult> {
+  const isObj = (value: unknown): value is Record<string, unknown> =>
+    typeof value === 'object' && value !== null;
+  const fail = (code: PageFailureCode, reason: string): PageFailure => ({ ok: false, code, reason });
+
+  const w = window as unknown as {
+    appImManager?: { managers?: Record<string, unknown> };
+    __dramaAdapterMessages?: Map<string, unknown>;
+  };
+  const managers = w.appImManager?.managers;
+  if (!isObj(managers)) {
+    return fail('no_capability', '页面管理器 appImManager.managers 尚未就绪，无法搜索消息');
+  }
+  const messagesManager = isObj(managers.appMessagesManager)
+    ? managers.appMessagesManager
+    : undefined;
+  if (!messagesManager || typeof messagesManager.getHistory !== 'function') {
+    return fail('no_capability', '页面管理器缺少 appMessagesManager.getHistory，无法搜索消息');
+  }
+
+  const peerId = Number(arg.peerId);
+  if (!Number.isFinite(peerId)) return fail('no_capability', `无效的频道 peerId：${arg.peerId}`);
+  const query = typeof arg.query === 'string' ? arg.query.trim() : '';
+  if (!query) return fail('no_capability', '搜索请求缺少关键词，已拒绝空查询');
+
+  let result: unknown;
+  try {
+    const getHistory = messagesManager.getHistory as unknown as (
+      options: Record<string, unknown>,
+    ) => Promise<unknown>;
+    // `searchType: 'uncached'` is what makes the current Web K build populate
+    // `result.messages`; without it search degrades to the cached history shape
+    // (mids only) and no message objects are returned. See
+    // docs/implementation/diagnostics-0messages.md §2 V5.
+    result = await getHistory.call(messagesManager, {
+      peerId,
+      query,
+      inputFilter: { _: 'inputMessagesFilterEmpty' },
+      searchType: 'uncached',
+      limit: arg.limit,
+      offsetId: arg.offsetId,
+    });
+  } catch (error) {
+    return fail('unknown', `搜索频道消息失败：${String((error as Error)?.message ?? error)}`);
+  }
+  if (!isObj(result)) return fail('unknown', '搜索频道消息返回了无法识别的结果');
+
+  if (isObj(result.flood)) {
+    const flood = result.flood;
+    const seconds =
+      Number(flood.seconds) ||
+      Number(flood.wait) ||
+      Number(flood.remaining) ||
+      Number(flood.next_rate) ||
+      0;
+    return {
+      ...fail('flood_wait', 'Telegram 限制搜索频率，请稍后重试'),
+      floodWaitSeconds: seconds || 60,
+    };
+  }
+
+  const rawCount = Number(result.count);
+  const reportedCount = Number.isFinite(rawCount) && rawCount > 0 ? rawCount : 0;
+  const countKnown = Number.isFinite(rawCount);
+  const rawMessages = Array.isArray(result.messages) ? (result.messages as unknown[]) : [];
+
+  if (!w.__dramaAdapterMessages) w.__dramaAdapterMessages = new Map<string, unknown>();
+  const cache = w.__dramaAdapterMessages;
+
+  const rows: ScanMessageRow[] = [];
+  const pageMids: number[] = [];
+  for (const raw of rawMessages) {
+    if (!isObj(raw)) continue;
+    const mid = Number(raw.mid);
+    if (!Number.isFinite(mid)) continue;
+    pageMids.push(mid);
+    cache.set(`${arg.cachePrefix}:${mid}`, raw);
+    for (const key of cache.keys()) {
+      if (cache.size <= 4000) break;
+      cache.delete(key);
+    }
+
+    const media = isObj(raw.media) ? raw.media : null;
+    const documentMedia = media && isObj(media.document) ? media.document : null;
+    const attachments: ScanAttachmentRow[] = [];
+    if (documentMedia) {
+      const documentId = documentMedia.id;
+      const attributes = Array.isArray(documentMedia.attributes) ? documentMedia.attributes : [];
+      let fileName = '';
+      const mimeType =
+        typeof documentMedia.mime_type === 'string' ? documentMedia.mime_type : null;
+      const sizeBytes =
+        typeof documentMedia.size === 'number' && Number.isFinite(documentMedia.size)
+          ? documentMedia.size
+          : null;
+      for (const attribute of attributes) {
+        if (!isObj(attribute)) continue;
+        if (
+          attribute._ === 'documentAttributeFilename' &&
+          typeof attribute.file_name === 'string'
+        ) {
+          fileName = attribute.file_name;
+        }
+      }
+      if (!fileName) {
+        const extension =
+          mimeType === 'video/mp4'
+            ? '.mp4'
+            : mimeType === 'video/x-matroska'
+              ? '.mkv'
+              : mimeType === 'video/webm'
+                ? '.webm'
+                : '';
+        fileName = `telegram-${String(documentId ?? mid)}${extension}`;
+      }
+      attachments.push({
+        attachmentKey: String(documentId ?? mid),
+        fileName,
+        sizeBytes,
+        mimeType,
+      });
+    }
+
+    rows.push({
+      mid,
+      id: typeof raw.id === 'number' ? raw.id : null,
+      text: typeof raw.message === 'string' ? raw.message : '',
+      date: typeof raw.date === 'number' ? raw.date : null,
+      attachments,
+    });
+  }
+
+  if (rows.length === 0) {
+    if (reportedCount > 0) {
+      // Never turn "the page says there are matches" into "search succeeded with
+      // 0 results": that is the silent-fake-success class of bug this adapter
+      // fails closed on.
+      return fail(
+        'web_changed',
+        `搜索返回 ${reportedCount} 条命中，但页面没有给出可解析的消息对象（result.messages 为空或全部不可识别）；` +
+          '拒绝把 0 条当成搜索成功（Web 构建可能变更或 searchType 不再返回 messages）',
+      );
+    }
+    if (!countKnown) {
+      // No matches reported and no usable count: the result shape is unreadable,
+      // so a "successful empty page" cannot be proven.
+      return fail(
+        'web_changed',
+        '搜索结果既没有 count 也没有可解析的 messages；无法确认这是空结果还是页面结构变更',
+      );
+    }
+    return {
+      ok: true,
+      rows: [],
+      count: 0,
+      // 0 matches means there is nothing left to page through.
+      isEndTop: true,
+      firstMid: null,
+      lastMid: null,
+      source: 'messages',
+      historyCount: 0,
+      missingCount: 0,
+    };
+  }
+
+  const isEnd = result.isEnd;
+  const isEndTop = typeof isEnd === 'boolean' ? isEnd : isObj(isEnd) && Boolean(isEnd.top);
+  return {
+    ok: true,
+    rows,
+    count: rows.length,
+    isEndTop,
+    firstMid: pageMids.length > 0 ? pageMids[0]! : rows[0]!.mid,
+    lastMid: pageMids.length > 0 ? pageMids[pageMids.length - 1]! : rows[rows.length - 1]!.mid,
+    source: 'messages',
+    historyCount: 0,
+    missingCount: 0,
   };
 }
 

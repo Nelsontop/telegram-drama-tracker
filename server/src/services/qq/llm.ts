@@ -494,6 +494,104 @@ function fallbackIntent(
   };
 }
 
+/* ------------------------------------- generic chat-completion transport helper */
+
+export interface QqChatCompletionRequest {
+  /** System prompt (versioned in code, never user data). */
+  system: string;
+  /** User message: only public, non-secret content. */
+  user: string;
+  maxTokens?: number;
+  /** Overrides the configured timeout; never exceeds `config.timeoutMs`. */
+  timeoutMs?: number;
+  temperature?: number;
+  /** Optional group context for the OpenCode Go session header. */
+  groupOpenId?: string;
+}
+
+export type QqChatCompletionResult =
+  | { ok: true; content: string; model: string }
+  | { ok: false; error: string };
+
+/**
+ * Generic, non-throwing chat-completions request that reuses the QQ LLM config,
+ * injected fetch (`setQqLlmFetchForTests`), timeout, auth headers and provider
+ * session header. It returns the raw `choices[0].message.content`; each caller
+ * is responsible for validating it. `analyzeQqText` keeps its own request loop
+ * (retry semantics), so its behavior is unchanged.
+ */
+export async function requestQqChatCompletion(
+  input: QqChatCompletionRequest,
+): Promise<QqChatCompletionResult> {
+  const config = loadQqLlmConfig();
+  if (config.enabled !== true) return { ok: false, error: 'LLM 未启用' };
+  if (config.apiKey === '') return { ok: false, error: '未配置 API Key' };
+
+  const requestedTimeout = Number(input.timeoutMs);
+  const timeoutMs = Number.isFinite(requestedTimeout)
+    ? Math.max(100, Math.min(Math.trunc(requestedTimeout), config.timeoutMs))
+    : config.timeoutMs;
+  const groupOpenId = typeof input.groupOpenId === 'string' ? input.groupOpenId.trim() : '';
+  const body = JSON.stringify({
+    model: config.model,
+    temperature: Number.isFinite(Number(input.temperature)) ? Number(input.temperature) : 0,
+    max_tokens:
+      Number.isFinite(Number(input.maxTokens)) && Number(input.maxTokens) > 0
+        ? Math.trunc(Number(input.maxTokens))
+        : MAX_TOKENS,
+    stream: false,
+    messages: [
+      { role: 'system', content: String(input.system ?? '') },
+      { role: 'user', content: String(input.user ?? '') },
+    ],
+  });
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    try {
+      controller.abort();
+    } catch {
+      /* already aborted */
+    }
+  }, timeoutMs);
+  const fetchImpl = injectedFetch ?? defaultFetch;
+  try {
+    const response = await fetchImpl(chatCompletionsUrl(config.baseUrl), {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${config.apiKey}`,
+        'Content-Type': 'application/json',
+        'User-Agent': QQ_LLM_USER_AGENT,
+        ...providerHeaders(config.baseUrl, groupOpenId),
+      },
+      body,
+      signal: controller.signal,
+    });
+    if (!response || response.ok !== true) {
+      const status = typeof response?.status === 'number' ? response.status : 0;
+      return { ok: false, error: status > 0 ? `HTTP ${status}` : '请求失败' };
+    }
+    let raw = '';
+    try {
+      raw = await response.text();
+    } catch {
+      return { ok: false, error: '响应读取失败' };
+    }
+    if (typeof raw !== 'string') raw = '';
+    if (raw.length > MAX_RESPONSE_CHARS) raw = raw.slice(0, MAX_RESPONSE_CHARS);
+    const content = extractMessageContent(raw);
+    if (content === null) return { ok: false, error: '响应缺少内容' };
+    return { ok: true, content, model: config.model };
+  } catch (error) {
+    const rawMessage = error instanceof Error ? error.message : String(error ?? '');
+    const detail = sanitizeQqLlmAuditText(rawMessage, 80, [config.apiKey]) ?? '';
+    const timedOut = controller.signal.aborted || /abort|timeout|timed?\s*out/i.test(detail);
+    return { ok: false, error: timedOut ? '请求超时' : '请求失败' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /* ----------------------------------------------------------------- analysis */
 
 type LlmAttemptOutcome =

@@ -13,6 +13,7 @@ import {
   type QrInfo,
   type ScanPage,
   type ScanRequest,
+  type SearchRequest,
   type TelegramStatus,
   type WebAdapter,
   type WebMessage,
@@ -293,6 +294,41 @@ export class MockTelegramAdapter implements WebAdapter {
         path.join(this.fixtureDir, 'messages.json'),
       )) ?? {};
     const all = messagesByChannel[request.channelKey] ?? [];
+    const limit = Math.min(request.limit ?? 20, 100);
+    const offset = request.cursor ? Number.parseInt(request.cursor, 10) : 0;
+    const start = Number.isFinite(offset) && offset > 0 ? offset : 0;
+    const slice = all.slice(start, start + limit);
+    const next = start + limit < all.length ? String(start + limit) : null;
+    return {
+      messages: slice.map((message) => this.toMessage(request.channelKey, message, faults)),
+      nextCursor: next,
+      end: next === null,
+      buildFingerprint: await this.buildFingerprint(),
+    };
+  }
+
+  /**
+   * Fixture keyword search: case-insensitive substring over message text, so a
+   * query `#tag` finds `#tag` and a plain `tag` also matches `#tag`. Paging uses
+   * the same numeric offset cursor as `scan`.
+   */
+  async search(request: SearchRequest): Promise<ScanPage> {
+    await this.ensureReady();
+    const faults = await this.faults();
+    if (faults.unauthorized) throw new AdapterError('unauthorized', '授权已失效');
+    if (faults.networkDown) throw new AdapterError('network', '模拟网络中断');
+    if (faults.floodWaitSeconds) {
+      throw new AdapterError('flood_wait', 'Telegram 请求过于频繁', faults.floodWaitSeconds);
+    }
+    const needle = typeof request.query === 'string' ? request.query.trim().toLowerCase() : '';
+    if (!needle) throw new AdapterError('unsupported', '搜索关键词不能为空');
+    const messagesByChannel =
+      (await readJsonIfExists<Record<string, MockMessageFixture[]>>(
+        path.join(this.fixtureDir, 'messages.json'),
+      )) ?? {};
+    const all = (messagesByChannel[request.channelKey] ?? []).filter((message) =>
+      (message.text ?? '').toLowerCase().includes(needle),
+    );
     const limit = Math.min(request.limit ?? 20, 100);
     const offset = request.cursor ? Number.parseInt(request.cursor, 10) : 0;
     const start = Number.isFinite(offset) && offset > 0 ? offset : 0;

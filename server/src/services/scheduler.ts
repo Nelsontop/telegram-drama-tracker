@@ -265,6 +265,40 @@ function persistInitialCatchupRemaining(subscriptionId: number, remaining: numbe
 }
 
 /**
+ * Search-first discovery (slice 4): anchor the hourly backfill at the *oldest*
+ * search hit so it continues towards older history instead of re-sweeping from
+ * the channel head. Also clears the first-creation catch-up budget, because the
+ * search already located the older episodes (`runSubscription` then queues their
+ * tasks immediately).
+ *
+ * `cursor` is a Telegram message id; anything non-numeric (mock/fixture keys) is
+ * ignored — a bogus position would make the next sweep skip real messages.
+ */
+export function seedSubscriptionBackfill(subscriptionId: number, cursor: string | null): void {
+  const raw = String(cursor ?? '').trim();
+  if (!/^\d+$/.test(raw)) return;
+  const stamp = nowIso();
+  run(
+    `INSERT INTO subscription_cursors
+       (subscription_id, latest_cursor, latest_scanned_at, backfill_cursor,
+        backfill_scanned_at, backfill_done, backfill_pages,
+        initial_catchup_remaining, created_at, updated_at)
+     VALUES (?, NULL, NULL, ?, NULL, 0, 1, 0, ?, ?)
+     ON CONFLICT(subscription_id) DO UPDATE SET
+       backfill_cursor = excluded.backfill_cursor,
+       backfill_scanned_at = NULL,
+       backfill_done = 0,
+       backfill_pages = 1,
+       initial_catchup_remaining = 0,
+       updated_at = excluded.updated_at`,
+    subscriptionId,
+    raw,
+    stamp,
+    stamp,
+  );
+}
+
+/**
  * Persist per-source scan bookkeeping. `sources.cursor_json` is deliberately
  * NOT written any more (migration 010): the shared column only remains readable
  * for backward compatibility with `services/sources.ts` and old rows.
@@ -393,22 +427,29 @@ export function ingestCandidateMessages(
   return ingested;
 }
 
-/** Scan one subscription, persist candidates, create idempotent auto tasks. */
-async function runSubscription(
-  subscription: SubscriptionRow,
-  now: Date,
-  options: {
-    queueMissing?: boolean;
-    manual?: boolean;
-    fromLatest?: boolean;
-    /**
-     * How many older pages to read after the latest page. Explicit callers win;
-     * otherwise a scheduled/manual scan advances one page and a `fromLatest`
-     * scan advances none (preserves the historical task-12 behaviour).
-     */
-    backfillPages?: number;
-  } = {},
-): Promise<{
+/** Options of one subscription scan (scheduler tick / manual scan / QQ watch). */
+export interface RunSubscriptionOptions {
+  queueMissing?: boolean;
+  manual?: boolean;
+  fromLatest?: boolean;
+  /**
+   * How many older pages to read after the latest page. Explicit callers win;
+   * otherwise a scheduled/manual scan advances one page and a `fromLatest`
+   * scan advances none (preserves the historical task-12 behaviour).
+   */
+  backfillPages?: number;
+  /**
+   * Search-first discovery (slice 4): messages the keyword search already found
+   * for this subscription. They are ingested like scanned messages in this very
+   * scan, and the first-creation 100-page catch-up is skipped (tasks queued
+   * immediately) because the older episodes were already located.
+   */
+  seedMessages?: WebMessage[];
+  /** Audit only: search pages the caller read to collect the seed messages. */
+  seedSearchPages?: number;
+}
+
+interface RunSubscriptionOutcome {
   scanned: number;
   ingested: number;
   tasksCreated: number;
@@ -421,7 +462,33 @@ async function runSubscription(
   initialCatchupRemaining: number;
   /** This scan completed an active initial catch-up (tasks were queued). */
   initialCatchupFinished: boolean;
-}> {
+  /** Search-hit seed messages ingested by this scan (0 = no seed). */
+  seedMessages: number;
+  /** True when this scan skipped the first-creation catch-up (search seed). */
+  skippedCatchup: boolean;
+}
+
+/**
+ * Merge seed (search-hit) messages with the scanned pages. Seed order wins so the
+ * search copy is the one ingested; duplicates are dropped by `messageKey`.
+ */
+function mergeSeedMessages(seed: WebMessage[], scanned: WebMessage[]): WebMessage[] {
+  const seen = new Set<string>();
+  const merged: WebMessage[] = [];
+  for (const message of [...seed, ...scanned]) {
+    if (seen.has(message.messageKey)) continue;
+    seen.add(message.messageKey);
+    merged.push(message);
+  }
+  return merged;
+}
+
+/** Scan one subscription, persist candidates, create idempotent auto tasks. */
+async function runSubscription(
+  subscription: SubscriptionRow,
+  now: Date,
+  options: RunSubscriptionOptions = {},
+): Promise<RunSubscriptionOutcome> {
   const source = findSource(subscription.source_id);
   if (!source) throw new Error('订阅来源不存在');
   const drama = findDrama(subscription.drama_id);
@@ -444,6 +511,10 @@ async function runSubscription(
   // same source can no longer swallow each other's episodes.
   const fromLatest = options.fromLatest === true;
   const cursorRow = ensureSubscriptionCursor(subscription, now);
+  // Slice 4 (search-first): the keyword search already located the older
+  // episodes, so they seed this scan and the 100-page catch-up is skipped.
+  const seedMessages = options.seedMessages ?? [];
+  const seedProvided = seedMessages.length > 0;
   const messages: WebMessage[] = [];
   let pages = 0;
 
@@ -465,14 +536,18 @@ async function runSubscription(
   // up to `INITIAL_CATCHUP_PAGES` older pages in batches and queues no task until
   // the sweep finishes; the finishing tick queues every discovered gap at once.
   // Movies are a single resource, so the sweep never applies to them.
+  // A search seed has already located the older episodes: no sweep is needed at
+  // all (the cursor row was created by `ensureSubscriptionCursor` above).
   const isMovieDrama = drama.media_type === 'movie';
-  const catchUpStart = isMovieDrama
-    ? 0
-    : Math.max(0, Number(cursorRow.initial_catchup_remaining ?? 0));
+  const catchUpStart =
+    isMovieDrama || seedProvided
+      ? 0
+      : Math.max(0, Number(cursorRow.initial_catchup_remaining ?? 0));
   const wasBackfillDone = cursorRow.backfill_done === 1;
   const catchUpActive = catchUpStart > 0 && !wasBackfillDone;
-  let catchUpFinished = false;
+  let catchUpFinished = seedProvided;
   let catchUpRemainingAfter = catchUpStart;
+  if (seedProvided) persistInitialCatchupRemaining(subscription.id, 0);
 
   const requestedBackfill = options.backfillPages;
   const backfillBudget = catchUpActive
@@ -550,7 +625,21 @@ async function runSubscription(
       : `（fromLatest：最新页扫描 + 回补 ${backfillPagesScanned} 页）`
     : '';
 
-  const ingested = ingestCandidateMessages(subscription, source, drama, messages, now);
+  // Seed (search-hit) messages join the scanned pages; `messageKey` dedupes so a
+  // hit that is also on the latest page is ingested once.
+  const scanMessages = seedProvided ? mergeSeedMessages(seedMessages, messages) : messages;
+  const ingested = ingestCandidateMessages(subscription, source, drama, scanMessages, now);
+  const seedPrefix = seedProvided ? `搜索命中 ${seedMessages.length} 条，跳过首建回补；` : '';
+  const seedEventData = seedProvided
+    ? {
+        discovery: 'search' as const,
+        seedMessages: seedMessages.length,
+        skippedCatchup: true,
+        ...(options.seedSearchPages === undefined
+          ? {}
+          : { seedSearchPages: options.seedSearchPages }),
+      }
+    : {};
 
   // task-21 v2: persist the automatic completion decision first (watching →
   // completed / auto revert), then only the aired range is eligible for missing
@@ -596,8 +685,9 @@ async function runSubscription(
       category: 'scheduler',
       refType: 'subscription',
       refId: subscription.id,
-      message: `${options.manual ? '手动' : '订阅'} #${subscription.id} 电影扫描完成：${pages} 页 / ${messages.length} 条消息，电影候选 ${matchedCandidates} 个，${options.manual ? '手动' : '自动'}任务 ${queued.created} 个${fromLatestNote}`,
+      message: `${seedPrefix}${options.manual ? '手动' : '订阅'} #${subscription.id} 电影扫描完成：${pages} 页 / ${scanMessages.length} 条消息，电影候选 ${matchedCandidates} 个，${options.manual ? '手动' : '自动'}任务 ${queued.created} 个${fromLatestNote}`,
       data: {
+        ...seedEventData,
         ingested,
         mediaType: 'movie',
         pages,
@@ -610,7 +700,7 @@ async function runSubscription(
       },
     });
     return {
-      scanned: messages.length,
+      scanned: scanMessages.length,
       ingested,
       tasksCreated: queued.created,
       taskIds: queued.taskIds,
@@ -620,6 +710,8 @@ async function runSubscription(
       mediaType: 'movie',
       initialCatchupRemaining: 0,
       initialCatchupFinished: false,
+      seedMessages: seedMessages.length,
+      skippedCatchup: seedProvided,
     };
   }
 
@@ -681,8 +773,9 @@ async function runSubscription(
     refId: subscription.id,
     message:
       catchUpMessage ??
-      `${scanPrefix} #${subscription.id} 扫描完成：${pages} 页 / ${messages.length} 条消息，匹配候选 ${matchedCandidates} 个，已播边界 ${airedBoundary}，覆盖率缺集 ${coverage.missingTotal} 个，未播出 ${coverage.upcomingCount} 个，${options.manual ? `手动任务 ${tasksCreated} 个` : `可自动下载 ${tasksCreated} 个`}${cancelledUpcoming > 0 ? `，取消越界自动任务 ${cancelledUpcoming} 个` : ''}${fromLatestNote}`,
+      `${seedPrefix}${scanPrefix} #${subscription.id} 扫描完成：${pages} 页 / ${scanMessages.length} 条消息，匹配候选 ${matchedCandidates} 个，已播边界 ${airedBoundary}，覆盖率缺集 ${coverage.missingTotal} 个，未播出 ${coverage.upcomingCount} 个，${options.manual ? `手动任务 ${tasksCreated} 个` : `可自动下载 ${tasksCreated} 个`}${cancelledUpcoming > 0 ? `，取消越界自动任务 ${cancelledUpcoming} 个` : ''}${fromLatestNote}`,
     data: {
+      ...seedEventData,
       ingested,
       missing: coverage.missing,
       downloadable: missing,
@@ -702,7 +795,7 @@ async function runSubscription(
   });
 
   return {
-    scanned: messages.length,
+    scanned: scanMessages.length,
     ingested,
     tasksCreated,
     taskIds: queued.taskIds,
@@ -712,6 +805,8 @@ async function runSubscription(
     mediaType: 'tv',
     initialCatchupRemaining: catchUpRemainingAfter,
     initialCatchupFinished: catchUpFinished,
+    seedMessages: seedMessages.length,
+    skippedCatchup: seedProvided,
   };
 }
 
@@ -1590,6 +1685,10 @@ export interface ManualScanResult {
   initialCatchupRemaining: number;
   /** This scan finished an active initial catch-up and queued its tasks. */
   initialCatchupFinished: boolean;
+  /** Search-hit seed messages ingested by this scan (`0` = no seed provided). */
+  seedMessages: number;
+  /** True when a search seed skipped the first-creation catch-up. */
+  skippedCatchup: boolean;
 }
 
 export function findSubscriptionByDrama(dramaId: number): SubscriptionRow | undefined {
@@ -1634,7 +1733,12 @@ export function pickCandidateForEpisode(
  */
 export async function scanSubscriptionNow(
   subscriptionId: number,
-  options: { queueMissing?: boolean; fromLatest?: boolean; backfillPages?: number } = {},
+  options: {
+    queueMissing?: boolean;
+    fromLatest?: boolean;
+    backfillPages?: number;
+    seedMessages?: WebMessage[];
+  } = {},
 ): Promise<ManualScanResult> {
   if (isMaintenanceActive()) {
     throw new Error('备份维护中，暂不能手动扫描');
@@ -1644,11 +1748,13 @@ export async function scanSubscriptionNow(
     subscriptionId,
   );
   if (!subscription) throw new Error('订阅规则不存在');
+  const seedMessages = options.seedMessages ?? [];
   const outcome = await runSubscription(subscription, new Date(), {
     queueMissing: options.queueMissing ?? true,
     manual: true,
     fromLatest: options.fromLatest === true,
     ...(options.backfillPages === undefined ? {} : { backfillPages: options.backfillPages }),
+    ...(seedMessages.length > 0 ? { seedMessages } : {}),
   });
   return {
     scanned: outcome.scanned,
@@ -1661,5 +1767,7 @@ export async function scanSubscriptionNow(
     mediaType: outcome.mediaType,
     initialCatchupRemaining: outcome.initialCatchupRemaining,
     initialCatchupFinished: outcome.initialCatchupFinished,
+    seedMessages: outcome.seedMessages,
+    skippedCatchup: outcome.skippedCatchup,
   };
 }

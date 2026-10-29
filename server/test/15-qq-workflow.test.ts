@@ -1555,7 +1555,35 @@ function multiPageFixtures(title: string): FixtureSpec {
   };
 }
 
-test('首建回补：QQ 新建多页剧先回补（不建任务），扫完一次性建齐', async () => {
+/**
+ * Same layout, but the title appears **only in the file name**: keyword search
+ * finds nothing, so bind has to use its 2-page history fallback and the
+ * first-creation catch-up stays in charge (search-first miss path).
+ */
+function multiPageFileNameFixtures(title: string): FixtureSpec {
+  const messages: Array<{ messageKey: string; text: string; fileName: string; content: Buffer }> = [];
+  const episodeMessage = (episode: number) => ({
+    messageKey: `${title}-ep${episode}`,
+    text: `更新 第${episode}集 2160p`,
+    fileName: `${title}-ep${String(episode).padStart(2, '0')}.mp4`,
+    content: video(episode, '2160p'),
+  });
+  const chatter = (index: number) => ({
+    messageKey: `chat-${index}`,
+    text: `日常闲聊 ${index}`,
+    fileName: `chat-${index}.mp4`,
+    content: video(1, 'chat'),
+  });
+  for (const episode of [8, 7, 6, 5]) messages.push(episodeMessage(episode));
+  while (messages.length < 50) messages.push(chatter(messages.length));
+  for (const episode of [4, 3, 2, 1]) messages.push(episodeMessage(episode));
+  while (messages.length < 60) messages.push(chatter(messages.length));
+  return {
+    channels: [{ channelKey: 'channel-a', title: '测试频道A', messages }],
+  };
+}
+
+test('搜索命中：QQ 新建多页剧直接建齐任务，跳过首建回补', async () => {
   const scene = await createScene(multiPageFixtures('多页剧'));
   try {
     const result = await scene.dispatch('想看 多页剧');
@@ -1563,10 +1591,78 @@ test('首建回补：QQ 新建多页剧先回补（不建任务），扫完一�
     const drama = listDramas().find((item) => item.title === '多页剧');
     assert.ok(drama);
 
-    // Head page only: the sweep is pending, so nothing is queued yet.
+    // Search-first: the 8 episodes are findable by keyword search, so they seed
+    // the subscription and every task is queued in this very scan.
+    const text = result.replies.join('\n');
+    assert.match(text, /《多页剧》找到了，已经开始下载/);
+    assert.doesNotMatch(text, /正在回补|回补更早/);
+    const episodes = getDb()
+      .prepare(
+        `SELECT e.episode_number AS ep FROM download_tasks t
+           JOIN episodes e ON e.id = t.episode_id
+          WHERE t.drama_id = ? ORDER BY ep ASC`,
+      )
+      .all(drama.id) as Array<{ ep: number }>;
+    assert.deepEqual(
+      episodes.map((row) => row.ep),
+      [1, 2, 3, 4, 5, 6, 7, 8],
+      'search hits must be downloadable immediately',
+    );
+
+    const subscription = getDb()
+      .prepare('SELECT id, next_run_at FROM subscriptions WHERE drama_id = ?')
+      .get(drama.id) as { id: number; next_run_at: string };
+    assert.ok(
+      Date.parse(subscription.next_run_at) <= Date.now(),
+      '建剧后必须让调度器立即续扫，而不是等 3600s',
+    );
+    const cursor = getDb()
+      .prepare(
+        'SELECT backfill_cursor, backfill_pages, backfill_done, initial_catchup_remaining FROM subscription_cursors WHERE subscription_id = ?',
+      )
+      .get(subscription.id) as {
+      backfill_cursor: string | null;
+      backfill_pages: number;
+      backfill_done: number;
+      initial_catchup_remaining: number;
+    };
+    assert.equal(cursor.initial_catchup_remaining, 0, '搜索命中必须跳过 100 页首建回补');
+
+    // The scheduler event records the search-first decision for audit.
+    const event = getDb()
+      .prepare(
+        `SELECT message, data_json FROM events
+          WHERE category = 'scheduler' AND ref_type = 'subscription' AND ref_id = ?
+          ORDER BY id DESC LIMIT 1`,
+      )
+      .get(String(subscription.id)) as { message: string; data_json: string };
+    assert.match(event.message, /搜索命中 8 条，跳过首建回补/);
+    const data = JSON.parse(event.data_json) as Record<string, unknown>;
+    assert.equal(data.discovery, 'search');
+    assert.equal(data.seedMessages, 8);
+    assert.equal(data.skippedCatchup, true);
+
+    // The next tick is idempotent: it may sweep older history, never duplicates.
+    const tick = await scene.t.client.post('/api/_test/tick');
+    assert.equal(tick.status, 200);
+    assert.equal(count('SELECT COUNT(*) AS n FROM download_tasks'), 8);
+  } finally {
+    await scene.close();
+  }
+});
+
+test('搜索未命中：多页剧仍走首建回补（不建任务），扫完一次性建齐', async () => {
+  const scene = await createScene(multiPageFileNameFixtures('回补剧'));
+  try {
+    const result = await scene.dispatch('想看 回补剧');
+    assert.equal(result.state, 'done', JSON.stringify(result));
+    const drama = listDramas().find((item) => item.title === '回补剧');
+    assert.ok(drama);
+
+    // Search finds nothing (title only in file names) → the old catch-up stays.
     assert.match(
       result.replies.join('\n'),
-      /《多页剧》找到了，正在回补更早的集数，扫完会一次性开始下载。/,
+      /《回补剧》找到了，正在回补更早的集数，扫完会一次性开始下载。/,
     );
     assert.equal(count('SELECT COUNT(*) AS n FROM download_tasks'), 0, '回补期间不建任务');
     assert.equal(
@@ -1586,9 +1682,12 @@ test('首建回补：QQ 新建多页剧先回补（不建任务），扫完一�
       '建剧后必须让调度器立即续扫，而不是等 3600s',
     );
     const pending = getDb()
-      .prepare('SELECT initial_catchup_remaining FROM subscription_cursors WHERE subscription_id = ?')
-      .get(subscription.id) as { initial_catchup_remaining: number };
+      .prepare(
+        'SELECT initial_catchup_remaining, backfill_pages FROM subscription_cursors WHERE subscription_id = ?',
+      )
+      .get(subscription.id) as { initial_catchup_remaining: number; backfill_pages: number };
     assert.equal(pending.initial_catchup_remaining, 100, '默认回补预算 100 页');
+    assert.equal(pending.backfill_pages, 0, '搜索未命中不得提前锚定回补位');
 
     // The scheduler sweep reaches the end of the channel and queues all 8 episodes.
     const tick = await scene.t.client.post('/api/_test/tick');

@@ -16,6 +16,7 @@ import {
   type QrInfo,
   type ScanPage,
   type ScanRequest,
+  type SearchRequest,
   type TelegramConnectionState,
   type TelegramStatus,
   type WebAdapter,
@@ -43,6 +44,7 @@ import {
   readWebCapabilities,
   resolveChannelInPage,
   scanMessagesInPage,
+  searchMessagesInPage,
   snapshotAuthState,
   startDownloadInPage,
   stopDownloadInPage,
@@ -611,15 +613,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
   async scan(request: ScanRequest): Promise<ScanPage> {
     const page = this.requireReadyPage();
     const limit = clampLimit(request.limit);
-
-    let offsetId = 0;
-    if (request.cursor !== null && request.cursor !== undefined && request.cursor !== '') {
-      const parsed = Number.parseInt(request.cursor, 10);
-      if (!Number.isFinite(parsed) || parsed < 0) {
-        throw new AdapterError('unsupported', `无效的扫描游标：${request.cursor}`);
-      }
-      offsetId = parsed;
-    }
+    const offsetId = this.parseCursor(request.cursor, '扫描');
 
     const peerId = await this.resolvePeerForScan(request.channelKey);
     const cachePrefix = request.channelKey;
@@ -636,6 +630,78 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     }
     if (!result.ok) throw this.mapPageFailure(result, { context: '扫描频道消息' });
 
+    return this.toScanPage({
+      page,
+      channelKey: request.channelKey,
+      cachePrefix,
+      cursor: request.cursor,
+      result,
+    });
+  }
+
+  /**
+   * Keyword search inside one channel.
+   *
+   * Uses the Web K search form of `getHistory` (query + inputFilter +
+   * searchType:'uncached') and maps hits exactly like `scan` so downloads can
+   * reuse the same `__dramaAdapterMessages` cache and the same mid cursor.
+   * Unlike `scan` it fails closed when the page reports matches but returns no
+   * message objects; an empty result is only accepted when the page reports 0.
+   */
+  async search(request: SearchRequest): Promise<ScanPage> {
+    const page = this.requireReadyPage();
+    const query = typeof request.query === 'string' ? request.query.trim() : '';
+    if (!query) {
+      throw new AdapterError('unsupported', '搜索关键词不能为空');
+    }
+    const limit = clampLimit(request.limit);
+    const offsetId = this.parseCursor(request.cursor, '搜索');
+
+    const peerId = await this.resolvePeerForScan(request.channelKey);
+    const cachePrefix = request.channelKey;
+
+    let result: ScanResult;
+    try {
+      result = await this.withTimeout(
+        page.evaluate(searchMessagesInPage, { peerId, query, limit, offsetId, cachePrefix }),
+        45_000,
+        '搜索频道消息超时',
+      );
+    } catch (error) {
+      throw this.classify(error, 'search');
+    }
+    if (!result.ok) throw this.mapPageFailure(result, { context: '搜索频道消息' });
+
+    return this.toScanPage({
+      page,
+      channelKey: request.channelKey,
+      cachePrefix,
+      cursor: request.cursor,
+      result,
+    });
+  }
+
+  /** Numeric mid cursor shared by history scan and keyword search. */
+  private parseCursor(cursor: string | null | undefined, label: string): number {
+    if (cursor === null || cursor === undefined || cursor === '') return 0;
+    const parsed = Number.parseInt(cursor, 10);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      throw new AdapterError('unsupported', `无效的${label}游标：${cursor}`);
+    }
+    return parsed;
+  }
+
+  /** Map one page probe result into the adapter contract (shared by scan/search). */
+  private async toScanPage(options: {
+    page: Page;
+    channelKey: string;
+    cachePrefix: string;
+    cursor: string | null;
+    result: ScanResult;
+  }): Promise<ScanPage> {
+    const { page, channelKey, cachePrefix, cursor, result } = options;
+    if (!result.ok) throw this.mapPageFailure(result, { context: '读取频道消息' });
+
     for (const row of result.rows) {
       for (const attachment of row.attachments) {
         this.messageMeta.set(`${cachePrefix}:${row.mid}:${attachment.attachmentKey}`, {
@@ -651,7 +717,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
       .sort((left, right) => (left.date ?? 0) - (right.date ?? 0));
     const messages: WebMessage[] = ordered.map((row) => ({
       messageKey: String(row.mid),
-      link: this.messageLink(cachePrefix, row.id),
+      link: this.messageLink(channelKey, row.id),
       text: row.text,
       postedAt: row.date !== null ? new Date(row.date * 1000).toISOString() : nowIso(),
       attachments: row.attachments.map(
@@ -664,7 +730,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
       ),
     }));
 
-    const advanced = request.cursor === null || request.cursor === undefined || String(result.lastMid) !== request.cursor;
+    const advanced = cursor === null || cursor === undefined || String(result.lastMid) !== cursor;
     const nextCursor =
       result.isEndTop || result.count === 0 || result.lastMid === null || !advanced
         ? null
@@ -674,7 +740,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
       try {
         this.buildFingerprint = await this.readBuildFingerprint(page);
       } catch {
-        /* fingerprint stays null; scan result still valid */
+        /* fingerprint stays null; page result still valid */
       }
     }
 

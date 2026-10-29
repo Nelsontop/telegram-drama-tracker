@@ -32,6 +32,8 @@ export function normalizeDramaTitle(raw: string): string {
   let value = toHalfWidth(String(raw ?? '')).toLowerCase();
   value = value.replace(/[\s\u3000]+/g, '');
   value = value.replace(QUOTE_OR_PUNCT, '');
+  // `#繁花` and `繁花` are the same drama (hashtag search input).
+  value = value.replace(/^#+/, '');
   value = value.replace(LEADING_SUFFIX, '');
   value = value.replace(TRAILING_SEASON, '');
   return value;
@@ -40,9 +42,12 @@ export function normalizeDramaTitle(raw: string): string {
 /** Human-facing title: keep the user's words, only trim quotes/spaces. */
 export function cleanDisplayTitle(raw: string): string {
   let value = String(raw ?? '').replace(/[\r\n\t]+/g, ' ').trim();
+  // Strip the hashtag marker whether it is typed directly or inside quotes.
+  value = value.replace(/^#+\s*/, '');
   value = value.replace(/^[《「『“"'【\[]+|[》」』”"'】\]]+$/g, '');
   value = value.replace(QUOTE_OR_PUNCT, ' ').replace(/\s+/g, ' ').trim();
-  if (value === '') value = String(raw ?? '').trim();
+  value = value.replace(/^#+\s*/, '');
+  if (value === '') value = String(raw ?? '').trim().replace(/^#+\s*/, '');
   return value.slice(0, MAX_TITLE_LENGTH).trim();
 }
 

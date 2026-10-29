@@ -93,6 +93,19 @@ export interface ScanPage {
   buildFingerprint: string | null;
 }
 
+/**
+ * Keyword search over a channel's messages (Telegram `getHistory` with a query).
+ * Pagination uses the same numeric-mid cursor convention as `ScanRequest`, but
+ * the result order is whatever the page returns (search is newest-first), so the
+ * caller must treat the page order as authoritative.
+ */
+export interface SearchRequest {
+  channelKey: string;
+  query: string;
+  cursor: string | null;
+  limit?: number;
+}
+
 export interface DownloadRequest {
   channelKey: string;
   messageKey: string;
@@ -118,6 +131,7 @@ export interface WebAdapter {
   listChannels(): Promise<ChannelInfo[]>;
   resolveChannel(query: string): Promise<ChannelInfo | null>;
   scan(request: ScanRequest): Promise<ScanPage>;
+  search(request: SearchRequest): Promise<ScanPage>;
   download(request: DownloadRequest): Promise<DownloadResult>;
   probe(): Promise<{ ok: boolean; reason: string | null }>;
   shutdown(): Promise<void>;

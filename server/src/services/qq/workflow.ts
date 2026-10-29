@@ -20,6 +20,8 @@ import {
   computeDramaCoverage,
   getSubscriptionForDrama,
   saveSubscription,
+  updateDrama,
+  type DramaDTO,
   type SubscriptionDTO,
 } from '../catalog.ts';
 import {
@@ -27,8 +29,10 @@ import {
   getInitialCatchupRemaining,
   requestImmediateScan,
   scanSubscriptionNow,
+  seedSubscriptionBackfill,
   type ManualScanResult,
 } from '../scheduler.ts';
+import type { WebMessage } from '../../adapters/types.ts';
 import type { Quality } from '../matcher.ts';
 import {
   bindSourceForDrama,
@@ -38,7 +42,7 @@ import {
   type BindResult,
   type MovieResourceHint,
 } from './bind.ts';
-import { createDramaForTitle, getDramaById, resolveDramaTitle } from './resolve.ts';
+import { createDramaForTitle, getDramaById, normalizeDramaTitle, resolveDramaTitle } from './resolve.ts';
 import {
   parseQqCommand,
   sanitizeReplyText,
@@ -982,9 +986,89 @@ function qqWatchBackfillPages(): number {
   return Math.min(QQ_WATCH_BACKFILL_PAGES_MAX, Math.max(0, Math.trunc(value)));
 }
 
+/**
+ * Seed messages of a search-first bind (slice 4). Only *search* hits qualify: a
+ * bind that needed the legacy 2-page history fallback means the keyword search
+ * found nothing, so the first-creation catch-up stays in charge (user decision).
+ */
+function seedMessagesFromBind(bind: BindResult): WebMessage[] {
+  if (bind.usedFallbackScan) return [];
+  return bind.matchedMessages;
+}
+
+/** Drama alias cap (mirrors the catalog/QQ title limits). */
+const MAX_DRAMA_ALIASES = 20;
+
+/**
+ * Persist the translation keywords that actually produced a search hit as drama
+ * aliases. The scheduler re-runs the VS03 matcher, whose title gate only accepts
+ * `dramas.title` + `dramas.aliases_json`; without this a translated-only post
+ * (`Old Drama 第1集`) would be excluded when the seed is ingested and on every
+ * later scan. Only real search hits may write aliases — the legacy history
+ * fallback must not inject translated names into the library.
+ */
+function persistSearchAliases(drama: DramaDTO, bind: BindResult): DramaDTO {
+  if (bind.usedFallbackScan) return drama;
+  const translationKeywords = Array.isArray(bind.translation?.keywords)
+    ? bind.translation.keywords
+    : [];
+  if (translationKeywords.length === 0) return drama;
+  const matchedKeys = new Set(
+    bind.matchedKeywords
+      .map((keyword) => normalizeDramaTitle(keyword))
+      .filter((key) => key !== ''),
+  );
+  const seen = new Set(
+    [drama.title, ...drama.aliases]
+      .map((alias) => normalizeDramaTitle(alias))
+      .filter((key) => key !== ''),
+  );
+  const additions: string[] = [];
+  for (const raw of translationKeywords) {
+    const keyword = String(raw ?? '').trim();
+    const key = normalizeDramaTitle(keyword);
+    if (keyword === '' || key === '') continue;
+    // Only keywords the search actually matched may become aliases.
+    if (!matchedKeys.has(key)) continue;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    additions.push(keyword);
+  }
+  if (additions.length === 0) return drama;
+
+  const aliases = [...drama.aliases, ...additions].slice(0, MAX_DRAMA_ALIASES);
+  if (aliases.length === drama.aliases.length) return drama;
+  const updated = updateDrama(drama.id, { aliases });
+  recordEvent({
+    category: 'qq',
+    refType: 'drama',
+    refId: drama.id,
+    message: '已补充剧集搜索别名',
+    data: { aliases: additions, matchedKeywords: bind.matchedKeywords },
+  });
+  return updated;
+}
+
+/**
+ * Oldest numeric Telegram message id in the seed, or `null` when every key is
+ * non-numeric (mock/fixture data). The hourly backfill continues from *older*
+ * than this position instead of re-sweeping from the channel head.
+ */
+function oldestNumericMessageKey(messages: WebMessage[]): string | null {
+  let oldest: number | null = null;
+  for (const message of messages) {
+    const raw = String(message.messageKey ?? '').trim();
+    if (!/^\d+$/.test(raw)) continue;
+    const value = Number(raw);
+    if (!Number.isSafeInteger(value)) continue;
+    if (oldest === null || value < oldest) oldest = value;
+  }
+  return oldest === null ? null : String(oldest);
+}
+
 async function scanSafely(
   subscriptionId: number,
-  options: { queueMissing?: boolean; backfillPages?: number } = {},
+  options: { queueMissing?: boolean; backfillPages?: number; seedMessages?: WebMessage[] } = {},
 ): Promise<{ scan: ManualScanResult | null; error: string | null }> {
   try {
     // task-12: read the newest page here. The source cursor belongs to the
@@ -993,10 +1077,14 @@ async function scanSafely(
     // A first-creation catch-up is in progress: only confirm the head here (no
     // backfill pages), the scheduler ticks sweep the older history in batches.
     const firstCatchUp = getBackfillPages(subscriptionId) === 0;
+    const seed = options.seedMessages ?? [];
     const scan = await scanSubscriptionNow(subscriptionId, {
       queueMissing: options.queueMissing ?? true,
       fromLatest: true,
       backfillPages: options.backfillPages ?? (firstCatchUp ? qqWatchBackfillPages() : 1),
+      // Search hits seed this scan: they are ingested and queued immediately,
+      // and the 100-page catch-up is skipped (slice 4).
+      ...(seed.length > 0 ? { seedMessages: seed } : {}),
     });
     return { scan, error: null };
   } catch (error) {
@@ -1145,6 +1233,27 @@ function bindInputForNewTitle(
 /** Which rule set produced a bind hit (`unknown` when nothing was inferred). */
 function bindMediaType(bind: BindResult): DramaMediaType {
   return bind.inferredMediaType ?? 'unknown';
+}
+
+/**
+ * Re-run search-first discovery against an existing subscription's source. Used
+ * while a first-creation catch-up is still pending: the caller persists matched
+ * translation aliases / merges keywords when the hit is real, then seeds the
+ * scan; a search miss (or an error) keeps the catch-up. Never throws.
+ */
+async function searchSeedForExistingSource(
+  drama: { id: number; title: string; aliases: string[]; totalEpisodes: number | null },
+  mediaType: DramaMediaType,
+  settings: ReturnType<typeof getSettings>,
+  sourceId: number,
+): Promise<BindResult | null> {
+  try {
+    const bind = await bindToSource(bindInputForDrama(drama, mediaType, settings), sourceId);
+    if (bind.status !== 'bound' || bind.sourceId !== sourceId) return null;
+    return bind;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -1352,9 +1461,34 @@ async function continueWatch(ctx: CommandContext, dramaId: number): Promise<void
     // first-creation catch-up is pending this only confirms the head; the
     // scheduler sweep keeps creating tasks afterwards.
     const catchUpPending = getInitialCatchupRemaining(sub.id) > 0;
+    // Slice 4: while the first-creation catch-up is pending, one search-first
+    // re-bind against the subscription's own source can locate the older
+    // episodes. A real hit persists its matched translation aliases (the
+    // scheduler's title gate only reads title+aliases) and merges the matched
+    // keywords into the subscription rule, then seeds this scan. A search miss
+    // (or an error) keeps the existing bounded catch-up unchanged.
+    let seed: WebMessage[] = [];
+    if (catchUpPending) {
+      const rebound = await searchSeedForExistingSource(drama, mediaType, settings, sub.sourceId);
+      if (rebound !== null && !rebound.usedFallbackScan) {
+        persistSearchAliases(drama, rebound);
+        const include = uniqueKeywords([...sub.include, ...rebound.matchedKeywords]).slice(0, 12);
+        if (include.length > sub.include.length) {
+          saveSubscription(drama.id, subscriptionInputFrom(sub, { include, enabled: true }));
+        }
+        seed = rebound.matchedMessages;
+        if (seed.length > 0) seedSubscriptionBackfill(sub.id, oldestNumericMessageKey(seed));
+      }
+    }
     const { scan, error } = await scanSafely(
       sub.id,
-      catchUpPending ? { queueMissing: true, backfillPages: 0 } : {},
+      catchUpPending
+        ? {
+            queueMissing: true,
+            backfillPages: 0,
+            ...(seed.length > 0 ? { seedMessages: seed } : {}),
+          }
+        : {},
     );
     // Catch-up is not finished in one scan: keep the subscription due so the
     // next scheduler tick continues the bounded backfill instead of waiting a
@@ -1478,7 +1612,7 @@ async function startSubscriptionForSource(
   bind: BindResult,
   inferredMediaType: 'tv' | 'movie' | null = null,
 ): Promise<void> {
-  const drama = getDramaById(dramaId);
+  let drama = getDramaById(dramaId);
   const settings = ctx.settings;
   if (bind.status !== 'bound' || typeof bind.sourceId !== 'number') {
     // ADR 0004: no matched resources means no subscription.
@@ -1486,8 +1620,19 @@ async function startSubscriptionForSource(
     updateCommand(ctx.command.id, { state: 'no_match', error: 'no_match' });
     return;
   }
+  // A real search hit may only be findable through a translated/original title.
+  // Persist those keywords as drama aliases *before* the subscription rule and
+  // the seed scan: the scheduler's title gate reads title+aliases only, so
+  // without this the seeded messages (and future translated posts) are excluded.
+  drama = persistSearchAliases(drama, bind);
   const selected = bind.candidates.find((candidate) => candidate.sourceId === bind.sourceId);
-  const keywords = uniqueKeywords([drama.title, ...drama.aliases]).slice(0, 8);
+  // Slice 4: the keywords that produced the search hits join the subscription
+  // rule so later sweeps recognize the same posts (cap 12 to keep it bounded).
+  const keywords = uniqueKeywords([
+    drama.title,
+    ...drama.aliases,
+    ...bind.matchedKeywords,
+  ]).slice(0, 12);
   let qualityPref: SubscriptionDTO['qualityPref'] =
     bind.qualityFallback || selected?.qualityFallback
       ? null
@@ -1503,12 +1648,22 @@ async function startSubscriptionForSource(
     enabled: true,
   });
 
-  // A new subscription may have an initial catch-up pending (up to
+  // Search-first seed (slice 4): the keyword search already located the older
+  // episodes, so anchor the hourly backfill at the oldest hit and ingest those
+  // messages in the first scan. `runSubscription` then skips the 100-page
+  // first-creation catch-up and queues every discovered gap immediately.
+  const seed = seedMessagesFromBind(bind);
+  if (seed.length > 0) seedSubscriptionBackfill(sub.id, oldestNumericMessageKey(seed));
+
+  // Without a seed a new subscription may have an initial catch-up pending (up to
   // `INITIAL_CATCHUP_PAGES` older pages). Its first scan only confirms the head:
   // the scheduler sweep finds the older episodes and queues every task in one
   // batch when it ends. The scan itself queues tasks when the channel already
-  // fits in the newest page (nothing older to sweep).
-  let { scan, error } = await scanSafely(sub.id, { backfillPages: 0 });
+  // fits in the newest page (nothing older to sweep, or a search seed).
+  let { scan, error } = await scanSafely(sub.id, {
+    backfillPages: 0,
+    ...(seed.length > 0 ? { seedMessages: seed } : {}),
+  });
   let stats = candidateStats(sub.id);
   let fallback = bind.qualityFallback || selected?.qualityFallback || false;
   let fallbackQuality: string | null = bind.bestQuality ?? selected?.bestQuality ?? null;
@@ -1517,14 +1672,18 @@ async function startSubscriptionForSource(
   // preference and explain the downgrade (research §0 / task requirement).
   // With the catch-up pending no task exists yet, so candidate matches are what
   // proves the quality filter wrong. Movies have no episode numbers, so
-  // `stats.matched` is always 0 there and they never take this path.
+  // `stats.matched` is always 0 there and they never take this path. The seed is
+  // passed again: dropping the candidates would otherwise lose the old hits.
   if (!fallback && !error && readDramaMediaType(drama.id) !== 'movie' && stats.matched === 0) {
     qualityPref = null;
     sub = saveSubscription(drama.id, subscriptionInputFrom(sub, { qualityPref: null, enabled: true }));
     // Candidates were judged against the 4K rule; drop them so the rescan can
     // re-evaluate the same messages without the quality filter.
     run('DELETE FROM candidates WHERE subscription_id = ?', sub.id);
-    const rescan = await scanSafely(sub.id, { backfillPages: 0 });
+    const rescan = await scanSafely(sub.id, {
+      backfillPages: 0,
+      ...(seed.length > 0 ? { seedMessages: seed } : {}),
+    });
     scan = rescan.scan;
     error = rescan.error;
     stats = candidateStats(sub.id);
@@ -1578,6 +1737,8 @@ async function startSubscriptionForSource(
       usedDefaultSource: bind.usedDefaultSource,
       qualityFallback: fallback,
       fallbackQuality,
+      seedMessages: seed.length,
+      skippedCatchup: scan?.skippedCatchup ?? false,
       ...(inferredMediaType === null ? {} : { inferredMediaType }),
     }),
   });
