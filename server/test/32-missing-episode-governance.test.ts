@@ -247,6 +247,18 @@ test('包一: 回补位每 tick 单向前进一页，最新位不覆盖回补位
   const scene = await createScene(messages);
   try {
     const { subscriptionId } = scene.addDrama({ title: '无剧集', totalEpisodes: null });
+    // Pre-migration subscription (no first-creation catch-up budget): this test
+    // covers the regular one-page-per-tick backfill.
+    const stamp = nowIso();
+    getDb()
+      .prepare(
+        `INSERT INTO subscription_cursors
+           (subscription_id, latest_cursor, latest_scanned_at, backfill_cursor,
+            backfill_scanned_at, backfill_done, backfill_pages,
+            initial_catchup_remaining, created_at, updated_at)
+         VALUES (?, NULL, NULL, NULL, NULL, 0, 0, 0, ?, ?)`,
+      )
+      .run(subscriptionId, stamp, stamp);
     const now = new Date();
     scene.setNextRun(subscriptionId, new Date(now.getTime() - 60_000));
 

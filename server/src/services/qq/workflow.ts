@@ -22,7 +22,13 @@ import {
   saveSubscription,
   type SubscriptionDTO,
 } from '../catalog.ts';
-import { scanSubscriptionNow, type ManualScanResult } from '../scheduler.ts';
+import {
+  getBackfillPages,
+  getInitialCatchupRemaining,
+  requestImmediateScan,
+  scanSubscriptionNow,
+  type ManualScanResult,
+} from '../scheduler.ts';
 import type { Quality } from '../matcher.ts';
 import {
   bindSourceForDrama,
@@ -42,7 +48,16 @@ import {
   type ParsedQqCommand,
   type QqCommandKind,
 } from './commands.ts';
-import { analyzeQqText, composeQqUserReply, type QqIntent, type QqReplyActionTaken, type QqReplyFacts } from './llm.ts';
+import {
+  analyzeQqText,
+  composeQqChatReply,
+  composeQqUserReply,
+  type QqChatIntent,
+  type QqIntent,
+  type QqReplyActionTaken,
+  type QqReplyFacts,
+  type QqStatusFacts,
+} from './llm.ts';
 import {
   isActiveBackoffResult,
   qqErrorCodeFromMessage,
@@ -173,6 +188,7 @@ function buildDramaReplyFacts(
     archivedCount: countArchivedMedia(dramaId),
     totalKnown: coverage.totalKnown,
     missingTotal: coverage.totalKnown ? coverage.missingTotal : null,
+    downloadableMissing: coverage.totalKnown ? coverage.downloadableMissingCount : null,
     quality: latest?.target_quality ?? subscription.qualityPref ?? null,
     latestTask:
       latest === null
@@ -204,6 +220,28 @@ async function replyFromDramaFacts(
   });
   await reply(ctx, composed.text);
   return { source: composed.source, facts };
+}
+
+/**
+ * Base-reply wording (help / unknown / unsupported / reject / status): the LLM
+ * may only rephrase the deterministic fallback; any failure keeps the template.
+ * The action itself was already decided by the whitelist, never by this call.
+ */
+async function replyWithChat(
+  ctx: CommandContext,
+  intent: QqChatIntent,
+  fallbackText: string,
+  statusFacts?: QqStatusFacts,
+): Promise<'llm' | 'template'> {
+  const composed = await composeQqChatReply({
+    text: ctx.msg.text ?? '',
+    groupOpenId: ctx.msg.groupOpenId,
+    intent,
+    fallbackText,
+    ...(statusFacts ? { statusFacts } : {}),
+  });
+  await reply(ctx, composed.text);
+  return composed.source;
 }
 
 /**
@@ -929,14 +967,36 @@ function candidateStats(subscriptionId: number): CandidateStats {
   };
 }
 
-async function scanSafely(subscriptionId: number): Promise<{ scan: ManualScanResult | null; error: string | null }> {
+const QQ_WATCH_BACKFILL_PAGES_DEFAULT = 5;
+const QQ_WATCH_BACKFILL_PAGES_MAX = 20;
+
+/**
+ * How many older pages a QQ watch may read on its *first* catch-up. Read at
+ * call time so tests can tune it; a stale/blank value keeps the default.
+ */
+function qqWatchBackfillPages(): number {
+  const raw = process.env.QQ_WATCH_BACKFILL_PAGES;
+  if (raw === undefined || raw.trim() === '') return QQ_WATCH_BACKFILL_PAGES_DEFAULT;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return QQ_WATCH_BACKFILL_PAGES_DEFAULT;
+  return Math.min(QQ_WATCH_BACKFILL_PAGES_MAX, Math.max(0, Math.trunc(value)));
+}
+
+async function scanSafely(
+  subscriptionId: number,
+  options: { queueMissing?: boolean; backfillPages?: number } = {},
+): Promise<{ scan: ManualScanResult | null; error: string | null }> {
   try {
     // task-12: read the newest page here. The source cursor belongs to the
     // scheduled old-history sweep and may already point *older* than the messages
     // bind just matched; reusing it would leave the subscription with 0 tasks.
+    // A first-creation catch-up is in progress: only confirm the head here (no
+    // backfill pages), the scheduler ticks sweep the older history in batches.
+    const firstCatchUp = getBackfillPages(subscriptionId) === 0;
     const scan = await scanSubscriptionNow(subscriptionId, {
-      queueMissing: true,
+      queueMissing: options.queueMissing ?? true,
       fromLatest: true,
+      backfillPages: options.backfillPages ?? (firstCatchUp ? qqWatchBackfillPages() : 1),
     });
     return { scan, error: null };
   } catch (error) {
@@ -1288,8 +1348,18 @@ async function continueWatch(ctx: CommandContext, dramaId: number): Promise<void
       }),
     );
     // task-19: keep scanning (fromLatest) so new episodes/resources are found,
-    // then answer from the REAL state instead of a fixed template.
-    const { scan, error } = await scanSafely(sub.id);
+    // then answer from the REAL state instead of a fixed template. While the
+    // first-creation catch-up is pending this only confirms the head; the
+    // scheduler sweep keeps creating tasks afterwards.
+    const catchUpPending = getInitialCatchupRemaining(sub.id) > 0;
+    const { scan, error } = await scanSafely(
+      sub.id,
+      catchUpPending ? { queueMissing: true, backfillPages: 0 } : {},
+    );
+    // Catch-up is not finished in one scan: keep the subscription due so the
+    // next scheduler tick continues the bounded backfill instead of waiting a
+    // full schedule interval.
+    requestImmediateScan(sub.id);
     const stats = candidateStats(sub.id);
     if (error) {
       // The sanitized error stays in the command audit; the group sees plain text.
@@ -1315,6 +1385,9 @@ async function continueWatch(ctx: CommandContext, dramaId: number): Promise<void
     let retriedTaskId: number | null = null;
     if (complete) {
       action = 'already_done';
+    } else if ((scan?.initialCatchupRemaining ?? 0) > 0) {
+      // First-creation sweep still running: tasks are queued only when it ends.
+      action = 'catching_up';
     } else if (tasksCreated > 0) {
       action = 'started';
     } else if (latest !== null && ACTIVE_DOWNLOAD_STATES.has(latest.state)) {
@@ -1430,29 +1503,42 @@ async function startSubscriptionForSource(
     enabled: true,
   });
 
-  let { scan, error } = await scanSafely(sub.id);
+  // A new subscription may have an initial catch-up pending (up to
+  // `INITIAL_CATCHUP_PAGES` older pages). Its first scan only confirms the head:
+  // the scheduler sweep finds the older episodes and queues every task in one
+  // batch when it ends. The scan itself queues tasks when the channel already
+  // fits in the newest page (nothing older to sweep).
+  let { scan, error } = await scanSafely(sub.id, { backfillPages: 0 });
   let stats = candidateStats(sub.id);
   let fallback = bind.qualityFallback || selected?.qualityFallback || false;
   let fallbackQuality: string | null = bind.bestQuality ?? selected?.bestQuality ?? null;
 
   // 4K produced no candidates at scan time → rescan once without a quality
   // preference and explain the downgrade (research §0 / task requirement).
-  if (!fallback && !error && (scan?.tasksCreated ?? 0) === 0 && stats.matched === 0) {
+  // With the catch-up pending no task exists yet, so candidate matches are what
+  // proves the quality filter wrong. Movies have no episode numbers, so
+  // `stats.matched` is always 0 there and they never take this path.
+  if (!fallback && !error && readDramaMediaType(drama.id) !== 'movie' && stats.matched === 0) {
     qualityPref = null;
     sub = saveSubscription(drama.id, subscriptionInputFrom(sub, { qualityPref: null, enabled: true }));
     // Candidates were judged against the 4K rule; drop them so the rescan can
     // re-evaluate the same messages without the quality filter.
     run('DELETE FROM candidates WHERE subscription_id = ?', sub.id);
-    const rescan = await scanSafely(sub.id);
+    const rescan = await scanSafely(sub.id, { backfillPages: 0 });
     scan = rescan.scan;
     error = rescan.error;
     stats = candidateStats(sub.id);
-    if ((scan?.tasksCreated ?? 0) > 0) fallback = true;
+    if (stats.matched > 0) fallback = true;
   }
+
+  // Same catch-up hand-off as the existing-subscription path: the next tick
+  // continues any remaining backfill immediately.
+  requestImmediateScan(sub.id);
 
   // User-visible wording stays plain: no source names, hit counts, task counts or
   // media-type jargon (contract §5.3). Technical details live in the audit JSON.
   const tasksCreated = scan?.tasksCreated ?? 0;
+  const catchUpRemaining = scan?.initialCatchupRemaining ?? 0;
   const effectiveQuality = fallback ? fallbackQuality : qualityPref;
   const lines: string[] = [];
   if (error) {
@@ -1462,6 +1548,9 @@ async function startSubscriptionForSource(
       `《${drama.title}》找到了，已经开始下载（${qualityLabel(effectiveQuality)} 画质）。`,
     );
     if (fallback) lines.push('没找到 4K，先用现有最清楚的版本下载。');
+  } else if (catchUpRemaining > 0) {
+    // First-creation sweep is still running: no task until it finishes.
+    lines.push(`《${drama.title}》找到了，正在回补更早的集数，扫完会一次性开始下载。`);
   } else {
     // task-19: an empty task count must reflect reality, not "maybe already done".
     const archivedCount = countArchivedMedia(drama.id);
@@ -1621,6 +1710,27 @@ function latestGroupDramaId(groupOpenId: string): number | null {
   return row?.drama_id ?? null;
 }
 
+function buildStatusAllowedNumbers(
+  facts: Omit<QqStatusFacts, 'allowedNumbers'>,
+  extraTexts: readonly string[],
+): number[] {
+  const allowed = new Set<number>();
+  for (const value of [facts.archived, facts.active, facts.failed, facts.review]) {
+    allowed.add(Math.trunc(value));
+  }
+  if (facts.missing !== null) allowed.add(Math.trunc(facts.missing));
+  if (typeof facts.downloadableMissing === 'number') {
+    allowed.add(Math.trunc(facts.downloadableMissing));
+  }
+  if (facts.total !== null) allowed.add(Math.trunc(facts.total));
+  for (const text of [facts.title, facts.latestEpisode ?? '', ...extraTexts]) {
+    for (const match of text.match(/\d+/g) ?? []) {
+      allowed.add(Number.parseInt(match, 10));
+    }
+  }
+  return [...allowed].sort((a, b) => a - b);
+}
+
 async function handleStatus(ctx: CommandContext, parsed: ParsedQqCommand): Promise<void> {
   updateCommand(ctx.command.id, { command: 'status', state: 'querying' });
   let dramaId: number | null = null;
@@ -1667,18 +1777,33 @@ async function handleStatus(ctx: CommandContext, parsed: ParsedQqCommand): Promi
   );
   const lines = [`《${drama.title}》`];
   lines.push(`已入库：${coverage.have} 集`);
-  if (coverage.totalKnown) lines.push(`缺集：${coverage.missingTotal} 集`);
-  else lines.push('总集数还没登记，暂时算不出缺集。');
+  if (coverage.totalKnown) {
+    lines.push(`缺集：${coverage.missingTotal} 集（可补 ${coverage.downloadableMissingCount} 集）`);
+  } else lines.push('总集数还没登记，暂时算不出缺集。');
   lines.push(`正在下载：${active} 个`);
   if (failed > 0) lines.push(`失败：${failed} 个`);
   if (review > 0) lines.push(`还有 ${review} 条我不太确定，之后可以在网页端确认。`);
-  if (latest) {
-    const label = `S${String(latest.season_number).padStart(2, '0')}E${String(latest.episode_number).padStart(2, '0')}`;
-    lines.push(`最近入库：${label}`);
-  } else {
-    lines.push('最近入库：暂无');
-  }
-  await reply(ctx, lines.join('\n'));
+  const latestEpisode = latest
+    ? `S${String(latest.season_number).padStart(2, '0')}E${String(latest.episode_number).padStart(2, '0')}`
+    : null;
+  lines.push(`最近入库：${latestEpisode ?? '暂无'}`);
+  // Wording only: the numbers come from these facts; the model may not invent any.
+  const statusFacts: Omit<QqStatusFacts, 'allowedNumbers'> = {
+    title: drama.title,
+    archived: coverage.have,
+    missing: coverage.totalKnown ? coverage.missingTotal : null,
+    downloadableMissing: coverage.totalKnown ? coverage.downloadableMissingCount : null,
+    active,
+    failed,
+    review,
+    latestEpisode,
+    total: coverage.totalKnown ? coverage.total : null,
+  };
+  const fallbackText = lines.join('\n');
+  await replyWithChat(ctx, 'status', fallbackText, {
+    ...statusFacts,
+    allowedNumbers: buildStatusAllowedNumbers(statusFacts, lines),
+  });
   updateCommand(ctx.command.id, { state: 'done', dramaId });
 }
 
@@ -1710,7 +1835,7 @@ async function dispatchIntent(
       return;
     case 'help':
       updateCommand(ctx.command.id, { command: 'help', state: 'done' });
-      await reply(ctx, QQ_HELP_TEXT);
+      await replyWithChat(ctx, 'help', QQ_HELP_TEXT);
       return;
     case 'choose':
       if (intent.choiceIndex === null) {
@@ -1726,22 +1851,23 @@ async function dispatchIntent(
       return;
     case 'unsupported':
       updateCommand(ctx.command.id, { command: 'unsupported', state: 'unsupported' });
-      await reply(ctx, UNSUPPORTED_REPLY);
+      await replyWithChat(ctx, 'unsupported', UNSUPPORTED_REPLY);
       return;
     case 'reject':
       updateCommand(ctx.command.id, { command: 'reject', state: 'rejected' });
-      await reply(ctx, REJECT_REPLY);
+      await replyWithChat(ctx, 'reject', REJECT_REPLY);
       return;
     default: {
       updateCommand(ctx.command.id, { command: 'unknown', state: 'done' });
       if (intent.source === 'fallback' && intent.error !== null) {
         // Explain the real reason in plain words; never echo the raw error text.
+        // System errors stay deterministic — they are not a chat-wording problem.
         await reply(
           ctx,
           `${humanizeLlmFallbackReason(intent.error)}\n${FALLBACK_ACTIONS}`,
         );
       } else {
-        await reply(ctx, UNKNOWN_REPLY);
+        await replyWithChat(ctx, 'unknown', UNKNOWN_REPLY);
       }
       return;
     }

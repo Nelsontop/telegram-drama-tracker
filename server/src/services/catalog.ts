@@ -24,6 +24,7 @@ import {
 import {
   computeCoverage,
   deriveAiredBoundary,
+  queryDownloadableEpisodes,
   syncAiredCompletion,
   type CoverageDTO,
 } from './coverage.ts';
@@ -162,6 +163,12 @@ export interface SubscriptionDTO {
   lastScanAt: string | null;
   nextRunAt: string | null;
   missing: { season: number; episode: number }[];
+  /** Older-history sweep already reached the start of the channel. */
+  backfillDone: boolean;
+  /** Pages the hourly backfill has already read. */
+  backfillPages: number;
+  /** Pages the first-creation catch-up still has to read (`0` = none pending). */
+  initialCatchupRemaining: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -295,7 +302,32 @@ function toDramaDto(row: DramaRow, progress: DramaProgressDTO | null = null): Dr
   };
 }
 
+interface SubscriptionCursorFacts {
+  backfillDone: boolean;
+  backfillPages: number;
+  initialCatchupRemaining: number;
+}
+
+/** Backfill/catch-up state shown by the detail page (absent row = no data yet). */
+function subscriptionCursorFacts(subscriptionId: number): SubscriptionCursorFacts {
+  const row = get<{
+    backfill_done: number;
+    backfill_pages: number;
+    initial_catchup_remaining: number;
+  }>(
+    `SELECT backfill_done, backfill_pages, initial_catchup_remaining
+       FROM subscription_cursors WHERE subscription_id = ?`,
+    subscriptionId,
+  );
+  return {
+    backfillDone: row?.backfill_done === 1,
+    backfillPages: Number(row?.backfill_pages ?? 0),
+    initialCatchupRemaining: Number(row?.initial_catchup_remaining ?? 0),
+  };
+}
+
 function toSubscriptionDto(row: SubscriptionRow): SubscriptionDTO {
+  const cursor = subscriptionCursorFacts(row.id);
   return {
     id: row.id,
     dramaId: row.drama_id,
@@ -311,6 +343,9 @@ function toSubscriptionDto(row: SubscriptionRow): SubscriptionDTO {
     lastScanAt: row.last_scan_at,
     nextRunAt: row.next_run_at,
     missing: parseMissing(row.missing_json),
+    backfillDone: cursor.backfillDone,
+    backfillPages: cursor.backfillPages,
+    initialCatchupRemaining: cursor.initialCatchupRemaining,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -1067,6 +1102,7 @@ export function computeDramaCoverage(dramaId: number, season?: number | null): C
     totalEpisodes: drama.total_episodes,
     startEpisode: subscription?.start_episode ?? null,
     season: season ?? null,
+    downloadableEpisodes: queryDownloadableEpisodes(dramaId, season ?? null),
     airedBoundary: boundary.boundary.boundary,
     airedBoundarySource: boundary.boundary.source,
   });
@@ -1162,6 +1198,7 @@ export function recomputeCoverage(dramaId: number, season?: number | null): Cove
     totalEpisodes: drama.total_episodes,
     startEpisode: subscription.start_episode,
     season: season ?? null,
+    downloadableEpisodes: queryDownloadableEpisodes(dramaId, season ?? null),
     airedBoundary: sync.boundary.boundary,
     airedBoundarySource: sync.boundary.source,
   });
@@ -1212,6 +1249,7 @@ export function getDramaDetail(dramaId: number): DramaDetail {
       dramaId,
       totalEpisodes: row.total_episodes,
       startEpisode: subscription?.start_episode ?? null,
+      downloadableEpisodes: queryDownloadableEpisodes(dramaId),
       airedBoundary: boundary.boundary.boundary,
       airedBoundarySource: boundary.boundary.source,
     }),

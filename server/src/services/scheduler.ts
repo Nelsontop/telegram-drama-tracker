@@ -71,6 +71,33 @@ const MAX_SUBSCRIPTIONS_PER_TICK = 5;
 const ERROR_RECHECK_SECONDS = 120;
 
 /**
+ * Initial catch-up (first-creation sweep): how many older pages a brand-new
+ * subscription reads before creating any task. Read at call time so tests (and
+ * an operator without a redeploy) can tune it.
+ */
+function initialCatchupPages(): number {
+  return clampEnvInt('INITIAL_CATCHUP_PAGES', 100, 0, 300);
+}
+
+/** Pages read per tick while a catch-up is running. */
+function initialCatchupBatchPages(): number {
+  return clampEnvInt('INITIAL_CATCHUP_BATCH_PAGES', 5, 1, 20);
+}
+
+/** Delay before the next catch-up tick (keeps the sweep moving without hammering). */
+function initialCatchupContinueMs(): number {
+  return clampEnvInt('INITIAL_CATCHUP_CONTINUE_MS', 2000, 500, 60_000);
+}
+
+function clampEnvInt(name: string, fallback: number, min: number, max: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(value)));
+}
+
+/**
  * Package 1 (robustness review 风险 1): cursors are per subscription, not per
  * source. One source can feed several subscriptions; a shared cursor let the
  * first subscription advance the position used by the next one, which skipped
@@ -86,6 +113,8 @@ export interface SubscriptionCursorRow {
   backfill_scanned_at: string | null;
   backfill_done: number;
   backfill_pages: number;
+  /** Older pages still to read by the first-creation automatic catch-up. */
+  initial_catchup_remaining: number;
   created_at: string;
   updated_at: string;
 }
@@ -98,28 +127,44 @@ function getSubscriptionCursor(subscriptionId: number): SubscriptionCursorRow | 
 }
 
 /**
- * Read the per-subscription cursor row, creating it on first use. A brand new
- * subscription (created after migration 010) starts its backfill at the legacy
- * `sources.cursor_json` position when present: that keeps continuity with the
- * old scheduler without ever writing the shared column again.
+ * `backfill_pages` of a subscription (`0` when the row does not exist yet, i.e.
+ * it has never backfilled). The QQ watch flow uses it to pick the budget for
+ * its first catch-up without reading the cursor table directly.
  */
-function ensureSubscriptionCursor(
-  subscription: SubscriptionRow,
-  source: SourceRow,
-  now: Date,
-): SubscriptionCursorRow {
+export function getBackfillPages(subscriptionId: number): number {
+  return Number(getSubscriptionCursor(subscriptionId)?.backfill_pages ?? 0);
+}
+
+/**
+ * Older pages the subscription's initial catch-up still has to read. `0` means
+ * no catch-up is pending: either it never applied (pre-migration rows) or it
+ * already finished. A subscription without a cursor row has never been scanned,
+ * so no catch-up has started; `runSubscription` seeds the row on the first scan.
+ */
+export function getInitialCatchupRemaining(subscriptionId: number): number {
+  return Math.max(0, Number(getSubscriptionCursor(subscriptionId)?.initial_catchup_remaining ?? 0));
+}
+
+/**
+ * Read the per-subscription cursor row, creating it on first use. The backfill
+ * position starts `NULL`: the first sweep always begins right after the newest
+ * page (see `runSubscription`). Inheriting `sources.cursor_json` here used to
+ * seed a position that could already be *older* than the latest page, which
+ * permanently skipped the messages in between (the ep6 blind spot).
+ */
+function ensureSubscriptionCursor(subscription: SubscriptionRow, now: Date): SubscriptionCursorRow {
   const existing = getSubscriptionCursor(subscription.id);
   if (existing) return existing;
-  const legacy = readSourceCursor(source.cursor_json);
   const stamp = now.toISOString();
   run(
     `INSERT INTO subscription_cursors
        (subscription_id, latest_cursor, latest_scanned_at, backfill_cursor,
-        backfill_scanned_at, backfill_done, backfill_pages, created_at, updated_at)
-     VALUES (?, NULL, NULL, ?, NULL, 0, 0, ?, ?)
+        backfill_scanned_at, backfill_done, backfill_pages,
+        initial_catchup_remaining, created_at, updated_at)
+     VALUES (?, NULL, NULL, NULL, NULL, 0, 0, ?, ?, ?)
      ON CONFLICT(subscription_id) DO NOTHING`,
     subscription.id,
-    legacy,
+    initialCatchupPages(),
     stamp,
     stamp,
   );
@@ -171,6 +216,18 @@ function persistBackfillCursor(
   );
 }
 
+/** Persist the remaining page budget of the first-creation catch-up. */
+function persistInitialCatchupRemaining(subscriptionId: number, remaining: number): void {
+  run(
+    `UPDATE subscription_cursors
+        SET initial_catchup_remaining = ?, updated_at = ?
+      WHERE subscription_id = ?`,
+    Math.max(0, Math.trunc(remaining)),
+    nowIso(),
+    subscriptionId,
+  );
+}
+
 /**
  * Persist per-source scan bookkeeping. `sources.cursor_json` is deliberately
  * NOT written any more (migration 010): the shared column only remains readable
@@ -184,23 +241,6 @@ function persistSourceScanState(sourceId: number, now: Date): void {
     nowIso(),
     sourceId,
   );
-}
-
-/**
- * `sources.cursor_json` is owned together with the VS02 sources service, whose
- * canonical format is a JSON scalar string (`"12"` / `"null"`). Older rows and
- * this scheduler used to store `{"cursor": ...}` objects, so reads accept both
- * shapes while writes always use the canonical scalar string.
- */
-function readSourceCursor(rawJson: string | null): string | null {
-  if (rawJson === null) return null;
-  const raw = safeJsonParse<unknown>(rawJson, null);
-  if (typeof raw === 'string') return raw;
-  if (raw !== null && typeof raw === 'object') {
-    const value = (raw as { cursor?: unknown }).cursor;
-    if (typeof value === 'string') return value;
-  }
-  return null;
 }
 
 /**
@@ -321,7 +361,17 @@ export function ingestCandidateMessages(
 async function runSubscription(
   subscription: SubscriptionRow,
   now: Date,
-  options: { queueMissing?: boolean; manual?: boolean; fromLatest?: boolean } = {},
+  options: {
+    queueMissing?: boolean;
+    manual?: boolean;
+    fromLatest?: boolean;
+    /**
+     * How many older pages to read after the latest page. Explicit callers win;
+     * otherwise a scheduled/manual scan advances one page and a `fromLatest`
+     * scan advances none (preserves the historical task-12 behaviour).
+     */
+    backfillPages?: number;
+  } = {},
 ): Promise<{
   scanned: number;
   ingested: number;
@@ -331,6 +381,10 @@ async function runSubscription(
   airedBoundary: number;
   cancelledUpcoming: number;
   mediaType: 'tv' | 'movie';
+  /** Older pages the initial catch-up still has to read after this scan. */
+  initialCatchupRemaining: number;
+  /** This scan completed an active initial catch-up (tasks were queued). */
+  initialCatchupFinished: boolean;
 }> {
   const source = findSource(subscription.source_id);
   if (!source) throw new Error('订阅来源不存在');
@@ -346,12 +400,14 @@ async function runSubscription(
   // Package 1 scan model:
   //  1. always read the newest page first, so a newly posted episode is never
   //     missed (this was the `fromLatest` behaviour, now the default);
-  //  2. then advance the subscription's *backfill* position by exactly one page
-  //     towards older history (unless this is a `fromLatest` scan).
+  //  2. then advance the subscription's *backfill* position towards older
+  //     history: one page for a scheduled/manual scan, up to `backfillPages`
+  //     for an explicit caller (QQ first catch-up), none for a plain
+  //     `fromLatest` scan.
   // The two positions are per subscription, so several subscriptions on the
   // same source can no longer swallow each other's episodes.
   const fromLatest = options.fromLatest === true;
-  const cursorRow = ensureSubscriptionCursor(subscription, source, now);
+  const cursorRow = ensureSubscriptionCursor(subscription, now);
   const messages: WebMessage[] = [];
   let pages = 0;
 
@@ -364,49 +420,121 @@ async function runSubscription(
   messages.push(...latestPage.messages);
   persistLatestCursor(subscription.id, now, latestPage.nextCursor);
 
-  if (!fromLatest && cursorRow.backfill_done !== 1) {
-    let backfillCursor = cursorRow.backfill_cursor;
-    const backfillPages = cursorRow.backfill_pages ?? 0;
-    // First-ever sweep on a source without a legacy cursor starts right after
-    // the newest page instead of re-reading it as the first backfill page.
-    if (backfillPages === 0 && backfillCursor === null) {
-      backfillCursor = latestPage.nextCursor;
-    }
-    if (backfillCursor === null) {
-      persistBackfillCursor(subscription.id, now, cursorRow.backfill_cursor, true, backfillPages);
-    } else {
+  // The newest page already reaches the end of the channel: there is no older
+  // history to sweep, so an initial catch-up is complete as soon as this page
+  // was read (and tasks may be queued right away).
+  const channelEnd = latestPage.nextCursor === null;
+
+  // First-creation automatic catch-up (plan §3): a brand-new subscription reads
+  // up to `INITIAL_CATCHUP_PAGES` older pages in batches and queues no task until
+  // the sweep finishes; the finishing tick queues every discovered gap at once.
+  // Movies are a single resource, so the sweep never applies to them.
+  const isMovieDrama = drama.media_type === 'movie';
+  const catchUpStart = isMovieDrama
+    ? 0
+    : Math.max(0, Number(cursorRow.initial_catchup_remaining ?? 0));
+  const wasBackfillDone = cursorRow.backfill_done === 1;
+  const catchUpActive = catchUpStart > 0 && !wasBackfillDone;
+  let catchUpFinished = false;
+  let catchUpRemainingAfter = catchUpStart;
+
+  const requestedBackfill = options.backfillPages;
+  const backfillBudget = catchUpActive
+    ? // A `fromLatest` scan only confirms the head; the batches are read by the
+      // scheduler ticks (`INITIAL_CATCHUP_BATCH_PAGES` per tick).
+      fromLatest
+      ? 0
+      : Math.min(initialCatchupBatchPages(), catchUpStart)
+    : requestedBackfill === undefined
+      ? fromLatest
+        ? 0
+        : 1
+      : Number.isFinite(requestedBackfill)
+        ? Math.max(0, Math.trunc(requestedBackfill))
+        : 0;
+
+  const backfillPagesBefore = cursorRow.backfill_pages ?? 0;
+  let backfillDone = wasBackfillDone;
+  let backfillPagesScanned = 0;
+  if (backfillBudget > 0 && !backfillDone) {
+    // A never-backfilled subscription starts right after the newest page,
+    // ignoring any stored seed: migration 010 inherited `sources.cursor_json`,
+    // which may already point *older* than the latest page and would skip the
+    // messages in between forever. Resetting on `backfill_pages === 0` also
+    // self-heals subscriptions created with such a stale seed.
+    let backfillCursor =
+      backfillPagesBefore === 0 ? latestPage.nextCursor : cursorRow.backfill_cursor;
+    while (backfillCursor !== null && backfillPagesScanned < backfillBudget) {
       const backfillPage = await adapter.scan({
         channelKey: source.channel_key,
         cursor: backfillCursor,
         limit: DEFAULT_SCAN_LIMIT,
       });
       pages += 1;
+      backfillPagesScanned += 1;
       messages.push(...backfillPage.messages);
       const done = backfillPage.end || backfillPage.nextCursor === null;
+      backfillDone = done;
       persistBackfillCursor(
         subscription.id,
         now,
         done ? backfillCursor : backfillPage.nextCursor,
         done,
-        backfillPages + 1,
+        backfillPagesBefore + backfillPagesScanned,
       );
+      backfillCursor = done ? null : backfillPage.nextCursor;
+    }
+    if (backfillPagesScanned === 0) {
+      // The latest page already reached the end of the channel: nothing older
+      // to read, so the sweep is complete without re-reading the same page.
+      backfillDone = true;
+      persistBackfillCursor(subscription.id, now, null, true, backfillPagesBefore);
     }
   }
+
+  if (catchUpActive) {
+    if (channelEnd) {
+      catchUpFinished = true;
+      catchUpRemainingAfter = 0;
+    } else {
+      catchUpRemainingAfter = Math.max(0, catchUpStart - backfillPagesScanned);
+      catchUpFinished = catchUpRemainingAfter === 0 || backfillDone;
+      // Reaching the start of the channel ends the sweep even with budget left.
+      if (catchUpFinished) catchUpRemainingAfter = 0;
+    }
+  }
+  const catchUpPagesTotal = backfillPagesBefore + backfillPagesScanned;
+  // Finished at the configured page cap while older history remains: the normal
+  // hourly backfill keeps sweeping from here (backfill_done is still 0).
+  const catchUpCapReached = catchUpFinished && !backfillDone;
+
+  const fromLatestNote = fromLatest
+    ? backfillPagesScanned === 0
+      ? '（fromLatest：最新页扫描，未推进回补位）'
+      : `（fromLatest：最新页扫描 + 回补 ${backfillPagesScanned} 页）`
+    : '';
 
   const ingested = ingestCandidateMessages(subscription, source, drama, messages, now);
 
   // task-21 v2: persist the automatic completion decision first (watching →
   // completed / auto revert), then only the aired range is eligible for missing
   // episodes and automatic tasks.
-  const mediaType: 'tv' | 'movie' = drama.media_type === 'movie' ? 'movie' : 'tv';
+  const mediaType: 'tv' | 'movie' = isMovieDrama ? 'movie' : 'tv';
+  const normalNextRunAt = new Date(
+    now.getTime() + Math.max(60, subscription.schedule_interval_seconds) * 1000,
+  ).toISOString();
+  const catchUpContinues = catchUpActive && !catchUpFinished;
   const nextRunAt = options.manual
-    ? (subscription.next_run_at ??
-      new Date(now.getTime() + Math.max(60, subscription.schedule_interval_seconds) * 1000).toISOString())
-    : new Date(now.getTime() + Math.max(60, subscription.schedule_interval_seconds) * 1000).toISOString();
+    ? (subscription.next_run_at ?? normalNextRunAt)
+    : catchUpContinues
+      ? new Date(now.getTime() + initialCatchupContinueMs()).toISOString()
+      : normalNextRunAt;
 
   // task-36 movie mode: a movie is a single resource — no aired boundary, no
   // missing/upcoming episodes, exactly one idempotent auto task.
   if (mediaType === 'movie') {
+    // The initial catch-up is a TV-history sweep; a movie never needs it.
+    persistInitialCatchupRemaining(subscription.id, 0);
     const coverage = computeCoverage({
       dramaId: drama.id,
       totalEpisodes: null,
@@ -432,11 +560,12 @@ async function runSubscription(
       category: 'scheduler',
       refType: 'subscription',
       refId: subscription.id,
-      message: `${options.manual ? '手动' : '订阅'} #${subscription.id} 电影扫描完成：${pages} 页 / ${messages.length} 条消息，电影候选 ${matchedCandidates} 个，${options.manual ? '手动' : '自动'}任务 ${queued.created} 个${fromLatest ? '（fromLatest：最新页扫描，未推进回补位）' : ''}`,
+      message: `${options.manual ? '手动' : '订阅'} #${subscription.id} 电影扫描完成：${pages} 页 / ${messages.length} 条消息，电影候选 ${matchedCandidates} 个，${options.manual ? '手动' : '自动'}任务 ${queued.created} 个${fromLatestNote}`,
       data: {
         ingested,
         mediaType: 'movie',
         pages,
+        backfillPagesScanned,
         manual: options.manual === true,
         taskIds: queued.taskIds,
         coverage,
@@ -453,6 +582,8 @@ async function runSubscription(
       airedBoundary: 0,
       cancelledUpcoming: 0,
       mediaType: 'movie',
+      initialCatchupRemaining: 0,
+      initialCatchupFinished: false,
     };
   }
 
@@ -472,11 +603,17 @@ async function runSubscription(
     airedBoundarySource: sync.boundary.source,
   });
   const missing = computeMissingEpisodes(subscription, drama, airedBoundary, now);
+  // While the catch-up is still running nothing may be queued (plan §3); the
+  // finishing tick queues every discovered gap in one batch. An explicit
+  // `queueMissing:false` keeps suppressing tasks even on that finishing tick.
   const queued =
-    options.queueMissing === false
+    (catchUpContinues || options.queueMissing === false)
       ? { created: 0, taskIds: [] }
       : enqueueMissingTasks(subscription, drama, missing, options.manual !== true);
   const tasksCreated = queued.created;
+  if (catchUpActive) {
+    persistInitialCatchupRemaining(subscription.id, catchUpFinished ? 0 : catchUpRemainingAfter);
+  }
 
   run(
     `UPDATE subscriptions
@@ -491,16 +628,25 @@ async function runSubscription(
   persistSourceScanState(source.id, now);
 
   const matchedCandidates = countMatchedCandidates(subscription.id);
+  const scanPrefix = options.manual ? '手动' : '订阅';
+  const catchUpMessage = catchUpActive
+    ? catchUpFinished
+      ? `${scanPrefix} #${subscription.id} 初始回补完成：累计 ${catchUpPagesTotal} 页，匹配候选 ${matchedCandidates} 个，一次性创建 ${tasksCreated} 个任务${catchUpCapReached ? '（更早历史按小时继续回补）' : ''}`
+      : `${scanPrefix} #${subscription.id} 初始回补中：本轮 ${pages} 页，累计 ${catchUpPagesTotal} 页，剩余 ${catchUpRemainingAfter} 页，暂不建任务`
+    : null;
   recordEvent({
     category: 'scheduler',
     refType: 'subscription',
     refId: subscription.id,
-    message: `${options.manual ? '手动' : '订阅'} #${subscription.id} 扫描完成：${pages} 页 / ${messages.length} 条消息，匹配候选 ${matchedCandidates} 个，已播边界 ${airedBoundary}，覆盖率缺集 ${coverage.missingTotal} 个，未播出 ${coverage.upcomingCount} 个，${options.manual ? `手动任务 ${tasksCreated} 个` : `可自动下载 ${tasksCreated} 个`}${cancelledUpcoming > 0 ? `，取消越界自动任务 ${cancelledUpcoming} 个` : ''}${fromLatest ? '（fromLatest：最新页扫描，未推进回补位）' : ''}`,
+    message:
+      catchUpMessage ??
+      `${scanPrefix} #${subscription.id} 扫描完成：${pages} 页 / ${messages.length} 条消息，匹配候选 ${matchedCandidates} 个，已播边界 ${airedBoundary}，覆盖率缺集 ${coverage.missingTotal} 个，未播出 ${coverage.upcomingCount} 个，${options.manual ? `手动任务 ${tasksCreated} 个` : `可自动下载 ${tasksCreated} 个`}${cancelledUpcoming > 0 ? `，取消越界自动任务 ${cancelledUpcoming} 个` : ''}${fromLatestNote}`,
     data: {
       ingested,
       missing: coverage.missing,
       downloadable: missing,
       pages,
+      backfillPagesScanned,
       manual: options.manual === true,
       airedBoundary,
       airedBoundarySource: sync.boundary.source,
@@ -508,6 +654,9 @@ async function runSubscription(
       cancelledUpcoming,
       matchedCandidates,
       fromLatest,
+      initialCatchupRemaining: catchUpRemainingAfter,
+      initialCatchupFinished: catchUpFinished,
+      initialCatchupPages: catchUpPagesTotal,
     },
   });
 
@@ -520,6 +669,8 @@ async function runSubscription(
     airedBoundary,
     cancelledUpcoming,
     mediaType: 'tv',
+    initialCatchupRemaining: catchUpRemainingAfter,
+    initialCatchupFinished: catchUpFinished,
   };
 }
 
@@ -1053,12 +1204,30 @@ export interface ManualScanResult {
   cancelledUpcoming: number;
   /** task-36: tv vs movie mode of this scan. */
   mediaType: 'tv' | 'movie';
+  /** Older pages the initial catch-up still has to read (`0` = none pending). */
+  initialCatchupRemaining: number;
+  /** This scan finished an active initial catch-up and queued its tasks. */
+  initialCatchupFinished: boolean;
 }
 
 export function findSubscriptionByDrama(dramaId: number): SubscriptionRow | undefined {
   return get<SubscriptionRow>(
     'SELECT * FROM subscriptions WHERE drama_id = ? ORDER BY id ASC LIMIT 1',
     dramaId,
+  );
+}
+
+/**
+ * Make a subscription due on the next scheduler tick. The QQ watch flow uses
+ * this after its immediate scan so catch-up (bounded backfill) continues right
+ * away instead of waiting a full `schedule_interval_seconds`.
+ */
+export function requestImmediateScan(subscriptionId: number, now: Date = new Date()): void {
+  run(
+    'UPDATE subscriptions SET next_run_at = ?, updated_at = ? WHERE id = ?',
+    now.toISOString(),
+    nowIso(),
+    subscriptionId,
   );
 }
 
@@ -1083,7 +1252,7 @@ export function pickCandidateForEpisode(
  */
 export async function scanSubscriptionNow(
   subscriptionId: number,
-  options: { queueMissing?: boolean; fromLatest?: boolean } = {},
+  options: { queueMissing?: boolean; fromLatest?: boolean; backfillPages?: number } = {},
 ): Promise<ManualScanResult> {
   if (isMaintenanceActive()) {
     throw new Error('备份维护中，暂不能手动扫描');
@@ -1097,6 +1266,7 @@ export async function scanSubscriptionNow(
     queueMissing: options.queueMissing ?? true,
     manual: true,
     fromLatest: options.fromLatest === true,
+    ...(options.backfillPages === undefined ? {} : { backfillPages: options.backfillPages }),
   });
   return {
     scanned: outcome.scanned,
@@ -1107,5 +1277,7 @@ export async function scanSubscriptionNow(
     airedBoundary: outcome.airedBoundary,
     cancelledUpcoming: outcome.cancelledUpcoming,
     mediaType: outcome.mediaType,
+    initialCatchupRemaining: outcome.initialCatchupRemaining,
+    initialCatchupFinished: outcome.initialCatchupFinished,
   };
 }

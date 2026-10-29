@@ -98,11 +98,23 @@
 
 ### 路由补充
 
-- `GET /api/dramas?status=&q=` → `{dramas:[...]}`；列表项额外带 `progress:{have,total,latestArchivedAt,missing}`（`have` 为有媒体文件的不同集数，`total` 为 `totalEpisodes` 或电影的 `1`，`missing` 为启用订阅 `missing_json` 的条目数之和，无媒体为 `{have:0,total,latestArchivedAt:null,missing:0}`）；`GET /api/dramas/:id` → 详情含 `seasons/episodes/subscription/candidates/coverage:{have,missing,total}`；
+- `GET /api/dramas?status=&q=` → `{dramas:[...]}`；列表项额外带 `progress:{have,total,latestArchivedAt,missing}`（`have` 为有媒体文件的不同集数，`total` 为 `totalEpisodes` 或电影的 `1`，`missing` 为启用订阅 `missing_json` 的条目数之和，无媒体为 `{have:0,total,latestArchivedAt:null,missing:0}`）；`GET /api/dramas/:id` → 详情含 `seasons/episodes/subscription/candidates/coverage:{have,missing,total}`；`subscription` 另带 `backfillDone:boolean`、`backfillPages:number`、`initialCatchupRemaining:number`（读 `subscription_cursors`；旧客户端可忽略）；
 - `PATCH /api/dramas/:id`、`DELETE /api/dramas/:id`（有媒体文件或任务时 `409`）；
 - `GET /api/dramas/:id/episodes` → `{episodes:[{season,episode,title,hasMedia,mediaFileId}]}`（`hasMedia` 用 `media_files` 关联）
 - `GET /api/dramas/:id/candidates?reviewState=` → `{candidates}`。
 - `POST /api/dramas/:id/coverage/recompute` → 写 `subscriptions.missing_json`（已入库集之外、`startEpisode` 之内、≤ totalEpisodes 的缺集）。
+
+### coverage 可补 / 未定位口径（Task B）
+
+`coverage` 在 `have/missing/missingTotal/total/totalKnown` 之外新增：
+
+- `downloadableMissing: {season,episode}[]`：`missing` 中已有 `verdict='matched'` 或
+  `review_state='confirmed'` 候选的子集（可直接建下载任务）；
+- `downloadableMissingCount: number`：`downloadableMissing.length`；
+- `unlocatedMissingCount: number`：`missingTotal - downloadableMissingCount`，即尚未找到候选的已播缺集。
+
+`missingTotal` 语义不变（已播范围内未入库的集数）；`total_episodes` 未知或 `media_type='movie'`
+时三者均为空数组 / `0`（不发明缺口）。列表接口的 `progress.missing` 保持原语义，不受影响。
 
 ### 手动扫描与手动任务（不等定时调度）
 
@@ -193,6 +205,14 @@ partial 暂存（无 sha / 大小不符 / 文件缺失）。归档 copy/目标�
 2. 更新 `last_scan_at`、`next_run_at = now + schedule_interval_seconds`、`missing_json`。
 3. 停机错过只补一次：启动时若 `next_run_at` 已过期 → 立即一次，然后按间隔。
 4. 暂停订阅（enabled=0）不产生新任务；已存在任务保留。
+
+首建自动回补（迁移 `014_initial_catchup.sql`，计划 `docs/implementation/initial-catchup-plan.md`）：
+
+- 新建游标行 `initial_catchup_remaining` = `INITIAL_CATCHUP_PAGES`（默认 100，夹在 0..300）；存量行为 0，不追溯。
+- 回补中每 tick 读 `INITIAL_CATCHUP_BATCH_PAGES`（默认 5）页，只发现候选、写 `missing_json`/事件，**不建任务**；`next_run_at = now + INITIAL_CATCHUP_CONTINUE_MS`（默认 2000ms）。最新页已到底或游标 `backfill_done=1` 时，本轮即完成。
+- 完成 tick（扫完 / 到页数上限 / 频道到底）一次性为所有已发现的匹配缺集建任务；到上限但频道未到底时事件注明「更早历史按小时继续回补」，之后按常规每小时回补。
+- `fromLatest` 扫描只确认最新页，不推进回补位；频道只有一页时视为回补已完成，可在同一扫描内直接建任务。
+- 事件 `data_json` 带 `initialCatchupRemaining`、`initialCatchupFinished`、`initialCatchupPages`；服务层导出 `getInitialCatchupRemaining(subscriptionId)`。
 
 ### 测试（`04-download.test.ts` / `05-schedule.test.ts` / `06-recovery.test.ts` / `07-storage.test.ts`）
 

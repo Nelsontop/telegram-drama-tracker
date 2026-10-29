@@ -1,11 +1,15 @@
 import {
+  Children,
   Fragment,
+  cloneElement,
+  isValidElement,
   useEffect,
   useId,
   useRef,
   useState,
   type ButtonHTMLAttributes,
   type InputHTMLAttributes,
+  type ReactElement,
   type ReactNode,
   type SelectHTMLAttributes,
   type TextareaHTMLAttributes,
@@ -204,6 +208,55 @@ export function RowIcon({ name, tone = 'blue' }: { name: IconName; tone?: Tone }
 /* forms                                                             */
 /* ------------------------------------------------------------------ */
 
+type IdCarrier = { id?: string };
+
+function isFormControl(element: ReactElement): boolean {
+  const type = element.type;
+  return (
+    type === TextInput ||
+    type === TextArea ||
+    type === Select ||
+    type === 'input' ||
+    type === 'select' ||
+    type === 'textarea'
+  );
+}
+
+/**
+ * Gives the first form control inside `node` the field id (or keeps the id it
+ * already has). Wrapper elements such as `.field-inline` are walked through so
+ * the label still points at the control rather than the wrapper.
+ */
+function assignFieldId(node: ReactNode, id: string): { node: ReactNode; id: string | null } {
+  let assigned: string | null = null;
+
+  const visit = (current: ReactNode): ReactNode => {
+    if (assigned !== null) return current;
+    return Children.map(current, (child) => {
+      if (assigned !== null || !isValidElement(child)) return child;
+      if (isFormControl(child)) {
+        const existing = (child.props as IdCarrier).id;
+        if (typeof existing === 'string' && existing.length > 0) {
+          assigned = existing;
+          return child;
+        }
+        assigned = id;
+        return cloneElement(child as ReactElement<IdCarrier>, { id });
+      }
+      if (child.type === Fragment || typeof child.type === 'string') {
+        const props = child.props as { children?: ReactNode };
+        if (props.children === undefined) return child;
+        const nextChildren = visit(props.children);
+        if (nextChildren === props.children) return child;
+        return cloneElement(child as ReactElement<{ children?: ReactNode }>, { children: nextChildren });
+      }
+      return child;
+    });
+  };
+
+  return { node: visit(node), id: assigned };
+}
+
 export function Field({
   label,
   hint,
@@ -218,14 +271,19 @@ export function Field({
   htmlFor?: string;
   children: ReactNode;
 }) {
+  const generatedId = useId();
+  const { node, id } = assignFieldId(children, htmlFor ?? generatedId);
+  // Prefer the id actually attached to the control: an existing control id is
+  // never overwritten, so the label must follow it to keep the association.
+  const labelFor = id ?? htmlFor ?? undefined;
   return (
     <div className="field">
       {label ? (
-        <label className="field-label" htmlFor={htmlFor}>
+        <label className="field-label" htmlFor={labelFor}>
           {label}
         </label>
       ) : null}
-      {children}
+      {node}
       {error ? <p className="field-error">{error}</p> : hint ? <p className="field-hint">{hint}</p> : null}
     </div>
   );

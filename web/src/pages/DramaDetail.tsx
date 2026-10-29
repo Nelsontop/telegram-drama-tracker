@@ -663,6 +663,28 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
   const total = coverageTotal(drama);
   const missing = missingCount(coverage);
   const upcoming = upcomingCount(coverage);
+  // First-creation catch-up: while pages remain, missing episodes without a
+  // candidate are "待回补" rather than "未定位" (the sweep may still find them).
+  const initialCatchupRemaining = subscription?.initialCatchupRemaining ?? 0;
+  const catchupActive = initialCatchupRemaining > 0;
+  const catchupStatus = catchupActive
+    ? `正在回补历史（剩余 ${initialCatchupRemaining} 页）`
+    : subscription?.backfillDone === false &&
+        (subscription?.backfillPages ?? 0) > 0
+      ? '更早历史会按小时继续回补'
+      : null;
+  // New backends split missing into 可补 (has a candidate) vs 未定位; old backends
+  // omit the counts, so every missing cell keeps the orange "缺集" look.
+  const downloadableMissingCount = coverage?.downloadableMissingCount;
+  const hasDownloadableInfo = typeof downloadableMissingCount === 'number';
+  const downloadableMissingKeys = new Set<string>();
+  if (coverage) {
+    for (const item of coverage.downloadableMissing ?? []) {
+      const season = item.season ?? 1;
+      const episode = item.episode ?? item.episodeNumber ?? 0;
+      if (episode > 0) downloadableMissingKeys.add(`${season}:${episode}`);
+    }
+  }
   const boundary = airedBoundary(drama);
   const posterSrc = dramaPosterSrc(drama ?? { id: dramaId });
   const hasMetadataSupport = Boolean(
@@ -1154,10 +1176,14 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                         : `已播到第 ${boundary?.episode ?? '—'} 集（${
                             boundary?.source === 'manual' ? '人工设置' : '自动推断'
                           }）`}
-                      {' · '}未播出 {upcoming ?? '—'} 集{' · '}缺集 {missing ?? '—'} 集{' · '}总集数{' '}
-                      {total ?? '—'}
+                      {' · '}未播出 {upcoming ?? '—'} 集{' · '}缺集 {missing ?? '—'} 集
+                      {hasDownloadableInfo && missing !== null && missing > 0
+                        ? `（可补 ${downloadableMissingCount} 集）`
+                        : ''}
+                      {' · '}总集数 {total ?? '—'}
                     </p>
                   ) : null}
+                  {catchupStatus ? <p className="card-sub">{catchupStatus}</p> : null}
                 </div>
                 <div className="card-head-actions">
                   <Button
@@ -1248,13 +1274,22 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                             const cellKey = `${group.season}:${number}`;
                             const isUpcoming = upcomingKeys.has(cellKey);
                             const isMissing = !isUpcoming && missingKeys.has(cellKey);
+                            const isUnlocated =
+                              isMissing &&
+                              hasDownloadableInfo &&
+                              !downloadableMissingKeys.has(cellKey);
+                            const isCatchupPending = isUnlocated && catchupActive;
                             const state = have
                               ? '已入库'
                               : isUpcoming
                                 ? '未播出'
-                                : isMissing
-                                  ? '缺集'
-                                  : '未入库';
+                                : isCatchupPending
+                                  ? '待回补'
+                                  : isUnlocated
+                                    ? '未定位'
+                                    : isMissing
+                                      ? '缺集'
+                                      : '未入库';
                             const queuing = queueingEpisode === cellKey;
                             return (
                               <button
@@ -1264,7 +1299,7 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                                   'episode-cell',
                                   have ? 'have' : '',
                                   isUpcoming ? 'upcoming' : '',
-                                  isMissing ? 'missing' : '',
+                                  isMissing && !isUnlocated ? 'missing' : '',
                                 ]
                                   .filter(Boolean)
                                   .join(' ')}
@@ -1275,7 +1310,11 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                                       ? `第 ${number} 集 · 尚未播出${
                                           boundary ? `（已播到第 ${boundary.episode} 集）` : ''
                                         }，点击查看说明`
-                                      : `第 ${number} 集 · ${state}，点击立即创建下载任务`
+                                      : isCatchupPending
+                                        ? `第 ${number} 集 · 正在回补历史，稍后自动检查；点击立即尝试`
+                                        : isUnlocated
+                                          ? `第 ${number} 集 · 来源暂未找到可下载资源，点击尝试刷新来源`
+                                          : `第 ${number} 集 · ${state}，点击立即创建下载任务`
                                 }
                                 disabled={have || queuing}
                                 onClick={() => {
@@ -1300,7 +1339,11 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                     ))}
                   </div>
                   <p className="muted episode-legend">
-                    蓝色为已入库；橙色为已播范围内的缺集（点击下载）；灰色为未入库（点击手动创建任务）；虚线锁为未播出，不会创建任务。
+                    {hasDownloadableInfo
+                      ? catchupActive
+                        ? '蓝色为已入库；橙色为可补缺集（点击下载）；灰色为待回补、未定位或未入库（点击重试）；虚线锁为未播出，不会创建任务。'
+                        : '蓝色为已入库；橙色为可补缺集（点击下载）；灰色为未定位或未入库（点击重试）；虚线锁为未播出，不会创建任务。'
+                      : '蓝色为已入库；橙色为已播范围内的缺集（点击下载）；灰色为未入库（点击手动创建任务）；虚线锁为未播出，不会创建任务。'}
                   </p>
                 </>
               ) : (

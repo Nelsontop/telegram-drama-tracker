@@ -8,6 +8,7 @@ import { getDb } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
 import { ensureEpisode } from '../src/services/download.ts';
 import { scanSubscriptionNow } from '../src/services/scheduler.ts';
+import { updateSettings } from '../src/services/settings.ts';
 import {
   createTestApp,
   listFileFacts,
@@ -85,6 +86,9 @@ function insertSource(): number {
 
 async function createScheduleScene(messages: MessageSpec[]): Promise<ScheduleScene> {
   const t = await createTestApp({ telegramReady: true });
+  // The synthetic MP4 fixtures are a few KB; the production 500 MiB floor would
+  // classify every one of them as "too small" and no test could match anything.
+  updateSettings({ minDownloadSizeMb: 0 });
   const admin = createAdmin('admin', PASSWORD);
   const session = createSession(admin.id);
   const cookie = `drama_session=${encodeURIComponent(session.token)}`;
@@ -517,7 +521,8 @@ test('VS05/task12: fromLatest TV 扫描最新集；默认扫描先扫最新页�
       .prepare('SELECT cursor_json FROM sources WHERE id = ?')
       .get(latestScene.sourceId) as { cursor_json: string };
     assert.equal(cursorRow.cursor_json, JSON.stringify('1'), 'fromLatest 不得覆盖历史 cursor');
-    // 包一：fromLatest 只扫最新页，不得推进该订阅的回补位（仅按 legacy cursor 初始化）。
+    // 包一：fromLatest 只扫最新页，不得推进该订阅的回补位。新契约：回补位不再
+    // 继承 legacy source cursor，初始保持 NULL。
     const subscriptionCursor = getDb()
       .prepare('SELECT * FROM subscription_cursors WHERE subscription_id = ?')
       .get(subscriptionId) as {
@@ -525,7 +530,7 @@ test('VS05/task12: fromLatest TV 扫描最新集；默认扫描先扫最新页�
       backfill_pages: number;
       backfill_done: number;
     };
-    assert.equal(subscriptionCursor.backfill_cursor, '1', 'fromLatest 不回补历史');
+    assert.equal(subscriptionCursor.backfill_cursor, null, '不再是 legacy cursor');
     assert.equal(subscriptionCursor.backfill_pages, 0);
     assert.equal(subscriptionCursor.backfill_done, 0);
     assert.match(lastSchedulerEvent().message, /匹配候选 2 个/);
@@ -583,9 +588,11 @@ test('VS05/task12: fromLatest TV 扫描最新集；默认扫描先扫最新页�
     };
     assert.ok(subscriptionCursor.latest_scanned_at, '最新位必须被记录');
     assert.equal(subscriptionCursor.latest_cursor, null, '最新页已到结尾');
-    assert.equal(subscriptionCursor.backfill_cursor, '1', '回补位从 legacy cursor 起步');
-    assert.equal(subscriptionCursor.backfill_pages, 1);
-    assert.equal(subscriptionCursor.backfill_done, 1, '回补页读到了历史结尾');
+    // 新契约：首次回补从最新页末尾（此处为 null）起步，忽略 legacy cursor；
+    // 最新页已含全部消息，因此回补直接标记完成、不重复扫描。
+    assert.equal(subscriptionCursor.backfill_cursor, null, '回补位从最新页末尾起步');
+    assert.equal(subscriptionCursor.backfill_pages, 0);
+    assert.equal(subscriptionCursor.backfill_done, 1, '最新页已到历史结尾');
     assert.ok(subscriptionCursor.backfill_scanned_at, '回补位必须被记录');
   } finally {
     await defaultScene.close();

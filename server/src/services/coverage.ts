@@ -56,6 +56,12 @@ export interface CoverageDTO {
   missing: CoverageEpisodeRef[];
   /** Convenience count of `missing` for list/summary UIs. */
   missingTotal: number;
+  /** Missing episodes that already have a matched/confirmed candidate. */
+  downloadableMissing: CoverageEpisodeRef[];
+  /** Count of `downloadableMissing`. */
+  downloadableMissingCount: number;
+  /** Missing episodes without any candidate (`missingTotal - downloadableMissingCount`). */
+  unlocatedMissingCount: number;
   /** Total episodes of the tracked season; equals `have` when unknown. */
   total: number;
   /** False when `dramas.total_episodes` is NULL: callers must not invent gaps. */
@@ -102,6 +108,12 @@ export interface CoverageInput {
    * skipped; when omitted the canonical `media_files` query runs.
    */
   archivedEpisodes?: readonly number[];
+  /**
+   * Season-scoped episodes that already have a matched/confirmed candidate (see
+   * `queryDownloadableEpisodes`). Intersected with `missing` to distinguish
+   * "可补" from "未定位"; omitted/empty means nothing is downloadable.
+   */
+  downloadableEpisodes?: readonly CoverageEpisodeRef[];
   /** Inputs for the aired-boundary rules (see `computeAiredBoundary`). */
   airedEpisodes?: number | null;
   status?: string | null;
@@ -177,6 +189,32 @@ export function queryObservedMaxEpisode(dramaId: number): number {
   );
   const value = row?.max_ep;
   return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0;
+}
+
+/**
+ * Unique season/episode pairs of a drama that already have a matched or
+ * confirmed candidate (i.e. a download task could be built). Used to split
+ * `missing` into "可补" (downloadable) and "未定位" (no candidate yet).
+ */
+export function queryDownloadableEpisodes(
+  dramaId: number,
+  season?: number | null,
+): CoverageEpisodeRef[] {
+  const params: number[] = [dramaId];
+  let sql = `SELECT DISTINCT COALESCE(c.season_number, 1) AS season, c.episode_number AS episode
+     FROM candidates c
+     JOIN subscriptions s ON s.id = c.subscription_id
+     WHERE s.drama_id = ? AND c.episode_number IS NOT NULL
+       AND (c.verdict = 'matched' OR c.review_state = 'confirmed')`;
+  if (season !== null && season !== undefined) {
+    sql += ' AND COALESCE(c.season_number, 1) = ?';
+    params.push(Math.trunc(season));
+  }
+  sql += ' ORDER BY season ASC, episode ASC';
+  return all<{ season: number; episode: number }>(sql, ...params).map((row) => ({
+    season: Number(row.season),
+    episode: Number(row.episode),
+  }));
 }
 
 /** Lowest season number that already has episodes; 1 when the drama is empty. */
@@ -367,6 +405,9 @@ export function computeCoverage(input: CoverageInput): CoverageDTO {
       have: archived.size,
       missing: [],
       missingTotal: 0,
+      downloadableMissing: [],
+      downloadableMissingCount: 0,
+      unlocatedMissingCount: 0,
       total: archived.size,
       totalKnown: false,
       season,
@@ -422,11 +463,22 @@ export function computeCoverage(input: CoverageInput): CoverageDTO {
 
   // Contract/VS05: unknown total must not invent missing episodes (`missing=[]`).
   const missing = totalKnown ? airedMissing : [];
+  const downloadableKeys = new Set(
+    (input.downloadableEpisodes ?? []).map(
+      (ref) => `${Math.trunc(ref.season ?? 1)}x${Math.trunc(ref.episode)}`,
+    ),
+  );
+  const downloadableMissing = missing.filter((ref) =>
+    downloadableKeys.has(`${ref.season}x${ref.episode}`),
+  );
 
   return {
     have,
     missing,
     missingTotal: missing.length,
+    downloadableMissing,
+    downloadableMissingCount: downloadableMissing.length,
+    unlocatedMissingCount: missing.length - downloadableMissing.length,
     total: totalKnown ? total : archived.size,
     totalKnown,
     season,

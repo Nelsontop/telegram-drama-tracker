@@ -297,6 +297,11 @@ export interface CoverageDTO {
   missing?: Array<number | CoverageMissing>;
   total?: number | null;
   missingTotal?: number;
+  /** Missing episodes that already have a matched/confirmed candidate. */
+  downloadableMissing?: CoverageMissing[];
+  downloadableMissingCount?: number;
+  /** Missing episodes without any candidate (`missingTotal - downloadable`). */
+  unlocatedMissingCount?: number;
   /** Episodes beyond the known-aired boundary: not downloadable yet. */
   upcoming?: Array<number | CoverageMissing>;
   upcomingCount?: number;
@@ -350,6 +355,12 @@ export interface SubscriptionDTO {
   nextRunAt?: string | null;
   missing?: Array<number | CoverageMissing>;
   missingJson?: Array<number | CoverageMissing>;
+  /** Older-history sweep already reached the start of the channel. */
+  backfillDone?: boolean;
+  /** Pages the hourly backfill has already read. */
+  backfillPages?: number;
+  /** Pages the first-creation catch-up still has to read (`0` = none pending). */
+  initialCatchupRemaining?: number;
 }
 
 export interface CandidateParsed {

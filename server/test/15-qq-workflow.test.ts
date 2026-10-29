@@ -6,10 +6,13 @@ import { nowIso } from '../src/lib/util.ts';
 import { createDrama, getSubscriptionForDrama, listDramas, saveSubscription } from '../src/services/catalog.ts';
 import { ensureEpisode } from '../src/services/download.ts';
 import {
+  buildQqUserReplyTemplate,
   resetQqLlmForTests,
   saveQqLlmApiKey,
   setQqLlmFetchForTests,
+  validateComposedReply,
   type QqLlmFetch,
+  type QqReplyFacts,
 } from '../src/services/qq/llm.ts';
 import { parseQqCommand, sanitizeReplyText, QQ_HELP_TEXT } from '../src/services/qq/commands.ts';
 import { normalizeDramaTitle, resolveDramaTitle } from '../src/services/qq/resolve.ts';
@@ -182,6 +185,9 @@ async function createScene(fixtures: FixtureSpec): Promise<Scene> {
     qqNotifyEnabled: true,
     qqRateLimitPerUserPerMinute: 5,
     qqRateLimitPerGroupPerMinute: 20,
+    // The synthetic MP4 fixtures are a few KB; the production 500 MiB floor
+    // would classify every one of them as "too small" and nothing could match.
+    minDownloadSizeMb: 0,
   });
   const fake = createFakeTransport();
   setQqTransportForTests(fake);
@@ -1510,10 +1516,137 @@ test('已有订阅重发：立即扫描同样 fromLatest，旧 cursor 下仍建�
       .prepare('SELECT cursor_json FROM sources WHERE id = ?')
       .get(scene.sourceIds['channel-movie']) as { cursor_json: string };
     assert.equal(cursor.cursor_json, JSON.stringify('2'), 'fromLatest 不得覆盖历史 cursor');
+    const subscription = getDb()
+      .prepare('SELECT next_run_at FROM subscriptions WHERE drama_id = ?')
+      .get(drama.id) as { next_run_at: string };
+    assert.ok(
+      Date.parse(subscription.next_run_at) <= Date.now(),
+      '已有订阅复看后必须立即续扫，而不是等 3600s',
+    );
     assert.match(result.replies.join('\n'), /《空枪》找到了，已经开始下载/);
   } finally {
     await scene.close();
   }
+});
+
+/* ====== 回补修复：QQ 建剧首轮有界回补 + 立即续扫（Task A） ====== */
+
+/** 60 messages (two 50-message pages): episodes 8..5 newest, 4..1 in the older page. */
+function multiPageFixtures(title: string): FixtureSpec {
+  const messages: Array<{ messageKey: string; text: string; fileName: string; content: Buffer }> = [];
+  const episodeMessage = (episode: number) => ({
+    messageKey: `${title}-ep${episode}`,
+    text: `${title} 第${episode}集 2160p`,
+    fileName: `${title}-ep${String(episode).padStart(2, '0')}.mp4`,
+    content: video(episode, '2160p'),
+  });
+  const chatter = (index: number) => ({
+    messageKey: `chat-${index}`,
+    text: `日常闲聊 ${index}`,
+    fileName: `chat-${index}.mp4`,
+    content: video(1, 'chat'),
+  });
+  for (const episode of [8, 7, 6, 5]) messages.push(episodeMessage(episode));
+  while (messages.length < 50) messages.push(chatter(messages.length));
+  for (const episode of [4, 3, 2, 1]) messages.push(episodeMessage(episode));
+  while (messages.length < 60) messages.push(chatter(messages.length));
+  return {
+    channels: [{ channelKey: 'channel-a', title: '测试频道A', messages }],
+  };
+}
+
+test('首建回补：QQ 新建多页剧先回补（不建任务），扫完一次性建齐', async () => {
+  const scene = await createScene(multiPageFixtures('多页剧'));
+  try {
+    const result = await scene.dispatch('想看 多页剧');
+    assert.equal(result.state, 'done', JSON.stringify(result));
+    const drama = listDramas().find((item) => item.title === '多页剧');
+    assert.ok(drama);
+
+    // Head page only: the sweep is pending, so nothing is queued yet.
+    assert.match(
+      result.replies.join('\n'),
+      /《多页剧》找到了，正在回补更早的集数，扫完会一次性开始下载。/,
+    );
+    assert.equal(count('SELECT COUNT(*) AS n FROM download_tasks'), 0, '回补期间不建任务');
+    assert.equal(
+      count(
+        "SELECT COUNT(*) AS n FROM candidates WHERE drama_id = ? AND verdict = 'matched'",
+        drama.id,
+      ),
+      4,
+      '首扫只确认最新页的 4 集',
+    );
+
+    const subscription = getDb()
+      .prepare('SELECT id, next_run_at FROM subscriptions WHERE drama_id = ?')
+      .get(drama.id) as { id: number; next_run_at: string };
+    assert.ok(
+      Date.parse(subscription.next_run_at) <= Date.now(),
+      '建剧后必须让调度器立即续扫，而不是等 3600s',
+    );
+    const pending = getDb()
+      .prepare('SELECT initial_catchup_remaining FROM subscription_cursors WHERE subscription_id = ?')
+      .get(subscription.id) as { initial_catchup_remaining: number };
+    assert.equal(pending.initial_catchup_remaining, 100, '默认回补预算 100 页');
+
+    // The scheduler sweep reaches the end of the channel and queues all 8 episodes.
+    const tick = await scene.t.client.post('/api/_test/tick');
+    assert.equal(tick.status, 200);
+    const episodes = getDb()
+      .prepare(
+        `SELECT e.episode_number AS ep FROM download_tasks t
+           JOIN episodes e ON e.id = t.episode_id
+          WHERE t.drama_id = ? ORDER BY ep ASC`,
+      )
+      .all(drama.id) as Array<{ ep: number }>;
+    assert.deepEqual(
+      episodes.map((row) => row.ep),
+      [1, 2, 3, 4, 5, 6, 7, 8],
+      '回补完成时必须一次性为所有已发现的集建任务',
+    );
+    const cursor = getDb()
+      .prepare(
+        'SELECT backfill_pages, backfill_done, initial_catchup_remaining FROM subscription_cursors WHERE subscription_id = ?',
+      )
+      .get(subscription.id) as {
+      backfill_pages: number;
+      backfill_done: number;
+      initial_catchup_remaining: number;
+    };
+    assert.equal(cursor.initial_catchup_remaining, 0);
+    assert.equal(cursor.backfill_pages, 1);
+    assert.equal(cursor.backfill_done, 1);
+  } finally {
+    await scene.close();
+  }
+});
+
+test('首建回补：catching_up 模板与事实校验（不得声称已经开始下载）', () => {
+  const facts: QqReplyFacts = {
+    title: '测试剧',
+    mediaType: 'tv',
+    archivedCount: 0,
+    totalKnown: true,
+    missingTotal: 8,
+    quality: '2160p',
+    latestTask: null,
+    actionTaken: 'catching_up',
+  };
+  const template = buildQqUserReplyTemplate(facts);
+  assert.equal(template, '《测试剧》找到了，正在回补更早的集数，扫完会一次性开始下载。');
+  assert.equal(validateComposedReply(template, facts), template, '模板自身必须通过校验');
+  assert.equal(
+    validateComposedReply('《测试剧》找到了，已经开始下载（4K 画质）。', facts),
+    null,
+    '回补中不得声称已开始下载',
+  );
+  assert.equal(validateComposedReply('《测试剧》正在下载，再等等我。', facts), null);
+  assert.equal(
+    validateComposedReply('《测试剧》找到了，正在回补更早的集数，稍后一次性开始下载。', facts),
+    '《测试剧》找到了，正在回补更早的集数，稍后一次性开始下载。',
+    '合规措辞应放行',
+  );
 });
 
 /* ============ task-13: LLM 兜底原因口语化 + 用户可见文案去技术术语 ============ */
@@ -2000,3 +2133,59 @@ test('task23: LLM 在 archiving 下说「正在下载 100%」→ 回退模板仍
 
 
 
+
+test('QQ02: 状态回复区分缺集与可补（LLM 关闭，模板文案）', async () => {
+  const scene = await createScene(standardFixtures());
+  try {
+    resetQqLlmForTests();
+    const drama = createDrama({
+      title: '可补状态剧',
+      aliases: [],
+      year: null,
+      totalEpisodes: 8,
+      status: 'watching',
+      posterUrl: null,
+      notes: null,
+    });
+    const subscription = saveSubscription(drama.id, {
+      sourceId: scene.sourceIds['channel-a']!,
+      include: [],
+      exclude: [],
+      qualityPref: null,
+      startEpisode: 1,
+      scheduleIntervalSeconds: 3600,
+      timezone: 'Asia/Shanghai',
+      enabled: true,
+    });
+    const now = nowIso();
+    for (const episode of [7, 8]) {
+      getDb()
+        .prepare(
+          `INSERT INTO candidates (
+             subscription_id, source_id, drama_id, message_key, message_link, raw_text, parsed_json,
+             quality, size_bytes, attachment_key, attachment_name, verdict, reason, review_state,
+             season_number, episode_number, first_seen_at, updated_at
+           ) VALUES (?, ?, ?, ?, NULL, ?, '{}', '1080p', 1024, ?, ?, 'matched', '命中', 'auto', 1, ?, ?, ?)`,
+        )
+        .run(
+          subscription.id,
+          scene.sourceIds['channel-a']!,
+          drama.id,
+          `status-${episode}`,
+          `可补状态剧 第${episode}集 1080p`,
+          `status-att-${episode}`,
+          `ep${episode}.mp4`,
+          episode,
+          now,
+          now,
+        );
+    }
+
+    const result = await scene.dispatch('状态 可补状态剧');
+    const text = result.replies.join('\n');
+    assert.match(text, /缺集：8 集（可补 2 集）/);
+    assert.equal(result.state, 'done');
+  } finally {
+    await scene.close();
+  }
+});
