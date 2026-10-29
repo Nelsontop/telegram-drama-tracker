@@ -44,7 +44,6 @@ export function LoginPage({ adminUsername, onAuthenticated }: LoginPageProps) {
             <h1 className="auth-title">登录追剧</h1>
           </div>
         </div>
-        <p className="auth-lead">使用初始化时创建的管理员账号登录。</p>
 
         {error ? (
           <Notice tone="error" title="登录失败">

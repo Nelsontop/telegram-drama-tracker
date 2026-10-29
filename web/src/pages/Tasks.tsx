@@ -472,6 +472,8 @@ export function TasksPage() {
   ];
 
   const canLoadMore = tasks.length < Math.min(total, MAX_TASKS);
+  const shownTotal = filter === 'all' ? total : (counts[filter] ?? total);
+  const fullyLoaded = tasks.length >= total;
 
   return (
     <>
@@ -533,7 +535,9 @@ export function TasksPage() {
 
       <div className="task-toolbar">
         <span className="muted">
-          共 {visibleGroups.length} 部剧 · {total} 个任务
+          {fullyLoaded
+            ? `共 ${visibleGroups.length} 部剧 · ${shownTotal} 个任务`
+            : `已加载 ${tasks.length} / ${total} 个任务`}
         </span>
         <Button
           size="sm"

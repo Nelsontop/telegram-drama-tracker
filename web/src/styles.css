@@ -37,6 +37,8 @@
 
   --tint: #007aff;
   --tint-text: #0066d6;
+  --tint-on-soft: #0066d6;
+  --tint-button: #0066d6;
   --tint-soft: rgba(0, 122, 255, 0.12);
   --green: #34c759;
   --green-text: #1b7a35;
@@ -84,6 +86,8 @@
 
     --tint: #0a84ff;
     --tint-text: #0a84ff;
+    --tint-on-soft: #64b5ff;
+    --tint-button: #0066d6;
     --tint-soft: rgba(10, 132, 255, 0.2);
     --green: #30d158;
     --green-text: #30d158;
@@ -284,7 +288,7 @@ button {
 }
 
 .btn-primary {
-  background: var(--tint);
+  background: var(--tint-button);
   color: #fff;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
 }
@@ -847,7 +851,7 @@ input[type='search']::-webkit-search-decoration {
 }
 
 .segmented button[data-active='true'] .seg-count {
-  color: var(--tint);
+  color: var(--tint-on-soft);
   background: var(--tint-soft);
 }
 
@@ -876,7 +880,7 @@ input[type='search']::-webkit-search-decoration {
 }
 
 .pill-blue {
-  color: var(--tint);
+  color: var(--tint-on-soft);
   background: var(--tint-soft);
 }
 
@@ -964,7 +968,7 @@ input[type='search']::-webkit-search-decoration {
 }
 
 .tone-soft-blue {
-  color: var(--tint);
+  color: var(--tint-on-soft);
   background: var(--tint-soft);
 }
 .tone-soft-green {
@@ -2560,6 +2564,105 @@ button.episode-cell:disabled {
   letter-spacing: 0.02em;
 }
 
+.inventory-group-header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px 0 16px;
+}
+
+.inventory-toggle {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.inventory-toggle-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--text-2);
+}
+
+.inventory-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.inventory-toggle:hover .inventory-title {
+  color: var(--tint-text);
+}
+
+.inventory-stats {
+  font-weight: 400;
+  color: var(--text-2);
+}
+
+.inventory-chevron {
+  display: inline-flex;
+  flex: 0 0 auto;
+  color: var(--text-3);
+  transition: transform 0.16s ease;
+}
+
+.inventory-chevron[data-open='true'] {
+  transform: rotate(180deg);
+}
+
+.inventory-detail-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-sm);
+  color: var(--text-3);
+}
+
+.inventory-detail-link:hover {
+  background: var(--surface-2);
+  color: var(--tint-text);
+}
+
+.inventory-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-top: 1px solid var(--sep);
+}
+
+.inventory-pager .btn {
+  min-height: 44px;
+}
+
+.inventory-page-count {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  font-size: 13px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 /* ------------------------------------------------------------------ */
 /* import                                                             */
 /* ------------------------------------------------------------------ */
@@ -2778,7 +2881,7 @@ button.episode-cell:disabled {
 }
 
 .tab[data-active='true'] {
-  color: var(--tint);
+  color: var(--tint-on-soft);
 }
 
 .tab[data-active='true'] span {
@@ -2930,7 +3033,7 @@ button.episode-cell:disabled {
 
   .nav-item[data-active='true'] {
     background: var(--tint-soft);
-    color: var(--tint);
+    color: var(--tint-on-soft);
     font-weight: 600;
   }
 
@@ -3776,6 +3879,11 @@ button.episode-cell:disabled {
     margin-block: -13px;
   }
 
+  .inventory-detail-link {
+    width: 44px;
+    height: 44px;
+  }
+
   .synopsis-toggle,
   .qq-replies-toggle {
     min-height: 44px;
@@ -3855,5 +3963,15 @@ button.episode-cell:disabled {
 @media (max-width: 360px) {
   .event-panel {
     padding-left: 16px;
+  }
+
+  .candidate-actions {
+    gap: 4px;
+  }
+
+  .candidate-actions .btn-sm {
+    gap: 3px;
+    padding: 0 8px;
+    font-size: 13px;
   }
 }
