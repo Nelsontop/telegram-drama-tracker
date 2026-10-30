@@ -79,8 +79,8 @@ async function seedPublishedMedia(
 ): Promise<{ mediaPath: string; relativePath: string; sha256: string; sizeBytes: number }> {
   const now = nowIso();
   run(
-    `INSERT INTO dramas (title, status, aliases_json, created_at, updated_at)
-     VALUES ('删除测试剧', 'watching', '[]', ?, ?)`,
+    `INSERT INTO dramas (title, status, created_at, updated_at)
+     VALUES ('删除测试剧', 'watching', ?, ?)`,
     now,
     now,
   );

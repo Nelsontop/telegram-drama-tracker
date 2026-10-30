@@ -181,12 +181,14 @@ test('重算缺集 hint：未填总集数但有集数记录 → total_episodes_u
     assert.equal(body.coverage.totalKnown, false);
     assert.deepEqual(body.coverage.missing, []);
 
-    // 仍不编造未知范围缺集：missing_json 保持 []。
-    const stored = get<{ missing_json: string }>(
-      'SELECT missing_json FROM subscriptions WHERE drama_id = ?',
+    // 仍不编造未知范围缺集：subscription_missing 无行。
+    const stored = get<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM subscription_missing m
+         JOIN subscriptions s ON s.id = m.subscription_id
+        WHERE s.drama_id = ?`,
       drama.id,
     );
-    assert.equal(stored?.missing_json, '[]');
+    assert.equal(Number(stored?.n ?? -1), 0);
   } finally {
     await t.close();
   }
@@ -215,12 +217,14 @@ test('重算缺集 hint：总集数已知 → ok 且正常返回缺集', async (
     assert.equal(body.coverage.missingTotal, 10);
     assert.deepEqual(body.coverage.missing[0], { season: 1, episode: 3 });
 
-    const stored = get<{ missing_json: string }>(
-      'SELECT missing_json FROM subscriptions WHERE drama_id = ?',
+    const stored = get<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM subscription_missing m
+         JOIN subscriptions s ON s.id = m.subscription_id
+        WHERE s.drama_id = ?`,
       drama.id,
     );
     assert.ok(stored);
-    assert.equal((JSON.parse(stored.missing_json) as unknown[]).length, 10);
+    assert.equal(Number(stored.n), 10);
   } finally {
     await t.close();
   }

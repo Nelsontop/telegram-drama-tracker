@@ -223,8 +223,8 @@ function count(sql: string, ...params: (string | number | null)[]): number {
 function insertSource(channelKey: string, title: string): number {
   const stamp = nowIso();
   run(
-    `INSERT INTO sources (channel_key, title, username, health, cursor_json, last_scan_at, last_error, created_at, updated_at)
-     VALUES (?, ?, NULL, 'unknown', NULL, NULL, NULL, ?, ?)`,
+    `INSERT INTO sources (channel_key, title, username, health, last_scan_at, last_error, created_at, updated_at)
+     VALUES (?, ?, NULL, 'unknown', NULL, NULL, ?, ?)`,
     channelKey,
     title,
     stamp,
@@ -537,11 +537,16 @@ test('LLM API Key：密文存储/掩码/空白保持/清除/冲突校验', async
     assert.ok(credentialRow);
     assert.match(credentialRow.api_key_cipher, /^v1:[A-Za-z0-9_-]+:[A-Za-z0-9_-]+:[A-Za-z0-9_-]+$/);
     assert.ok(!credentialRow.api_key_cipher.includes(LLM_KEY));
-    const settingsRow = get<{ value_json: string }>(
-      "SELECT value_json FROM settings WHERE key = 'app'",
+    const leakedKey = get<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM app_settings WHERE value LIKE '%' || ? || '%'",
+      LLM_KEY,
     );
-    assert.ok(!(settingsRow?.value_json ?? '').includes(LLM_KEY), 'settings 行不得含明文 key');
-    assert.ok(!(settingsRow?.value_json ?? '').includes(LLM_KEY_TAIL));
+    assert.equal(Number(leakedKey?.n ?? 0), 0, 'app_settings 不得含明文 key');
+    const leakedTail = get<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM app_settings WHERE value LIKE '%' || ? || '%'",
+      LLM_KEY_TAIL,
+    );
+    assert.equal(Number(leakedTail?.n ?? 0), 0);
 
     // qq* 前缀别名同样接受。
     const aliased = await t.client.put('/api/qq/config', {
@@ -717,8 +722,8 @@ test('LLM choose：预置待选后按序号执行；无待选时给出格式提�
     assert.ok(sourceId);
     const stamp = nowIso();
     run(
-      `INSERT INTO dramas (title, status, aliases_json, created_at, updated_at)
-       VALUES ('测试剧', 'watching', '[]', ?, ?)`,
+      `INSERT INTO dramas (title, status, created_at, updated_at)
+       VALUES ('测试剧', 'watching', ?, ?)`,
       stamp,
       stamp,
     );
@@ -727,9 +732,9 @@ test('LLM choose：预置待选后按序号执行；无待选时给出格式提�
     run(
       `INSERT INTO qq_commands
          (provider, group_openid, message_id, member_openid, member_role, raw_text, command,
-          args_json, state, drama_id, subscription_id, task_ids_json, reply_count, created_at, updated_at)
+          args_json, state, drama_id, subscription_id, reply_count, created_at, updated_at)
        VALUES ('official', 'group-main', 'pending-choice-1', 'member-1', 'member', '想看 测试剧', 'watch',
-               ?, 'awaiting_source_choice', ?, NULL, '[]', 0, ?, ?)`,
+               ?, 'awaiting_source_choice', ?, NULL, 0, ?, ?)`,
       JSON.stringify({
         kind: 'source',
         candidates: [

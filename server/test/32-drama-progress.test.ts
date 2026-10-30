@@ -5,8 +5,8 @@
  *   progress = { have, total, latestArchivedAt, missing }
  * where `have` is COUNT(DISTINCT media_files.episode_id), `total` is
  * `total_episodes` (1 for a movie without one), `latestArchivedAt` is
- * MAX(media_files.archived_at), and `missing` sums the `missing_json` array
- * lengths of the drama's enabled subscriptions (same accounting as
+ * MAX(media_files.archived_at), and `missing` sums the `subscription_missing`
+ * row counts of the drama's enabled primary subscriptions (same accounting as
  * `/api/home/summary`). Both aggregates are bulk queries for the whole list
  * (no N+1), and the fields are present even when nothing is archived.
  *
@@ -17,6 +17,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createTestApp, type TestApp } from '../src/testing/harness.ts';
 import { run } from '../src/db/index.ts';
+import { replaceSubscriptionMissing } from '../src/services/catalog.ts';
 import { nowIso } from '../src/lib/util.ts';
 import { createDrama, listDramas, type DramaDTO } from '../src/services/catalog.ts';
 
@@ -58,9 +59,9 @@ function insertMovie(title: string): number {
   const now = nowIso();
   return run(
     `INSERT INTO dramas (
-       title, year, aliases_json, total_episodes, status, poster_url, notes,
+       title, year, total_episodes, status, poster_url, notes,
        media_type, created_at, updated_at
-     ) VALUES (?, 2024, '[]', NULL, 'watching', NULL, NULL, 'movie', ?, ?)`,
+     ) VALUES (?, 2024, NULL, 'watching', NULL, NULL, 'movie', ?, ?)`,
     title,
     now,
     now,
@@ -90,31 +91,34 @@ function insertSource(): number {
 
 function insertSubscription(
   dramaId: number,
-  missing: unknown,
-  options: { enabled?: boolean; rawMissing?: string } = {},
+  missing: { season: number; episode: number }[] | null,
+  options: { enabled?: boolean; kind?: string } = {},
 ): number {
   const now = nowIso();
-  return run(
+  const subscriptionId = run(
     `INSERT INTO subscriptions (
-       drama_id, source_id, include_json, exclude_json, quality_pref, start_episode,
-       schedule_interval_seconds, timezone, enabled, rule_version, missing_json,
+       drama_id, source_id, quality_pref, start_episode,
+       schedule_interval_seconds, timezone, enabled, rule_version, kind,
        created_at, updated_at
-     ) VALUES (?, ?, '[]', '[]', NULL, NULL, 3600, 'Asia/Shanghai', ?, 1, ?, ?, ?)`,
+     ) VALUES (?, ?, NULL, NULL, 3600, 'Asia/Shanghai', ?, 1, ?, ?, ?)`,
     dramaId,
     insertSource(),
     options.enabled === false ? 0 : 1,
-    options.rawMissing ?? JSON.stringify(missing),
+    options.kind ?? 'primary',
     now,
     now,
   ).lastInsertRowid;
+  // `subscription_missing` is authoritative.
+  replaceSubscriptionMissing(subscriptionId, missing ?? []);
+  return subscriptionId;
 }
 
 function insertMissingDrama(title: string): number {
   return run(
     `INSERT INTO dramas (
-       title, year, aliases_json, total_episodes, status, poster_url, notes,
+       title, year, total_episodes, status, poster_url, notes,
        media_type, created_at, updated_at
-     ) VALUES (?, 2026, '[]', 40, 'watching', NULL, NULL, 'tv', ?, ?)`,
+     ) VALUES (?, 2026, 40, 'watching', NULL, NULL, 'tv', ?, ?)`,
     title,
     nowIso(),
     nowIso(),
@@ -234,7 +238,7 @@ test('同一集的多个媒体文件只算一集（COUNT DISTINCT）', async () 
 /* missing-episode aggregation                                        */
 /* ------------------------------------------------------------------ */
 
-test('启用订阅的 missing_json 长度进入 progress.missing', async () => {
+test('启用订阅的 subscription_missing 行数进入 progress.missing', async () => {
   const t = await createTestApp();
   try {
     const dramaId = insertMissingDrama('尚公主');
@@ -275,19 +279,19 @@ test('多订阅按 drama 求和，disabled 订阅不计入', async () => {
   }
 });
 
-test('无订阅、disabled 订阅或非法 missing_json 时 missing=0', async () => {
+test('无订阅、disabled 订阅或 fallback 订阅时 missing=0', async () => {
   const t = await createTestApp();
   try {
     const noSubscription = insertMissingDrama('无订阅剧');
     const disabledOnly = insertMissingDrama('禁用订阅剧');
     insertSubscription(disabledOnly, [{ season: 1, episode: 1 }], { enabled: false });
-    const malformed = insertMissingDrama('脏数据剧');
-    insertSubscription(malformed, null, { rawMissing: '{not json' });
+    const fallbackOnly = insertMissingDrama('补源订阅剧');
+    insertSubscription(fallbackOnly, [{ season: 1, episode: 2 }], { kind: 'fallback' });
 
     const dramas = listDramas();
     assert.equal(listedProgress(dramas, noSubscription)?.missing, 0);
     assert.equal(listedProgress(dramas, disabledOnly)?.missing, 0);
-    assert.equal(listedProgress(dramas, malformed)?.missing, 0);
+    assert.equal(listedProgress(dramas, fallbackOnly)?.missing, 0);
   } finally {
     await t.close();
   }

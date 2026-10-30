@@ -90,12 +90,15 @@ test('设置 API 保存网络代理并在有效代理生效', async () => {
     assert.equal(savedBody.networkProxyHost, '127.0.0.1');
     assert.equal(savedBody.networkProxyPort, 3067);
 
-    // Persisted in the settings document, not only in the in-memory cache.
-    const row = getDb()
-      .prepare("SELECT value_json FROM settings WHERE key = 'app'")
-      .get() as { value_json: string };
-    assert.match(row.value_json, /"networkProxyPort":3067/);
-    assert.match(row.value_json, /"networkProxyHost":"127\.0\.0\.1"/);
+    // Persisted in app_settings, not only in the in-memory cache.
+    const readSetting = (key: string): string | undefined =>
+      (
+        getDb().prepare('SELECT value FROM app_settings WHERE key = ?').get(key) as
+          | { value: string }
+          | undefined
+      )?.value;
+    assert.equal(readSetting('networkProxyPort'), '3067');
+    assert.equal(readSetting('networkProxyHost'), '127.0.0.1');
 
     const effective = resolveEffectiveProxy();
     assert.deepEqual(effective, { server: 'socks5://127.0.0.1:3067' });

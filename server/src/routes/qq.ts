@@ -91,7 +91,6 @@ interface CommandRow {
   state: string;
   drama_id: number | null;
   subscription_id: number | null;
-  task_ids_json: string;
   error: string | null;
   reply_count: number;
   intent_source: string | null;
@@ -152,6 +151,7 @@ function commandDto(
   row: CommandRow,
   groupTitles: Map<string, string | null>,
   replies: Record<string, unknown>[],
+  taskIds: number[],
 ): Record<string, unknown> {
   const successful = replies.filter((reply) => reply.ok === true);
   const lastReply = successful.length > 0 ? successful[successful.length - 1] : undefined;
@@ -173,7 +173,7 @@ function commandDto(
     result,
     dramaId: row.drama_id,
     subscriptionId: row.subscription_id,
-    taskIds: safeJsonParse<number[]>(row.task_ids_json, []),
+    taskIds,
     error: row.error,
     replyCount: row.reply_count,
     intentSource: row.intent_source ?? null,
@@ -583,6 +583,20 @@ export function register(app: FastifyInstance): void {
     for (const group of groupRows()) titles.set(group.group_openid, group.title);
 
     const commandIds = rows.map((row) => row.id);
+    const taskRows = commandIds.length
+      ? all<{ command_id: number; task_id: number }>(
+          `SELECT command_id, task_id FROM qq_command_tasks
+            WHERE command_id IN (${commandIds.map(() => '?').join(', ')})
+            ORDER BY command_id ASC, sort_order ASC, task_id ASC`,
+          ...commandIds,
+        )
+      : [];
+    const taskIdsByCommand = new Map<number, number[]>();
+    for (const task of taskRows) {
+      const list = taskIdsByCommand.get(task.command_id) ?? [];
+      list.push(Number(task.task_id));
+      taskIdsByCommand.set(task.command_id, list);
+    }
     const replyRows = commandIds.length
       ? all<ReplyRow>(
           `SELECT * FROM qq_replies
@@ -598,7 +612,12 @@ export function register(app: FastifyInstance): void {
       repliesByCommand.set(reply.command_id, list);
     }
     const commands = rows.map((row) =>
-      commandDto(row, titles, repliesByCommand.get(row.id) ?? []),
+      commandDto(
+        row,
+        titles,
+        repliesByCommand.get(row.id) ?? [],
+        taskIdsByCommand.get(row.id) ?? [],
+      ),
     );
     return {
       commands,

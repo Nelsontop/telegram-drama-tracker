@@ -8,9 +8,12 @@
  * blocks the episode-count write.
  */
 
-import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
+import { getDb } from '../../db/index.ts';
+import { recordEvent } from '../../events.ts';
+import { nowIso } from '../../lib/util.ts';
 import { getMetadataDeps } from './deps.ts';
 import {
   POSTER_MAX_BYTES,
@@ -20,9 +23,10 @@ import {
 } from './types.ts';
 
 export const POSTERS_DIR_NAME = 'posters';
-const MANIFEST_NAME = 'index.json';
+const LEGACY_INDEX_NAME = 'index.json';
+const POSTER_EXTS = new Set(['jpg', 'png', 'webp']);
 
-interface PosterManifestEntry {
+interface LegacyPosterManifestEntry {
   sha256: string;
   ext: 'jpg' | 'png' | 'webp';
   mimeType: PosterMimeType;
@@ -31,34 +35,65 @@ interface PosterManifestEntry {
   updatedAt: string;
 }
 
-interface PosterManifest {
-  byDramaId: Record<string, PosterManifestEntry>;
+interface LegacyPosterManifest {
+  byDramaId: Record<string, LegacyPosterManifestEntry>;
 }
 
 export function postersDir(dataDir: string): string {
   return path.join(dataDir, POSTERS_DIR_NAME);
 }
 
-function manifestPath(dataDir: string): string {
-  return path.join(postersDir(dataDir), MANIFEST_NAME);
+function legacyIndexPath(dataDir: string): string {
+  return path.join(postersDir(dataDir), LEGACY_INDEX_NAME);
 }
 
-async function readManifest(dataDir: string): Promise<PosterManifest> {
-  try {
-    const raw = await readFile(manifestPath(dataDir), 'utf8');
-    const parsed = JSON.parse(raw) as Partial<PosterManifest>;
-    return { byDramaId: parsed.byDramaId ?? {} };
-  } catch {
-    return { byDramaId: {} };
-  }
+function posterLocalPath(sha256: string, ext: string): string {
+  return `${POSTERS_DIR_NAME}/${sha256}.${ext}`;
 }
 
-async function writeManifest(dataDir: string, manifest: PosterManifest): Promise<void> {
-  const dir = postersDir(dataDir);
-  await mkdir(dir, { recursive: true });
-  const temp = `${manifestPath(dataDir)}.${process.pid}.${Date.now()}.tmp`;
-  await writeFile(temp, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
-  await rename(temp, manifestPath(dataDir));
+function extForAsset(asset: PosterAsset): 'jpg' | 'png' | 'webp' {
+  if (asset.localPath.endsWith('.png')) return 'png';
+  if (asset.localPath.endsWith('.webp')) return 'webp';
+  return 'jpg';
+}
+
+function mimeForExt(ext: string): PosterMimeType {
+  return ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
+}
+
+function upsertPosterAsset(row: {
+  dramaId: number;
+  sha256: string;
+  ext: string;
+  mimeType: string;
+  bytes: number;
+  sourceUrl: string;
+  updatedAt: string;
+}): void {
+  getDb()
+    .prepare(
+      `INSERT INTO poster_assets
+         (drama_id, sha256, ext, mime_type, bytes, source_url, local_path, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(drama_id) DO UPDATE SET
+         sha256 = excluded.sha256,
+         ext = excluded.ext,
+         mime_type = excluded.mime_type,
+         bytes = excluded.bytes,
+         source_url = excluded.source_url,
+         local_path = excluded.local_path,
+         updated_at = excluded.updated_at`,
+    )
+    .run(
+      row.dramaId,
+      row.sha256,
+      row.ext,
+      row.mimeType,
+      row.bytes,
+      row.sourceUrl,
+      posterLocalPath(row.sha256, row.ext),
+      row.updatedAt,
+    );
 }
 
 function sniffImageMime(body: Buffer): { mimeType: PosterMimeType; ext: 'jpg' | 'png' | 'webp' } | null {
@@ -152,23 +187,20 @@ export async function linkPosterToDrama(
   dramaId: number,
   asset: PosterAsset,
 ): Promise<void> {
-  const manifest = await readManifest(dataDir);
-  manifest.byDramaId[String(dramaId)] = {
+  const ext = extForAsset(asset);
+  upsertPosterAsset({
+    dramaId,
     sha256: asset.sha256,
-    ext: asset.localPath.endsWith('.png') ? 'png' : asset.localPath.endsWith('.webp') ? 'webp' : 'jpg',
+    ext,
     mimeType: asset.mimeType,
     bytes: asset.bytes,
     sourceUrl: asset.sourceUrl,
     updatedAt: getMetadataDeps().now().toISOString(),
-  };
-  await writeManifest(dataDir, manifest);
+  });
 }
 
 export async function clearPosterForDrama(dataDir: string, dramaId: number): Promise<void> {
-  const manifest = await readManifest(dataDir);
-  if (!(String(dramaId) in manifest.byDramaId)) return;
-  delete manifest.byDramaId[String(dramaId)];
-  await writeManifest(dataDir, manifest);
+  getDb().prepare('DELETE FROM poster_assets WHERE drama_id = ?').run(dramaId);
 }
 
 export interface LocalPosterFile {
@@ -182,20 +214,84 @@ export async function getPosterForDrama(
   dataDir: string,
   dramaId: number,
 ): Promise<LocalPosterFile | null> {
-  const manifest = await readManifest(dataDir);
-  const entry = manifest.byDramaId[String(dramaId)];
-  if (!entry) return null;
-  const absolutePath = path.join(postersDir(dataDir), `${entry.sha256}.${entry.ext}`);
+  const row = getDb()
+    .prepare('SELECT sha256, ext, mime_type, bytes FROM poster_assets WHERE drama_id = ?')
+    .get(dramaId) as
+    | { sha256: string; ext: string; mime_type: string; bytes: number }
+    | undefined;
+  if (!row) return null;
+  const absolutePath = path.join(postersDir(dataDir), `${row.sha256}.${row.ext}`);
   try {
     const info = await stat(absolutePath);
-    if (!info.isFile() || info.size !== entry.bytes) return null;
+    if (!info.isFile() || info.size !== Number(row.bytes)) return null;
   } catch {
     return null;
   }
   return {
     absolutePath,
-    mimeType: entry.mimeType,
-    bytes: entry.bytes,
-    sha256: entry.sha256,
+    mimeType: row.mime_type as PosterMimeType,
+    bytes: Number(row.bytes),
+    sha256: row.sha256,
   };
+}
+
+/**
+ * One-shot import of the legacy `posters/index.json` into `poster_assets`.
+ *
+ * The file is deleted only after a successful transaction; a malformed file or
+ * a failed write keeps it in place and records a warning instead of blocking
+ * startup (the poster route then simply reports "no poster").
+ */
+export async function migrateLegacyPosterIndex(dataDir: string): Promise<void> {
+  const indexPath = legacyIndexPath(dataDir);
+  let raw: string;
+  try {
+    raw = await readFile(indexPath, 'utf8');
+  } catch {
+    return;
+  }
+  const db = getDb();
+  try {
+    const parsed = JSON.parse(raw) as Partial<LegacyPosterManifest>;
+    const byDramaId = parsed.byDramaId ?? {};
+    const dramaExists = db.prepare('SELECT 1 AS ok FROM dramas WHERE id = ?');
+    db.exec('BEGIN');
+    try {
+      for (const [key, value] of Object.entries(byDramaId)) {
+        const dramaId = Number(key);
+        if (!Number.isInteger(dramaId) || dramaId <= 0) continue;
+        if (!dramaExists.get(dramaId)) continue;
+        if (!value || typeof value !== 'object') continue;
+        const sha256 = typeof value.sha256 === 'string' ? value.sha256 : '';
+        if (!/^[0-9a-f]{64}$/.test(sha256)) continue;
+        const ext = POSTER_EXTS.has(value.ext) ? value.ext : 'jpg';
+        const bytes = Number(value.bytes);
+        if (!Number.isFinite(bytes) || bytes < 0) continue;
+        upsertPosterAsset({
+          dramaId,
+          sha256,
+          ext,
+          mimeType:
+            typeof value.mimeType === 'string' && value.mimeType.startsWith('image/')
+              ? value.mimeType
+              : mimeForExt(ext),
+          bytes,
+          sourceUrl: typeof value.sourceUrl === 'string' ? value.sourceUrl : '',
+          updatedAt: typeof value.updatedAt === 'string' ? value.updatedAt : nowIso(),
+        });
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    await unlink(indexPath);
+  } catch (error) {
+    recordEvent({
+      severity: 'warning',
+      category: 'metadata',
+      message: `旧海报索引迁移失败，已保留 ${LEGACY_INDEX_NAME}：${(error as Error).message}`,
+      data: { path: indexPath },
+    });
+  }
 }

@@ -397,7 +397,7 @@ function dbCounts(dataDir) {
     return {
       schema: db.get('SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1')?.version ?? null,
       admins: db.count('admins'),
-      settings: db.count('settings'),
+      settings: db.count('app_settings'),
       sources: db.count('sources'),
       dramas: db.count('dramas'),
       episodes: db.count('episodes'),
@@ -730,7 +730,7 @@ async function sliceVS01(rec, h) {
   try {
     const adminCount = db.count('admins');
     const setupEvents = db.count('events', "category = 'setup'");
-    const settingsRow = db.count('settings');
+    const settingsRow = db.count('app_settings');
     rec.assert('数据库只有 1 个管理员', adminCount === 1, { adminCount });
     rec.assert('设置行已持久化', settingsRow >= 1, { settingsRow });
     rec.assert('初始化事件已记录', setupEvents >= 1, { setupEvents });
@@ -1116,7 +1116,9 @@ async function sliceVS05(rec, h) {
     try {
       rec.addEvidence('timeoutDiagnostics', {
         subscription: debugDb.get(
-          'SELECT id, enabled, next_run_at, last_scan_at, missing_json FROM subscriptions WHERE drama_id = ?',
+          `SELECT s.id, s.enabled, s.next_run_at, s.last_scan_at,
+                  (SELECT COUNT(*) FROM subscription_missing m WHERE m.subscription_id = s.id) AS missing_count
+             FROM subscriptions s WHERE s.drama_id = ?`,
           dramaId,
         ),
         tasks: debugDb.query(
@@ -1191,7 +1193,12 @@ async function sliceVS05(rec, h) {
   });
   const db2 = h.db();
   try {
-    const subscription = db2.get('SELECT enabled, missing_json, last_scan_at, next_run_at FROM subscriptions WHERE drama_id = ?', dramaId);
+    const subscription = db2.get(
+      `SELECT s.enabled, s.last_scan_at, s.next_run_at,
+              (SELECT COUNT(*) FROM subscription_missing m WHERE m.subscription_id = s.id) AS missing_count
+         FROM subscriptions s WHERE s.drama_id = ?`,
+      dramaId,
+    );
     rec.assert('数据库订阅已停用', subscription?.enabled === 0, subscription);
     rec.assert('订阅扫描时间已推进', typeof subscription?.last_scan_at === 'string', subscription);
     rec.addEvidence('subscriptionAfterPause', subscription);
@@ -1644,9 +1651,10 @@ async function sliceVS09(rec, h) {
     rec.assert('维护态已释放', backup.maintenance?.active !== true, backup.maintenance);
     const dbMaintenance = h.db();
     try {
-      const row = dbMaintenance.get("SELECT value_json FROM settings WHERE key = 'maintenance'");
-      const state = row ? JSON.parse(row.value_json) : null;
-      rec.assert('维护标记已恢复为 inactive', !state || state.active === false, state);
+      const state = dbMaintenance.get(
+        'SELECT active, reason, started_at, updated_at FROM maintenance_state WHERE id = 1',
+      );
+      rec.assert('维护标记已恢复为 inactive', !state || state.active === 0, state);
       rec.addEvidence('db', {
         backups: dbMaintenance.count('backups'),
         maintenance: state,

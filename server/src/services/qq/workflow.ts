@@ -9,7 +9,7 @@
  * replies are capped at the platform's 5-per-message limit.
  */
 
-import { all, get, run } from '../../db/index.ts';
+import { all, get, getDb, run, transaction } from '../../db/index.ts';
 import { recordEvent } from '../../events.ts';
 import { nowIso } from '../../lib/util.ts';
 import type { QqIncomingMessage } from './transport.ts';
@@ -295,7 +295,6 @@ export interface QqCommandRow {
   state: string;
   drama_id: number | null;
   subscription_id: number | null;
-  task_ids_json: string;
   error: string | null;
   reply_count: number;
   intent_source: string | null;
@@ -394,8 +393,8 @@ function insertCommand(message: QqIncomingMessage): { command: QqCommandRow | nu
   const result = run(
     `INSERT INTO qq_commands
        (provider, group_openid, message_id, member_openid, member_role, raw_text, command,
-        args_json, state, task_ids_json, reply_count, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, NULL, '{}', 'received', '[]', 0, ?, ?)
+        args_json, state, reply_count, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, NULL, '{}', 'received', 0, ?, ?)
      ON CONFLICT(provider, message_id) DO NOTHING`,
     message.provider,
     message.groupOpenId,
@@ -451,10 +450,6 @@ function updateCommand(
     sets.push('subscription_id = ?');
     params.push(patch.subscriptionId);
   }
-  if (patch.taskIds !== undefined) {
-    sets.push('task_ids_json = ?');
-    params.push(JSON.stringify(patch.taskIds));
-  }
   if (patch.error !== undefined) {
     sets.push('error = ?');
     params.push(patch.error);
@@ -475,6 +470,41 @@ function updateCommand(
   params.push(nowIso());
   params.push(commandId);
   run(`UPDATE qq_commands SET ${sets.join(', ')} WHERE id = ?`, ...params);
+  // `qq_command_tasks` is the only storage for the command's task ids.
+  if (patch.taskIds !== undefined) replaceCommandTasks(commandId, patch.taskIds);
+}
+
+/** Task ids of a command, in stored order (`qq_command_tasks`). */
+export function commandTaskIds(commandId: number): number[] {
+  return all<{ task_id: number }>(
+    'SELECT task_id FROM qq_command_tasks WHERE command_id = ? ORDER BY sort_order ASC, task_id ASC',
+    commandId,
+  ).map((row) => Number(row.task_id));
+}
+
+/** Replaces the command's task ids (`sort_order` = array index). */
+function replaceCommandTasks(commandId: number, taskIds: number[]): void {
+  const seen = new Set<number>();
+  const values: number[] = [];
+  for (const raw of taskIds) {
+    const taskId = Math.trunc(Number(raw));
+    if (!Number.isFinite(taskId) || seen.has(taskId)) continue;
+    seen.add(taskId);
+    values.push(taskId);
+  }
+  const apply = (): void => {
+    run('DELETE FROM qq_command_tasks WHERE command_id = ?', commandId);
+    values.forEach((taskId, index) => {
+      run(
+        'INSERT INTO qq_command_tasks (command_id, task_id, sort_order) VALUES (?, ?, ?)',
+        commandId,
+        taskId,
+        index,
+      );
+    });
+  };
+  if (getDb().isTransaction) apply();
+  else transaction(apply);
 }
 
 function countCommands(where: string, since: string, ...params: (string | number | null)[]): number {
@@ -900,24 +930,28 @@ export function resetQqWorkflowStateForTests(): void {
   activeBackoffNoted.clear();
 }
 
+/**
+ * Test-only: rewrite the recorded task ids of a command exactly like the watch
+ * flow does (`qq_command_tasks`). Used to prove that a duplicate update replaces
+ * the rows instead of appending stale ones.
+ */
+export function setCommandTaskIdsForTests(commandId: number, taskIds: number[]): void {
+  updateCommand(commandId, { taskIds });
+}
+
 function otherDramaTitles(excludeId: number): string[] {
-  const rows = all<{ title: string; aliases_json: string }>(
-    'SELECT title, aliases_json FROM dramas WHERE id != ?',
+  const rows = all<{ id: number; title: string; alias: string | null }>(
+    `SELECT d.id AS id, d.title AS title, a.alias AS alias
+       FROM dramas d
+       LEFT JOIN drama_aliases a ON a.drama_id = d.id
+      WHERE d.id != ?
+      ORDER BY d.id ASC, a.sort_order ASC`,
     excludeId,
   );
   const titles: string[] = [];
   for (const row of rows) {
     titles.push(row.title);
-    try {
-      const aliases = JSON.parse(row.aliases_json) as unknown;
-      if (Array.isArray(aliases)) {
-        for (const alias of aliases) {
-          if (typeof alias === 'string') titles.push(alias);
-        }
-      }
-    } catch {
-      /* ignore malformed aliases */
-    }
+    if (typeof row.alias === 'string' && row.alias !== '') titles.push(row.alias);
   }
   return titles.slice(0, 20);
 }
@@ -1002,7 +1036,7 @@ const MAX_DRAMA_ALIASES = 20;
 /**
  * Persist the translation keywords that actually produced a search hit as drama
  * aliases. The scheduler re-runs the VS03 matcher, whose title gate only accepts
- * `dramas.title` + `dramas.aliases_json`; without this a translated-only post
+ * `dramas.title` + `drama_aliases`; without this a translated-only post
  * (`Old Drama 第1集`) would be excluded when the seed is ingested and on every
  * later scan. Only real search hits may write aliases — the legacy history
  * fallback must not inject translated names into the library.

@@ -7,6 +7,7 @@ import { createAdmin, createSession } from '../src/auth/store.ts';
 import { getDb } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
 import { ensureEpisode } from '../src/services/download.ts';
+import { replaceSubscriptionKeywords, subscriptionMissing } from '../src/services/catalog.ts';
 import { scanSubscriptionNow } from '../src/services/scheduler.ts';
 import { updateSettings } from '../src/services/settings.ts';
 import {
@@ -77,10 +78,10 @@ function insertSource(): number {
   const now = nowIso();
   const result = getDb()
     .prepare(
-      `INSERT INTO sources (channel_key, title, username, health, cursor_json, last_scan_at, created_at, updated_at)
-       VALUES (?, '测试频道', '@testdrama', 'healthy', ?, NULL, ?, ?)`,
+      `INSERT INTO sources (channel_key, title, username, health, last_scan_at, created_at, updated_at)
+       VALUES (?, '测试频道', '@testdrama', 'healthy', NULL, ?, ?)`,
     )
-    .run(CHANNEL_KEY, JSON.stringify(null), now, now);
+    .run(CHANNEL_KEY, now, now);
   return Number(result.lastInsertRowid);
 }
 
@@ -117,24 +118,22 @@ async function createScheduleScene(messages: MessageSpec[]): Promise<ScheduleSce
       const now = nowIso();
       const dramaResult = getDb()
         .prepare(
-          `INSERT INTO dramas (title, year, aliases_json, total_episodes, status, created_at, updated_at)
-           VALUES (?, ?, '[]', ?, 'watching', ?, ?)`,
+          `INSERT INTO dramas (title, year, total_episodes, status, created_at, updated_at)
+           VALUES (?, ?, ?, 'watching', ?, ?)`,
         )
         .run(spec.title, spec.year ?? 2026, spec.totalEpisodes ?? null, now, now);
       const dramaId = Number(dramaResult.lastInsertRowid);
       const subscriptionResult = getDb()
         .prepare(
           `INSERT INTO subscriptions
-             (drama_id, source_id, include_json, exclude_json, quality_pref, start_episode,
+             (drama_id, source_id, quality_pref, start_episode,
               schedule_interval_seconds, timezone, enabled, rule_version, last_scan_at, next_run_at,
-              missing_json, created_at, updated_at)
-           VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, 1, NULL, ?, '[]', ?, ?)`,
+              created_at, updated_at)
+           VALUES (?, ?, NULL, NULL, ?, ?, ?, 1, NULL, ?, ?, ?)`,
         )
         .run(
           dramaId,
           sourceId,
-          JSON.stringify(spec.include ?? []),
-          JSON.stringify(spec.exclude ?? []),
           spec.intervalSeconds ?? 3600,
           spec.timezone ?? 'Asia/Shanghai',
           spec.enabled ? 1 : 0,
@@ -142,7 +141,10 @@ async function createScheduleScene(messages: MessageSpec[]): Promise<ScheduleSce
           now,
           now,
         );
-      return { dramaId, subscriptionId: Number(subscriptionResult.lastInsertRowid) };
+      const subscriptionId = Number(subscriptionResult.lastInsertRowid);
+      replaceSubscriptionKeywords(subscriptionId, 'include', spec.include ?? []);
+      replaceSubscriptionKeywords(subscriptionId, 'exclude', spec.exclude ?? []);
+      return { dramaId, subscriptionId };
     },
     preseedMedia: async (dramaId, season, episode, content) => {
       const episodeRow = ensureEpisode(dramaId, season, episode);
@@ -191,8 +193,13 @@ test('VS05: 启用订阅 → 扫描候选、只下缺集、自动任务幂等、
     const subscription = getDb()
       .prepare('SELECT * FROM subscriptions WHERE id = ?')
       .get(subscriptionId) as any;
-    const missing = JSON.parse(subscription.missing_json) as Array<{ season: number; episode: number }>;
+    const missing = subscriptionMissing(subscriptionId);
     assert.deepEqual(missing, [{ season: 1, episode: 2 }]);
+    assert.deepEqual(
+      missing,
+      [{ season: 1, episode: 2 }],
+      'runSubscription persists the coverage gap to subscription_missing',
+    );
     assert.ok(subscription.last_scan_at, 'last_scan_at must be set');
     const nextRun = Date.parse(subscription.next_run_at);
     assert.ok(nextRun >= before + 3500_000 && nextRun <= Date.now() + 3700_000, 'next_run_at ≈ now + interval');
@@ -296,10 +303,7 @@ test('VS05: 未知总集数不编造缺集', async () => {
   try {
     const { subscriptionId } = scene.addDrama({ title: '测试剧', totalEpisodes: null, enabled: true });
     await scene.tick();
-    const subscription = getDb()
-      .prepare('SELECT missing_json FROM subscriptions WHERE id = ?')
-      .get(subscriptionId) as { missing_json: string };
-    const missing = JSON.parse(subscription.missing_json) as Array<{ season: number; episode: number }>;
+    const missing = subscriptionMissing(subscriptionId);
     // Coverage view: total episodes unknown ⇒ no invented gaps (VS03 contract).
     assert.deepEqual(missing, []);
     assert.equal(count('SELECT COUNT(*) AS n FROM download_tasks'), 1);
@@ -335,40 +339,28 @@ test('VS05: 同一目标的自动任务与手动任务去重（不同幂等键�
   }
 });
 
-test('VS05: 兼容 sources.cursor_json 的字符串格式（VS02 写入）与旧对象格式', async () => {
+test('VS05: migration 017 删除 sources.cursor_json，调度只推进订阅游标', async () => {
   const scene = await createScheduleScene([
     { messageKey: '101', attachmentKey: 'att-1', fileName: 'ep01.mp4', text: '测试剧 第1集 1080p', content: video(1) },
   ]);
   try {
     const { subscriptionId } = scene.addDrama({ title: '测试剧', totalEpisodes: 1, enabled: true });
-    // VS02 `services/sources.ts` persists JSON scalar strings ("null"/"12").
-    getDb()
-      .prepare('UPDATE sources SET cursor_json = ? WHERE id = ?')
-      .run(JSON.stringify(null), scene.sourceId);
 
     await scene.tick();
-    assert.equal(
-      count('SELECT COUNT(*) AS n FROM candidates'),
-      1,
-      'scheduler must not throw on a scalar-string cursor',
-    );
+    assert.equal(count('SELECT COUNT(*) AS n FROM candidates'), 1);
     assert.equal(count('SELECT COUNT(*) AS n FROM download_tasks'), 1);
 
-    const cursorJson = (
-      getDb().prepare('SELECT cursor_json FROM sources WHERE id = ?').get(scene.sourceId) as {
-        cursor_json: string;
-      }
-    ).cursor_json;
-    const parsed = JSON.parse(cursorJson) as unknown;
-    assert.ok(
-      parsed === null || typeof parsed === 'string',
-      `canonical scalar cursor expected, got ${cursorJson}`,
-    );
+    const sourceColumns = (
+      getDb().prepare('PRAGMA table_info(sources)').all() as { name: string }[]
+    ).map((row) => row.name);
+    assert.equal(sourceColumns.includes('cursor_json'), false, 'legacy source cursor is dropped');
 
-    // Legacy `{"cursor": ...}` rows from earlier builds remain readable.
-    getDb()
-      .prepare('UPDATE sources SET cursor_json = ? WHERE id = ?')
-      .run(JSON.stringify({ cursor: null }), scene.sourceId);
+    const cursor = getDb()
+      .prepare('SELECT latest_scanned_at FROM subscription_cursors WHERE subscription_id = ?')
+      .get(subscriptionId) as { latest_scanned_at: string | null } | undefined;
+    assert.ok(cursor?.latest_scanned_at, 'per-subscription latest cursor is recorded');
+
+    // Re-enabling and ticking again stays idempotent (no duplicate task).
     setSubscriptionEnabled(subscriptionId, true, new Date(Date.now() - 1000).toISOString());
     await scene.tick();
     assert.equal(count('SELECT COUNT(*) AS n FROM candidates'), 1);
@@ -464,10 +456,15 @@ test('VS05/task12: fromLatest 从最新页扫描 movie 并建 1 个任务，不�
       enabled: true,
     });
     getDb().prepare("UPDATE dramas SET media_type = 'movie' WHERE id = ?").run(dramaId);
-    // 生产复现：source cursor 已推进到更老历史（mock 用偏移量表示，2 跳过最新两条）。
+    // 生产复现：该订阅的历史回补位已在更老历史（mock 用偏移量表示，2 跳过最新两条）。
+    const stamp = nowIso();
     getDb()
-      .prepare('UPDATE sources SET cursor_json = ? WHERE id = ?')
-      .run(JSON.stringify('2'), scene.sourceId);
+      .prepare(
+        `INSERT INTO subscription_cursors
+           (subscription_id, latest_cursor, backfill_cursor, backfill_pages, backfill_done, created_at, updated_at)
+         VALUES (?, NULL, '2', 0, 0, ?, ?)`,
+      )
+      .run(subscriptionId, stamp, stamp);
 
     const scan = await scanSubscriptionNow(subscriptionId, { queueMissing: true, fromLatest: true });
     assert.equal(scan.mediaType, 'movie');
@@ -480,10 +477,10 @@ test('VS05/task12: fromLatest 从最新页扫描 movie 并建 1 个任务，不�
       2,
     );
 
-    const cursorRow = getDb()
-      .prepare('SELECT cursor_json FROM sources WHERE id = ?')
-      .get(scene.sourceId) as { cursor_json: string };
-    assert.equal(cursorRow.cursor_json, JSON.stringify('2'), 'fromLatest 不得覆盖历史 cursor');
+    const subscriptionCursor = getDb()
+      .prepare('SELECT backfill_cursor FROM subscription_cursors WHERE subscription_id = ?')
+      .get(subscriptionId) as { backfill_cursor: string | null };
+    assert.equal(subscriptionCursor.backfill_cursor, '2', 'fromLatest 不得覆盖历史回补位');
 
     const event = lastSchedulerEvent();
     assert.match(event.message, /电影候选 2 个/);
@@ -511,18 +508,11 @@ test('VS05/task12: fromLatest TV 扫描最新集；默认扫描先扫最新页�
       include: ['测试剧'],
       enabled: true,
     });
-    getDb()
-      .prepare('UPDATE sources SET cursor_json = ? WHERE id = ?')
-      .run(JSON.stringify('1'), latestScene.sourceId);
     const scan = await scanSubscriptionNow(subscriptionId, { queueMissing: true, fromLatest: true });
     assert.equal(scan.mediaType, 'tv');
     assert.equal(scan.tasksCreated, 2, 'fromLatest 应看到最新两集');
-    const cursorRow = getDb()
-      .prepare('SELECT cursor_json FROM sources WHERE id = ?')
-      .get(latestScene.sourceId) as { cursor_json: string };
-    assert.equal(cursorRow.cursor_json, JSON.stringify('1'), 'fromLatest 不得覆盖历史 cursor');
-    // 包一：fromLatest 只扫最新页，不得推进该订阅的回补位。新契约：回补位不再
-    // 继承 legacy source cursor，初始保持 NULL。
+    // 包一：fromLatest 只扫最新页，不得推进该订阅的回补位。新契约：回补位不
+    // 继承任何 source 级 cursor，初始保持 NULL。
     const subscriptionCursor = getDb()
       .prepare('SELECT * FROM subscription_cursors WHERE subscription_id = ?')
       .get(subscriptionId) as {
@@ -539,7 +529,7 @@ test('VS05/task12: fromLatest TV 扫描最新集；默认扫描先扫最新页�
   }
 
   // 默认（fromLatest=false）语义：先扫最新页（新集不漏），再按该订阅自己的
-  // 回补位向更早历史推进一页；共享的 sources.cursor_json 不再由调度器推进。
+  // 回补位向更早历史推进一页。
   const defaultScene = await createScheduleScene(messages);
   try {
     const { subscriptionId } = defaultScene.addDrama({
@@ -547,9 +537,6 @@ test('VS05/task12: fromLatest TV 扫描最新集；默认扫描先扫最新页�
       include: ['测试剧'],
       enabled: true,
     });
-    getDb()
-      .prepare('UPDATE sources SET cursor_json = ? WHERE id = ?')
-      .run(JSON.stringify('1'), defaultScene.sourceId);
     const scan = await scanSubscriptionNow(subscriptionId, { queueMissing: true });
     assert.equal(scan.tasksCreated, 2, '默认扫描先扫最新页，应看到第4集与第3集');
     assert.equal(
@@ -567,14 +554,6 @@ test('VS05/task12: fromLatest TV 扫描最新集；默认扫描先扫最新页�
       ),
       1,
       '默认扫描的最新页必须命中最新一集',
-    );
-    const cursorRow = getDb()
-      .prepare('SELECT cursor_json FROM sources WHERE id = ?')
-      .get(defaultScene.sourceId) as { cursor_json: string };
-    assert.equal(
-      cursorRow.cursor_json,
-      JSON.stringify('1'),
-      '包一后调度器不再推进 sources.cursor_json（兼容读取保留）',
     );
     const subscriptionCursor = getDb()
       .prepare('SELECT * FROM subscription_cursors WHERE subscription_id = ?')
@@ -652,10 +631,7 @@ test('VS05: 订阅排除词命中的候选不生成任务', async () => {
       .get(subscriptionId) as { n: number };
     assert.equal(Number(excluded.n), 1);
     assert.equal(count('SELECT COUNT(*) AS n FROM download_tasks'), 1);
-    const missing = JSON.parse(
-      (getDb().prepare('SELECT missing_json FROM subscriptions WHERE id = ?').get(subscriptionId) as any)
-        .missing_json,
-    ) as Array<{ season: number; episode: number }>;
+    const missing = subscriptionMissing(subscriptionId);
     // Coverage view lists the whole [startEpisode..totalEpisodes] range; the
     // excluded episode has no matched candidate, so no task is created for it.
     assert.deepEqual(missing, [

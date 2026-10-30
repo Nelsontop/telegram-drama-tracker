@@ -6,7 +6,7 @@
  * Preview never creates download tasks — it only upserts `candidates`.
  */
 
-import { all, get, run, transaction } from '../db/index.ts';
+import { all, get, getDb, run, transaction } from '../db/index.ts';
 import { getAdapter } from '../runtime.ts';
 import { isAdapterError, type ScanPage } from '../adapters/types.ts';
 import { AppError, errors } from '../lib/errors.ts';
@@ -45,7 +45,6 @@ interface DramaRow {
   id: number;
   title: string;
   year: number | null;
-  aliases_json: string;
   total_episodes: number | null;
   /** Manually known aired episodes (task-21); NULL = derive from observations. */
   aired_episodes: number | null;
@@ -62,8 +61,6 @@ interface SubscriptionRow {
   id: number;
   drama_id: number;
   source_id: number;
-  include_json: string;
-  exclude_json: string;
   quality_pref: string | null;
   start_episode: number | null;
   schedule_interval_seconds: number;
@@ -72,11 +69,8 @@ interface SubscriptionRow {
   rule_version: number;
   last_scan_at: string | null;
   next_run_at: string | null;
-  missing_json: string;
   /** 'primary' (drama rule) or 'fallback' (per-episode helper, migration 015). */
   kind: string;
-  /** JSON `[{season,episode}]`; only meaningful for `kind='fallback'`. */
-  fallback_episodes_json: string;
   created_at: string;
   updated_at: string;
 }
@@ -123,7 +117,8 @@ interface EpisodeRow {
 /**
  * Library-card ingestion progress. Aggregated for the whole list in bulk (no N+1):
  * `have` is the number of distinct episodes with an archived media file and
- * `missing` sums `subscriptions.missing_json` of the drama's enabled subscriptions.
+ * `missing` sums the `subscription_missing` rows of the drama's enabled
+ * primary subscriptions.
  */
 export interface DramaProgressDTO {
   have: number;
@@ -276,25 +271,207 @@ export interface ConfirmResult {
   episode: EpisodeDTO;
 }
 
-/* --------------------------------------------------------------- mapping */
+/* --------------------------------------------------- child-table helpers */
 
-function parseStringList(raw: string | null | undefined): string[] {
-  if (!raw) return [];
-  const parsed = safeJsonParse<unknown>(raw, []);
-  if (!Array.isArray(parsed)) return [];
-  return parsed.filter((item): item is string => typeof item === 'string');
+/**
+ * Business JSON → relational tables (phase 2 of
+ * docs/implementation/json-to-tables-plan.md). The child tables are the only
+ * storage for these business fields: no legacy JSON column is written.
+ */
+
+export interface EpisodeRef {
+  season: number;
+  episode: number;
 }
+
+export type SubscriptionKeywordKind = 'include' | 'exclude';
+
+const SUBSCRIPTION_KEYWORD_TABLES: Record<SubscriptionKeywordKind, string> = {
+  include: 'subscription_include',
+  exclude: 'subscription_exclude',
+};
+
+/** Reuse the caller's transaction when there is one (node:sqlite has no nesting). */
+function atomically<T>(fn: () => T): T {
+  return getDb().isTransaction ? fn() : transaction(fn);
+}
+
+/** Ordered, de-duplicated, non-empty strings (mirrors migration 016's trim/filter). */
+function uniqueStrings(values: readonly string[] | null | undefined): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of values ?? []) {
+    if (typeof raw !== 'string') continue;
+    const value = raw.trim();
+    if (value === '' || seen.has(value)) continue;
+    seen.add(value);
+    result.push(value);
+  }
+  return result;
+}
+
+function uniqueEpisodes(values: readonly EpisodeRef[] | null | undefined): EpisodeRef[] {
+  const seen = new Set<string>();
+  const result: EpisodeRef[] = [];
+  for (const raw of values ?? []) {
+    const season = Math.trunc(Number(raw?.season));
+    const episode = Math.trunc(Number(raw?.episode));
+    if (!Number.isFinite(season) || !Number.isFinite(episode)) continue;
+    const key = `${season}x${episode}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push({ season, episode });
+  }
+  return result.sort((left, right) => left.season - right.season || left.episode - right.episode);
+}
+
+/** Aliases of one drama, in stored order. */
+export function dramaAliases(dramaId: number): string[] {
+  return all<{ alias: string }>(
+    'SELECT alias FROM drama_aliases WHERE drama_id = ? ORDER BY sort_order ASC, alias ASC',
+    dramaId,
+  ).map((row) => row.alias);
+}
+
+/** Bulk alias load for list responses (no N+1). */
+function dramaAliasesByDrama(ids: readonly number[]): Map<number, string[]> {
+  const byDrama = new Map<number, string[]>();
+  if (ids.length === 0) return byDrama;
+  const rows = all<{ drama_id: number; alias: string }>(
+    `SELECT drama_id, alias FROM drama_aliases
+      WHERE drama_id IN (${ids.map(() => '?').join(', ')})
+      ORDER BY drama_id ASC, sort_order ASC, alias ASC`,
+    ...ids,
+  );
+  for (const row of rows) {
+    const list = byDrama.get(Number(row.drama_id)) ?? [];
+    list.push(row.alias);
+    byDrama.set(Number(row.drama_id), list);
+  }
+  return byDrama;
+}
+
+/** Replaces the drama's aliases (order preserved). */
+export function replaceDramaAliases(dramaId: number, aliases: string[]): void {
+  const values = uniqueStrings(aliases);
+  atomically(() => {
+    run('DELETE FROM drama_aliases WHERE drama_id = ?', dramaId);
+    values.forEach((alias, index) => {
+      run(
+        'INSERT INTO drama_aliases (drama_id, alias, sort_order) VALUES (?, ?, ?)',
+        dramaId,
+        alias,
+        index,
+      );
+    });
+  });
+}
+
+/** Include/exclude keywords of one subscription, in stored order. */
+export function subscriptionKeywords(
+  subscriptionId: number,
+  kind: SubscriptionKeywordKind,
+): string[] {
+  const table = SUBSCRIPTION_KEYWORD_TABLES[kind];
+  return all<{ keyword: string }>(
+    `SELECT keyword FROM ${table} WHERE subscription_id = ? ORDER BY sort_order ASC, keyword ASC`,
+    subscriptionId,
+  ).map((row) => row.keyword);
+}
+
+/** Replaces the subscription's include/exclude rows. */
+export function replaceSubscriptionKeywords(
+  subscriptionId: number,
+  kind: SubscriptionKeywordKind,
+  keywords: string[],
+): void {
+  const table = SUBSCRIPTION_KEYWORD_TABLES[kind];
+  const values = uniqueStrings(keywords);
+  atomically(() => {
+    run(`DELETE FROM ${table} WHERE subscription_id = ?`, subscriptionId);
+    values.forEach((keyword, index) => {
+      run(
+        `INSERT INTO ${table} (subscription_id, keyword, sort_order) VALUES (?, ?, ?)`,
+        subscriptionId,
+        keyword,
+        index,
+      );
+    });
+  });
+}
+
+/** Coverage gaps of one subscription (`[{season, episode}]`, ordered). */
+export function subscriptionMissing(subscriptionId: number): EpisodeRef[] {
+  return all<EpisodeRef>(
+    `SELECT season, episode FROM subscription_missing
+      WHERE subscription_id = ? ORDER BY season ASC, episode ASC`,
+    subscriptionId,
+  ).map((row) => ({ season: Number(row.season), episode: Number(row.episode) }));
+}
+
+/** Replaces the subscription's missing rows. */
+export function replaceSubscriptionMissing(
+  subscriptionId: number,
+  missing: readonly EpisodeRef[],
+): void {
+  const values = uniqueEpisodes(missing);
+  atomically(() => {
+    run('DELETE FROM subscription_missing WHERE subscription_id = ?', subscriptionId);
+    for (const item of values) {
+      run(
+        'INSERT INTO subscription_missing (subscription_id, season, episode) VALUES (?, ?, ?)',
+        subscriptionId,
+        item.season,
+        item.episode,
+      );
+    }
+  });
+}
+
+/** Target episodes of a fallback subscription (`kind='fallback'`), ordered. */
+export function subscriptionFallbackEpisodes(subscriptionId: number): EpisodeRef[] {
+  return all<EpisodeRef>(
+    `SELECT season, episode FROM subscription_fallback_episodes
+      WHERE subscription_id = ? ORDER BY season ASC, episode ASC`,
+    subscriptionId,
+  ).map((row) => ({ season: Number(row.season), episode: Number(row.episode) }));
+}
+
+/** Replaces fallback targets. */
+export function replaceSubscriptionFallbackEpisodes(
+  subscriptionId: number,
+  episodes: readonly EpisodeRef[],
+): void {
+  const values = uniqueEpisodes(episodes);
+  atomically(() => {
+    run('DELETE FROM subscription_fallback_episodes WHERE subscription_id = ?', subscriptionId);
+    for (const item of values) {
+      run(
+        'INSERT INTO subscription_fallback_episodes (subscription_id, season, episode) VALUES (?, ?, ?)',
+        subscriptionId,
+        item.season,
+        item.episode,
+      );
+    }
+  });
+}
+
+/* --------------------------------------------------------------- mapping */
 
 function parseQualityValue(raw: string | null): Quality | null {
   return QUALITIES.find((quality) => quality === raw) ?? null;
 }
 
-function toDramaDto(row: DramaRow, progress: DramaProgressDTO | null = null): DramaDTO {
+function toDramaDto(
+  row: DramaRow,
+  aliases: string[],
+  progress: DramaProgressDTO | null = null,
+): DramaDTO {
   return {
     id: row.id,
     title: row.title,
     year: row.year,
-    aliases: parseStringList(row.aliases_json),
+    aliases,
     totalEpisodes: row.total_episodes,
     airedEpisodes: row.aired_episodes,
     status: row.status,
@@ -336,8 +513,8 @@ function toSubscriptionDto(row: SubscriptionRow): SubscriptionDTO {
     id: row.id,
     dramaId: row.drama_id,
     sourceId: row.source_id,
-    include: parseStringList(row.include_json),
-    exclude: parseStringList(row.exclude_json),
+    include: subscriptionKeywords(row.id, 'include'),
+    exclude: subscriptionKeywords(row.id, 'exclude'),
     qualityPref: parseQualityValue(row.quality_pref),
     startEpisode: row.start_episode,
     scheduleIntervalSeconds: row.schedule_interval_seconds,
@@ -346,26 +523,13 @@ function toSubscriptionDto(row: SubscriptionRow): SubscriptionDTO {
     ruleVersion: row.rule_version,
     lastScanAt: row.last_scan_at,
     nextRunAt: row.next_run_at,
-    missing: parseMissing(row.missing_json),
+    missing: subscriptionMissing(row.id),
     backfillDone: cursor.backfillDone,
     backfillPages: cursor.backfillPages,
     initialCatchupRemaining: cursor.initialCatchupRemaining,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
-}
-
-function parseMissing(raw: string): { season: number; episode: number }[] {
-  const parsed = safeJsonParse<unknown>(raw, []);
-  if (!Array.isArray(parsed)) return [];
-  const result: { season: number; episode: number }[] = [];
-  for (const item of parsed) {
-    if (!item || typeof item !== 'object') continue;
-    const record = item as { season?: unknown; episode?: unknown };
-    if (typeof record.season !== 'number' || typeof record.episode !== 'number') continue;
-    result.push({ season: record.season, episode: record.episode });
-  }
-  return result;
 }
 
 function toCandidateDto(row: CandidateRow): CandidateDTO {
@@ -416,24 +580,27 @@ function getDramaRow(id: number): DramaRow | undefined {
 export function getDramaOrThrow(id: number): DramaDTO {
   const row = getDramaRow(id);
   if (!row) throw errors.notFound('剧集不存在');
-  return toDramaDto(row);
+  return toDramaDto(row, dramaAliases(row.id));
 }
 
 export function createDrama(input: DramaInput): DramaDTO {
   const now = nowIso();
-  const result = run(
-    `INSERT INTO dramas (title, year, aliases_json, total_episodes, status, poster_url, notes, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    input.title,
-    input.year,
-    JSON.stringify(input.aliases),
-    input.totalEpisodes,
-    input.status,
-    input.posterUrl,
-    input.notes,
-    now,
-    now,
-  );
+  const result = transaction(() => {
+    const inserted = run(
+      `INSERT INTO dramas (title, year, total_episodes, status, poster_url, notes, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      input.title,
+      input.year,
+      input.totalEpisodes,
+      input.status,
+      input.posterUrl,
+      input.notes,
+      now,
+      now,
+    );
+    replaceDramaAliases(inserted.lastInsertRowid, input.aliases);
+    return inserted;
+  });
   const row = getDramaRow(result.lastInsertRowid);
   if (!row) throw errors.internal('创建剧集失败');
   recordEvent({
@@ -442,7 +609,7 @@ export function createDrama(input: DramaInput): DramaDTO {
     refId: row.id,
     message: `已创建剧集「${row.title}」`,
   });
-  return toDramaDto(row);
+  return toDramaDto(row, dramaAliases(row.id));
 }
 
 export interface DramaListFilter {
@@ -476,21 +643,22 @@ function archiveProgressByDrama(): Map<number, { have: number; latest: string | 
 
 /**
  * Missing episodes of every drama with at least one enabled subscription.
- * Same accounting as `/api/home/summary` `missingTotal`: raw array length of
- * `missing_json` (malformed JSON contributes 0).
+ * Same accounting as `/api/home/summary` `missingTotal`: the number of
+ * `subscription_missing` rows (fallbacks never carry coverage gaps).
  */
 function missingByDrama(): Map<number, number> {
-  // Fallbacks carry `missing_json='[]'`; filtering by kind keeps the totals
-  // primary-only even if a legacy row still holds a value.
-  const rows = all<{ drama_id: number; missing_json: string }>(
-    "SELECT drama_id, missing_json FROM subscriptions WHERE enabled = 1 AND kind = 'primary'",
+  // Filtering by kind keeps the totals primary-only even if a legacy fallback
+  // row still holds JSON values.
+  const rows = all<{ drama_id: number; n: number }>(
+    `SELECT s.drama_id AS drama_id, COUNT(m.episode) AS n
+       FROM subscriptions s
+       JOIN subscription_missing m ON m.subscription_id = s.id
+      WHERE s.enabled = 1 AND s.kind = 'primary'
+      GROUP BY s.drama_id`,
   );
   const byDrama = new Map<number, number>();
   for (const row of rows) {
-    const parsed = safeJsonParse<unknown>(row.missing_json, []);
-    if (!Array.isArray(parsed)) continue;
-    const dramaId = Number(row.drama_id);
-    byDrama.set(dramaId, (byDrama.get(dramaId) ?? 0) + parsed.length);
+    byDrama.set(Number(row.drama_id), Number(row.n));
   }
   return byDrama;
 }
@@ -503,7 +671,11 @@ export function listDramas(filter: DramaListFilter = {}): DramaDTO[] {
     params.push(filter.status);
   }
   if (filter.q) {
-    clauses.push('(title LIKE ? OR aliases_json LIKE ?)');
+    clauses.push(
+      `(title LIKE ? OR EXISTS (
+         SELECT 1 FROM drama_aliases a WHERE a.drama_id = dramas.id AND a.alias LIKE ?
+       ))`,
+    );
     params.push(`%${filter.q}%`, `%${filter.q}%`);
   }
   const where = clauses.length > 0 ? ` WHERE ${clauses.join(' AND ')}` : '';
@@ -513,14 +685,19 @@ export function listDramas(filter: DramaListFilter = {}): DramaDTO[] {
   );
   const archived = archiveProgressByDrama();
   const missing = missingByDrama();
+  const aliases = dramaAliasesByDrama(rows.map((row) => row.id));
   return rows.map((row) => {
     const aggregate = archived.get(row.id);
-    return toDramaDto(row, {
-      have: aggregate?.have ?? 0,
-      total: resolveProgressTotal(row),
-      latestArchivedAt: aggregate?.latest ?? null,
-      missing: missing.get(row.id) ?? 0,
-    });
+    return toDramaDto(
+      row,
+      aliases.get(row.id) ?? [],
+      {
+        have: aggregate?.have ?? 0,
+        total: resolveProgressTotal(row),
+        latestArchivedAt: aggregate?.latest ?? null,
+        missing: missing.get(row.id) ?? 0,
+      },
+    );
   });
 }
 
@@ -533,17 +710,20 @@ export function updateDrama(id: number, patch: DramaPatch): DramaDTO {
     params.push(value);
   };
   if (patch.title !== undefined) set('title', patch.title);
-  if (patch.aliases !== undefined) set('aliases_json', JSON.stringify(patch.aliases));
   if (patch.year !== undefined) set('year', patch.year);
   if (patch.totalEpisodes !== undefined) set('total_episodes', patch.totalEpisodes);
   if (patch.airedEpisodes !== undefined) set('aired_episodes', patch.airedEpisodes);
   if (patch.status !== undefined) set('status', patch.status);
   if (patch.posterUrl !== undefined) set('poster_url', patch.posterUrl);
   if (patch.notes !== undefined) set('notes', patch.notes);
-  if (assignments.length === 0) return getDramaOrThrow(id);
-  set('updated_at', nowIso());
-  params.push(id);
-  run(`UPDATE dramas SET ${assignments.join(', ')} WHERE id = ?`, ...params);
+  if (assignments.length === 0 && patch.aliases === undefined) return getDramaOrThrow(id);
+  transaction(() => {
+    set('updated_at', nowIso());
+    params.push(id);
+    run(`UPDATE dramas SET ${assignments.join(', ')} WHERE id = ?`, ...params);
+    // Aliases live in `drama_aliases` only.
+    if (patch.aliases !== undefined) replaceDramaAliases(id, patch.aliases);
+  });
   // Changing total/aired episodes can auto-complete (or auto-revert) the drama.
   // Read-only paths never do this; PATCH is an explicit write path.
   if (patch.totalEpisodes !== undefined || patch.airedEpisodes !== undefined) {
@@ -551,7 +731,7 @@ export function updateDrama(id: number, patch: DramaPatch): DramaDTO {
   }
   const row = getDramaRow(id);
   if (!row) throw errors.internal('更新剧集失败');
-  return toDramaDto(row);
+  return toDramaDto(row, dramaAliases(id));
 }
 
 function countRows(sql: string, ...params: (string | number | null)[]): number {
@@ -594,8 +774,8 @@ export function getSubscriptionForDrama(dramaId: number): SubscriptionDTO | null
 function rulesSignature(row: SubscriptionRow | null): string | null {
   if (!row) return null;
   return JSON.stringify({
-    include: parseStringList(row.include_json),
-    exclude: parseStringList(row.exclude_json),
+    include: subscriptionKeywords(row.id, 'include'),
+    exclude: subscriptionKeywords(row.id, 'exclude'),
     qualityPref: row.quality_pref,
     startEpisode: row.start_episode,
   });
@@ -603,8 +783,9 @@ function rulesSignature(row: SubscriptionRow | null): string | null {
 
 /**
  * Saves (upserts) the single subscription rule draft of a drama. Rules live in
- * `include_json` / `exclude_json` / `quality_pref` / `start_episode`; every rule
- * change bumps `rule_version` and appends a `subscription_revisions` row.
+ * `subscription_include` / `subscription_exclude` / `quality_pref` /
+ * `start_episode`; every rule change bumps `rule_version` and appends a
+ * `subscription_revisions` row.
  */
 export function saveSubscription(dramaId: number, input: SubscriptionInput): SubscriptionDTO {
   const drama = getDramaRow(dramaId);
@@ -653,20 +834,19 @@ export function saveSubscription(dramaId: number, input: SubscriptionInput): Sub
       const ruleVersion = target.rule_version + (rulesChanged ? 1 : 0);
       run(
         `UPDATE subscriptions
-            SET kind = 'fallback', enabled = 0, fallback_episodes_json = '[]', updated_at = ?
+            SET kind = 'fallback', enabled = 0, updated_at = ?
           WHERE id = ? AND kind = 'primary'`,
         now,
         currentPrimary.id,
       );
+      replaceSubscriptionFallbackEpisodes(currentPrimary.id, []);
       const promoted = run(
         `UPDATE subscriptions
-            SET kind = 'primary', source_id = ?, include_json = ?, exclude_json = ?,
+            SET kind = 'primary', source_id = ?,
                 quality_pref = ?, start_episode = ?, schedule_interval_seconds = ?,
                 timezone = ?, enabled = ?, rule_version = ?, updated_at = ?
           WHERE id = ? AND kind = 'fallback'`,
         input.sourceId,
-        JSON.stringify(input.include),
-        JSON.stringify(input.exclude),
         input.qualityPref,
         input.startEpisode,
         input.scheduleIntervalSeconds,
@@ -679,6 +859,8 @@ export function saveSubscription(dramaId: number, input: SubscriptionInput): Sub
       if (promoted.changes !== 1) {
         throw errors.internal('切换主订阅失败，请重试');
       }
+      replaceSubscriptionKeywords(target.id, 'include', input.include);
+      replaceSubscriptionKeywords(target.id, 'exclude', input.exclude);
       if (rulesChanged) {
         run(
           `INSERT INTO subscription_revisions (subscription_id, rule_version, rules_json, created_at)
@@ -718,13 +900,11 @@ export function saveSubscription(dramaId: number, input: SubscriptionInput): Sub
     const ruleVersion = existing.rule_version + (rulesChanged ? 1 : 0);
     run(
       `UPDATE subscriptions
-       SET source_id = ?, include_json = ?, exclude_json = ?, quality_pref = ?,
+       SET source_id = ?, quality_pref = ?,
            start_episode = ?, schedule_interval_seconds = ?, timezone = ?, enabled = ?,
            rule_version = ?, updated_at = ?
        WHERE id = ?`,
       input.sourceId,
-      JSON.stringify(input.include),
-      JSON.stringify(input.exclude),
       input.qualityPref,
       input.startEpisode,
       input.scheduleIntervalSeconds,
@@ -734,6 +914,8 @@ export function saveSubscription(dramaId: number, input: SubscriptionInput): Sub
       now,
       existing.id,
     );
+    replaceSubscriptionKeywords(existing.id, 'include', input.include);
+    replaceSubscriptionKeywords(existing.id, 'exclude', input.exclude);
     subscriptionId = existing.id;
     if (rulesChanged) {
       run(
@@ -757,14 +939,12 @@ export function saveSubscription(dramaId: number, input: SubscriptionInput): Sub
   } else {
     const inserted = run(
       `INSERT INTO subscriptions (
-         drama_id, source_id, include_json, exclude_json, quality_pref, start_episode,
-         schedule_interval_seconds, timezone, enabled, rule_version, missing_json,
+         drama_id, source_id, quality_pref, start_episode,
+         schedule_interval_seconds, timezone, enabled, rule_version,
          created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, '[]', ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
       dramaId,
       input.sourceId,
-      JSON.stringify(input.include),
-      JSON.stringify(input.exclude),
       input.qualityPref,
       input.startEpisode,
       input.scheduleIntervalSeconds,
@@ -774,6 +954,8 @@ export function saveSubscription(dramaId: number, input: SubscriptionInput): Sub
       now,
     );
     subscriptionId = inserted.lastInsertRowid;
+    replaceSubscriptionKeywords(subscriptionId, 'include', input.include);
+    replaceSubscriptionKeywords(subscriptionId, 'exclude', input.exclude);
     run(
       `INSERT INTO subscription_revisions (subscription_id, rule_version, rules_json, created_at)
        VALUES (?, 1, ?, ?)`,
@@ -886,24 +1068,29 @@ function upsertCandidate(subscriptionId: number, sourceId: number, dramaId: numb
 }
 
 function buildMatchContext(drama: DramaRow, subscription: SubscriptionRow): MatchContext {
-  const otherDramaTitles = all<{ title: string; aliases_json: string }>(
-    'SELECT title, aliases_json FROM dramas WHERE id <> ? ORDER BY id ASC',
+  const otherDramas = all<{ id: number; title: string }>(
+    'SELECT id, title FROM dramas WHERE id <> ? ORDER BY id ASC',
     drama.id,
-  ).flatMap((row) => [row.title, ...parseStringList(row.aliases_json)]);
+  );
+  const otherAliases = dramaAliasesByDrama(otherDramas.map((row) => row.id));
+  const otherDramaTitles = otherDramas.flatMap((row) => [
+    row.title,
+    ...(otherAliases.get(row.id) ?? []),
+  ]);
   const knownSeasons = all<{ number: number }>(
     'SELECT number FROM seasons WHERE drama_id = ? ORDER BY number ASC',
     drama.id,
   ).map((row) => Number(row.number));
   const rules: MatchRules = {
-    include: parseStringList(subscription.include_json),
-    exclude: parseStringList(subscription.exclude_json),
+    include: subscriptionKeywords(subscription.id, 'include'),
+    exclude: subscriptionKeywords(subscription.id, 'exclude'),
     qualityPref: parseQualityValue(subscription.quality_pref),
     startEpisode: subscription.start_episode,
     totalEpisodes: drama.total_episodes,
   };
   return {
     dramaTitle: drama.title,
-    aliases: parseStringList(drama.aliases_json),
+    aliases: dramaAliases(drama.id),
     rules,
     knownSeasons,
     otherDramaTitles,
@@ -1274,7 +1461,7 @@ function buildCoverageHint(drama: DramaRow, coverage: CoverageDTO): CoverageHint
   };
 }
 
-/** Recomputes missing episodes, persists them to `subscriptions.missing_json`. */
+/** Recomputes missing episodes, persists them to `subscription_missing`. */
 export function recomputeCoverage(dramaId: number, season?: number | null): CoverageRecomputeResult {
   if (!getDramaRow(dramaId)) throw errors.notFound('剧集不存在');
   const subscription = getSubscriptionRowByDrama(dramaId);
@@ -1292,11 +1479,7 @@ export function recomputeCoverage(dramaId: number, season?: number | null): Cove
     airedBoundary: sync.boundary.boundary,
     airedBoundarySource: sync.boundary.source,
   });
-  run(
-    'UPDATE subscriptions SET missing_json = ? WHERE id = ?',
-    JSON.stringify(coverage.missingEpisodes),
-    subscription.id,
-  );
+  replaceSubscriptionMissing(subscription.id, coverage.missingEpisodes);
   const hint = buildCoverageHint(drama, coverage);
   recordEvent({
     category: 'catalog',
@@ -1323,7 +1506,7 @@ export function getDramaDetail(dramaId: number): DramaDetail {
   // Read path: derive (not persist) the auto-completed status so the UI shows
   // "已完结" as soon as the boundary is reached. No DB writes/events here.
   const boundary = deriveAiredBoundary(dramaId);
-  const drama = toDramaDto(row);
+  const drama = toDramaDto(row, dramaAliases(row.id));
   if (boundary.boundary.source === 'auto_completed' && drama.status === 'watching') {
     drama.status = 'completed';
   }

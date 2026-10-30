@@ -172,10 +172,10 @@ function insertSource(): number {
   const now = nowIso();
   const result = getDb()
     .prepare(
-      `INSERT INTO sources (channel_key, title, username, health, cursor_json, last_scan_at, created_at, updated_at)
-       VALUES (?, '深历史频道', NULL, 'healthy', ?, NULL, ?, ?)`,
+      `INSERT INTO sources (channel_key, title, username, health, last_scan_at, created_at, updated_at)
+       VALUES (?, '深历史频道', NULL, 'healthy', NULL, ?, ?)`,
     )
-    .run(CHANNEL_KEY, JSON.stringify(null), now, now);
+    .run(CHANNEL_KEY, now, now);
   return Number(result.lastInsertRowid);
 }
 
@@ -326,8 +326,8 @@ test('seedSubscriptionBackfill：只接受数字 mid，写入 backfill_pages=1 /
     const dramaId = Number(
       getDb()
         .prepare(
-          `INSERT INTO dramas (title, year, aliases_json, total_episodes, status, media_type, created_at, updated_at)
-           VALUES ('锚定剧', 2026, '[]', NULL, 'watching', 'tv', ?, ?)`,
+          `INSERT INTO dramas (title, year, total_episodes, status, media_type, created_at, updated_at)
+           VALUES ('锚定剧', 2026, NULL, 'watching', 'tv', ?, ?)`,
         )
         .run(now, now).lastInsertRowid,
     );
@@ -394,8 +394,8 @@ test('调度器直连 seed：同轮建候选+任务，remaining=0、skippedCatch
     const dramaId = Number(
       getDb()
         .prepare(
-          `INSERT INTO dramas (title, year, aliases_json, total_episodes, status, media_type, created_at, updated_at)
-           VALUES ('新剧', 2026, '[]', NULL, 'watching', 'tv', ?, ?)`,
+          `INSERT INTO dramas (title, year, total_episodes, status, media_type, created_at, updated_at)
+           VALUES ('新剧', 2026, NULL, 'watching', 'tv', ?, ?)`,
         )
         .run(now, now).lastInsertRowid,
     );
@@ -516,11 +516,12 @@ test('翻译命中：译名写入剧集别名与订阅包含词，seed 立即可
 
     const drama = listDramas().find((item) => item.title === '中文剧名');
     assert.ok(drama, 'the translated hit must create the drama');
-    const aliasRow = getDb()
-      .prepare('SELECT aliases_json FROM dramas WHERE id = ?')
-      .get(drama.id) as { aliases_json: string };
-    const aliases = JSON.parse(aliasRow.aliases_json) as string[];
-    assert.ok(aliases.includes('Old Drama'), `aliases must contain the translation: ${aliasRow.aliases_json}`);
+    const aliases = (
+      getDb()
+        .prepare('SELECT alias FROM drama_aliases WHERE drama_id = ? ORDER BY sort_order')
+        .all(drama.id) as { alias: string }[]
+    ).map((row) => row.alias);
+    assert.ok(aliases.includes('Old Drama'), `aliases must contain the translation: ${JSON.stringify(aliases)}`);
 
     const aliasEvent = getDb()
       .prepare(
@@ -618,12 +619,14 @@ test('已有订阅回补中：译名搜索重绑同样写入别名/包含词并�
     const result = await scene.dispatch('想看 中文剧名');
     assert.equal(result.state, 'done', JSON.stringify(result));
 
-    const aliasRow = getDb()
-      .prepare('SELECT aliases_json FROM dramas WHERE id = ?')
-      .get(drama.id) as { aliases_json: string };
+    const aliases = (
+      getDb()
+        .prepare('SELECT alias FROM drama_aliases WHERE drama_id = ? ORDER BY sort_order')
+        .all(drama.id) as { alias: string }[]
+    ).map((row) => row.alias);
     assert.ok(
-      (JSON.parse(aliasRow.aliases_json) as string[]).includes('Old Drama'),
-      `aliases must contain the translation: ${aliasRow.aliases_json}`,
+      aliases.includes('Old Drama'),
+      `aliases must contain the translation: ${JSON.stringify(aliases)}`,
     );
     const updated = getSubscriptionForDrama(drama.id);
     assert.ok(updated);

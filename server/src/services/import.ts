@@ -4,6 +4,7 @@ import path from 'node:path';
 import { getDb, transaction } from '../db/index.ts';
 import { getConfig } from '../runtime.ts';
 import { getSettings } from './settings.ts';
+import { dramaAliases, replaceDramaAliases, replaceSubscriptionKeywords } from './catalog.ts';
 import { recordEvent } from '../events.ts';
 import { errors } from '../lib/errors.ts';
 import { nowIso, sha256File } from '../lib/util.ts';
@@ -1236,8 +1237,8 @@ function applyPlan(plan: LegacyPlan, batchId: number): ImportMappingDTO[] {
     } else {
       const result = db
         .prepare(
-          `INSERT INTO sources (channel_key, title, username, health, cursor_json, last_scan_at, last_error, created_at, updated_at)
-           VALUES (?, ?, ?, 'unknown', NULL, NULL, NULL, ?, ?)`,
+          `INSERT INTO sources (channel_key, title, username, health, last_scan_at, last_error, created_at, updated_at)
+           VALUES (?, ?, ?, 'unknown', NULL, NULL, ?, ?)`,
         )
         .run(source.channelKey, source.title, source.username, now, now);
       sourceId = Number(result.lastInsertRowid);
@@ -1254,24 +1255,16 @@ function applyPlan(plan: LegacyPlan, batchId: number): ImportMappingDTO[] {
   let dramaId: number | null = null;
   for (const drama of plan.dramas) {
     const existing = db
-      .prepare('SELECT id, aliases_json FROM dramas WHERE title = ? ORDER BY id LIMIT 1')
-      .get(drama.title) as { id: number; aliases_json: string } | undefined;
+      .prepare('SELECT id FROM dramas WHERE title = ? ORDER BY id LIMIT 1')
+      .get(drama.title) as { id: number } | undefined;
     if (existing) {
       dramaId = Number(existing.id);
       if (drama.aliases.length > 0) {
-        let current: string[] = [];
-        try {
-          current = JSON.parse(existing.aliases_json) as string[];
-        } catch {
-          current = [];
-        }
+        const current = dramaAliases(dramaId);
         const merged = [...new Set([...current, ...drama.aliases])];
         if (merged.length !== current.length) {
-          db.prepare('UPDATE dramas SET aliases_json = ?, updated_at = ? WHERE id = ?').run(
-            JSON.stringify(merged),
-            now,
-            dramaId,
-          );
+          replaceDramaAliases(dramaId, merged);
+          db.prepare('UPDATE dramas SET updated_at = ? WHERE id = ?').run(now, dramaId);
         }
       }
       upsertMapping({
@@ -1284,19 +1277,19 @@ function applyPlan(plan: LegacyPlan, batchId: number): ImportMappingDTO[] {
     } else {
       const result = db
         .prepare(
-          `INSERT INTO dramas (title, year, aliases_json, total_episodes, status, poster_url, notes, created_at, updated_at)
-           VALUES (?, ?, ?, ?, 'watching', NULL, ?, ?, ?)`,
+          `INSERT INTO dramas (title, year, total_episodes, status, poster_url, notes, created_at, updated_at)
+           VALUES (?, ?, ?, 'watching', NULL, ?, ?, ?)`,
         )
         .run(
           drama.title,
           drama.year,
-          JSON.stringify(drama.aliases),
           drama.totalEpisodes,
           `由旧项目导入（${plan.dir}）`,
           now,
           now,
         );
       dramaId = Number(result.lastInsertRowid);
+      replaceDramaAliases(dramaId, drama.aliases);
       upsertMapping({
         kind: 'drama',
         legacyKey: drama.title,
@@ -1338,26 +1331,26 @@ function applyPlan(plan: LegacyPlan, batchId: number): ImportMappingDTO[] {
 
     if (sourceId !== null) {
       for (const drama of plan.dramas) {
-        db.prepare(
-          `INSERT INTO subscriptions
-             (drama_id, source_id, include_json, exclude_json, quality_pref, start_episode,
-              schedule_interval_seconds, timezone, enabled, rule_version, last_scan_at, next_run_at,
-              missing_json, created_at, updated_at)
-           VALUES (?, ?, ?, '[]', ?, 1, 3600, ?, 0, 1, NULL, NULL, '[]', ?, ?)
-           ON CONFLICT(drama_id, source_id) DO NOTHING`,
-        ).run(
-          dramaId,
-          sourceId,
-          JSON.stringify(drama.includeKeywords),
-          drama.qualityPref,
-          settings.timezone,
-          now,
-          now,
-        );
+        const inserted = db
+          .prepare(
+            `INSERT INTO subscriptions
+               (drama_id, source_id, quality_pref, start_episode,
+                schedule_interval_seconds, timezone, enabled, rule_version, last_scan_at, next_run_at,
+                created_at, updated_at)
+             VALUES (?, ?, ?, 1, 3600, ?, 0, 1, NULL, NULL, ?, ?)
+             ON CONFLICT(drama_id, source_id) DO NOTHING`,
+          )
+          .run(dramaId, sourceId, drama.qualityPref, settings.timezone, now, now);
         const row = db
           .prepare('SELECT id FROM subscriptions WHERE drama_id = ? AND source_id = ?')
           .get(dramaId, sourceId) as { id: number } | undefined;
         if (row) {
+          // Imported rules land in the child tables only; the row is created
+          // disabled so an operator reviews the keywords before enabling it.
+          if (Number(inserted.changes) > 0) {
+            replaceSubscriptionKeywords(Number(row.id), 'include', drama.includeKeywords);
+            replaceSubscriptionKeywords(Number(row.id), 'exclude', []);
+          }
           upsertMapping({
             kind: 'subscription',
             legacyKey: `${drama.title}::${sourceKeyOf(plan)}`,

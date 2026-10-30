@@ -17,6 +17,7 @@ import { test } from 'node:test';
 import { createAdmin, createSession } from '../src/auth/store.ts';
 import { getDb } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
+import { replaceSubscriptionKeywords } from '../src/services/catalog.ts';
 import {
   getInitialCatchupRemaining,
   scanSubscriptionNow,
@@ -93,8 +94,8 @@ async function createScene(pages: number): Promise<Scene> {
   const sourceId = Number(
     getDb()
       .prepare(
-        `INSERT INTO sources (channel_key, title, username, health, cursor_json, last_scan_at, created_at, updated_at)
-         VALUES (?, '回补测试频道', '@catchup', 'healthy', NULL, NULL, ?, ?)`,
+        `INSERT INTO sources (channel_key, title, username, health, last_scan_at, created_at, updated_at)
+         VALUES (?, '回补测试频道', '@catchup', 'healthy', NULL, ?, ?)`,
       )
       .run(CHANNEL_KEY, stamp, stamp).lastInsertRowid,
   );
@@ -107,8 +108,8 @@ async function createScene(pages: number): Promise<Scene> {
       const dramaId = Number(
         getDb()
           .prepare(
-            `INSERT INTO dramas (title, year, aliases_json, total_episodes, status, media_type, created_at, updated_at)
-             VALUES (?, 2026, '[]', ?, 'watching', 'tv', ?, ?)`,
+            `INSERT INTO dramas (title, year, total_episodes, status, media_type, created_at, updated_at)
+             VALUES (?, 2026, ?, 'watching', 'tv', ?, ?)`,
           )
           .run(spec.title, spec.totalEpisodes, now, now).lastInsertRowid,
       );
@@ -116,13 +117,14 @@ async function createScene(pages: number): Promise<Scene> {
         getDb()
           .prepare(
             `INSERT INTO subscriptions
-               (drama_id, source_id, include_json, exclude_json, quality_pref, start_episode,
+               (drama_id, source_id, quality_pref, start_episode,
                 schedule_interval_seconds, timezone, enabled, rule_version, last_scan_at, next_run_at,
-                missing_json, created_at, updated_at)
-             VALUES (?, ?, ?, '[]', NULL, NULL, 3600, 'Asia/Shanghai', 1, 1, NULL, NULL, '[]', ?, ?)`,
+                created_at, updated_at)
+             VALUES (?, ?, NULL, NULL, 3600, 'Asia/Shanghai', 1, 1, NULL, NULL, ?, ?)`,
           )
-          .run(dramaId, sourceId, JSON.stringify([spec.title]), now, now).lastInsertRowid,
+          .run(dramaId, sourceId, now, now).lastInsertRowid,
       );
+      replaceSubscriptionKeywords(subscriptionId, 'include', [spec.title]);
       return { dramaId, subscriptionId };
     },
     close: () => t.close(),
@@ -145,10 +147,10 @@ function cursorRow(subscriptionId: number): CursorRow {
   return row;
 }
 
-function subscriptionRow(subscriptionId: number): { next_run_at: string; missing_json: string } {
+function subscriptionRow(subscriptionId: number): { next_run_at: string } {
   return getDb()
-    .prepare('SELECT next_run_at, missing_json FROM subscriptions WHERE id = ?')
-    .get(subscriptionId) as { next_run_at: string; missing_json: string };
+    .prepare('SELECT next_run_at FROM subscriptions WHERE id = ?')
+    .get(subscriptionId) as { next_run_at: string };
 }
 
 function lastSchedulerEvent(subscriptionId: number): { message: string; data_json: string | null } {

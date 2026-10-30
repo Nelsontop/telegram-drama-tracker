@@ -13,7 +13,7 @@
  *    unchanged, fallback disabled once the target has a live task;
  *  - a fallback task can itself be retired → the next source is tried, the failed
  *    fallback stays disabled, and the chain stops with `无可用的备用源`;
- *  - fallback `missing_json` stays `[]` and the home/list missing total is not
+ *  - fallback `subscription_missing` stays empty and the home/list missing total is not
  *    double-counted;
  *  - primary lookups keep returning the primary row; fallback candidates still
  *    count as downloadable;
@@ -28,7 +28,13 @@ import { nowIso } from '../src/lib/util.ts';
 import {
   getSubscriptionForDrama,
   listDramas,
+  replaceSubscriptionFallbackEpisodes,
+  replaceSubscriptionKeywords,
+  replaceSubscriptionMissing,
   saveSubscription,
+  subscriptionFallbackEpisodes,
+  subscriptionKeywords,
+  subscriptionMissing,
 } from '../src/services/catalog.ts';
 import { queryDownloadableEpisodes } from '../src/services/coverage.ts';
 import type { DramaRow } from '../src/services/download.ts';
@@ -75,7 +81,7 @@ interface Scene {
       kind?: 'primary' | 'fallback';
       fallback?: { season: number; episode: number }[];
       enabled?: boolean;
-      missing?: string;
+      missing?: { season: number; episode: number }[];
     },
   ): number;
   setNextRun(subscriptionId: number, at: Date): void;
@@ -121,8 +127,8 @@ async function createScene(messages: Record<string, MessageSpec[]>): Promise<Sce
     sources[channelKey] = Number(
       getDb()
         .prepare(
-          `INSERT INTO sources (channel_key, title, username, health, cursor_json, last_scan_at, created_at, updated_at)
-           VALUES (?, ?, NULL, 'healthy', NULL, NULL, ?, ?)`,
+          `INSERT INTO sources (channel_key, title, username, health, last_scan_at, created_at, updated_at)
+           VALUES (?, ?, NULL, 'healthy', NULL, ?, ?)`,
         )
         .run(channelKey, SOURCE_TITLES[channelKey], stamp, stamp).lastInsertRowid,
     );
@@ -135,35 +141,36 @@ async function createScene(messages: Record<string, MessageSpec[]>): Promise<Sce
       return Number(
         getDb()
           .prepare(
-            `INSERT INTO dramas (title, year, aliases_json, total_episodes, status, media_type, created_at, updated_at)
-             VALUES (?, 2026, '[]', ?, 'watching', 'tv', ?, ?)`,
+            `INSERT INTO dramas (title, year, total_episodes, status, media_type, created_at, updated_at)
+             VALUES (?, 2026, ?, 'watching', 'tv', ?, ?)`,
           )
           .run(title, totalEpisodes, now, now).lastInsertRowid,
       );
     },
     addSubscription: (dramaId, sourceId, subOptions = {}) => {
       const now = nowIso();
-      return Number(
+      const subscriptionId = Number(
         getDb()
           .prepare(
             `INSERT INTO subscriptions
-               (drama_id, source_id, include_json, exclude_json, quality_pref, start_episode,
+               (drama_id, source_id, quality_pref, start_episode,
                 schedule_interval_seconds, timezone, enabled, rule_version, last_scan_at, next_run_at,
-                missing_json, kind, fallback_episodes_json, created_at, updated_at)
-             VALUES (?, ?, ?, '[]', NULL, NULL, 3600, 'Asia/Shanghai', ?, 1, NULL, NULL, ?, ?, ?, ?, ?)`,
+                kind, created_at, updated_at)
+             VALUES (?, ?, NULL, NULL, 3600, 'Asia/Shanghai', ?, 1, NULL, NULL, ?, ?, ?)`,
           )
           .run(
             dramaId,
             sourceId,
-            JSON.stringify(subOptions.include ?? []),
             subOptions.enabled === false ? 0 : 1,
-            subOptions.missing ?? '[]',
             subOptions.kind ?? 'primary',
-            JSON.stringify(subOptions.fallback ?? []),
             now,
             now,
           ).lastInsertRowid,
       );
+      replaceSubscriptionKeywords(subscriptionId, 'include', subOptions.include ?? []);
+      replaceSubscriptionMissing(subscriptionId, subOptions.missing ?? []);
+      replaceSubscriptionFallbackEpisodes(subscriptionId, subOptions.fallback ?? []);
+      return subscriptionId;
     },
     setNextRun: (subscriptionId, at) => {
       getDb()
@@ -207,9 +214,9 @@ interface SubscriptionSubset {
   source_id: number;
   kind: string;
   enabled: number;
-  missing_json: string;
-  fallback_episodes_json: string;
-  include_json: string;
+  missing: { season: number; episode: number }[];
+  fallback: { season: number; episode: number }[];
+  include: string[];
   quality_pref: string | null;
   rule_version: number;
 }
@@ -227,12 +234,23 @@ function count(sql: string, ...params: (string | number | null)[]): number {
 }
 
 function subscriptionRows(dramaId: number): SubscriptionSubset[] {
-  return rows<SubscriptionSubset>(
-    `SELECT id, source_id, kind, enabled, missing_json, fallback_episodes_json, include_json,
-            quality_pref, rule_version
+  return rows<{
+    id: number;
+    source_id: number;
+    kind: string;
+    enabled: number;
+    quality_pref: string | null;
+    rule_version: number;
+  }>(
+    `SELECT id, source_id, kind, enabled, quality_pref, rule_version
        FROM subscriptions WHERE drama_id = ? ORDER BY id ASC`,
     dramaId,
-  );
+  ).map((item) => ({
+    ...item,
+    include: subscriptionKeywords(item.id, 'include'),
+    missing: subscriptionMissing(item.id),
+    fallback: subscriptionFallbackEpisodes(item.id),
+  }));
 }
 
 function fallbackRows(dramaId: number): SubscriptionSubset[] {
@@ -340,8 +358,11 @@ test('补源: 主任务退休 → 为其他源创建 fallback 订阅，主订阅
     );
     for (const fallback of fallbacks) {
       assert.equal(fallback.enabled, 1);
-      assert.deepEqual(JSON.parse(fallback.fallback_episodes_json), [{ season: 1, episode: 1 }]);
-      assert.deepEqual(JSON.parse(fallback.include_json), ['补源剧'], 'rules are copied from the primary');
+      assert.deepEqual(fallback.fallback, [{ season: 1, episode: 1 }]);
+      assert.deepEqual(subscriptionFallbackEpisodes(fallback.id), [{ season: 1, episode: 1 }]);
+      assert.deepEqual(fallback.include, ['补源剧'], 'rules are copied from the primary');
+      assert.deepEqual(subscriptionKeywords(fallback.id, 'include'), ['补源剧']);
+      assert.deepEqual(subscriptionKeywords(fallback.id, 'exclude'), []);
     }
 
     const events = fallbackEvents();
@@ -415,8 +436,13 @@ test('补源: fallback 源回补建任务，主源不变，目标有任务后备
     assert.equal(fallbacks.length, 2);
     for (const fallback of fallbacks) {
       assert.equal(fallback.enabled, 0, 'a fallback stops scanning once the target has a task');
-      assert.equal(fallback.fallback_episodes_json, '[]');
-      assert.equal(fallback.missing_json, '[]');
+      assert.deepEqual(fallback.fallback, []);
+      assert.deepEqual(fallback.missing, []);
+      assert.deepEqual(
+        subscriptionFallbackEpisodes(fallback.id),
+        [],
+        'retirement/disable clears subscription_fallback_episodes',
+      );
     }
     assert.ok(
       fallbackEvents().some((event) => /已自动停用/.test(event.message)),
@@ -478,7 +504,7 @@ test('补源: fallback 任务再退休 → 尝试下一个源；全部失败后�
     const secondFallback = fallbacks.find((item) => item.source_id === scene.sources[ALT_C]);
     assert.ok(secondFallback, 'the untried source becomes the next fallback');
     assert.equal(secondFallback.enabled, 1);
-    assert.deepEqual(JSON.parse(secondFallback.fallback_episodes_json), [{ season: 1, episode: 1 }]);
+    assert.deepEqual(secondFallback.fallback, [{ season: 1, episode: 1 }]);
     assert.equal(
       subscriptionRows(dramaId).find((item) => item.id === firstFallback.id)?.enabled,
       0,
@@ -529,21 +555,21 @@ test('补源: fallback 任务再退休 → 尝试下一个源；全部失败后�
 
 /* -------------------------------------------- accounting / primary lookups */
 
-test('补源: fallback missing_json 不参与首页/列表缺集统计', async () => {
+test('补源: fallback 的无缺集行不参与首页/列表缺集统计', async () => {
   const scene = await createScene({});
   try {
     const dramaId = scene.addDrama('统计剧', 3);
     const primaryId = scene.addSubscription(dramaId, scene.sources[PRIMARY]!, {
       include: ['统计剧'],
-      missing: JSON.stringify([
+      missing: [
         { season: 1, episode: 2 },
         { season: 1, episode: 3 },
-      ]),
+      ],
     });
     scene.addSubscription(dramaId, scene.sources[ALT_B]!, {
       kind: 'fallback',
       fallback: [{ season: 1, episode: 2 }],
-      missing: JSON.stringify([{ season: 1, episode: 9 }]),
+      missing: [{ season: 1, episode: 9 }],
     });
 
     const admin = createAdmin('admin', 'test-password-123');
@@ -679,7 +705,7 @@ test('补源: 主订阅切换到已有 fallback 源 → 事务内换位不 500�
     assert.equal(oldPrimary.kind, 'fallback');
     assert.equal(oldPrimary.source_id, sourceA);
     assert.equal(oldPrimary.enabled, 0);
-    assert.equal(oldPrimary.fallback_episodes_json, '[]');
+    assert.deepEqual(oldPrimary.fallback, []);
 
     assert.equal(findSubscriptionByDrama(dramaId)?.id, fallbackId);
     assert.equal(findSubscriptionByDrama(dramaId)?.source_id, sourceB);
@@ -739,7 +765,7 @@ test('补源: 主订阅切换到已有 fallback 源 → 事务内换位不 500�
     const demotedB = finalRows.find((item) => item.id === fallbackId);
     assert.equal(demotedB?.kind, 'fallback');
     assert.equal(demotedB?.enabled, 0);
-    assert.equal(demotedB?.fallback_episodes_json, '[]');
+    assert.deepEqual(demotedB?.fallback, []);
     assert.equal(count('SELECT COUNT(*) AS n FROM candidates WHERE drama_id = ?', dramaId), 2);
     assert.equal(count('SELECT COUNT(*) AS n FROM download_tasks WHERE id = ?', taskId), 1);
   } finally {

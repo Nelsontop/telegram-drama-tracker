@@ -164,16 +164,16 @@ async function createScene(content: Buffer = makeMp4({ episode: 1, paddingBytes:
   const sourceId = Number(
     getDb()
       .prepare(
-        `INSERT INTO sources (channel_key, title, username, health, cursor_json, last_scan_at, created_at, updated_at)
-         VALUES (?, '测试频道', '@testdrama', 'healthy', ?, NULL, ?, ?)`,
+        `INSERT INTO sources (channel_key, title, username, health, last_scan_at, created_at, updated_at)
+         VALUES (?, '测试频道', '@testdrama', 'healthy', NULL, ?, ?)`,
       )
-      .run(CHANNEL_KEY, JSON.stringify(null), now, now).lastInsertRowid,
+      .run(CHANNEL_KEY, now, now).lastInsertRowid,
   );
   const dramaId = Number(
     getDb()
       .prepare(
-        `INSERT INTO dramas (title, year, aliases_json, total_episodes, status, created_at, updated_at)
-         VALUES ('测试剧', 2026, '[]', 1, 'watching', ?, ?)`,
+        `INSERT INTO dramas (title, year, total_episodes, status, created_at, updated_at)
+         VALUES ('测试剧', 2026, 1, 'watching', ?, ?)`,
       )
       .run(now, now).lastInsertRowid,
   );
@@ -182,10 +182,10 @@ async function createScene(content: Buffer = makeMp4({ episode: 1, paddingBytes:
     getDb()
       .prepare(
         `INSERT INTO subscriptions
-           (drama_id, source_id, include_json, exclude_json, quality_pref, start_episode,
+           (drama_id, source_id, quality_pref, start_episode,
             schedule_interval_seconds, timezone, enabled, rule_version, last_scan_at, next_run_at,
-            missing_json, created_at, updated_at)
-         VALUES (?, ?, '[]', '[]', NULL, NULL, 3600, 'Asia/Shanghai', 0, 1, NULL, NULL, '[]', ?, ?)`,
+            created_at, updated_at)
+         VALUES (?, ?, NULL, NULL, 3600, 'Asia/Shanghai', 0, 1, NULL, NULL, ?, ?)`,
       )
       .run(dramaId, sourceId, now, now).lastInsertRowid,
   );

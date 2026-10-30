@@ -7,6 +7,7 @@ import { recordEvent } from '../events.ts';
 import { nowIso, newId, sha256File, safeUnlink } from '../lib/util.ts';
 import { archiveExtensionFor, probeMediaFile } from '../lib/media.ts';
 import { computeCoverage, deriveAiredBoundary } from './coverage.ts';
+import { replaceSubscriptionMissing } from './catalog.ts';
 import { getSettings, probeStorage } from './settings.ts';
 import {
   clearTaskArchiveProgress,
@@ -438,8 +439,8 @@ async function cleanupStaging(stagedPath: string): Promise<void> {
 }
 
 /**
- * Keep `subscriptions.missing_json` in step with the media set right after an
- * archive. Before this, the column kept whatever the last scan wrote, so the web
+ * Keep `subscription_missing` in step with the media set right after an archive.
+ * Before this, the coverage rows kept whatever the last scan wrote, so the web
  * "缺集" view could still list an episode that had just been archived while the
  * QQ completion card said "已追平/已全部完成".
  *
@@ -473,11 +474,7 @@ function refreshPrimarySubscriptionMissing(dramaId: number): void {
       airedBoundary: boundary.boundary.boundary,
       airedBoundarySource: boundary.boundary.source,
     });
-    run(
-      'UPDATE subscriptions SET missing_json = ? WHERE id = ?',
-      JSON.stringify(coverage.missingEpisodes),
-      subscription.id,
-    );
+    replaceSubscriptionMissing(subscription.id, coverage.missingEpisodes);
   } catch {
     /* coverage refresh is best-effort; archive success must not depend on it */
   }

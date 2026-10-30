@@ -84,10 +84,10 @@ function storedQualityPref(dramaId: number): string | null {
 }
 
 function storedQqDefaultQuality(): string | null {
-  const row = get<{ value_json: string }>("SELECT value_json FROM settings WHERE key = 'app'");
-  if (!row) return null;
-  const parsed = JSON.parse(row.value_json) as { qqDefaultQuality?: string };
-  return parsed.qqDefaultQuality ?? null;
+  const row = get<{ value: string }>(
+    "SELECT value FROM app_settings WHERE key = 'qqDefaultQuality'",
+  );
+  return row?.value ?? null;
 }
 
 /* ------------------------------------------------------------------ */

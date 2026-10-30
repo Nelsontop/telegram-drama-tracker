@@ -11,9 +11,9 @@
  * traceability but no longer asks the user to review.
  */
 
-import { get, run } from '../../db/index.ts';
+import { all, get, getDb, run, transaction } from '../../db/index.ts';
 import { errors } from '../../lib/errors.ts';
-import { safeJsonParse, nowIso } from '../../lib/util.ts';
+import { nowIso } from '../../lib/util.ts';
 import { getConfig } from '../../runtime.ts';
 import { recordEvent } from '../../events.ts';
 import { getMetadataDeps } from './deps.ts';
@@ -38,12 +38,12 @@ import {
 } from './types.ts';
 import { purgeExpiredMetadataCache } from './cache.ts';
 import { closeBaikeBrowser, releaseIdleBaikeBrowser } from './deps.ts';
+import { dramaAliases } from '../catalog.ts';
 
 interface DramaMetadataRow {
   id: number;
   title: string;
   year: number | null;
-  aliases_json: string;
   total_episodes: number | null;
   poster_url: string | null;
   metadata_provider: string | null;
@@ -54,10 +54,7 @@ interface DramaMetadataRow {
   media_type: string;
   // task-32 extras (006)
   synopsis: string | null;
-  cast_json: string | null;
-  directors_json: string | null;
   first_air_date: string | null;
-  genres_json: string | null;
   region: string | null;
   language: string | null;
   episode_runtime: string | null;
@@ -162,27 +159,80 @@ function normalizeTitle(raw: string): string {
 
 function getDramaRow(dramaId: number): DramaMetadataRow | undefined {
   return get<DramaMetadataRow>(
-    `SELECT id, title, year, aliases_json, total_episodes, poster_url,
+    `SELECT id, title, year, total_episodes, poster_url,
             metadata_provider, metadata_confidence, metadata_fetched_at, metadata_note,
-            media_type, synopsis, cast_json, directors_json, first_air_date, genres_json,
+            media_type, synopsis, first_air_date,
             region, language, episode_runtime
        FROM dramas WHERE id = ?`,
     dramaId,
   );
 }
 
-function parseStringArray(raw: string | null): string[] {
-  const parsed = safeJsonParse<unknown>(raw ?? 'null', null);
-  if (!Array.isArray(parsed)) return [];
-  return parsed.filter((item): item is string => typeof item === 'string' && item.trim() !== '');
+/** Ordered child-table values (`drama_cast` / `drama_directors` / `drama_genres`). */
+function dramaNameList(
+  table: 'drama_cast' | 'drama_directors' | 'drama_genres',
+  column: 'name' | 'genre',
+  dramaId: number,
+): string[] {
+  return all<{ value: string }>(
+    `SELECT ${column} AS value FROM ${table} WHERE drama_id = ? ORDER BY sort_order ASC, ${column} ASC`,
+    dramaId,
+  ).map((row) => row.value);
+}
+
+function dramaCast(dramaId: number): string[] {
+  return dramaNameList('drama_cast', 'name', dramaId);
+}
+
+function dramaDirectors(dramaId: number): string[] {
+  return dramaNameList('drama_directors', 'name', dramaId);
+}
+
+function dramaGenres(dramaId: number): string[] {
+  return dramaNameList('drama_genres', 'genre', dramaId);
+}
+
+/** Ordered, trimmed, de-duplicated, non-empty strings. */
+function uniqueList(values: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of values) {
+    if (typeof raw !== 'string') continue;
+    const value = raw.trim();
+    if (value === '' || seen.has(value)) continue;
+    seen.add(value);
+    result.push(value);
+  }
+  return result;
+}
+
+/** Replaces one drama child list (transaction when called standalone). */
+function replaceDramaNameList(
+  table: 'drama_cast' | 'drama_directors' | 'drama_genres',
+  column: 'name' | 'genre',
+  dramaId: number,
+  values: readonly string[],
+): void {
+  const apply = (): void => {
+    run(`DELETE FROM ${table} WHERE drama_id = ?`, dramaId);
+    uniqueList(values).forEach((value, index) => {
+      run(
+        `INSERT INTO ${table} (drama_id, ${column}, sort_order) VALUES (?, ?, ?)`,
+        dramaId,
+        value,
+        index,
+      );
+    });
+  };
+  if (getDb().isTransaction) apply();
+  else transaction(apply);
 }
 
 function toContext(row: DramaMetadataRow): MetadataDramaContext {
-  const aliases = safeJsonParse<unknown>(row.aliases_json, []);
   return {
     id: row.id,
     title: row.title,
-    aliases: Array.isArray(aliases) ? aliases.filter((item): item is string => typeof item === 'string') : [],
+    aliases: dramaAliases(row.id),
     year: row.year,
     totalEpisodes: row.total_episodes,
     posterUrl: row.poster_url,
@@ -501,9 +551,9 @@ export async function refreshDramaMetadata(
   // task-32: extra fields only write non-empty provider values (never clear an
   // existing value with null/[]); task-43 applies them regardless of confidence.
   const beforeSynopsis = row.synopsis;
-  const beforeCast = parseStringArray(row.cast_json);
-  const beforeDirectors = parseStringArray(row.directors_json);
-  const beforeGenres = parseStringArray(row.genres_json);
+  const beforeCast = dramaCast(row.id);
+  const beforeDirectors = dramaDirectors(row.id);
+  const beforeGenres = dramaGenres(row.id);
   const extraUpdates: MetadataAppliedExtraFields = {};
   const preserveNotes: string[] = [];
   if (applicable !== null) {
@@ -684,21 +734,9 @@ export async function refreshDramaMetadata(
     assignments.push('synopsis = ?');
     values.push(extraUpdates.synopsis.after);
   }
-  if (extraUpdates.cast) {
-    assignments.push('cast_json = ?');
-    values.push(JSON.stringify(extraUpdates.cast.after));
-  }
-  if (extraUpdates.directors) {
-    assignments.push('directors_json = ?');
-    values.push(JSON.stringify(extraUpdates.directors.after));
-  }
   if (extraUpdates.firstAirDate) {
     assignments.push('first_air_date = ?');
     values.push(extraUpdates.firstAirDate.after);
-  }
-  if (extraUpdates.genres) {
-    assignments.push('genres_json = ?');
-    values.push(JSON.stringify(extraUpdates.genres.after));
   }
   if (extraUpdates.region) {
     assignments.push('region = ?');
@@ -713,7 +751,17 @@ export async function refreshDramaMetadata(
     values.push(extraUpdates.episodeRuntime.after);
   }
   values.push(dramaId);
-  run(`UPDATE dramas SET ${assignments.join(', ')} WHERE id = ?`, ...values);
+  transaction(() => {
+    run(`UPDATE dramas SET ${assignments.join(', ')} WHERE id = ?`, ...values);
+    // Task-32 arrays live in the child tables only.
+    if (extraUpdates.cast) replaceDramaNameList('drama_cast', 'name', dramaId, extraUpdates.cast.after);
+    if (extraUpdates.directors) {
+      replaceDramaNameList('drama_directors', 'name', dramaId, extraUpdates.directors.after);
+    }
+    if (extraUpdates.genres) {
+      replaceDramaNameList('drama_genres', 'genre', dramaId, extraUpdates.genres.after);
+    }
+  });
 
   // One audit event per refresh, only when something actually changed.
   if (changed) {
@@ -784,10 +832,10 @@ export function metadataAuditRecord(dramaId: number): MetadataAuditRecord {
     metadataNote: row.metadata_note,
     mediaType: (row.media_type as 'tv' | 'movie' | 'unknown') ?? 'unknown',
     synopsis: row.synopsis,
-    cast: parseStringArray(row.cast_json),
-    directors: parseStringArray(row.directors_json),
+    cast: dramaCast(row.id),
+    directors: dramaDirectors(row.id),
     firstAirDate: row.first_air_date,
-    genres: parseStringArray(row.genres_json),
+    genres: dramaGenres(row.id),
     region: row.region,
     language: row.language,
     episodeRuntime: row.episode_runtime,
@@ -826,10 +874,6 @@ export async function applyManualMetadata(
     assignments.push(`${column} = ?`);
     params.push(value);
   };
-  const pushArray = (column: string, value: string[]): void => {
-    assignments.push(`${column} = ?`);
-    params.push(value.length > 0 ? JSON.stringify(value) : null);
-  };
   if (input.totalEpisodes !== undefined) {
     assignments.push('total_episodes = ?');
     params.push(input.totalEpisodes);
@@ -846,23 +890,30 @@ export async function applyManualMetadata(
     assignments.push('media_type = ?');
     params.push(input.mediaType);
   }
-  if (input.cast !== undefined) pushArray('cast_json', input.cast ?? []);
-  if (input.directors !== undefined) pushArray('directors_json', input.directors ?? []);
   if (input.firstAirDate !== undefined) pushString('first_air_date', input.firstAirDate);
-  if (input.genres !== undefined) pushArray('genres_json', input.genres ?? []);
   if (input.region !== undefined) pushString('region', input.region);
   if (input.language !== undefined) pushString('language', input.language);
   if (input.episodeRuntime !== undefined) pushString('episode_runtime', input.episodeRuntime);
   const note = '用户手动覆盖元数据';
-  run(
-    `UPDATE dramas SET ${assignments.length > 0 ? `${assignments.join(', ')}, ` : ''}
-       metadata_provider = 'manual', metadata_confidence = 1, metadata_fetched_at = ?, metadata_note = ?
-     WHERE id = ?`,
-    ...params,
-    nowIso(),
-    note,
-    dramaId,
-  );
+  transaction(() => {
+    run(
+      `UPDATE dramas SET ${assignments.length > 0 ? `${assignments.join(', ')}, ` : ''}
+         metadata_provider = 'manual', metadata_confidence = 1, metadata_fetched_at = ?, metadata_note = ?
+       WHERE id = ?`,
+      ...params,
+      nowIso(),
+      note,
+      dramaId,
+    );
+    // Manual cast/directors/genres replace the child tables (`[]` clears them).
+    if (input.cast !== undefined) replaceDramaNameList('drama_cast', 'name', dramaId, input.cast ?? []);
+    if (input.directors !== undefined) {
+      replaceDramaNameList('drama_directors', 'name', dramaId, input.directors ?? []);
+    }
+    if (input.genres !== undefined) {
+      replaceDramaNameList('drama_genres', 'genre', dramaId, input.genres ?? []);
+    }
+  });
   return metadataAuditRecord(dramaId);
 }
 

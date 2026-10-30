@@ -246,12 +246,14 @@ test('连载中 total=40 只观察到 1..10：自动任务只到第 10 集，upc
     assert.equal(coverage.total, 40);
     assert.equal(coverage.totalKnown, true);
 
-    const stored = get<{ missing_json: string }>(
-      'SELECT missing_json FROM subscriptions WHERE drama_id = ?',
+    const stored = get<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM subscription_missing m
+         JOIN subscriptions s ON s.id = m.subscription_id
+        WHERE s.drama_id = ?`,
       harness.dramaId,
     );
     assert.ok(stored);
-    assert.equal((JSON.parse(stored.missing_json) as unknown[]).length, 10);
+    assert.equal(Number(stored.n), 10);
 
     // Return the queued tasks so close() does not leave leases/workers running.
     await harness.t.client.post('/api/_test/tick');

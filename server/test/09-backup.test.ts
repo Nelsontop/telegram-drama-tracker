@@ -118,18 +118,22 @@ function seedInventory(mediaDir: string): SeededInventory {
   const now = nowIso();
   const source = db
     .prepare(
-      `INSERT INTO sources (channel_key, title, username, health, cursor_json, last_scan_at, last_error, created_at, updated_at)
-       VALUES ('tengxun4k', '4K影视剧场', 'tengxun4k', 'ready', NULL, NULL, NULL, ?, ?)`,
+      `INSERT INTO sources (channel_key, title, username, health, last_scan_at, last_error, created_at, updated_at)
+       VALUES ('tengxun4k', '4K影视剧场', 'tengxun4k', 'ready', NULL, NULL, ?, ?)`,
     )
     .run(now, now);
   const sourceId = Number(source.lastInsertRowid);
   const drama = db
     .prepare(
-      `INSERT INTO dramas (title, year, aliases_json, total_episodes, status, poster_url, notes, created_at, updated_at)
-       VALUES ('尚公主', 2026, '["尚公主"]', 12, 'watching', NULL, 'vs09 fixture', ?, ?)`,
+      `INSERT INTO dramas (title, year, total_episodes, status, poster_url, notes, created_at, updated_at)
+       VALUES ('尚公主', 2026, 12, 'watching', NULL, 'vs09 fixture', ?, ?)`,
     )
     .run(now, now);
   const dramaId = Number(drama.lastInsertRowid);
+  db.prepare('INSERT INTO drama_aliases (drama_id, alias, sort_order) VALUES (?, ?, 0)').run(
+    dramaId,
+    '尚公主',
+  );
   db.prepare('INSERT INTO seasons (drama_id, number) VALUES (?, 1)').run(dramaId);
   const content = mp4Buffer(2048, 7);
   const relative = path.join('尚公主', '尚公主.E01.4K.mp4');
@@ -148,12 +152,19 @@ function seedInventory(mediaDir: string): SeededInventory {
     `INSERT INTO media_files (drama_id, episode_id, task_id, quality, path, size_bytes, sha256, verify_state, archived_at, created_at)
      VALUES (?, ?, NULL, '2160p', ?, ?, ?, 'verified', ?, ?)`,
   ).run(dramaId, Number(episodeOne.lastInsertRowid), absolute, content.length, sha, now, now);
-  db.prepare(
+  const subscription = db.prepare(
     `INSERT INTO subscriptions
-       (drama_id, source_id, include_json, exclude_json, quality_pref, start_episode, schedule_interval_seconds,
-        timezone, enabled, rule_version, last_scan_at, next_run_at, missing_json, created_at, updated_at)
-     VALUES (?, ?, '["#尚公主"]', '[]', '2160p', 1, 3600, 'Asia/Shanghai', 1, 1, NULL, NULL, '[2]', ?, ?)`,
+       (drama_id, source_id, quality_pref, start_episode, schedule_interval_seconds,
+        timezone, enabled, rule_version, last_scan_at, next_run_at, created_at, updated_at)
+     VALUES (?, ?, '2160p', 1, 3600, 'Asia/Shanghai', 1, 1, NULL, NULL, ?, ?)`,
   ).run(dramaId, sourceId, now, now);
+  const subscriptionId = Number(subscription.lastInsertRowid);
+  db.prepare(
+    'INSERT INTO subscription_include (subscription_id, keyword, sort_order) VALUES (?, ?, 0)',
+  ).run(subscriptionId, '#尚公主');
+  db.prepare(
+    'INSERT INTO subscription_missing (subscription_id, season, episode) VALUES (?, 1, 2)',
+  ).run(subscriptionId);
   db.prepare(
     `INSERT INTO download_tasks
        (idempotency_key, kind, candidate_id, episode_id, drama_id, target_path, target_quality, state, priority,
@@ -199,12 +210,16 @@ interface InventorySnapshot {
   schema: unknown;
   admins: unknown;
   dramas: unknown;
+  dramaAliases: unknown;
   sources: unknown;
   episodes: unknown;
   subscriptions: unknown;
+  subscriptionInclude: unknown;
+  subscriptionMissing: unknown;
   media: unknown;
   tasks: unknown;
   settings: unknown;
+  qqGroupAllowlist: unknown;
 }
 
 function inventorySnapshot(): InventorySnapshot {
@@ -213,7 +228,10 @@ function inventorySnapshot(): InventorySnapshot {
     schema: db.prepare('SELECT version FROM schema_migrations ORDER BY version').all(),
     admins: db.prepare('SELECT username, password_hash, password_salt FROM admins ORDER BY id').all(),
     dramas: db
-      .prepare('SELECT id, title, year, total_episodes, status, aliases_json FROM dramas ORDER BY id')
+      .prepare('SELECT id, title, year, total_episodes, status FROM dramas ORDER BY id')
+      .all(),
+    dramaAliases: db
+      .prepare('SELECT drama_id, alias, sort_order FROM drama_aliases ORDER BY drama_id, sort_order')
       .all(),
     sources: db.prepare('SELECT id, channel_key, title, health FROM sources ORDER BY id').all(),
     episodes: db
@@ -221,7 +239,17 @@ function inventorySnapshot(): InventorySnapshot {
       .all(),
     subscriptions: db
       .prepare(
-        'SELECT drama_id, source_id, include_json, enabled, quality_pref, start_episode FROM subscriptions ORDER BY id',
+        'SELECT drama_id, source_id, enabled, quality_pref, start_episode FROM subscriptions ORDER BY id',
+      )
+      .all(),
+    subscriptionInclude: db
+      .prepare(
+        'SELECT subscription_id, keyword, sort_order FROM subscription_include ORDER BY subscription_id, sort_order',
+      )
+      .all(),
+    subscriptionMissing: db
+      .prepare(
+        'SELECT subscription_id, season, episode FROM subscription_missing ORDER BY subscription_id, season, episode',
       )
       .all(),
     media: db
@@ -230,7 +258,10 @@ function inventorySnapshot(): InventorySnapshot {
     tasks: db
       .prepare('SELECT idempotency_key, state, target_path, automated, attempts FROM download_tasks ORDER BY id')
       .all(),
-    settings: db.prepare('SELECT key, value_json FROM settings ORDER BY key').all(),
+    settings: db.prepare('SELECT key, value FROM app_settings ORDER BY key').all(),
+    qqGroupAllowlist: db
+      .prepare('SELECT group_openid, sort_order FROM qq_group_allowlist ORDER BY sort_order, group_openid')
+      .all(),
   };
 }
 
@@ -337,9 +368,9 @@ test('backup, verify, tamper detection and restore into an empty data directory'
       backupId = createdBody.backup.id;
 
       const maintenanceRow = getDb()
-        .prepare("SELECT value_json FROM settings WHERE key = 'maintenance'")
-        .get() as { value_json: string };
-      assert.equal((JSON.parse(maintenanceRow.value_json) as { active: boolean }).active, false);
+        .prepare('SELECT active FROM maintenance_state WHERE id = 1')
+        .get() as { active: number } | undefined;
+      assert.equal(Number(maintenanceRow?.active ?? 0), 0);
       const maintenanceEvents = getDb()
         .prepare("SELECT COUNT(*) AS n FROM events WHERE category = 'maintenance'")
         .get() as { n: number };

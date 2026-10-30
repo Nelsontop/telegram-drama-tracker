@@ -76,7 +76,7 @@ test('空库初始化：状态未初始化 → 创建管理员、settings 与媒
     assert.ok((body.settings.mediaIdentityLabel as string).length > 0);
 
     assert.equal(dbCount('SELECT COUNT(*) AS n FROM admins'), 1);
-    assert.equal(dbCount("SELECT COUNT(*) AS n FROM settings WHERE key = 'app'"), 1);
+    assert.equal(dbCount("SELECT COUNT(*) AS n FROM app_settings WHERE key = 'timezone'"), 1);
 
     // 媒体目录内只留下已声明的存储标识，没有探针文件残留。
     const entries = await readdir(t.mediaDir);
@@ -120,7 +120,7 @@ test('并发初始化：只有一个请求成功，另一个 409', async () => {
     const statuses = [first.status, second.status].sort((a, b) => a - b);
     assert.deepEqual(statuses, [201, 409]);
     assert.equal(dbCount('SELECT COUNT(*) AS n FROM admins'), 1);
-    assert.equal(dbCount('SELECT COUNT(*) AS n FROM settings'), 1);
+    assert.ok(dbCount('SELECT COUNT(*) AS n FROM app_settings') > 0);
     const status = await t.client.get('/api/setup/status');
     assert.equal((status.body as { initialized: boolean }).initialized, true);
     // 媒体目录只保留一个标识文件。
@@ -291,7 +291,7 @@ test('媒体/下载目录不可用时初始化 422，且不写入任何设置', 
 
     // 事务式：失败后没有管理员、没有设置行，初始化状态仍为未初始化。
     assert.equal(dbCount('SELECT COUNT(*) AS n FROM admins'), 0);
-    assert.equal(dbCount('SELECT COUNT(*) AS n FROM settings'), 0);
+    assert.equal(dbCount('SELECT COUNT(*) AS n FROM app_settings'), 0);
     const status = await t.client.get('/api/setup/status');
     assert.deepEqual(status.body, { initialized: false });
 

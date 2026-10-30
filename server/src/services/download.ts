@@ -54,7 +54,6 @@ export interface SourceRow {
   title: string;
   username: string | null;
   health: string;
-  cursor_json: string | null;
   last_scan_at: string | null;
   last_error: string | null;
 }
@@ -63,7 +62,6 @@ export interface DramaRow {
   id: number;
   title: string;
   year: number | null;
-  aliases_json: string;
   total_episodes: number | null;
   status: string;
   poster_url: string | null;

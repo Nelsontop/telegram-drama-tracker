@@ -693,8 +693,8 @@ test('QQ 凭据：AES-256-GCM 只存密文，空白 AppSecret 不覆盖，掩码
 function insertSourceRow(channelKey: string, title: string): number {
   const stamp = nowIso();
   run(
-    `INSERT INTO sources (channel_key, title, username, health, cursor_json, last_scan_at, last_error, created_at, updated_at)
-     VALUES (?, ?, NULL, 'unknown', NULL, NULL, NULL, ?, ?)`,
+    `INSERT INTO sources (channel_key, title, username, health, last_scan_at, last_error, created_at, updated_at)
+     VALUES (?, ?, NULL, 'unknown', NULL, NULL, ?, ?)`,
     channelKey,
     title,
     stamp,
@@ -782,12 +782,15 @@ test('QQ 路由：状态/配置校验/脱敏/测试发送/审计查询', async (
     assert.equal(savedConfig.provider, 'official');
     assert.equal(fake.startedCount(), 1);
 
-    // Settings did persist, and the plaintext secret is not in the settings doc.
-    const settingsRow = get<{ value_json: string }>(
-      "SELECT value_json FROM settings WHERE key = 'app'",
+    // Settings did persist, and the plaintext secret is not in app_settings.
+    const botEnabled = get<{ value: string }>(
+      "SELECT value FROM app_settings WHERE key = 'qqBotEnabled'",
     );
-    assert.match(settingsRow?.value_json ?? '', /"qqBotEnabled":true/);
-    assert.ok(!(settingsRow?.value_json ?? '').includes('super-secret-value'));
+    assert.equal(botEnabled?.value, '1');
+    const leaked = get<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM app_settings WHERE value LIKE '%super-secret-value%'",
+    );
+    assert.equal(Number(leaked?.n ?? 0), 0);
     const cipherBefore = get<{ client_secret_cipher: string }>(
       'SELECT client_secret_cipher FROM qq_credentials WHERE id = 1',
     )?.client_secret_cipher;
@@ -876,9 +879,9 @@ test('QQ 路由：状态/配置校验/脱敏/测试发送/审计查询', async (
     run(
       `INSERT INTO qq_commands
          (provider, group_openid, message_id, member_openid, member_role, raw_text, command,
-          args_json, state, drama_id, subscription_id, task_ids_json, reply_count, created_at, updated_at)
+          args_json, state, drama_id, subscription_id, reply_count, created_at, updated_at)
        VALUES ('official', 'group-1', 'msg-1', 'member-1', 'member', '想看 庆余年', 'want',
-               ?, 'received', NULL, NULL, '[]', 1, ?, ?)`,
+               ?, 'received', NULL, NULL, 1, ?, ?)`,
       JSON.stringify({ title: '庆余年' }),
       stamp,
       stamp,

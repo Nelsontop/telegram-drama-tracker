@@ -41,7 +41,7 @@
 - `POST /api/auth/login`（公共）body `{username,password}` → `200 {admin}` + Set-Cookie `drama_session`；失败 `401`；连续失败 5 次/分钟 → `429`。
 - `POST /api/auth/logout`（公共）→ `200 {ok:true}` 并清 Cookie。
 - `GET /api/auth/me` → `{admin:{id,username,createdAt}}`；未登录 `401`。
-- `GET /api/settings` → `AppSettings`（`server/src/services/settings.ts`，另外暴露 `storage:{downloads:StorageDiagnosis, media:StorageDiagnosis}`）
+- `GET /api/settings` → `AppSettings`（`server/src/services/settings.ts`，另外暴露 `storage:{downloads:StorageDiagnosis, media:StorageDiagnosis}`）。持久化在 `app_settings` / `qq_group_allowlist` / `maintenance_state`；旧 `settings.value_json` 表已由迁移 017 删除。
 - `PUT /api/settings` body 部分字段（`timezone`, `downloadsDir`, `mediaDir`, `schedulerIntervalSeconds`(60–86400), `maxTaskAttempts`(1–10), `autoArchive`, `workerConcurrency`(1–4), `allowLanAccess`）→ 校验后 `updateSettings`，目录变更需重新诊断（`probeStorage`），不可写则 `422` 且不保存。
 - `POST /api/settings/storage/check` body `{kind:'downloads'|'media', path?}` → `StorageDiagnosis`。
 - `GET /api/diagnostics` → `{node, platform, arch, sqlite:schemaVersion, versions:{node, sqlite, playwright?}, adapter, storage, counts:{dramas,sources,tasks,mediaFiles}}`。
@@ -64,10 +64,10 @@
 - `POST /api/telegram/password` body `{password}` → `{status}`；错误密码 `401`（不泄露细节）
 - `POST /api/telegram/disconnect` → 管理员显式注销，`{status}`（`sources.health='reauth_required'`，已有媒体保留）
 - `POST /api/telegram/diagnostics` → `{adapter:{ok,reason}, channels:{accessible, inaccessible}, probe}`
-- `GET /api/sources` → `{sources:[{id,channelKey,title,username,health,lastScanAt,lastError,cursor,createdAt}]}`
+- `GET /api/sources` → `{sources:[{id,channelKey,title,username,health,lastScanAt,lastError,cursor,createdAt}]}`；`cursor` 仅为旧客户端保留，恒为 `null`（shared source-level cursor 已废弃，扫描位置见 `subscription_cursors`）
 - `POST /api/sources` body `{channel:'@name'|'key'|url}` → 通过 `adapter.resolveChannel` 校验可访问；成功 `201`；不可访问 `422` 不建来源；重复添加返回既有来源 `200 {source, duplicate:true}`
 - `DELETE /api/sources/:id` → 204（订阅引用存在时 `409`）
-- `POST /api/sources/:id/scan` → 立即扫描一次（读 adapter.scan，写 cursor/lastScanAt/health，不产生下载）→ `{scanned, messages, cursor, health}`
+- `POST /api/sources/:id/scan` → 立即扫描一次（读 adapter.scan，写 lastScanAt/health，不产生下载；返回的 `cursor` 只是本次分页位置，不持久化）→ `{scanned, messages, cursor, health}`
 
 `services/telegram.ts` 需要：`refreshStatusFromAdapter()`（同步 `telegram_profile` 表）、`ensureReady()`、`markAuthRequired()`。授权状态写入 `telegram_profile`（单行）。
 
@@ -98,11 +98,11 @@
 
 ### 路由补充
 
-- `GET /api/dramas?status=&q=` → `{dramas:[...]}`；列表项额外带 `progress:{have,total,latestArchivedAt,missing}`（`have` 为有媒体文件的不同集数，`total` 为 `totalEpisodes` 或电影的 `1`，`missing` 为启用订阅 `missing_json` 的条目数之和，无媒体为 `{have:0,total,latestArchivedAt:null,missing:0}`）；`GET /api/dramas/:id` → 详情含 `seasons/episodes/subscription/candidates/coverage:{have,missing,total}`；`subscription` 另带 `backfillDone:boolean`、`backfillPages:number`、`initialCatchupRemaining:number`（读 `subscription_cursors`；旧客户端可忽略）；
+- `GET /api/dramas?status=&q=` → `{dramas:[...]}`；列表项额外带 `progress:{have,total,latestArchivedAt,missing}`（`have` 为有媒体文件的不同集数，`total` 为 `totalEpisodes` 或电影的 `1`，`missing` 为启用主订阅 `subscription_missing` 的条目数之和，无媒体为 `{have:0,total,latestArchivedAt:null,missing:0}`）；`GET /api/dramas/:id` → 详情含 `seasons/episodes/subscription/candidates/coverage:{have,missing,total}`；`subscription` 另带 `backfillDone:boolean`、`backfillPages:number`、`initialCatchupRemaining:number`（读 `subscription_cursors`；旧客户端可忽略）；
 - `PATCH /api/dramas/:id`、`DELETE /api/dramas/:id`（有媒体文件或任务时 `409`）；
 - `GET /api/dramas/:id/episodes` → `{episodes:[{season,episode,title,hasMedia,mediaFileId}]}`（`hasMedia` 用 `media_files` 关联）
 - `GET /api/dramas/:id/candidates?reviewState=` → `{candidates}`。
-- `POST /api/dramas/:id/coverage/recompute` → 写 `subscriptions.missing_json`（已入库集之外、`startEpisode` 之内、≤ totalEpisodes 的缺集）。
+- `POST /api/dramas/:id/coverage/recompute` → 写 `subscription_missing`（已入库集之外、`startEpisode` 之内、≤ totalEpisodes 的缺集）。
 
 ### coverage 可补 / 未定位口径（Task B）
 
@@ -201,15 +201,15 @@ partial 暂存（无 sha / 大小不符 / 文件缺失）。归档 copy/目标�
 ### 调度（`server/src/workers/scheduler.ts`）
 
 每 tick 检查 `subscriptions.enabled=1 AND (next_run_at IS NULL OR next_run_at <= now)`：
-1. 扫描来源（游标推进 + 有限重扫最近 1 页），解析候选（复用 matcher），缺集（`missing_json`）中的集生成自动下载任务（`automated=1`，幂等键 `subscription:{id}:episode:{season}x{episode}`）。
-2. 更新 `last_scan_at`、`next_run_at = now + schedule_interval_seconds`、`missing_json`。
+1. 扫描来源（游标推进 + 有限重扫最近 1 页），解析候选（复用 matcher），缺集（`subscription_missing`）中的集生成自动下载任务（`automated=1`，幂等键 `subscription:{id}:episode:{season}x{episode}`）。
+2. 更新 `last_scan_at`、`next_run_at = now + schedule_interval_seconds`、`subscription_missing`。
 3. 停机错过只补一次：启动时若 `next_run_at` 已过期 → 立即一次，然后按间隔。
 4. 暂停订阅（enabled=0）不产生新任务；已存在任务保留。
 
 首建自动回补（迁移 `014_initial_catchup.sql`，计划 `docs/implementation/initial-catchup-plan.md`）：
 
 - 新建游标行 `initial_catchup_remaining` = `INITIAL_CATCHUP_PAGES`（默认 100，夹在 0..300）；存量行为 0，不追溯。
-- 回补中每 tick 读 `INITIAL_CATCHUP_BATCH_PAGES`（默认 5）页，只发现候选、写 `missing_json`/事件，**不建任务**；`next_run_at = now + INITIAL_CATCHUP_CONTINUE_MS`（默认 2000ms）。最新页已到底或游标 `backfill_done=1` 时，本轮即完成。
+- 回补中每 tick 读 `INITIAL_CATCHUP_BATCH_PAGES`（默认 5）页，只发现候选、写 `subscription_missing`/事件，**不建任务**；`next_run_at = now + INITIAL_CATCHUP_CONTINUE_MS`（默认 2000ms）。最新页已到底或游标 `backfill_done=1` 时，本轮即完成。
 - 完成 tick（扫完 / 到页数上限 / 频道到底）一次性为所有已发现的匹配缺集建任务；到上限但频道未到底时事件注明「更早历史按小时继续回补」，之后按常规每小时回补。
 - `fromLatest` 扫描只确认最新页，不推进回补位；频道只有一页时视为回补已完成，可在同一扫描内直接建任务。
 - 事件 `data_json` 带 `initialCatchupRemaining`、`initialCatchupFinished`、`initialCatchupPages`；服务层导出 `getInitialCatchupRemaining(subscriptionId)`。
@@ -243,6 +243,10 @@ partial 暂存（无 sha / 大小不符 / 文件缺失）。归档 copy/目标�
 - `.dockerignore`；`README.md` 增加"新系统运行方式"。
 - `scripts/e2e-controlled.mjs`：受控应用 E2E（真实 HTTP + 真实 SQLite + 真实文件系统 + mock Telegram），逐片输出到 `artifacts/e2e/<VSxx>/<timestamp>/report.json` + `summary.md`，并汇总 `artifacts/e2e/summary.json`。
 - `docs/implementation/verification.md`：证据等级、已通过项、真实环境待验收项（真实 Telegram 扫码、真实 NAS、ARM64 原生、大文件）。
+
+### 数据存储（迁移 016/017 后）
+
+业务数组/对象状态一律存关系表（`drama_aliases` / `drama_cast` / `drama_directors` / `drama_genres` / `subscription_include` / `subscription_exclude` / `subscription_missing` / `subscription_fallback_episodes` / `qq_command_tasks` / `app_settings` / `qq_group_allowlist` / `maintenance_state` / `poster_assets`）。仍保留的 JSON 列是**有意的审计/缓存/备份格式**：`subscription_revisions.rules_json`、`candidates.parsed_json`、`events.data_json`、`import_batches.summary_json`、`backups.manifest_json`、`qq_commands.args_json`、`qq_commands.intent_json`、`metadata_cache.result_json`。
 
 ---
 

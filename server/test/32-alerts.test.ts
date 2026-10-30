@@ -29,7 +29,7 @@ import {
   type QqSendResult,
   type QqTransport,
 } from '../src/services/qq/transport.ts';
-import { resetSettingsCache, updateSettings } from '../src/services/settings.ts';
+import { defaultSettings, resetSettingsCache, updateSettings } from '../src/services/settings.ts';
 import { createTestApp, waitFor, type TestApp } from '../src/testing/harness.ts';
 
 const ADMIN = 'admin';
@@ -495,8 +495,8 @@ test('P1 日报汇总今日补集、重试、失败、待人工与需核对独�
   try {
     const db = getDb();
     db.prepare(
-      `INSERT INTO dramas (title, aliases_json, status, created_at, updated_at)
-       VALUES ('测试剧', '[]', 'watching', ?, ?)`,
+      `INSERT INTO dramas (title, status, created_at, updated_at)
+       VALUES ('测试剧', 'watching', ?, ?)`,
     ).run(now.toISOString(), now.toISOString());
     const dramaId = Number(
       (db.prepare('SELECT id FROM dramas ORDER BY id DESC LIMIT 1').get() as { id: number }).id,
@@ -749,8 +749,8 @@ test('task26 buildDailyAdditions：按本地日界汇总，tv 去重排序、mov
     const stamp = now.toISOString();
     const makeDrama = (title: string, mediaType: string): number => {
       db.prepare(
-        `INSERT INTO dramas (title, aliases_json, status, media_type, created_at, updated_at)
-         VALUES (?, '[]', 'watching', ?, ?, ?)`,
+        `INSERT INTO dramas (title, status, media_type, created_at, updated_at)
+         VALUES (?, 'watching', ?, ?, ?)`,
       ).run(title, mediaType, stamp, stamp);
       return Number(
         (db.prepare('SELECT id FROM dramas ORDER BY id DESC LIMIT 1').get() as { id: number }).id,
@@ -1082,20 +1082,20 @@ test('保留策略：按 30/90/180 天清理过期数据且保留未过期数据
   }
 });
 
-test('旧设置文档中的 notify 键被忽略且不影响解析', async () => {
+test('未知设置键被忽略且不影响解析', async () => {
   const t = await createTestApp({ initialized: true });
   try {
     const login = await t.client.login(ADMIN, PASSWORD);
     assert.equal(login.status, 200);
-    const row = getDb()
-      .prepare("SELECT value_json FROM settings WHERE key = 'app'")
-      .get() as { value_json: string };
-    const stored = JSON.parse(row.value_json) as Record<string, unknown>;
-    stored.notifyEnabled = true;
-    stored.notifyWebhookUrl = 'https://legacy.test/hook';
-    getDb()
-      .prepare("UPDATE settings SET value_json = ? WHERE key = 'app'")
-      .run(JSON.stringify(stored));
+    const defaults = defaultSettings();
+    // Legacy keys from the old JSON settings document now live as plain rows;
+    // unknown keys must not be exposed or break known-key parsing.
+    const upsert = getDb().prepare(
+      `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    );
+    upsert.run('notifyEnabled', '1', new Date().toISOString());
+    upsert.run('notifyWebhookUrl', 'https://legacy.test/hook', new Date().toISOString());
     resetSettingsCache();
 
     const settings = await t.client.get('/api/settings');
@@ -1103,8 +1103,8 @@ test('旧设置文档中的 notify 键被忽略且不影响解析', async () => 
     const body = settings.body as Record<string, unknown>;
     assert.equal('notifyEnabled' in body, false);
     assert.equal('notifyWebhookUrl' in body, false);
-    assert.equal(body.timezone, stored.timezone);
-    assert.equal(body.schedulerIntervalSeconds, stored.schedulerIntervalSeconds);
+    assert.equal(body.timezone, defaults.timezone);
+    assert.equal(body.schedulerIntervalSeconds, defaults.schedulerIntervalSeconds);
   } finally {
     await t.close();
   }

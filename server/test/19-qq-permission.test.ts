@@ -218,10 +218,10 @@ test('PUT /api/qq/config：默认画质接受 4K/4k/2160p 并统一落库 2160p'
     }
     const rejected = await t.client.put('/api/qq/config', { defaultQuality: '8K' });
     assert.equal(rejected.status, 400);
-    const settingsRow = get<{ value_json: string }>(
-      "SELECT value_json FROM settings WHERE key = 'app'",
+    const settingsRow = get<{ value: string }>(
+      "SELECT value FROM app_settings WHERE key = 'qqDefaultQuality'",
     );
-    assert.match(settingsRow?.value_json ?? '', /"qqDefaultQuality":"720p"/);
+    assert.equal(settingsRow?.value, '720p');
   } finally {
     await stopQqRuntime().catch(() => undefined);
     resetQqTransportForTests();
@@ -242,8 +242,8 @@ test('progress 主动消息 40034105：同群 30 分钟退避、只审计一次�
 
     const stamp = nowIso();
     run(
-      `INSERT INTO sources (channel_key, title, username, health, cursor_json, last_scan_at, last_error, created_at, updated_at)
-       VALUES ('qq-perm-channel', '权限测试频道', NULL, 'unknown', NULL, NULL, NULL, ?, ?)`,
+      `INSERT INTO sources (channel_key, title, username, health, last_scan_at, last_error, created_at, updated_at)
+       VALUES ('qq-perm-channel', '权限测试频道', NULL, 'unknown', NULL, NULL, ?, ?)`,
       stamp,
       stamp,
     );
@@ -252,8 +252,8 @@ test('progress 主动消息 40034105：同群 30 分钟退避、只审计一次�
     )?.id;
     assert.ok(sourceId);
     run(
-      `INSERT INTO dramas (title, status, aliases_json, created_at, updated_at)
-       VALUES ('权限测试剧', 'watching', '[]', ?, ?)`,
+      `INSERT INTO dramas (title, status, created_at, updated_at)
+       VALUES ('权限测试剧', 'watching', ?, ?)`,
       stamp,
       stamp,
     );
@@ -263,8 +263,8 @@ test('progress 主动消息 40034105：同群 30 分钟退避、只审计一次�
     assert.ok(dramaId);
     run(
       `INSERT INTO subscriptions
-         (drama_id, source_id, include_json, exclude_json, schedule_interval_seconds, timezone, enabled, created_at, updated_at)
-       VALUES (?, ?, '[]', '[]', 3600, 'Asia/Shanghai', 1, ?, ?)`,
+         (drama_id, source_id, schedule_interval_seconds, timezone, enabled, created_at, updated_at)
+       VALUES (?, ?, 3600, 'Asia/Shanghai', 1, ?, ?)`,
       dramaId,
       sourceId,
       stamp,
@@ -273,9 +273,9 @@ test('progress 主动消息 40034105：同群 30 分钟退避、只审计一次�
     run(
       `INSERT INTO qq_commands
          (provider, group_openid, message_id, member_openid, member_role, raw_text, command,
-          args_json, state, drama_id, subscription_id, task_ids_json, error, reply_count, created_at, updated_at)
+          args_json, state, drama_id, subscription_id, error, reply_count, created_at, updated_at)
        VALUES ('official', 'group-1', 'msg-perm', 'member-1', 'owner', '想看 权限测试剧', 'want',
-               '{}', 'done', ?, NULL, '[]', NULL, 0, ?, ?)`,
+               '{}', 'done', ?, NULL, NULL, 0, ?, ?)`,
       dramaId,
       stamp,
       stamp,
@@ -350,8 +350,8 @@ test('stopQqRuntime 释放 progress 订阅：停止后不再产生幽灵主动�
 
     const stamp = nowIso();
     run(
-      `INSERT INTO dramas (title, status, aliases_json, created_at, updated_at)
-       VALUES ('幽灵测试剧', 'watching', '[]', ?, ?)`,
+      `INSERT INTO dramas (title, status, created_at, updated_at)
+       VALUES ('幽灵测试剧', 'watching', ?, ?)`,
       stamp,
       stamp,
     );
@@ -372,9 +372,9 @@ test('stopQqRuntime 释放 progress 订阅：停止后不再产生幽灵主动�
     run(
       `INSERT INTO qq_commands
          (provider, group_openid, message_id, member_openid, member_role, raw_text, command,
-          args_json, state, drama_id, subscription_id, task_ids_json, error, reply_count, created_at, updated_at)
+          args_json, state, drama_id, subscription_id, error, reply_count, created_at, updated_at)
        VALUES ('official', 'group-1', 'msg-ghost', 'member-1', 'owner', '想看 幽灵测试剧', 'want',
-               '{}', 'done', ?, NULL, '[]', NULL, 0, ?, ?)`,
+               '{}', 'done', ?, NULL, NULL, 0, ?, ?)`,
       dramaId,
       stamp,
       stamp,

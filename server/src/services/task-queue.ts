@@ -185,24 +185,15 @@ export function isTaskState(value: string): value is TaskState {
 }
 
 /**
- * VS09 maintenance marker (`settings` key `maintenance`, JSON
- * `{active, reason, startedAt, updatedAt}`; written by `services/backup.ts`).
- * Read directly from settings so worker/scheduler do not depend on the backup
- * service module (avoids an import cycle). While active, workers must not claim
- * tasks or change task state; the next tick after the backup finishes resumes
- * automatically.
+ * VS09 maintenance marker (`maintenance_state` table, written by
+ * `services/backup.ts`). Read directly from the table so worker/scheduler do not
+ * depend on the backup service module (avoids an import cycle). While active,
+ * workers must not claim tasks or change task state; the next tick after the
+ * backup finishes resumes automatically.
  */
 export function isMaintenanceActive(): boolean {
-  const row = get<{ value_json: string }>(
-    "SELECT value_json FROM settings WHERE key = 'maintenance'",
-  );
-  if (!row) return false;
-  try {
-    const parsed = JSON.parse(row.value_json) as { active?: unknown };
-    return parsed.active === true;
-  } catch {
-    return false;
-  }
+  const row = get<{ active: number }>('SELECT active FROM maintenance_state WHERE id = 1');
+  return Number(row?.active ?? 0) === 1;
 }
 
 export function taskToDto(row: TaskRow): TaskDTO {

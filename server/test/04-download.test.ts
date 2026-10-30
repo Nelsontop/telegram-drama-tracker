@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { createAdmin, createSession } from '../src/auth/store.ts';
 import { getDb } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
+import { replaceSubscriptionMissing, subscriptionMissing } from '../src/services/catalog.ts';
 import { updateSettings } from '../src/services/settings.ts';
 import {
   createTestApp,
@@ -79,10 +80,10 @@ function insertSource(): number {
   const now = nowIso();
   const result = getDb()
     .prepare(
-      `INSERT INTO sources (channel_key, title, username, health, cursor_json, last_scan_at, created_at, updated_at)
-       VALUES (?, ?, ?, 'healthy', ?, NULL, ?, ?)`,
+      `INSERT INTO sources (channel_key, title, username, health, last_scan_at, created_at, updated_at)
+       VALUES (?, ?, ?, 'healthy', NULL, ?, ?)`,
     )
-    .run(CHANNEL_KEY, '测试频道', '@testdrama', JSON.stringify(null), now, now);
+    .run(CHANNEL_KEY, '测试频道', '@testdrama', now, now);
   return Number(result.lastInsertRowid);
 }
 
@@ -90,8 +91,8 @@ function insertDrama(options: { totalEpisodes?: number | null } = {}): number {
   const now = nowIso();
   const result = getDb()
     .prepare(
-      `INSERT INTO dramas (title, year, aliases_json, total_episodes, status, created_at, updated_at)
-       VALUES (?, ?, '[]', ?, 'watching', ?, ?)`,
+      `INSERT INTO dramas (title, year, total_episodes, status, created_at, updated_at)
+       VALUES (?, ?, ?, 'watching', ?, ?)`,
     )
     .run('测试剧', 2026, options.totalEpisodes ?? null, now, now);
   return Number(result.lastInsertRowid);
@@ -102,10 +103,10 @@ function insertSubscription(dramaId: number, sourceId: number, enabled = 0): num
   const result = getDb()
     .prepare(
       `INSERT INTO subscriptions
-         (drama_id, source_id, include_json, exclude_json, quality_pref, start_episode,
+         (drama_id, source_id, quality_pref, start_episode,
           schedule_interval_seconds, timezone, enabled, rule_version, last_scan_at, next_run_at,
-          missing_json, created_at, updated_at)
-       VALUES (?, ?, '[]', '[]', NULL, NULL, 3600, 'Asia/Shanghai', ?, 1, NULL, NULL, '[]', ?, ?)`,
+          created_at, updated_at)
+       VALUES (?, ?, NULL, NULL, 3600, 'Asia/Shanghai', ?, 1, NULL, NULL, ?, ?)`,
     )
     .run(dramaId, sourceId, enabled, now, now);
   return Number(result.lastInsertRowid);
@@ -308,7 +309,7 @@ test('VS04: 手动下载候选 → 归档字节/哈希正确、media_files 写�
   }
 });
 
-test('VS04: 归档成功后立即刷新 subscriptions.missing_json（网页缺集与 QQ 完成卡一致）', async () => {
+test('VS04: 归档成功后立即刷新 subscription_missing（网页缺集与 QQ 完成卡一致）', async () => {
   const content = video(1);
   const scene = await createScene(
     [
@@ -323,19 +324,17 @@ test('VS04: 归档成功后立即刷新 subscriptions.missing_json（网页缺�
     { totalEpisodes: 3 },
   );
   try {
-    // Enable the subscription so the web list counts its `missing_json`, but keep
+    // Enable the subscription so the web list counts its `subscription_missing`, but keep
     // it far from due so the scheduler tick does not rescan/rewrite coverage.
     getDb()
       .prepare('UPDATE subscriptions SET enabled = 1, next_run_at = ? WHERE id = ?')
       .run(new Date(Date.now() + 3600_000).toISOString(), scene.subscriptionId);
     // Stale coverage written by an earlier scan: episode 1 is still listed as
     // missing even though this test is about to archive it.
-    getDb()
-      .prepare('UPDATE subscriptions SET missing_json = ? WHERE id = ?')
-      .run(JSON.stringify([{ season: 1, episode: 1 }]), scene.subscriptionId);
+    replaceSubscriptionMissing(scene.subscriptionId, [{ season: 1, episode: 1 }]);
     const before = await scene.api.get('/api/dramas');
     const beforeDrama = (before.body.dramas as any[]).find((drama) => drama.id === scene.dramaId);
-    assert.equal(beforeDrama?.progress?.missing, 1, 'precondition: stale missing_json is visible');
+    assert.equal(beforeDrama?.progress?.missing, 1, 'precondition: stale missing rows are visible');
 
     const created = await scene.api.post(`/api/candidates/${scene.candidateIds['att-1']}/download`);
     assert.equal(created.status, 201, JSON.stringify(created.body));
@@ -345,14 +344,11 @@ test('VS04: 归档成功后立即刷新 subscriptions.missing_json（网页缺�
     const detail = await scene.api.get(`/api/tasks/${taskId}`);
     assert.equal(detail.body.task.state, 'completed', JSON.stringify(detail.body));
 
-    const stored = getDb()
-      .prepare('SELECT missing_json FROM subscriptions WHERE id = ?')
-      .get(scene.subscriptionId) as { missing_json: string };
-    const missing = JSON.parse(stored.missing_json) as { season: number; episode: number }[];
+    const missing = subscriptionMissing(scene.subscriptionId);
     assert.deepEqual(
       missing.filter((entry) => entry.episode === 1),
       [],
-      'archived episode must disappear from missing_json immediately',
+      'archived episode must disappear from subscription_missing immediately',
     );
     // Only episode 1 is aired (observed boundary); episode 2-3 are not missing.
     assert.deepEqual(missing, []);

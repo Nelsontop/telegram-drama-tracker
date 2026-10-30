@@ -2,7 +2,7 @@ import { mkdir, readFile, rm, stat, statfs, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { getConfig } from '../runtime.ts';
-import { getDb } from '../db/index.ts';
+import { getDb, transaction } from '../db/index.ts';
 import { nowIso } from '../lib/util.ts';
 
 /** Quality vocabulary shared with the catalog matcher (kept local to avoid cycles). */
@@ -59,7 +59,50 @@ export interface AppSettings {
   qqLlmTimeoutMs: number;
 }
 
-const SETTINGS_KEY = 'app';
+type SettingKind = 'string' | 'boolean' | 'number';
+
+/**
+ * Storage type per documented setting key. Unknown keys found in `app_settings`
+ * (e.g. the legacy `notifyEnabled` / `notifyWebhookUrl`) are ignored.
+ */
+const SETTING_KINDS: Record<keyof AppSettings, SettingKind> = {
+  timezone: 'string',
+  downloadsDir: 'string',
+  mediaDir: 'string',
+  mediaIdentityLabel: 'string',
+  schedulerIntervalSeconds: 'number',
+  maxTaskAttempts: 'number',
+  autoArchive: 'boolean',
+  workerConcurrency: 'number',
+  minDownloadSizeMb: 'number',
+  allowLanAccess: 'boolean',
+  networkProxyEnabled: 'boolean',
+  networkProxyHost: 'string',
+  networkProxyPort: 'number',
+  networkProxyProtocol: 'string',
+  qqBotEnabled: 'boolean',
+  qqBotProvider: 'string',
+  qqBotAppId: 'string',
+  qqBotGroupAllowlist: 'string',
+  qqDefaultSourceId: 'number',
+  qqDefaultQuality: 'string',
+  qqNotifyEnabled: 'boolean',
+  qqRateLimitPerUserPerMinute: 'number',
+  qqRateLimitPerGroupPerMinute: 'number',
+  qqLlmEnabled: 'boolean',
+  qqLlmBaseUrl: 'string',
+  qqLlmModel: 'string',
+  qqLlmTimeoutMs: 'number',
+};
+
+/** Empty stored string means `null` for these keys. */
+const NULLABLE_SETTING_KEYS = new Set<keyof AppSettings>([
+  'mediaIdentityLabel',
+  'networkProxyPort',
+  'qqDefaultSourceId',
+]);
+
+const TRUE_SETTING_VALUES = new Set(['1', 'true', 'yes', 'on']);
 
 const DEFAULT_QQ_LLM_BASE_URL = 'https://api.deepseek.com/v1';
 const DEFAULT_QQ_LLM_MODEL = 'deepseek-chat';
@@ -121,20 +164,51 @@ export function defaultSettings(): AppSettings {
   };
 }
 
+function parseStoredSetting(
+  key: keyof AppSettings,
+  raw: string,
+  fallback: unknown,
+): unknown {
+  const kind = SETTING_KINDS[key];
+  if (kind === 'boolean') {
+    return TRUE_SETTING_VALUES.has(raw.trim().toLowerCase());
+  }
+  if (kind === 'number') {
+    if (raw === '') return NULLABLE_SETTING_KEYS.has(key) ? null : fallback;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  }
+  if (raw === '' && NULLABLE_SETTING_KEYS.has(key)) return null;
+  return raw;
+}
+
+function serializeStoredSetting(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'boolean') return value ? '1' : '0';
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : '';
+  if (Array.isArray(value)) return JSON.stringify(value);
+  return String(value);
+}
+
 export function getSettings(): AppSettings {
   if (cache) return cache;
-  const row = getDb().prepare('SELECT value_json FROM settings WHERE key = ?').get(SETTINGS_KEY) as
-    | { value_json: string }
-    | undefined;
-  const stored = row ? (JSON.parse(row.value_json) as Record<string, unknown>) : {};
   const defaults = defaultSettings();
-  // Only known settings are read back. Legacy keys (e.g. notifyEnabled /
-  // notifyWebhookUrl) are ignored instead of being re-exposed or breaking the
-  // parse of an existing production settings document.
   const merged = { ...defaults } as Record<string, unknown>;
-  for (const key of Object.keys(defaults)) {
-    if (stored[key] !== undefined) merged[key] = stored[key];
+  const rows = getDb().prepare('SELECT key, value FROM app_settings').all() as {
+    key: string;
+    value: string;
+  }[];
+  for (const row of rows) {
+    if (!Object.hasOwn(defaults, row.key)) continue;
+    const key = row.key as keyof AppSettings;
+    // The allowlist lives in its own table; a stale scalar row must not win.
+    if (key === 'qqBotGroupAllowlist') continue;
+    merged[key] = parseStoredSetting(key, row.value, defaults[key]);
   }
+  const allowlist = getDb()
+    .prepare('SELECT group_openid FROM qq_group_allowlist ORDER BY sort_order ASC, group_openid ASC')
+    .all() as { group_openid: string }[];
+  merged.qqBotGroupAllowlist = allowlist.map((row) => row.group_openid);
   cache = merged as unknown as AppSettings;
   return cache;
 }
@@ -153,12 +227,32 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
     if (value === undefined) continue;
     (next as unknown as Record<string, unknown>)[key] = value;
   }
-  getDb()
-    .prepare(
-      `INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)
-       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-    )
-    .run(SETTINGS_KEY, JSON.stringify(next), nowIso());
+  const db = getDb();
+  const stamp = nowIso();
+  const upsert = db.prepare(
+    `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+  );
+  const write = (): void => {
+    for (const [key, value] of Object.entries(next)) {
+      if (key === 'qqBotGroupAllowlist') continue;
+      upsert.run(key, serializeStoredSetting(value), stamp);
+    }
+    db.prepare('DELETE FROM qq_group_allowlist').run();
+    const insertGroup = db.prepare(
+      'INSERT INTO qq_group_allowlist (group_openid, sort_order) VALUES (?, ?)',
+    );
+    next.qqBotGroupAllowlist.forEach((openid, index) => {
+      if (typeof openid !== 'string') return;
+      const trimmed = openid.trim();
+      if (trimmed === '') return;
+      insertGroup.run(trimmed, index);
+    });
+  };
+  // node:sqlite has no nested transactions: join an outer transaction when the
+  // caller already opened one, otherwise make the whole settings write atomic.
+  if (db.isTransaction) write();
+  else transaction(write);
   cache = next;
   return next;
 }

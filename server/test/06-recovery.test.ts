@@ -92,16 +92,16 @@ async function createScene(content: Buffer = video(1)): Promise<Scene> {
   const sourceId = Number(
     getDb()
       .prepare(
-        `INSERT INTO sources (channel_key, title, username, health, cursor_json, last_scan_at, created_at, updated_at)
-         VALUES (?, '测试频道', '@testdrama', 'healthy', ?, NULL, ?, ?)`,
+        `INSERT INTO sources (channel_key, title, username, health, last_scan_at, created_at, updated_at)
+         VALUES (?, '测试频道', '@testdrama', 'healthy', NULL, ?, ?)`,
       )
-      .run(CHANNEL_KEY, JSON.stringify(null), now, now).lastInsertRowid,
+      .run(CHANNEL_KEY, now, now).lastInsertRowid,
   );
   const dramaId = Number(
     getDb()
       .prepare(
-        `INSERT INTO dramas (title, year, aliases_json, total_episodes, status, created_at, updated_at)
-         VALUES ('测试剧', 2026, '[]', 1, 'watching', ?, ?)`,
+        `INSERT INTO dramas (title, year, total_episodes, status, created_at, updated_at)
+         VALUES ('测试剧', 2026, 1, 'watching', ?, ?)`,
       )
       .run(now, now).lastInsertRowid,
   );
@@ -109,10 +109,10 @@ async function createScene(content: Buffer = video(1)): Promise<Scene> {
     getDb()
       .prepare(
         `INSERT INTO subscriptions
-           (drama_id, source_id, include_json, exclude_json, quality_pref, start_episode,
+           (drama_id, source_id, quality_pref, start_episode,
             schedule_interval_seconds, timezone, enabled, rule_version, last_scan_at, next_run_at,
-            missing_json, created_at, updated_at)
-         VALUES (?, ?, '[]', '[]', NULL, NULL, 3600, 'Asia/Shanghai', 0, 1, NULL, NULL, '[]', ?, ?)`,
+            created_at, updated_at)
+         VALUES (?, ?, NULL, NULL, 3600, 'Asia/Shanghai', 0, 1, NULL, NULL, ?, ?)`,
       )
       .run(dramaId, sourceId, now, now).lastInsertRowid,
   );
@@ -442,14 +442,19 @@ test('VS06: 维护态（VS09 备份）暂停认领与调度，解除后自动恢
       .prepare('UPDATE subscriptions SET enabled = 1, next_run_at = ? WHERE id = ?')
       .run(new Date(Date.now() - 1000).toISOString(), subscription.id);
 
-    // Simulate services/backup.ts beginMaintenance(): settings key "maintenance".
+    // Simulate services/backup.ts beginMaintenance(): maintenance_state row.
     const startedAt = nowIso();
     getDb()
       .prepare(
-        `INSERT INTO settings (key, value_json, updated_at) VALUES ('maintenance', ?, ?)
-         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+        `INSERT INTO maintenance_state (id, active, reason, started_at, updated_at)
+         VALUES (1, 1, 'backup', ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           active = excluded.active,
+           reason = excluded.reason,
+           started_at = excluded.started_at,
+           updated_at = excluded.updated_at`,
       )
-      .run(JSON.stringify({ active: true, reason: 'backup', startedAt, updatedAt: startedAt }), startedAt);
+      .run(startedAt, startedAt);
 
     await scene.tick();
     let task = getTask(taskId);
@@ -467,8 +472,8 @@ test('VS06: 维护态（VS09 备份）暂停认领与调度，解除后自动恢
 
     // Backup finished: the marker is cleared, workers resume without a restart.
     getDb()
-      .prepare("UPDATE settings SET value_json = ?, updated_at = ? WHERE key = 'maintenance'")
-      .run(JSON.stringify({ active: false, reason: null, startedAt, updatedAt: nowIso() }), nowIso());
+      .prepare('UPDATE maintenance_state SET active = 0, reason = NULL, updated_at = ? WHERE id = 1')
+      .run(nowIso());
     await scene.tick();
     task = getTask(taskId);
     assert.equal(task.state, 'completed', JSON.stringify(task));

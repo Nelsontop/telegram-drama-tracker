@@ -47,10 +47,10 @@ function insertSource(channelKey: string, title: string): number {
   const now = nowIso();
   const result = getDb()
     .prepare(
-      `INSERT INTO sources (channel_key, title, username, health, cursor_json, last_scan_at, created_at, updated_at)
-       VALUES (?, ?, NULL, 'healthy', ?, NULL, ?, ?)`,
+      `INSERT INTO sources (channel_key, title, username, health, last_scan_at, created_at, updated_at)
+       VALUES (?, ?, NULL, 'healthy', NULL, ?, ?)`,
     )
-    .run(channelKey, title, JSON.stringify(null), now, now);
+    .run(channelKey, title, now, now);
   return Number(result.lastInsertRowid);
 }
 

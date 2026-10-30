@@ -2,11 +2,19 @@ import { rmSync } from 'node:fs';
 import path from 'node:path';
 import { all, get, run, transaction } from '../db/index.ts';
 import { recordEvent } from '../events.ts';
-import { nowIso, safeJsonParse } from '../lib/util.ts';
+import { nowIso } from '../lib/util.ts';
 import { getAdapter } from '../runtime.ts';
 import type { WebMessage } from '../adapters/types.ts';
 import { createTask, isMaintenanceActive, transitionTask, type TaskDTO, type TaskRow } from './task-queue.ts';
 import { computeCoverage, syncAiredCompletion } from './coverage.ts';
+import {
+  dramaAliases,
+  replaceSubscriptionFallbackEpisodes,
+  replaceSubscriptionKeywords,
+  replaceSubscriptionMissing,
+  subscriptionFallbackEpisodes,
+  subscriptionKeywords,
+} from './catalog.ts';
 import {
   compareCandidatesByPreference,
   matchMessage,
@@ -39,8 +47,6 @@ export interface SubscriptionRow {
   id: number;
   drama_id: number;
   source_id: number;
-  include_json: string;
-  exclude_json: string;
   quality_pref: string | null;
   start_episode: number | null;
   schedule_interval_seconds: number;
@@ -49,11 +55,8 @@ export interface SubscriptionRow {
   rule_version: number;
   last_scan_at: string | null;
   next_run_at: string | null;
-  missing_json: string;
   /** 'primary' (drama rule) or 'fallback' (per-episode helper, migration 015). */
   kind: string;
-  /** JSON `[{season,episode}]`; only meaningful for `kind='fallback'`. */
-  fallback_episodes_json: string;
   created_at: string;
   updated_at: string;
 }
@@ -114,23 +117,16 @@ function fallbackMaxSources(): number {
   return clampEnvInt('FALLBACK_MAX_SOURCES', 2, 1, 5);
 }
 
-/** Parse `subscriptions.fallback_episodes_json`, dropping malformed entries. */
-function parseFallbackEpisodes(json: string | null | undefined): FallbackEpisodeTarget[] {
-  const parsed = safeJsonParse<unknown>(json ?? '[]', []);
-  if (!Array.isArray(parsed)) return [];
-  const targets: FallbackEpisodeTarget[] = [];
-  const seen = new Set<string>();
-  for (const item of parsed) {
-    if (typeof item !== 'object' || item === null) continue;
-    const { season, episode } = item as { season?: unknown; episode?: unknown };
-    if (typeof season !== 'number' || typeof episode !== 'number') continue;
-    if (!Number.isFinite(season) || !Number.isFinite(episode)) continue;
-    const key = `${season}x${episode}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    targets.push({ season: Math.trunc(season), episode: Math.trunc(episode) });
-  }
-  return targets;
+/**
+ * Target episodes of a fallback subscription (`subscription_fallback_episodes`).
+ * Malformed legacy entries were already dropped when the table was backfilled /
+ * written, so the query result is clean.
+ */
+function parseFallbackEpisodes(subscriptionId: number): FallbackEpisodeTarget[] {
+  return subscriptionFallbackEpisodes(subscriptionId).map((item) => ({
+    season: item.season,
+    episode: item.episode,
+  }));
 }
 
 /**
@@ -299,9 +295,9 @@ export function seedSubscriptionBackfill(subscriptionId: number, cursor: string 
 }
 
 /**
- * Persist per-source scan bookkeeping. `sources.cursor_json` is deliberately
- * NOT written any more (migration 010): the shared column only remains readable
- * for backward compatibility with `services/sources.ts` and old rows.
+ * Persist per-source scan bookkeeping. There is no shared source-level cursor
+ * any more (migration 017 dropped `sources.cursor_json`); scan positions live in
+ * `subscription_cursors`.
  */
 function persistSourceScanState(sourceId: number, now: Date): void {
   run(
@@ -319,9 +315,9 @@ function persistSourceScanState(sourceId: number, now: Date): void {
  * rule semantics here — the scheduler is only responsible for *when* to scan.
  */
 export function buildMatchContext(subscription: SubscriptionRow, drama: DramaRow): MatchContext {
-  const include = safeJsonParse<string[]>(subscription.include_json, []);
-  const exclude = safeJsonParse<string[]>(subscription.exclude_json, []);
-  const aliases = safeJsonParse<string[]>(drama.aliases_json, []);
+  const include = subscriptionKeywords(subscription.id, 'include');
+  const exclude = subscriptionKeywords(subscription.id, 'exclude');
+  const aliases = dramaAliases(drama.id);
   const knownSeasons = all<{ season_number: number }>(
     'SELECT DISTINCT season_number FROM episodes WHERE drama_id = ? ORDER BY season_number ASC',
     drama.id,
@@ -571,10 +567,10 @@ async function runSubscription(
   let backfillPagesScanned = 0;
   if (backfillBudget > 0 && !backfillDone) {
     // A never-backfilled subscription starts right after the newest page,
-    // ignoring any stored seed: migration 010 inherited `sources.cursor_json`,
-    // which may already point *older* than the latest page and would skip the
-    // messages in between forever. Resetting on `backfill_pages === 0` also
-    // self-heals subscriptions created with such a stale seed.
+    // ignoring any stored seed: migration 010 used to inherit a source-level
+    // cursor, which may already point *older* than the latest page and would
+    // skip the messages in between forever. Resetting on `backfill_pages === 0`
+    // also self-heals subscriptions created with such a stale seed.
     let backfillCursor =
       backfillPagesBefore === 0 ? latestPage.nextCursor : cursorRow.backfill_cursor;
     while (backfillCursor !== null && backfillPagesScanned < backfillBudget) {
@@ -674,13 +670,14 @@ async function runSubscription(
         : enqueueMovieTask(subscription, drama, options.manual !== true);
     run(
       `UPDATE subscriptions
-          SET last_scan_at = ?, next_run_at = ?, missing_json = '[]', updated_at = ?
+          SET last_scan_at = ?, next_run_at = ?, updated_at = ?
         WHERE id = ?`,
       now.toISOString(),
       nextRunAt,
       nowIso(),
       subscription.id,
     );
+    replaceSubscriptionMissing(subscription.id, []);
     persistSourceScanState(source.id, now);
     const matchedCandidates = countMatchedCandidates(subscription.id);
     recordEvent({
@@ -722,7 +719,7 @@ async function runSubscription(
   const airedBoundary = sync.boundary.boundary;
   const cancelledUpcoming = cancelUpcomingAutomatedTasks(drama.id, airedBoundary);
 
-  // `subscriptions.missing_json` is the *coverage* view, not the task queue:
+  // `subscription_missing` is the *coverage* view, not the task queue:
   // it is the single source of truth shared with VS03's coverage/recompute
   // (aired episodes in [startEpisode..totalEpisodes] without an archived file).
   // Auto tasks are filtered separately below by candidate availability.
@@ -746,17 +743,20 @@ async function runSubscription(
     persistInitialCatchupRemaining(subscription.id, catchUpFinished ? 0 : catchUpRemainingAfter);
   }
 
-  // Fallbacks never publish drama coverage: `missing_json` stays empty so the
-  // home/list missing totals keep counting the primary subscription only.
+  // Fallbacks never publish drama coverage: their `subscription_missing` stays
+  // empty so the home/list missing totals keep counting the primary only.
   run(
     `UPDATE subscriptions
-        SET last_scan_at = ?, next_run_at = ?, missing_json = ?, updated_at = ?
+        SET last_scan_at = ?, next_run_at = ?, updated_at = ?
       WHERE id = ?`,
     now.toISOString(),
     nextRunAt,
-    subscription.kind === 'fallback' ? '[]' : JSON.stringify(coverage.missing),
     nowIso(),
     subscription.id,
+  );
+  replaceSubscriptionMissing(
+    subscription.id,
+    subscription.kind === 'fallback' ? [] : coverage.missing,
   );
   persistSourceScanState(source.id, now);
   // Hand-off to the task queue: the fallback has done its job as soon as every
@@ -969,11 +969,12 @@ function ensureFallbackSubscriptions(
     if (failed && failed.kind === 'fallback' && failed.enabled === 1) {
       run(
         `UPDATE subscriptions
-            SET enabled = 0, fallback_episodes_json = '[]', updated_at = ?
+            SET enabled = 0, updated_at = ?
           WHERE id = ? AND kind = 'fallback'`,
         nowIso(),
         failed.id,
       );
+      replaceSubscriptionFallbackEpisodes(failed.id, []);
       recordEvent({
         category: FALLBACK_EVENT_CATEGORY,
         severity: 'warning',
@@ -1001,6 +1002,8 @@ function ensureFallbackSubscriptions(
   ).slice(0, fallbackMaxSources());
 
   const enabledSources: { id: number; title: string }[] = [];
+  const primaryInclude = subscriptionKeywords(primary.id, 'include');
+  const primaryExclude = subscriptionKeywords(primary.id, 'exclude');
   for (const source of sources) {
     const existing = get<SubscriptionRow>(
       'SELECT * FROM subscriptions WHERE drama_id = ? AND source_id = ?',
@@ -1008,7 +1011,7 @@ function ensureFallbackSubscriptions(
       source.id,
     );
     if (existing) {
-      const targets = parseFallbackEpisodes(existing.fallback_episodes_json);
+      const targets = parseFallbackEpisodes(existing.id);
       // A source whose only candidate for this episode was rejected by an
       // earlier retirement has already failed: reviving it would recreate the
       // loop the disable prevents. A source that merely stopped scanning
@@ -1019,13 +1022,10 @@ function ensureFallbackSubscriptions(
       }
       run(
         `UPDATE subscriptions
-            SET kind = 'fallback', enabled = 1, fallback_episodes_json = ?,
-                include_json = ?, exclude_json = ?, quality_pref = ?, start_episode = ?,
+            SET kind = 'fallback', enabled = 1,
+                quality_pref = ?, start_episode = ?,
                 schedule_interval_seconds = ?, timezone = ?, next_run_at = NULL, updated_at = ?
           WHERE id = ?`,
-        JSON.stringify(targets),
-        primary.include_json,
-        primary.exclude_json,
         primary.quality_pref,
         primary.start_episode,
         primary.schedule_interval_seconds,
@@ -1033,25 +1033,28 @@ function ensureFallbackSubscriptions(
         nowIso(),
         existing.id,
       );
+      replaceSubscriptionKeywords(existing.id, 'include', primaryInclude);
+      replaceSubscriptionKeywords(existing.id, 'exclude', primaryExclude);
+      replaceSubscriptionFallbackEpisodes(existing.id, targets);
     } else {
-      run(
+      const inserted = run(
         `INSERT INTO subscriptions
-           (drama_id, source_id, include_json, exclude_json, quality_pref, start_episode,
+           (drama_id, source_id, quality_pref, start_episode,
             schedule_interval_seconds, timezone, enabled, rule_version, last_scan_at,
-            next_run_at, missing_json, kind, fallback_episodes_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 1, NULL, NULL, '[]', 'fallback', ?, ?, ?)`,
+            next_run_at, kind, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, 1, NULL, NULL, 'fallback', ?, ?)`,
         drama.id,
         source.id,
-        primary.include_json,
-        primary.exclude_json,
         primary.quality_pref,
         primary.start_episode,
         primary.schedule_interval_seconds,
         primary.timezone,
-        JSON.stringify([target]),
         nowIso(),
         nowIso(),
       );
+      replaceSubscriptionKeywords(inserted.lastInsertRowid, 'include', primaryInclude);
+      replaceSubscriptionKeywords(inserted.lastInsertRowid, 'exclude', primaryExclude);
+      replaceSubscriptionFallbackEpisodes(inserted.lastInsertRowid, [target]);
     }
     enabledSources.push(source);
   }
@@ -1095,7 +1098,7 @@ function completeFallbackIfSatisfied(
   now: Date,
 ): void {
   if (subscription.kind !== 'fallback') return;
-  const targets = parseFallbackEpisodes(subscription.fallback_episodes_json);
+  const targets = parseFallbackEpisodes(subscription.id);
   if (targets.length === 0) return;
   const satisfied = targets.every(
     (target) =>
@@ -1105,12 +1108,13 @@ function completeFallbackIfSatisfied(
   if (!satisfied) return;
   const result = run(
     `UPDATE subscriptions
-        SET enabled = 0, fallback_episodes_json = '[]', updated_at = ?
+        SET enabled = 0, updated_at = ?
       WHERE id = ? AND kind = 'fallback'`,
     nowIso(),
     subscription.id,
   );
   if (result.changes !== 1) return;
+  replaceSubscriptionFallbackEpisodes(subscription.id, []);
   recordEvent({
     category: FALLBACK_EVENT_CATEGORY,
     severity: 'info',
@@ -1276,7 +1280,7 @@ function rebuildFailedTaskOrEscalate(task: TaskRow, now: Date): void {
  * Downloadable gaps: episodes that (a) have a matched/confirmed candidate in
  * this subscription, (b) are within the aired boundary, (c) have no archived
  * file, and (d) have no live task yet.
- * This is deliberately different from `subscriptions.missing_json` (coverage
+ * This is deliberately different from `subscription_missing` (coverage
  * view, written by `computeCoverage()`): a coverage gap that never appeared in
  * the channel cannot be downloaded, so it must not become a task.
  *
@@ -1301,9 +1305,7 @@ export function computeMissingEpisodes(
   // other candidate it happens to ingest must never become a task.
   const fallbackTargets =
     subscription.kind === 'fallback'
-      ? new Set(
-          parseFallbackEpisodes(subscription.fallback_episodes_json).map(fallbackTargetKey),
-        )
+      ? new Set(parseFallbackEpisodes(subscription.id).map(fallbackTargetKey))
       : null;
   const seen = new Set<string>();
   const missing: MissingEpisode[] = [];

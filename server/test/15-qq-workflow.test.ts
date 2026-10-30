@@ -17,6 +17,7 @@ import {
 import { parseQqCommand, sanitizeReplyText, QQ_HELP_TEXT } from '../src/services/qq/commands.ts';
 import { normalizeDramaTitle, resolveDramaTitle } from '../src/services/qq/resolve.ts';
 import { handleIncomingMessage } from '../src/services/qq/workflow.ts';
+import { commandTaskIds, setCommandTaskIdsForTests } from '../src/services/qq/workflow.ts';
 import { clearMetadataCache } from '../src/services/metadata/cache.ts';
 import { configureMetadataDeps, resetMetadataDeps } from '../src/services/metadata/deps.ts';
 import { resetMetadataRuntimeForTests } from '../src/services/metadata/index.ts';
@@ -137,10 +138,10 @@ function insertSource(channelKey: string, title: string): number {
   const now = nowIso();
   const result = getDb()
     .prepare(
-      `INSERT INTO sources (channel_key, title, username, health, cursor_json, last_scan_at, created_at, updated_at)
-       VALUES (?, ?, NULL, 'healthy', ?, NULL, ?, ?)`,
+      `INSERT INTO sources (channel_key, title, username, health, last_scan_at, created_at, updated_at)
+       VALUES (?, ?, NULL, 'healthy', NULL, ?, ?)`,
     )
-    .run(channelKey, title, JSON.stringify(null), now, now);
+    .run(channelKey, title, now, now);
   return Number(result.lastInsertRowid);
 }
 
@@ -586,10 +587,55 @@ test('QQ02: 想看 → 建剧/绑定来源/建订阅/立即建任务/阶段回�
     const command = getDb().prepare('SELECT * FROM qq_commands ORDER BY id DESC LIMIT 1').get() as any;
     assert.equal(command.state, 'done');
     assert.equal(command.drama_id, dramas[0]!.id);
-    assert.equal(JSON.parse(command.task_ids_json).length, 2);
+    assert.equal(commandTaskIds(command.id).length, 2);
+    assert.equal('task_ids_json' in command, false, 'legacy task_ids_json column is dropped by 017');
 
     // Replies never contain URLs.
     for (const reply of result.replies) assert.equal(/https?:\/\//i.test(reply), false);
+  } finally {
+    await scene.close();
+  }
+});
+
+test('phase2A: qq_commands 任务 ID 写入 qq_command_tasks，重复更新替换旧行', async () => {
+  const scene = await createScene(standardFixtures());
+  try {
+    const result = await scene.dispatch('想看 测试剧');
+    assert.equal(result.state, 'done', JSON.stringify(result));
+    const command = getDb()
+      .prepare('SELECT * FROM qq_commands ORDER BY id DESC LIMIT 1')
+      .get() as { id: number };
+    const taskIds = commandTaskIds(command.id);
+    assert.equal(taskIds.length, 2);
+
+    const rows = getDb()
+      .prepare('SELECT task_id, sort_order FROM qq_command_tasks WHERE command_id = ? ORDER BY sort_order ASC')
+      .all(command.id) as { task_id: number; sort_order: number }[];
+    assert.deepEqual(
+      rows.map((row) => ({ taskId: Number(row.task_id), sortOrder: Number(row.sort_order) })),
+      taskIds.map((taskId, sortOrder) => ({ taskId, sortOrder })),
+      'sort_order follows the array index',
+    );
+
+    // A duplicate update with a subset replaces the rows: no stale ids remain.
+    setCommandTaskIdsForTests(command.id, [taskIds[1]!]);
+    assert.deepEqual(commandTaskIds(command.id), [taskIds[1]]);
+    assert.equal(
+      count('SELECT COUNT(*) AS n FROM qq_command_tasks WHERE command_id = ?', command.id),
+      1,
+    );
+    const mirrored = getDb()
+      .prepare("SELECT COUNT(*) AS n FROM pragma_table_info('qq_commands') WHERE name = 'task_ids_json'")
+      .get() as { n: number };
+    assert.equal(Number(mirrored.n), 0, 'legacy task_ids_json column is dropped');
+
+    // Reordering and de-duplication keep the first occurrence's order.
+    setCommandTaskIdsForTests(command.id, [taskIds[0]!, 999, taskIds[0]!]);
+    assert.deepEqual(commandTaskIds(command.id), [taskIds[0], 999]);
+    assert.equal(
+      count('SELECT COUNT(*) AS n FROM qq_command_tasks WHERE command_id = ?', command.id),
+      2,
+    );
   } finally {
     await scene.close();
   }
@@ -1438,14 +1484,9 @@ test('元数据永不返回（超时上限 50ms）→ 不卡死，回退 tv 后�
 
 /* ================= task-12: 立即扫描 fromLatest（旧 cursor 不外推） ================= */
 
-test('旧 source cursor 下 QQ 新建 movie 剧：立即扫描用 fromLatest，建 1 个任务且不推进 cursor', async () => {
+test('QQ 新建 movie 剧：立即扫描用 fromLatest，建 1 个任务且不回补历史', async () => {
   const scene = await createScene(movieFixtures('空枪'));
   try {
-    // 生产复现：cursor 已推进到更老历史（mock 用偏移量 2 跳过最新两条）。
-    getDb()
-      .prepare('UPDATE sources SET cursor_json = ? WHERE id = ?')
-      .run(JSON.stringify('2'), scene.sourceIds['channel-movie']);
-
     const result = await scene.dispatch('想看 空枪');
     assert.equal(result.state, 'done', JSON.stringify(result));
     const drama = listDramas().find((item) => item.title === '空枪');
@@ -1457,36 +1498,44 @@ test('旧 source cursor 下 QQ 新建 movie 剧：立即扫描用 fromLatest，�
       2,
     );
     const cursor = getDb()
-      .prepare('SELECT cursor_json FROM sources WHERE id = ?')
-      .get(scene.sourceIds['channel-movie']) as { cursor_json: string };
-    assert.equal(cursor.cursor_json, JSON.stringify('2'), 'fromLatest 不得覆盖历史 cursor');
+      .prepare(
+        `SELECT c.backfill_cursor, c.backfill_pages
+           FROM subscription_cursors c JOIN subscriptions s ON s.id = c.subscription_id
+          WHERE s.drama_id = ?`,
+      )
+      .get(drama.id) as { backfill_cursor: string | null; backfill_pages: number } | undefined;
+    assert.equal(cursor?.backfill_cursor ?? null, null, 'fromLatest 不得推进回补位');
+    assert.equal(cursor?.backfill_pages ?? 0, 0);
     assert.match(result.replies.join('\n'), /《空枪》找到了，已经开始下载/);
   } finally {
     await scene.close();
   }
 });
 
-test('旧 source cursor 下 QQ 新建 tv 剧：立即扫描用 fromLatest，建 2 个任务且不推进 cursor', async () => {
+test('QQ 新建 tv 剧：立即扫描用 fromLatest，建 2 个任务且不回补历史', async () => {
   const scene = await createScene(standardFixtures());
   try {
-    getDb()
-      .prepare('UPDATE sources SET cursor_json = ? WHERE id = ?')
-      .run(JSON.stringify('2'), scene.sourceIds['channel-a']);
-
     const result = await scene.dispatch('想看 测试剧');
     assert.equal(result.state, 'done', JSON.stringify(result));
     assert.equal(count('SELECT COUNT(*) AS n FROM download_tasks'), 2, '立即扫描必须建两集任务');
+    const drama = listDramas().find((item) => item.title === '测试剧');
+    assert.ok(drama);
     const cursor = getDb()
-      .prepare('SELECT cursor_json FROM sources WHERE id = ?')
-      .get(scene.sourceIds['channel-a']) as { cursor_json: string };
-    assert.equal(cursor.cursor_json, JSON.stringify('2'), 'fromLatest 不得覆盖历史 cursor');
+      .prepare(
+        `SELECT c.backfill_cursor, c.backfill_pages
+           FROM subscription_cursors c JOIN subscriptions s ON s.id = c.subscription_id
+          WHERE s.drama_id = ?`,
+      )
+      .get(drama.id) as { backfill_cursor: string | null; backfill_pages: number } | undefined;
+    assert.equal(cursor?.backfill_cursor ?? null, null, 'fromLatest 不得推进回补位');
+    assert.equal(cursor?.backfill_pages ?? 0, 0);
     assert.match(result.replies.join('\n'), /《测试剧》找到了，已经开始下载/);
   } finally {
     await scene.close();
   }
 });
 
-test('已有订阅重发：立即扫描同样 fromLatest，旧 cursor 下仍建任务', async () => {
+test('已有订阅重发：立即扫描同样 fromLatest，既有回补位不被覆盖', async () => {
   const scene = await createScene(movieFixtures('空枪'));
   try {
     const drama = createDrama({
@@ -1499,7 +1548,7 @@ test('已有订阅重发：立即扫描同样 fromLatest，旧 cursor 下仍建�
       notes: '已有订阅',
     });
     getDb().prepare("UPDATE dramas SET media_type = 'movie' WHERE id = ?").run(drama.id);
-    saveSubscription(drama.id, {
+    const saved = saveSubscription(drama.id, {
       sourceId: scene.sourceIds['channel-movie'],
       include: ['空枪'],
       exclude: [],
@@ -1509,17 +1558,22 @@ test('已有订阅重发：立即扫描同样 fromLatest，旧 cursor 下仍建�
       timezone: 'Asia/Shanghai',
       enabled: true,
     });
+    const stamp = nowIso();
     getDb()
-      .prepare('UPDATE sources SET cursor_json = ? WHERE id = ?')
-      .run(JSON.stringify('2'), scene.sourceIds['channel-movie']);
+      .prepare(
+        `INSERT INTO subscription_cursors
+           (subscription_id, latest_cursor, backfill_cursor, backfill_pages, backfill_done, created_at, updated_at)
+         VALUES (?, NULL, '2', 4, 0, ?, ?)`,
+      )
+      .run(saved.id, stamp, stamp);
 
     const result = await scene.dispatch('想看 空枪');
     assert.equal(result.state, 'done', JSON.stringify(result));
     assert.equal(count('SELECT COUNT(*) AS n FROM download_tasks'), 1, '已有订阅重发也必须补建任务');
     const cursor = getDb()
-      .prepare('SELECT cursor_json FROM sources WHERE id = ?')
-      .get(scene.sourceIds['channel-movie']) as { cursor_json: string };
-    assert.equal(cursor.cursor_json, JSON.stringify('2'), 'fromLatest 不得覆盖历史 cursor');
+      .prepare('SELECT backfill_cursor FROM subscription_cursors WHERE subscription_id = ?')
+      .get(saved.id) as { backfill_cursor: string | null };
+    assert.equal(cursor.backfill_cursor, '2', 'fromLatest 不得覆盖历史回补位');
     const subscription = getDb()
       .prepare('SELECT next_run_at FROM subscriptions WHERE drama_id = ?')
       .get(drama.id) as { next_run_at: string };

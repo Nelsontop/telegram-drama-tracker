@@ -15,6 +15,7 @@ import { test } from 'node:test';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { createTestApp, type TestApp } from '../src/testing/harness.ts';
+import { get } from '../src/db/index.ts';
 import { configureMetadataDeps, resetMetadataDeps } from '../src/services/metadata/deps.ts';
 import {
   resetMetadataRuntimeForTests,
@@ -248,11 +249,21 @@ test('E2E：多剧并发创建时富集串行；poster 文件落在临时 dataDi
     assert.equal(firstDetail.totalEpisodes, 40);
     const poster = await t.client.get(`/api/dramas/${firstId}/poster`);
     assert.equal(poster.status, 200);
-    // The fixture app dataDir holds the content-addressed poster file.
+    // The fixture app dataDir holds the content-addressed poster file and the
+    // index now lives in `poster_assets` (no more `posters/index.json`).
     const postersDir = path.join(t.dataDir, 'posters');
     assert.equal(existsSync(postersDir), true);
-    const manifestPath = path.join(postersDir, 'index.json');
-    assert.equal(existsSync(manifestPath), true);
+    const asset = get<{
+      sha256: string;
+      ext: string;
+      local_path: string;
+      bytes: number;
+    }>('SELECT sha256, ext, local_path, bytes FROM poster_assets WHERE drama_id = ?', firstId);
+    assert.ok(asset, 'poster_assets must hold the linked poster');
+    assert.match(asset.sha256, /^[0-9a-f]{64}$/);
+    assert.equal(asset.local_path, `posters/${asset.sha256}.${asset.ext}`);
+    assert.equal(existsSync(path.join(t.dataDir, asset.local_path)), true);
+    assert.equal(existsSync(path.join(postersDir, 'index.json')), false);
   } finally {
     await resetMetadataRuntimeForTests();
     resetMetadataQueueForTests();

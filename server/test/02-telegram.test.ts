@@ -275,16 +275,16 @@ test('删除来源：仍被订阅引用时 409', async () => {
     const now = nowIso();
     getDb()
       .prepare(
-        `INSERT INTO dramas (title, aliases_json, status, created_at, updated_at)
-         VALUES ('测试剧', '[]', 'watching', ?, ?)`,
+        `INSERT INTO dramas (title, status, created_at, updated_at)
+         VALUES ('测试剧', 'watching', ?, ?)`,
       )
       .run(now, now);
     getDb()
       .prepare(
         `INSERT INTO subscriptions
-           (drama_id, source_id, include_json, exclude_json, schedule_interval_seconds, timezone,
-            enabled, rule_version, missing_json, created_at, updated_at)
-         VALUES (1, ?, '[]', '[]', 3600, 'Asia/Shanghai', 0, 1, '[]', ?, ?)`,
+           (drama_id, source_id, schedule_interval_seconds, timezone,
+            enabled, rule_version, created_at, updated_at)
+         VALUES (1, ?, 3600, 'Asia/Shanghai', 0, 1, ?, ?)`,
       )
       .run(source.id, now, now);
 

@@ -83,10 +83,10 @@ async function createScene(): Promise<Scene> {
   const now = nowIso();
   const result = getDb()
     .prepare(
-      `INSERT INTO sources (channel_key, title, username, health, cursor_json, last_scan_at, created_at, updated_at)
-       VALUES (?, '电影频道', '@moviechannel', 'healthy', ?, NULL, ?, ?)`,
+      `INSERT INTO sources (channel_key, title, username, health, last_scan_at, created_at, updated_at)
+       VALUES (?, '电影频道', '@moviechannel', 'healthy', NULL, ?, ?)`,
     )
-    .run(CHANNEL_KEY, JSON.stringify(null), now, now);
+    .run(CHANNEL_KEY, now, now);
   const login = await t.client.login('admin', PASSWORD);
   assert.equal(login.status, 200, JSON.stringify(login.body));
   return { t, sourceId: Number(result.lastInsertRowid), cookie: '' };
@@ -176,8 +176,8 @@ test('电影覆盖：missing/upcoming 为空、special=movie；tv 口径不变',
       Number(
         getDb()
           .prepare(
-            `INSERT INTO dramas (title, year, aliases_json, total_episodes, aired_episodes, status, media_type, created_at, updated_at)
-             VALUES (?, 2026, '[]', ?, ?, 'watching', ?, ?, ?)`,
+            `INSERT INTO dramas (title, year, total_episodes, aired_episodes, status, media_type, created_at, updated_at)
+             VALUES (?, 2026, ?, ?, 'watching', ?, ?, ?)`,
           )
           .run(title, total, aired, mediaType, now, now).lastInsertRowid,
       );
@@ -212,7 +212,6 @@ test('电影命名：剧名 (年份)/剧名 (年份) - 2160p.ext，无 SxxEyy', 
     id: 1,
     title: '尚公主',
     year: 2026,
-    aliases_json: '[]',
     total_episodes: null,
     status: 'watching',
     poster_url: null,

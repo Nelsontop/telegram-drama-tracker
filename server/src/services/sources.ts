@@ -1,5 +1,5 @@
 import { all, get, run } from '../db/index.ts';
-import { nowIso, safeJsonParse } from '../lib/util.ts';
+import { nowIso } from '../lib/util.ts';
 import { errors } from '../lib/errors.ts';
 import { getAdapter } from '../runtime.ts';
 import { recordEvent } from '../events.ts';
@@ -45,7 +45,6 @@ interface SourceRow {
   title: string;
   username: string | null;
   health: string;
-  cursor_json: string | null;
   last_scan_at: string | null;
   last_error: string | null;
   created_at: string;
@@ -61,7 +60,10 @@ function toDto(row: SourceRow): SourceDto {
     health: row.health as SourceHealth,
     lastScanAt: row.last_scan_at,
     lastError: sanitizeTelegramText(row.last_error),
-    cursor: row.cursor_json ? safeJsonParse<string | null>(row.cursor_json, null) : null,
+    // Kept in the DTO for API compatibility. `subscription_cursors` is the
+    // authoritative scan position (migration 010); the legacy per-source JSON
+    // column is no longer read or written.
+    cursor: null,
     createdAt: row.created_at,
   };
 }
@@ -191,8 +193,8 @@ export async function addSource(
   try {
     const result = run(
       `INSERT INTO sources
-         (channel_key, title, username, health, cursor_json, last_scan_at, last_error, created_at, updated_at)
-       VALUES (?, ?, ?, 'unknown', NULL, NULL, NULL, ?, ?)`,
+         (channel_key, title, username, health, last_scan_at, last_error, created_at, updated_at)
+       VALUES (?, ?, ?, 'unknown', NULL, NULL, ?, ?)`,
       resolved.channelKey,
       resolved.title,
       resolved.username,
@@ -239,8 +241,11 @@ export function deleteSource(id: number): void {
 }
 
 /**
- * Scans one page from a source immediately, persisting cursor / last_scan_at /
- * health. Deliberately never creates download tasks (contract §3).
+ * Scans one page from a source immediately, persisting last_scan_at / health.
+ * Deliberately never creates download tasks (contract §3). The page cursor is
+ * only returned to the caller; there is no shared source-level cursor any more
+ * (`sources.cursor_json` was dropped by migration 017; per-subscription cursors
+ * are authoritative).
  */
 export async function scanSource(id: number): Promise<ScanSourceResult> {
   const row = getRow(id);
@@ -248,14 +253,12 @@ export async function scanSource(id: number): Promise<ScanSourceResult> {
 
   try {
     await ensureReady();
-    const cursor = row.cursor_json ? safeJsonParse<string | null>(row.cursor_json, null) : null;
-    const page = await getAdapter().scan({ channelKey: row.channel_key, cursor });
+    const page = await getAdapter().scan({ channelKey: row.channel_key, cursor: null });
     const now = nowIso();
     run(
       `UPDATE sources
-         SET cursor_json = ?, last_scan_at = ?, health = 'healthy', last_error = NULL, updated_at = ?
+         SET last_scan_at = ?, health = 'healthy', last_error = NULL, updated_at = ?
        WHERE id = ?`,
-      JSON.stringify(page.nextCursor),
       now,
       now,
       id,

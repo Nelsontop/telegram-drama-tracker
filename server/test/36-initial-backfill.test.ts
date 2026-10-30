@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { getDb } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
+import { replaceSubscriptionKeywords } from '../src/services/catalog.ts';
 import { requestImmediateScan, scanSubscriptionNow } from '../src/services/scheduler.ts';
 import { updateSettings } from '../src/services/settings.ts';
 import { createTestApp, makeMp4, seedTelegramFixtures, type TestApp } from '../src/testing/harness.ts';
@@ -39,10 +40,10 @@ function insertSource(): number {
   const now = nowIso();
   const result = getDb()
     .prepare(
-      `INSERT INTO sources (channel_key, title, username, health, cursor_json, last_scan_at, created_at, updated_at)
-       VALUES (?, '回补频道', '@backfill', 'healthy', ?, NULL, ?, ?)`,
+      `INSERT INTO sources (channel_key, title, username, health, last_scan_at, created_at, updated_at)
+       VALUES (?, '回补频道', '@backfill', 'healthy', NULL, ?, ?)`,
     )
-    .run(CHANNEL_KEY, JSON.stringify(null), now, now);
+    .run(CHANNEL_KEY, now, now);
   return Number(result.lastInsertRowid);
 }
 
@@ -76,21 +77,23 @@ async function createScene(messages: MessageSpec[]): Promise<Scene> {
       const now = nowIso();
       const dramaResult = getDb()
         .prepare(
-          `INSERT INTO dramas (title, year, aliases_json, total_episodes, status, created_at, updated_at)
-           VALUES (?, 2026, '[]', ?, 'watching', ?, ?)`,
+          `INSERT INTO dramas (title, year, total_episodes, status, created_at, updated_at)
+           VALUES (?, 2026, ?, 'watching', ?, ?)`,
         )
         .run(spec.title, spec.totalEpisodes ?? null, now, now);
       const dramaId = Number(dramaResult.lastInsertRowid);
       const subscriptionResult = getDb()
         .prepare(
           `INSERT INTO subscriptions
-             (drama_id, source_id, include_json, exclude_json, quality_pref, start_episode,
+             (drama_id, source_id, quality_pref, start_episode,
               schedule_interval_seconds, timezone, enabled, rule_version, last_scan_at, next_run_at,
-              missing_json, created_at, updated_at)
-           VALUES (?, ?, ?, '[]', NULL, NULL, 3600, 'Asia/Shanghai', 1, 1, NULL, NULL, '[]', ?, ?)`,
+              created_at, updated_at)
+           VALUES (?, ?, NULL, NULL, 3600, 'Asia/Shanghai', 1, 1, NULL, NULL, ?, ?)`,
         )
-        .run(dramaId, sourceId, JSON.stringify([spec.title]), now, now);
-      return { dramaId, subscriptionId: Number(subscriptionResult.lastInsertRowid) };
+        .run(dramaId, sourceId, now, now);
+      const subscriptionId = Number(subscriptionResult.lastInsertRowid);
+      replaceSubscriptionKeywords(subscriptionId, 'include', [spec.title]);
+      return { dramaId, subscriptionId };
     },
     close: () => t.close(),
   };
@@ -123,7 +126,7 @@ function count(sql: string, ...params: (string | number | null)[]): number {
   return Number(row?.n ?? 0);
 }
 
-test('新订阅回补位初始为 NULL：不继承 sources.cursor_json', async () => {
+test('新订阅回补位初始为 NULL：不再继承 source 级 cursor', async () => {
   const scene = await createScene([
     {
       messageKey: 'seed-1',
@@ -133,11 +136,6 @@ test('新订阅回补位初始为 NULL：不继承 sources.cursor_json', async (
   ]);
   try {
     const { subscriptionId } = scene.addDrama({ title: '回补剧' });
-    // Legacy shared cursor points at an existing position; it must not seed the
-    // per-subscription backfill position anymore.
-    getDb()
-      .prepare('UPDATE sources SET cursor_json = ? WHERE id = ?')
-      .run(JSON.stringify('7'), scene.sourceId);
 
     await scanSubscriptionNow(subscriptionId, { queueMissing: false, fromLatest: true });
 
@@ -146,6 +144,11 @@ test('新订阅回补位初始为 NULL：不继承 sources.cursor_json', async (
     assert.equal(cursor.backfill_pages, 0);
     assert.equal(cursor.backfill_done, 0);
     assert.equal(cursor.backfill_scanned_at, null, 'fromLatest must not touch the backfill side');
+
+    const sourceColumns = (
+      getDb().prepare('PRAGMA table_info(sources)').all() as { name: string }[]
+    ).map((row) => row.name);
+    assert.equal(sourceColumns.includes('cursor_json'), false, 'legacy source cursor is dropped');
   } finally {
     await scene.close();
   }
@@ -185,9 +188,6 @@ test('回归 ep6 盲区：首次回补从最新页末尾连续向老翻，忽略
          VALUES (?, NULL, NULL, '60', NULL, 0, 0, ?, ?)`,
       )
       .run(subscriptionId, stamp, stamp);
-    getDb()
-      .prepare('UPDATE sources SET cursor_json = ? WHERE id = ?')
-      .run(JSON.stringify('60'), scene.sourceId);
 
     await scanSubscriptionNow(subscriptionId, { queueMissing: true });
 
@@ -217,10 +217,10 @@ test('回归 ep6 盲区：首次回补从最新页末尾连续向老翻，忽略
     assert.equal(cursor.backfill_done, 1);
     assert.ok(cursor.backfill_scanned_at, 'backfill position must be persisted');
 
-    const source = getDb()
-      .prepare('SELECT cursor_json FROM sources WHERE id = ?')
-      .get(scene.sourceId) as { cursor_json: string };
-    assert.equal(source.cursor_json, JSON.stringify('60'), 'legacy column is never written by the scheduler');
+    const sourceColumns = (
+      getDb().prepare('PRAGMA table_info(sources)').all() as { name: string }[]
+    ).map((row) => row.name);
+    assert.equal(sourceColumns.includes('cursor_json'), false, 'legacy column is dropped by 017');
   } finally {
     await scene.close();
   }

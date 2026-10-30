@@ -13,8 +13,8 @@ import { createTestApp } from '../src/testing/harness.ts';
 function insertSource(channelKey: string, health: string): void {
   const now = nowIso();
   run(
-    `INSERT INTO sources (channel_key, title, username, health, cursor_json, last_scan_at, last_error, created_at, updated_at)
-     VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?)`,
+    `INSERT INTO sources (channel_key, title, username, health, last_scan_at, last_error, created_at, updated_at)
+     VALUES (?, ?, ?, ?, NULL, NULL, ?, ?)`,
     channelKey,
     `频道 ${channelKey}`,
     channelKey,

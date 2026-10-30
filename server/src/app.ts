@@ -11,6 +11,7 @@ import { getSessionAdmin } from './auth/store.ts';
 import { isMutationAllowed, readSessionToken } from './auth/http.ts';
 import { AppError, errors, toAppError } from './lib/errors.ts';
 import { getAdapter } from './runtime.ts';
+import { migrateLegacyPosterIndex } from './services/metadata/poster.ts';
 
 export interface BuildAppOptions {
   config?: AppConfig;
@@ -66,6 +67,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   const config = options.config ?? loadConfig(options.configOverrides ?? {});
   await initRuntime(config);
   if (!isDbInitialized()) initDb(path.join(config.dataDir, 'app.db'));
+  // One-shot import of the legacy poster index (safe when the file is absent).
+  await migrateLegacyPosterIndex(config.dataDir);
 
   const app = Fastify({
     logger:

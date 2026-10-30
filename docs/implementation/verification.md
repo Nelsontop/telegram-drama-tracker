@@ -167,11 +167,18 @@ amd64/arm64 镜像、未验证容器内 Chromium 启动与视频下载。以上�
 - 恢复：目标数据目录必须为空（非空需 `--force`，覆盖前把已有 `app.db` 另存
   `app.db.pre-restore-<ts>`）；校验失败拒绝恢复；不恢复媒体视频（`includesMediaBytes=false`），
   媒体路径映射依赖部署时 `/media` 绑定；不承诺 schema 降级（旧程序不得打开新 schema 库）。
-- 维护态集成点（已接线）：`services/backup.ts` 写 `settings.maintenance` 标记并记录事件；
+- 维护态集成点（已接线）：`services/backup.ts` 写 `maintenance_state`（迁移 016 起；旧 `settings.maintenance` 已删除）并记录事件；
   `services/task-queue.ts` 导出 `isMaintenanceActive()`，认领路径在该标记为真时拒绝认领；
   `workers/download-worker.ts` tick 开头直接返回，`services/scheduler.ts` tick 也跳过扫描与建任务
   （由 pipeline 于 2026-10-26 接入）。`GET/POST /api/backup(s)` 返回 `maintenance` 状态。
   受控 E2E 目前验证标记进入/退出与备份内容，尚未在备份窗口内并发提交下载任务（见 §5）。
+- 业务 JSON 关系化（016/017）：旧 `dramas.aliases_json/cast_json/directors_json/genres_json`、
+  `subscriptions.include_json/exclude_json/missing_json/fallback_episodes_json`、
+  `qq_commands.task_ids_json`、`sources.cursor_json` 与 `settings` 表已由 017 删除；代码只读写
+  `drama_aliases` / `drama_cast` / `drama_directors` / `drama_genres` / `subscription_*` /
+  `qq_command_tasks` / `app_settings` / `qq_group_allowlist` / `maintenance_state` / `poster_assets`。
+  保留的 JSON 列仅限审计/缓存/备份（见 `json-to-tables-plan.md` §1）。验证：`npm test` 481/481、
+  `npx tsc -p tsconfig.json --noEmit` 0；生产库 `VACUUM INTO` 副本跑 016+017 后行数/抽样一致。
 
 ## 9. 已知缺陷与联调记录
 

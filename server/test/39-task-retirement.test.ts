@@ -26,6 +26,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { getDb } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
+import { replaceSubscriptionKeywords } from '../src/services/catalog.ts';
 import { maybeRunDailyReconcile } from '../src/services/reconcile.ts';
 import {
   RETIRED_CANDIDATE_REASON,
@@ -93,8 +94,8 @@ async function createScene(messages: MessageSpec[]): Promise<Scene> {
   const sourceId = Number(
     getDb()
       .prepare(
-        `INSERT INTO sources (channel_key, title, username, health, cursor_json, last_scan_at, created_at, updated_at)
-         VALUES (?, '退休测试频道', '@retirement', 'healthy', NULL, NULL, ?, ?)`,
+        `INSERT INTO sources (channel_key, title, username, health, last_scan_at, created_at, updated_at)
+         VALUES (?, '退休测试频道', '@retirement', 'healthy', NULL, ?, ?)`,
       )
       .run(CHANNEL_KEY, stamp, stamp).lastInsertRowid,
   );
@@ -106,8 +107,8 @@ async function createScene(messages: MessageSpec[]): Promise<Scene> {
       const dramaId = Number(
         getDb()
           .prepare(
-            `INSERT INTO dramas (title, year, aliases_json, total_episodes, status, media_type, created_at, updated_at)
-             VALUES (?, 2026, '[]', 1, 'watching', 'tv', ?, ?)`,
+            `INSERT INTO dramas (title, year, total_episodes, status, media_type, created_at, updated_at)
+             VALUES (?, 2026, 1, 'watching', 'tv', ?, ?)`,
           )
           .run(title, now, now).lastInsertRowid,
       );
@@ -115,13 +116,14 @@ async function createScene(messages: MessageSpec[]): Promise<Scene> {
         getDb()
           .prepare(
             `INSERT INTO subscriptions
-               (drama_id, source_id, include_json, exclude_json, quality_pref, start_episode,
+               (drama_id, source_id, quality_pref, start_episode,
                 schedule_interval_seconds, timezone, enabled, rule_version, last_scan_at, next_run_at,
-                missing_json, created_at, updated_at)
-             VALUES (?, ?, ?, '[]', NULL, NULL, 3600, 'Asia/Shanghai', 1, 1, NULL, NULL, '[]', ?, ?)`,
+                created_at, updated_at)
+             VALUES (?, ?, NULL, NULL, 3600, 'Asia/Shanghai', 1, 1, NULL, NULL, ?, ?)`,
           )
-          .run(dramaId, sourceId, JSON.stringify([title]), now, now).lastInsertRowid,
+          .run(dramaId, sourceId, now, now).lastInsertRowid,
       );
+      replaceSubscriptionKeywords(subscriptionId, 'include', [title]);
       return { dramaId, subscriptionId };
     },
     setNextRun: (subscriptionId, at) => {

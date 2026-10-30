@@ -15,7 +15,7 @@ import {
   type TelemetryFixtureSpec,
   type TestApp,
 } from '../src/testing/harness.ts';
-import { get, run } from '../src/db/index.ts';
+import { all, get, run } from '../src/db/index.ts';
 import { nowIso, sleep } from '../src/lib/util.ts';
 import {
   compactText,
@@ -1190,7 +1190,7 @@ test('删除剧集：有下载任务 409，干净剧 204 并级联清理候选',
 /* coverage                                                           */
 /* ------------------------------------------------------------------ */
 
-test('缺集重算写入 missing_json；总集数未知时不编造缺集', async () => {
+test('缺集重算写入 subscription_missing；总集数未知时不编造缺集', async () => {
   const harness = await setupCatalog();
   const { t, dramaId } = harness;
   try {
@@ -1246,12 +1246,12 @@ test('缺集重算写入 missing_json；总集数未知时不编造缺集', asyn
     assert.equal(coverage.season, 1);
     assert.deepEqual(coverage.missing[0], { season: 1, episode: 2 });
 
-    const stored = get<{ missing_json: string }>(
-      'SELECT missing_json FROM subscriptions WHERE drama_id = ?',
+    const storedMissing = all<{ season: number; episode: number }>(
+      `SELECT season, episode FROM subscription_missing m
+         JOIN subscriptions s ON s.id = m.subscription_id
+        WHERE s.drama_id = ? ORDER BY season ASC, episode ASC`,
       dramaId,
-    );
-    assert.ok(stored);
-    const storedMissing = JSON.parse(stored.missing_json) as { season: number; episode: number }[];
+    ).map((row) => ({ season: Number(row.season), episode: Number(row.episode) }));
     assert.equal(storedMissing.length, 23);
     assert.deepEqual(storedMissing[0], { season: 1, episode: 2 });
 
@@ -1298,11 +1298,13 @@ test('缺集重算写入 missing_json；总集数未知时不编造缺集', asyn
     assert.equal(unknownCoverage.totalKnown, false);
     assert.equal(unknownCoverage.missingTotal, 0);
     assert.deepEqual(unknownCoverage.missing, []);
-    const unknownStored = get<{ missing_json: string }>(
-      'SELECT missing_json FROM subscriptions WHERE drama_id = ?',
+    const unknownStored = get<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM subscription_missing m
+         JOIN subscriptions s ON s.id = m.subscription_id
+        WHERE s.drama_id = ?`,
       unknownId,
     );
-    assert.equal(unknownStored?.missing_json, '[]');
+    assert.equal(Number(unknownStored?.n ?? -1), 0);
 
     // 缺订阅规则时重算 → 409。
     const noRule = await t.client.post('/api/dramas', { title: '无规则剧', totalEpisodes: 3 });

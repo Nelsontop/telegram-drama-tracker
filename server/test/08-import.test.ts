@@ -95,7 +95,7 @@ async function createLegacyFixture(root: string, mediaDir: string): Promise<Lega
 
   const configDoc = {
     title,
-    query: '#尚公主',
+    query: '#尚公主 第二季',
     channel: 'tengxun4k',
     quality: '4k',
     dailyTime: '22:30',
@@ -429,12 +429,24 @@ test('formal import claims only trustworthy media, keeps review items and never 
     assert.equal(counts.tasks, 0, 'import must not queue downloads');
 
     const drama = getDb().prepare('SELECT * FROM dramas').get() as {
+      id: number;
       title: string;
       total_episodes: number | null;
-      aliases_json: string;
     };
     assert.equal(drama.title, '尚公主');
     assert.equal(drama.total_episodes, null, 'unknown total episodes must not be fabricated');
+    assert.deepEqual(
+      (
+        getDb()
+          .prepare('SELECT alias FROM drama_aliases WHERE drama_id = ? ORDER BY sort_order')
+          .all(drama.id) as { alias: string }[]
+      ).map((row) => row.alias),
+      ['尚公主 第二季'],
+      'imported aliases land in drama_aliases',    );
+    const legacyDramaColumns = (
+      getDb().prepare("SELECT name FROM pragma_table_info('dramas')").all() as { name: string }[]
+    ).map((row) => row.name);
+    assert.equal(legacyDramaColumns.includes('aliases_json'), false);
 
     const source = getDb().prepare('SELECT * FROM sources').get() as {
       channel_key: string;
@@ -444,13 +456,32 @@ test('formal import claims only trustworthy media, keeps review items and never 
     assert.equal(source.health, 'unknown');
 
     const subscription = getDb().prepare('SELECT * FROM subscriptions').get() as {
+      id: number;
       enabled: number;
-      include_json: string;
       quality_pref: string | null;
       start_episode: number;
     };
     assert.equal(subscription.enabled, 0, 'imported subscription stays disabled until reviewed');
-    assert.deepEqual(JSON.parse(subscription.include_json), ['#尚公主']);
+    assert.deepEqual(
+      (
+        getDb()
+          .prepare(
+            'SELECT keyword FROM subscription_include WHERE subscription_id = ? ORDER BY sort_order',
+          )
+          .all(subscription.id) as { keyword: string }[]
+      ).map((row) => row.keyword),
+      ['#尚公主 第二季'],
+      'imported include keywords land in subscription_include',
+    );
+    assert.equal(
+      (
+        getDb()
+          .prepare('SELECT COUNT(*) AS n FROM subscription_missing WHERE subscription_id = ?')
+          .get(subscription.id) as { n: number }
+      ).n,
+      0,
+      'a fresh import has no coverage gaps',
+    );
     assert.equal(subscription.quality_pref, '2160p');
     assert.equal(subscription.start_episode, 1);
 

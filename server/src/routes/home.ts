@@ -1,5 +1,5 @@
 import type { FastifyInstance } from 'fastify';
-import { all, get } from '../db/index.ts';
+import { get } from '../db/index.ts';
 import { getAdapter } from '../runtime.ts';
 import { bodyObject, optionalString } from '../lib/validate.ts';
 import { errors } from '../lib/errors.ts';
@@ -46,16 +46,13 @@ export function register(app: FastifyInstance): void {
 
     // Fallback subscriptions (migration 015) never contribute: coverage is the
     // primary subscription's view (avoids double-counting the same episode).
-    const missingTotal = all<{ missing_json: string }>(
-      "SELECT missing_json FROM subscriptions WHERE enabled = 1 AND kind = 'primary'",
-    ).reduce((total, row) => {
-      try {
-        const parsed = JSON.parse(row.missing_json) as unknown;
-        return total + (Array.isArray(parsed) ? parsed.length : 0);
-      } catch {
-        return total;
-      }
-    }, 0);
+    // `subscription_missing` is the only coverage-gap store (migration 017
+    // dropped the legacy JSON column).
+    const missingTotal = count(
+      `SELECT COUNT(*) AS n FROM subscription_missing m
+         JOIN subscriptions s ON s.id = m.subscription_id
+        WHERE s.enabled = 1 AND s.kind = 'primary'`,
+    );
 
     return {
       tracking: count('SELECT COUNT(*) AS n FROM dramas'),

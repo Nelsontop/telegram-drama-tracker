@@ -24,7 +24,6 @@ import { nowIso, sha256File, writeJsonAtomic } from '../lib/util.ts';
  * `workers/*.ts` belongs to the pipeline owner; this module does not edit it.
  */
 
-const MAINTENANCE_KEY = 'maintenance';
 const BACKUP_FORMAT = 'drama-tracker-backup';
 const BACKUP_FORMAT_VERSION = 1;
 const PROFILE_DIR_NAME = 'browser-profile';
@@ -150,22 +149,19 @@ function sqliteVersion(): string | null {
 
 export function getMaintenanceState(): MaintenanceState {
   const row = getDb()
-    .prepare('SELECT value_json, updated_at FROM settings WHERE key = ?')
-    .get(MAINTENANCE_KEY) as { value_json: string; updated_at: string } | undefined;
+    .prepare('SELECT active, reason, started_at, updated_at FROM maintenance_state WHERE id = 1')
+    .get() as
+    | { active: number; reason: string | null; started_at: string | null; updated_at: string | null }
+    | undefined;
   if (!row) {
     return { active: false, reason: null, startedAt: null, updatedAt: null };
   }
-  try {
-    const parsed = JSON.parse(row.value_json) as Partial<MaintenanceState>;
-    return {
-      active: parsed.active === true,
-      reason: parsed.reason ?? null,
-      startedAt: parsed.startedAt ?? null,
-      updatedAt: row.updated_at ?? parsed.updatedAt ?? null,
-    };
-  } catch {
-    return { active: false, reason: null, startedAt: null, updatedAt: row.updated_at };
-  }
+  return {
+    active: Number(row.active) === 1,
+    reason: row.reason,
+    startedAt: row.started_at,
+    updatedAt: row.updated_at,
+  };
 }
 
 /** Worker/scheduler integration point: skip claiming while this is true. */
@@ -184,10 +180,15 @@ function setMaintenanceState(active: boolean, reason: string | null): Maintenanc
   };
   getDb()
     .prepare(
-      `INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)
-       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      `INSERT INTO maintenance_state (id, active, reason, started_at, updated_at)
+       VALUES (1, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         active = excluded.active,
+         reason = excluded.reason,
+         started_at = excluded.started_at,
+         updated_at = excluded.updated_at`,
     )
-    .run(MAINTENANCE_KEY, JSON.stringify(next), now);
+    .run(next.active ? 1 : 0, next.reason, next.startedAt, next.updatedAt);
   return next;
 }
 
@@ -256,7 +257,7 @@ async function clearTransientSnapshotState(snapshotPath: string): Promise<void> 
   const snapshot = new DatabaseSync(snapshotPath);
   try {
     snapshot.exec('PRAGMA journal_mode = DELETE');
-    snapshot.prepare('DELETE FROM settings WHERE key = ?').run(MAINTENANCE_KEY);
+    snapshot.prepare('DELETE FROM maintenance_state').run();
   } finally {
     snapshot.close();
   }
