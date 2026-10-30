@@ -3,7 +3,7 @@
  * Push one real "追剧日报" test alert to the running app (task-26).
  *
  * Why this exists: the daily report is a P1 alert that normally only fires at the
- * 09:00 window, so the plain-text card layout could not be verified end-to-end by
+ * 19:00 window, so the plain-text card layout could not be verified end-to-end by
  * hand. This tool inserts exactly one `level='P0'`, `state='pending'` row into
  * `alert_messages`; the alert scheduler that the running process already owns
  * (60s maintenance tick) delivers it to the recent QQ groups, after which we poll
@@ -14,7 +14,7 @@
  *    tool refuses to run instead of applying it (`工具不得改 schema`);
  *  - the only write is one INSERT into `alert_messages` (settings/schema untouched);
  *  - P0 is used so the running scheduler delivers it immediately rather than
- *    waiting for the 09:00 daily window; the DB row still records the real level.
+ *    waiting for the 19:00 daily window; the DB row still records the real level.
  *
  * Usage:
  *   node tools/alert-test-send.mjs                # data/app.db

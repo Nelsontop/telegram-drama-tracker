@@ -9,10 +9,12 @@ import {
   buildDailyAdditions,
   buildDailySummary,
   buildDailySummaryContent,
+  DAILY_SUMMARY_HOUR,
   enqueueAlert,
   formatAlertEvent,
   formatEpisodeRanges,
   installAlertEventBridge,
+  nextDailyRunAt,
   notifyLockConflict,
   runAlertMaintenance,
   runRetentionCleanup,
@@ -573,6 +575,30 @@ test('P1 日报汇总今日补集、重试、失败、待人工与需核对独�
     assert.equal(fake.sent.length, 1);
   } finally {
     await teardown(t);
+  }
+});
+
+/* ------------- 日报窗口：本地 19:00（DAILY_SUMMARY_HOUR / nextDailyRunAt） ------------- */
+
+test('日报窗口：DAILY_SUMMARY_HOUR=19，nextDailyRunAt 以本地 19:00 为界且严格返回下一次', () => {
+  const timeZone = 'Asia/Shanghai';
+  assert.equal(DAILY_SUMMARY_HOUR, 19, '日报窗口改为本地 19:00');
+  const cases: ReadonlyArray<readonly [string, string]> = [
+    // 18:00 本地 → 当天 19:00。
+    ['2026-10-27T10:00:00.000Z', '2026-10-27T11:00:00.000Z'],
+    // 18:59:59 本地 → 当天 19:00。
+    ['2026-10-27T10:59:59.000Z', '2026-10-27T11:00:00.000Z'],
+    // 恰好 19:00 本地 → 次日 19:00（严格下一次，不返回当前时刻）。
+    ['2026-10-27T11:00:00.000Z', '2026-10-28T11:00:00.000Z'],
+    // 20:00 本地 → 次日 19:00。
+    ['2026-10-27T12:00:00.000Z', '2026-10-28T11:00:00.000Z'],
+  ];
+  for (const [nowIso, expectedIso] of cases) {
+    assert.equal(
+      nextDailyRunAt(new Date(nowIso), timeZone).toISOString(),
+      expectedIso,
+      `nextDailyRunAt(${nowIso}, ${timeZone})`,
+    );
   }
 });
 

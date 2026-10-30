@@ -29,7 +29,7 @@ export const ALERT_QUOTA_BACKOFF_MS = 30 * 60 * 1000;
 export const ALERT_TARGET_GROUP_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 export const INSTANCE_LOCK_HEARTBEAT_MS = 30_000;
 export const INSTANCE_LOCK_TTL_MS = 90_000;
-export const DAILY_SUMMARY_HOUR = 9;
+export const DAILY_SUMMARY_HOUR = 19;
 
 export type AlertLevel = 'P0' | 'P1';
 export type AlertState = 'pending' | 'sent' | 'skipped';
@@ -383,7 +383,7 @@ export async function enqueueAlert(
   const dedupeKey = input.dedupeKey ?? `${input.level}:${input.eventType}`;
   const since = new Date(now.getTime() - ALERT_DEDUPE_WINDOW_MS).toISOString();
   // The daily summary key is date-scoped (`P1:daily:YYYY-MM-DD`), so the generic
-  // one-hour window is wrong for it: every process restart after 09:00 used to
+  // one-hour window is wrong for it: every process restart after 19:00 used to
   // re-send the same day's report. Match the whole day instead. `skipped` rows
   // (no reachable group) may still be retried later the same day.
   const isDailySummary = input.eventType.startsWith('daily.summary');
@@ -430,7 +430,7 @@ export async function runAlertMaintenance(
   options: AlertMaintenanceOptions = {},
 ): Promise<{ attempted: number; sent: number; failed: number; skipped: number }> {
   const now = options.now?.() ?? new Date();
-  // P1 rows waiting for the next 09:00 have `next_attempt_at = NULL`; a P1 that
+  // P1 rows waiting for the next 19:00 have `next_attempt_at = NULL`; a P1 that
   // already failed has a concrete backoff timestamp and must be retried by the
   // regular maintenance loop even outside the daily window.
   const clauses = ["state = 'pending'"];
@@ -538,7 +538,7 @@ function startOfNextLocalDayUtc(date: Date, timeZone: string): Date {
   return zonedDateTimeToUtc(next.year, next.month, next.day, 0, 0, timeZone);
 }
 
-/** Next occurrence of the daily window (default 09:00 local time). */
+/** Next occurrence of the daily window (default 19:00 local time). */
 export function nextDailyRunAt(
   date: Date,
   timeZone: string,
