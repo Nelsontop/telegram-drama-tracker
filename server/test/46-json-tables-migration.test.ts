@@ -400,6 +400,7 @@ test('旧海报索引损坏：保留文件并记录 warning，不抛出', async 
 /* ------------------------------------------------------------------ */
 
 const MIGRATION_017 = '017_drop_legacy_json.sql';
+const MIGRATION_019 = '019_drop_candidate_intent_revision_json.sql';
 
 function tableColumns(db: DatabaseSync, table: string): string[] {
   return (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map(
@@ -531,10 +532,10 @@ test('迁移 017：删除旧 JSON 列与 settings 表，新表数据和审计 JS
   }
 });
 
-test('生产迁移序列跑到 017：schema 版本与新表存在，旧列不存在', async () => {
+test('生产迁移序列跑到 019：schema 版本与新表存在，旧列不存在', async () => {
   const t = await createTestApp({ initialized: true });
   try {
-    assert.equal(schemaVersion(), MIGRATION_017);
+    assert.equal(schemaVersion(), MIGRATION_019);
     const tables = (
       getDb()
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
@@ -549,6 +550,8 @@ test('生产迁移序列跑到 017：schema 版本与新表存在，旧列不存
       'subscription_exclude',
       'subscription_missing',
       'subscription_fallback_episodes',
+      'subscription_revision_include',
+      'subscription_revision_exclude',
       'qq_command_tasks',
       'app_settings',
       'qq_group_allowlist',
@@ -562,6 +565,9 @@ test('生产迁移序列跑到 017：schema 版本与新表存在，旧列不存
     assert.equal(tableColumns(getDb(), 'dramas').includes('aliases_json'), false);
     assert.equal(tableColumns(getDb(), 'subscriptions').includes('missing_json'), false);
     assert.equal(tableColumns(getDb(), 'qq_commands').includes('task_ids_json'), false);
+    assert.equal(tableColumns(getDb(), 'candidates').includes('parsed_json'), false);
+    assert.equal(tableColumns(getDb(), 'qq_commands').includes('intent_json'), false);
+    assert.equal(tableColumns(getDb(), 'subscription_revisions').includes('rules_json'), false);
   } finally {
     await t.close();
   }

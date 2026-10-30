@@ -34,7 +34,13 @@ export interface CandidateRow {
   message_key: string;
   message_link: string | null;
   raw_text: string;
-  parsed_json: string;
+  /** Typed parser snapshot (migration 018); read by the task-detail DTO. */
+  parsed_season: number | null;
+  parsed_episode: number | null;
+  parsed_range_from: number | null;
+  parsed_range_to: number | null;
+  parsed_quality: string | null;
+  parsed_collection: number;
   quality: string | null;
   size_bytes: number | null;
   attachment_key: string;

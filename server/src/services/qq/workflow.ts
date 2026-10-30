@@ -297,8 +297,15 @@ export interface QqCommandRow {
   subscription_id: number | null;
   error: string | null;
   reply_count: number;
+  /** Typed LLM intent audit (migration 018); `intent_source` is authoritative. */
   intent_source: string | null;
-  intent_json: string | null;
+  intent_kind: string | null;
+  intent_title: string | null;
+  intent_choice_index: number | null;
+  intent_reason: string | null;
+  intent_model: string | null;
+  intent_latency_ms: number | null;
+  intent_error: string | null;
   /** Package 3: exactly-one final reply bookkeeping (migration 012). */
   final_reply_sent: number;
   final_reply_text: string | null;
@@ -425,7 +432,8 @@ function updateCommand(
     error?: string | null;
     replyCount?: number;
     intentSource?: string | null;
-    intentJson?: string | null;
+    /** Typed intent audit; written to the `intent_*` columns (no JSON). */
+    intent?: QqIntent | null;
   },
 ): void {
   const sets: string[] = [];
@@ -458,13 +466,33 @@ function updateCommand(
     sets.push('reply_count = ?');
     params.push(patch.replyCount);
   }
-  if (patch.intentSource !== undefined) {
+  // A typed intent carries its own `source`, so it supersedes `intentSource`;
+  // never push the same column twice into one UPDATE.
+  if (patch.intent !== undefined) {
+    const intent = patch.intent;
+    sets.push(
+      'intent_source = ?',
+      'intent_kind = ?',
+      'intent_title = ?',
+      'intent_choice_index = ?',
+      'intent_reason = ?',
+      'intent_model = ?',
+      'intent_latency_ms = ?',
+      'intent_error = ?',
+    );
+    params.push(
+      intent?.source ?? null,
+      intent?.kind ?? null,
+      intent?.dramaTitle ?? null,
+      intent?.choiceIndex ?? null,
+      intent?.reason ?? null,
+      intent?.model ?? null,
+      intent?.latencyMs ?? null,
+      intent?.error ?? null,
+    );
+  } else if (patch.intentSource !== undefined) {
     sets.push('intent_source = ?');
     params.push(patch.intentSource);
-  }
-  if (patch.intentJson !== undefined) {
-    sets.push('intent_json = ?');
-    params.push(patch.intentJson);
   }
   sets.push('updated_at = ?');
   params.push(nowIso());
@@ -2143,11 +2171,8 @@ async function processCommand(
       groupOpenId: ctx.msg.groupOpenId,
       pendingChoice: pendingChoiceContext(ctx.msg.groupOpenId),
     });
-    // Audit first: the intent JSON never goes back to the group (§5.1.5).
-    updateCommand(ctx.command.id, {
-      intentSource: intent.source,
-      intentJson: JSON.stringify(intent),
-    });
+    // Audit first: the typed intent never goes back to the group (§5.1.5).
+    updateCommand(ctx.command.id, { intent });
     kind = intent.kind;
     if (intent.source === 'fallback') {
       // Sanitized error only — never the raw model output (§5.2 note).

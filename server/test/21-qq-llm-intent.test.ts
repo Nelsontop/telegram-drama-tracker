@@ -9,7 +9,7 @@
 
 import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
-import { all, get, run } from '../src/db/index.ts';
+import { all, get, getDb, run } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
 import {
   createTestApp,
@@ -235,17 +235,36 @@ function insertSource(channelKey: string, title: string): number {
   return row.id;
 }
 
+const INTENT_COLUMNS = [
+  'intent_source',
+  'intent_kind',
+  'intent_title',
+  'intent_choice_index',
+  'intent_reason',
+  'intent_model',
+  'intent_latency_ms',
+  'intent_error',
+] as const;
+
 interface CommandAuditRow {
   id: number;
   command: string | null;
   state: string | null;
   intent_source: string | null;
-  intent_json: string | null;
+  intent_kind: string | null;
+  intent_title: string | null;
+  intent_choice_index: number | null;
+  intent_reason: string | null;
+  intent_model: string | null;
+  intent_latency_ms: number | null;
+  intent_error: string | null;
 }
+
+const COMMAND_AUDIT_COLUMNS = ['id', 'command', 'state', ...INTENT_COLUMNS].join(', ');
 
 function latestCommand(): CommandAuditRow {
   const row = get<CommandAuditRow>(
-    'SELECT id, command, state, intent_source, intent_json FROM qq_commands ORDER BY id DESC LIMIT 1',
+    `SELECT ${COMMAND_AUDIT_COLUMNS} FROM qq_commands ORDER BY id DESC LIMIT 1`,
   );
   assert.ok(row, 'a qq_commands row must exist');
   return row;
@@ -253,14 +272,14 @@ function latestCommand(): CommandAuditRow {
 
 function commandByMessageId(messageId: string): CommandAuditRow {
   const row = get<CommandAuditRow>(
-    'SELECT id, command, state, intent_source, intent_json FROM qq_commands WHERE message_id = ?',
+    `SELECT ${COMMAND_AUDIT_COLUMNS} FROM qq_commands WHERE message_id = ?`,
     messageId,
   );
   assert.ok(row, `command row for ${messageId} must exist`);
   return row;
 }
 
-interface IntentJson {
+interface IntentAudit {
   kind: string;
   dramaTitle: string | null;
   choiceIndex: number | null;
@@ -271,9 +290,33 @@ interface IntentJson {
   error: string | null;
 }
 
-function intentOf(row: CommandAuditRow): IntentJson {
-  assert.ok(row.intent_json, 'intent_json must be recorded');
-  return JSON.parse(row.intent_json) as IntentJson;
+/** Rebuilds the audited QqIntent from the typed `intent_*` columns. */
+function intentOf(row: CommandAuditRow): IntentAudit {
+  assert.ok(row.intent_kind, 'intent_kind must be recorded');
+  assert.ok(row.intent_source, 'intent_source must be recorded');
+  return {
+    kind: row.intent_kind,
+    dramaTitle: row.intent_title,
+    choiceIndex: row.intent_choice_index,
+    reason: row.intent_reason,
+    source: row.intent_source,
+    model: row.intent_model,
+    latencyMs: row.intent_latency_ms,
+    error: row.intent_error,
+  };
+}
+
+/** `qq_commands` must expose the typed intent columns only (no `intent_json`). */
+function assertTypedIntentSchema(): void {
+  const columns = (
+    getDb().prepare("SELECT name FROM pragma_table_info('qq_commands')").all() as {
+      name: string;
+    }[]
+  ).map((column) => column.name);
+  assert.equal(columns.includes('intent_json'), false, 'intent_json is dropped (019)');
+  for (const column of INTENT_COLUMNS) {
+    assert.equal(columns.includes(column), true, `qq_commands.${column} exists`);
+  }
 }
 
 interface EventRow {
@@ -604,9 +647,10 @@ test('LLM API Key：密文存储/掩码/空白保持/清除/冲突校验', async
 
 /* ============================================================== 4. LLM watch */
 
-test('LLM watch：自然语言 → 建剧/订阅/任务，intent_source=llm 且 intent_json 为 QqIntent 顶层', async () => {
+test('LLM watch：自然语言 → 建剧/订阅/任务，intent_source=llm 且 intent_* 列为 QqIntent 顶层', async () => {
   const scene = await createScene({ llmEnabled: true });
   try {
+    assertTypedIntentSchema();
     scene.llm.push({ kind: 'intent', intent: { intent: 'watch', title: '《测试剧》', reason: '用户想追测试剧' } });
     const result = await scene.dispatch('我想追一下测试剧');
     assert.equal(result.kind, 'watch');
@@ -626,7 +670,7 @@ test('LLM watch：自然语言 → 建剧/订阅/任务，intent_source=llm 且 
     assert.equal(audit.command, 'watch');
     assert.equal(audit.intent_source, 'llm');
     const intent = intentOf(audit);
-    // intent_json 就是 QqIntent 顶层（不嵌套 intent 字段）。
+    // 列即 QqIntent 顶层（不嵌套 intent 字段）：kind/title/reason/model/source 等。
     assert.equal(intent.kind, 'watch');
     assert.equal(intent.dramaTitle, '测试剧');
     assert.equal(intent.source, 'llm');
@@ -675,6 +719,12 @@ test('LLM watch：自然语言 → 建剧/订阅/任务，intent_source=llm 且 
     const apiIntent = commands[0]?.intent as Record<string, unknown>;
     assert.equal(apiIntent.kind, 'watch');
     assert.equal(apiIntent.dramaTitle, '测试剧');
+    assert.equal(apiIntent.source, 'llm');
+    assert.equal(apiIntent.reason, '用户想追测试剧');
+    assert.equal(apiIntent.model, DEFAULT_MODEL);
+    assert.equal(apiIntent.choiceIndex, null);
+    assert.equal(apiIntent.error, null);
+    assert.equal(typeof apiIntent.latencyMs, 'number');
   } finally {
     await scene.close();
   }

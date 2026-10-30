@@ -12,11 +12,13 @@ import {
   findCandidate,
   findDrama,
   findEpisode,
+  type CandidateRow,
 } from '../services/download.ts';
 import * as queue from '../services/task-queue.ts';
 import type { TaskRow } from '../services/task-queue.ts';
 import { getSettings, minDownloadSizeBytes } from '../services/settings.ts';
 import { formatBytes } from '../services/matcher.ts';
+import { candidateParsed, type CandidateParsedColumns } from '../services/catalog.ts';
 import { mediaFileDto, type MediaFileRow } from './library.ts';
 
 /**
@@ -38,33 +40,8 @@ const DELETABLE_TASK_STATES: readonly queue.TaskState[] = [
   'awaiting_manual',
 ];
 
-function candidateDto(candidate: {
-  id: number;
-  subscription_id: number;
-  source_id: number;
-  drama_id: number;
-  message_key: string;
-  message_link: string | null;
-  raw_text: string;
-  parsed_json: string;
-  quality: string | null;
-  size_bytes: number | null;
-  attachment_key: string;
-  attachment_name: string | null;
-  verdict: string;
-  reason: string;
-  review_state: string;
-  season_number: number | null;
-  episode_number: number | null;
-  first_seen_at: string;
-  updated_at: string;
-}): Record<string, unknown> {
-  let parsed: unknown = null;
-  try {
-    parsed = JSON.parse(candidate.parsed_json);
-  } catch {
-    parsed = null;
-  }
+/** `SELECT *` row: the download row plus the typed parser columns (migration 018). */
+function candidateDto(candidate: CandidateRow & CandidateParsedColumns): Record<string, unknown> {
   return {
     id: candidate.id,
     subscriptionId: candidate.subscription_id,
@@ -73,7 +50,7 @@ function candidateDto(candidate: {
     messageKey: candidate.message_key,
     messageLink: candidate.message_link,
     rawText: candidate.raw_text,
-    parsed,
+    parsed: candidateParsed(candidate),
     quality: candidate.quality,
     sizeBytes: candidate.size_bytes,
     attachmentKey: candidate.attachment_key,

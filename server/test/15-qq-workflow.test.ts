@@ -1819,12 +1819,13 @@ test('LLM 兜底（HTTP 500）：回复普通人能懂的原因，不含原始�
     assert.match(text, /可以发：想看 <剧名> \/ 状态 \[剧名\] \/ 选 N \/ 帮助。/);
     assert.doesNotMatch(text, /HTTP|error|没听懂/i);
     assert.equal(text.includes(FALLBACK_LLM_KEY), false);
-    // 技术原因只留在审计 intent_json 里。
+    // 技术原因只留在审计 intent 列里（migration 018：intent_error）。
     const audit = getDb()
-      .prepare('SELECT intent_source, intent_json FROM qq_commands ORDER BY id DESC LIMIT 1')
-      .get() as { intent_source: string; intent_json: string };
+      .prepare('SELECT intent_source, intent_kind, intent_error FROM qq_commands ORDER BY id DESC LIMIT 1')
+      .get() as { intent_source: string; intent_kind: string; intent_error: string | null };
     assert.equal(audit.intent_source, 'fallback');
-    assert.match(audit.intent_json, /"error":"HTTP 500"/);
+    assert.equal(audit.intent_kind, 'unknown');
+    assert.match(audit.intent_error ?? '', /HTTP 500/);
   } finally {
     await scene.close();
   }
@@ -2319,10 +2320,10 @@ test('QQ02: 状态回复区分缺集与可补（LLM 关闭，模板文案）', a
       getDb()
         .prepare(
           `INSERT INTO candidates (
-             subscription_id, source_id, drama_id, message_key, message_link, raw_text, parsed_json,
+             subscription_id, source_id, drama_id, message_key, message_link, raw_text,
              quality, size_bytes, attachment_key, attachment_name, verdict, reason, review_state,
              season_number, episode_number, first_seen_at, updated_at
-           ) VALUES (?, ?, ?, ?, NULL, ?, '{}', '1080p', 1024, ?, ?, 'matched', '命中', 'auto', 1, ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, NULL, ?, '1080p', 1024, ?, ?, 'matched', '命中', 'auto', 1, ?, ?, ?)`,
         )
         .run(
           subscription.id,

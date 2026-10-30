@@ -94,7 +94,13 @@ interface CommandRow {
   error: string | null;
   reply_count: number;
   intent_source: string | null;
-  intent_json: string | null;
+  intent_kind: string | null;
+  intent_title: string | null;
+  intent_choice_index: number | null;
+  intent_reason: string | null;
+  intent_model: string | null;
+  intent_latency_ms: number | null;
+  intent_error: string | null;
   final_reply_sent: number;
   final_reply_state: string;
   final_reply_attempts: number;
@@ -177,10 +183,21 @@ function commandDto(
     error: row.error,
     replyCount: row.reply_count,
     intentSource: row.intent_source ?? null,
+    // Same public object the old `intent_json` produced, rebuilt from the typed
+    // `intent_*` columns (migration 018). `kind` is the row discriminator.
     intent:
-      typeof row.intent_json === 'string' && row.intent_json !== ''
-        ? safeJsonParse<Record<string, unknown> | null>(row.intent_json, null)
-        : null,
+      row.intent_kind === null
+        ? null
+        : {
+            kind: row.intent_kind,
+            dramaTitle: row.intent_title,
+            choiceIndex: row.intent_choice_index,
+            reason: row.intent_reason,
+            source: row.intent_source,
+            model: row.intent_model,
+            latencyMs: row.intent_latency_ms,
+            error: row.intent_error,
+          },
     // Package 3: final reply delivery is observable without exposing message text.
     finalReply: {
       sent: row.final_reply_sent !== 0,

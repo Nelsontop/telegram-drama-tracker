@@ -576,10 +576,10 @@ test('GET 详情派生「已完结」状态但不写库、不写事件；recompu
     for (let episode = 1; episode <= 3; episode += 1) {
       run(
         `INSERT INTO candidates (
-           subscription_id, source_id, drama_id, message_key, message_link, raw_text, parsed_json,
+           subscription_id, source_id, drama_id, message_key, message_link, raw_text,
            quality, size_bytes, attachment_key, attachment_name, verdict, reason, review_state,
            season_number, episode_number, first_seen_at, updated_at
-         ) VALUES (?, ?, ?, ?, NULL, ?, '{}', '1080p', 1024, ?, ?, 'matched', '命中', 'auto', 1, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, NULL, ?, '1080p', 1024, ?, ?, 'matched', '命中', 'auto', 1, ?, ?, ?)`,
         harness.subscriptionId,
         harness.sourceId,
         harness.dramaId,

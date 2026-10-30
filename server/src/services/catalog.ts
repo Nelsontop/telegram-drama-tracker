@@ -10,7 +10,7 @@ import { all, get, getDb, run, transaction } from '../db/index.ts';
 import { getAdapter } from '../runtime.ts';
 import { isAdapterError, type ScanPage } from '../adapters/types.ts';
 import { AppError, errors } from '../lib/errors.ts';
-import { nowIso, safeJsonParse } from '../lib/util.ts';
+import { nowIso } from '../lib/util.ts';
 import { recordEvent } from '../events.ts';
 import {
   QUALITIES,
@@ -89,7 +89,13 @@ interface CandidateRow {
   message_key: string;
   message_link: string | null;
   raw_text: string;
-  parsed_json: string;
+  /** `parsed_json` snapshot, now one column per field (migration 018). */
+  parsed_season: number | null;
+  parsed_episode: number | null;
+  parsed_range_from: number | null;
+  parsed_range_to: number | null;
+  parsed_quality: string | null;
+  parsed_collection: number;
   quality: string | null;
   size_bytes: number | null;
   attachment_key: string;
@@ -400,6 +406,74 @@ export function replaceSubscriptionKeywords(
   });
 }
 
+/* Rule history snapshots (migration 018): scalars on the revision row, keywords
+ * in per-revision child tables. Older revisions are never rewritten. */
+
+const REVISION_KEYWORD_TABLES: Record<SubscriptionKeywordKind, string> = {
+  include: 'subscription_revision_include',
+  exclude: 'subscription_revision_exclude',
+};
+
+/** Include/exclude keywords recorded by one revision, in stored order. */
+export function revisionKeywords(
+  revisionId: number,
+  kind: SubscriptionKeywordKind,
+): string[] {
+  const table = REVISION_KEYWORD_TABLES[kind];
+  return all<{ keyword: string }>(
+    `SELECT keyword FROM ${table} WHERE revision_id = ? ORDER BY sort_order ASC, keyword ASC`,
+    revisionId,
+  ).map((row) => row.keyword);
+}
+
+/** Replaces one revision's keywords (revision rows are only written once). */
+function replaceRevisionKeywords(
+  revisionId: number,
+  kind: SubscriptionKeywordKind,
+  keywords: readonly string[],
+): void {
+  const table = REVISION_KEYWORD_TABLES[kind];
+  const values = uniqueStrings(keywords);
+  atomically(() => {
+    run(`DELETE FROM ${table} WHERE revision_id = ?`, revisionId);
+    values.forEach((keyword, index) => {
+      run(
+        `INSERT INTO ${table} (revision_id, keyword, sort_order) VALUES (?, ?, ?)`,
+        revisionId,
+        keyword,
+        index,
+      );
+    });
+  });
+}
+
+/**
+ * Appends one rule history row. The snapshot is fully relational: scalars on
+ * `subscription_revisions`, keywords in the include/exclude child tables.
+ */
+function insertSubscriptionRevision(
+  subscriptionId: number,
+  ruleVersion: number,
+  input: Pick<SubscriptionInput, 'include' | 'exclude' | 'qualityPref' | 'startEpisode'>,
+  createdAt: string,
+): void {
+  // One transaction: a snapshot row without its keywords would be unusable.
+  atomically(() => {
+    const inserted = run(
+      `INSERT INTO subscription_revisions
+         (subscription_id, rule_version, quality_pref, start_episode, created_at)
+       VALUES (?, ?, ?, ?, ?)`,
+      subscriptionId,
+      ruleVersion,
+      input.qualityPref,
+      input.startEpisode,
+      createdAt,
+    );
+    replaceRevisionKeywords(inserted.lastInsertRowid, 'include', input.include);
+    replaceRevisionKeywords(inserted.lastInsertRowid, 'exclude', input.exclude);
+  });
+}
+
 /** Coverage gaps of one subscription (`[{season, episode}]`, ordered). */
 export function subscriptionMissing(subscriptionId: number): EpisodeRef[] {
   return all<EpisodeRef>(
@@ -460,6 +534,33 @@ export function replaceSubscriptionFallbackEpisodes(
 
 function parseQualityValue(raw: string | null): Quality | null {
   return QUALITIES.find((quality) => quality === raw) ?? null;
+}
+
+/** Typed `candidates.parsed_*` columns (migration 018). */
+export interface CandidateParsedColumns {
+  parsed_season: number | null;
+  parsed_episode: number | null;
+  parsed_range_from: number | null;
+  parsed_range_to: number | null;
+  parsed_quality: string | null;
+  parsed_collection: number | null;
+}
+
+/**
+ * Rebuilds the public `candidates[].parsed` object from the typed columns; the
+ * wire shape is unchanged from the old `parsed_json` snapshot.
+ */
+export function candidateParsed(row: CandidateParsedColumns): ParsedInfo {
+  const rangeFrom = row.parsed_range_from === null ? null : Number(row.parsed_range_from);
+  const rangeTo = row.parsed_range_to === null ? null : Number(row.parsed_range_to);
+  return {
+    season: row.parsed_season === null ? null : Number(row.parsed_season),
+    episode: row.parsed_episode === null ? null : Number(row.parsed_episode),
+    episodeRange:
+      rangeFrom !== null && rangeTo !== null ? { from: rangeFrom, to: rangeTo } : null,
+    quality: parseQualityValue(row.parsed_quality),
+    collection: Number(row.parsed_collection ?? 0) === 1,
+  };
 }
 
 function toDramaDto(
@@ -552,7 +653,7 @@ function toCandidateDto(row: CandidateRow): CandidateDTO {
     episode: row.episode_number,
     seasonNumber: row.season_number,
     episodeNumber: row.episode_number,
-    parsed: safeJsonParse<ParsedInfo | null>(row.parsed_json, null),
+    parsed: candidateParsed(row),
     firstSeenAt: row.first_seen_at,
     updatedAt: row.updated_at,
   };
@@ -795,12 +896,6 @@ export function saveSubscription(dramaId: number, input: SubscriptionInput): Sub
 
   const existing = getSubscriptionRowByDrama(dramaId);
   const now = nowIso();
-  const rulesJson = JSON.stringify({
-    include: input.include,
-    exclude: input.exclude,
-    qualityPref: input.qualityPref,
-    startEpisode: input.startEpisode,
-  });
   const requestedSignature = JSON.stringify({
     include: input.include,
     exclude: input.exclude,
@@ -862,14 +957,7 @@ export function saveSubscription(dramaId: number, input: SubscriptionInput): Sub
       replaceSubscriptionKeywords(target.id, 'include', input.include);
       replaceSubscriptionKeywords(target.id, 'exclude', input.exclude);
       if (rulesChanged) {
-        run(
-          `INSERT INTO subscription_revisions (subscription_id, rule_version, rules_json, created_at)
-           VALUES (?, ?, ?, ?)`,
-          target.id,
-          ruleVersion,
-          rulesJson,
-          now,
-        );
+        insertSubscriptionRevision(target.id, ruleVersion, input, now);
       }
       return target.id;
     });
@@ -918,14 +1006,7 @@ export function saveSubscription(dramaId: number, input: SubscriptionInput): Sub
     replaceSubscriptionKeywords(existing.id, 'exclude', input.exclude);
     subscriptionId = existing.id;
     if (rulesChanged) {
-      run(
-        `INSERT INTO subscription_revisions (subscription_id, rule_version, rules_json, created_at)
-         VALUES (?, ?, ?, ?)`,
-        existing.id,
-        ruleVersion,
-        rulesJson,
-        now,
-      );
+      insertSubscriptionRevision(existing.id, ruleVersion, input, now);
     }
     if (existing.source_id !== input.sourceId) {
       // Old candidates point at messages of another channel; keep human decisions,
@@ -956,13 +1037,7 @@ export function saveSubscription(dramaId: number, input: SubscriptionInput): Sub
     subscriptionId = inserted.lastInsertRowid;
     replaceSubscriptionKeywords(subscriptionId, 'include', input.include);
     replaceSubscriptionKeywords(subscriptionId, 'exclude', input.exclude);
-    run(
-      `INSERT INTO subscription_revisions (subscription_id, rule_version, rules_json, created_at)
-       VALUES (?, 1, ?, ?)`,
-      subscriptionId,
-      rulesJson,
-      now,
-    );
+    insertSubscriptionRevision(subscriptionId, 1, input, now);
   }
 
   const row = getSubscriptionRow(subscriptionId);
@@ -1020,14 +1095,21 @@ function upsertCandidate(subscriptionId: number, sourceId: number, dramaId: numb
   const now = nowIso();
   run(
     `INSERT INTO candidates (
-       subscription_id, source_id, drama_id, message_key, message_link, raw_text, parsed_json,
+       subscription_id, source_id, drama_id, message_key, message_link, raw_text,
+       parsed_season, parsed_episode, parsed_range_from, parsed_range_to,
+       parsed_quality, parsed_collection,
        quality, size_bytes, attachment_key, attachment_name, verdict, reason, review_state,
        season_number, episode_number, first_seen_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(subscription_id, message_key, attachment_key) DO UPDATE SET
        message_link = excluded.message_link,
        raw_text = excluded.raw_text,
-       parsed_json = excluded.parsed_json,
+       parsed_season = excluded.parsed_season,
+       parsed_episode = excluded.parsed_episode,
+       parsed_range_from = excluded.parsed_range_from,
+       parsed_range_to = excluded.parsed_range_to,
+       parsed_quality = excluded.parsed_quality,
+       parsed_collection = excluded.parsed_collection,
        quality = excluded.quality,
        size_bytes = excluded.size_bytes,
        attachment_name = excluded.attachment_name,
@@ -1052,7 +1134,12 @@ function upsertCandidate(subscriptionId: number, sourceId: number, dramaId: numb
     write.messageKey,
     write.messageLink,
     write.rawText,
-    JSON.stringify(write.parsed),
+    write.parsed.season,
+    write.parsed.episode,
+    write.parsed.episodeRange?.from ?? null,
+    write.parsed.episodeRange?.to ?? null,
+    write.parsed.quality,
+    write.parsed.collection ? 1 : 0,
     write.quality,
     write.sizeBytes,
     write.attachmentKey,

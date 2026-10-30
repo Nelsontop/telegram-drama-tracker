@@ -120,11 +120,11 @@ async function createScene(content: Buffer = video(1)): Promise<Scene> {
     getDb()
       .prepare(
         `INSERT INTO candidates
-           (subscription_id, source_id, drama_id, message_key, message_link, raw_text, parsed_json,
+           (subscription_id, source_id, drama_id, message_key, message_link, raw_text,
             quality, size_bytes, attachment_key, attachment_name, verdict, reason, review_state,
             season_number, episode_number, first_seen_at, updated_at)
          VALUES (?, ?, ?, '101', 'https://t.me/dramachannel/101', '测试剧 第1集 1080p',
-                 '{"season":1,"episode":1}', '1080p', ?, 'att-1', 'ep01.mp4', 'matched',
+                 '1080p', ?, 'att-1', 'ep01.mp4', 'matched',
                  '测试候选', 'auto', 1, 1, ?, ?)`,
       )
       .run(subscriptionId, sourceId, dramaId, content.length, now, now).lastInsertRowid,

@@ -244,9 +244,9 @@ partial 暂存（无 sha / 大小不符 / 文件缺失）。归档 copy/目标�
 - `scripts/e2e-controlled.mjs`：受控应用 E2E（真实 HTTP + 真实 SQLite + 真实文件系统 + mock Telegram），逐片输出到 `artifacts/e2e/<VSxx>/<timestamp>/report.json` + `summary.md`，并汇总 `artifacts/e2e/summary.json`。
 - `docs/implementation/verification.md`：证据等级、已通过项、真实环境待验收项（真实 Telegram 扫码、真实 NAS、ARM64 原生、大文件）。
 
-### 数据存储（迁移 016/017 后）
+### 数据存储（迁移 016–019 后）
 
-业务数组/对象状态一律存关系表（`drama_aliases` / `drama_cast` / `drama_directors` / `drama_genres` / `subscription_include` / `subscription_exclude` / `subscription_missing` / `subscription_fallback_episodes` / `qq_command_tasks` / `app_settings` / `qq_group_allowlist` / `maintenance_state` / `poster_assets`）。仍保留的 JSON 列是**有意的审计/缓存/备份格式**：`subscription_revisions.rules_json`、`candidates.parsed_json`、`events.data_json`、`import_batches.summary_json`、`backups.manifest_json`、`qq_commands.args_json`、`qq_commands.intent_json`、`metadata_cache.result_json`。
+业务数组/对象状态一律存关系表（`drama_aliases` / `drama_cast` / `drama_directors` / `drama_genres` / `subscription_include` / `subscription_exclude` / `subscription_missing` / `subscription_fallback_episodes` / `subscription_revision_include` / `subscription_revision_exclude` / `qq_command_tasks` / `app_settings` / `qq_group_allowlist` / `maintenance_state` / `poster_assets`）。候选解析快照/QQ 意图/订阅规则历史改为带类型的标量列（`candidates.parsed_*`、`qq_commands.intent_*`、`subscription_revisions.quality_pref`/`start_episode`）。仍保留的 JSON 列是**有意的审计/缓存/备份格式**：`events.data_json`、`import_batches.summary_json`、`backups.manifest_json`、`qq_commands.args_json`、`metadata_cache.result_json`。`candidates[].parsed` 与 `qq_commands[].intent` 的 wire 形状不变。
 
 ---
 

@@ -381,15 +381,22 @@ export function ingestCandidateMessages(
       const reviewState = decision.verdict === 'needs_review' ? 'needs_review' : 'auto';
       const inserted = run(
         `INSERT INTO candidates
-           (subscription_id, source_id, drama_id, message_key, message_link, raw_text, parsed_json,
+           (subscription_id, source_id, drama_id, message_key, message_link, raw_text,
+            parsed_season, parsed_episode, parsed_range_from, parsed_range_to,
+            parsed_quality, parsed_collection,
             quality, size_bytes, attachment_key, attachment_name, verdict, reason, review_state,
             season_number, episode_number, first_seen_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(subscription_id, message_key, attachment_key) DO UPDATE SET
            verdict = excluded.verdict,
            reason = excluded.reason,
            quality = excluded.quality,
-           parsed_json = excluded.parsed_json,
+           parsed_season = excluded.parsed_season,
+           parsed_episode = excluded.parsed_episode,
+           parsed_range_from = excluded.parsed_range_from,
+           parsed_range_to = excluded.parsed_range_to,
+           parsed_quality = excluded.parsed_quality,
+           parsed_collection = excluded.parsed_collection,
            season_number = excluded.season_number,
            episode_number = excluded.episode_number,
            updated_at = excluded.updated_at
@@ -404,7 +411,12 @@ export function ingestCandidateMessages(
         message.messageKey,
         message.link ?? null,
         message.text,
-        JSON.stringify(decision.parsed),
+        decision.parsed.season,
+        decision.parsed.episode,
+        decision.parsed.episodeRange?.from ?? null,
+        decision.parsed.episodeRange?.to ?? null,
+        decision.parsed.quality,
+        decision.parsed.collection ? 1 : 0,
         decision.quality,
         attachment.sizeBytes ?? null,
         attachment.attachmentKey,

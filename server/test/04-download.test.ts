@@ -124,10 +124,10 @@ function insertCandidate(input: {
   const result = getDb()
     .prepare(
       `INSERT INTO candidates
-         (subscription_id, source_id, drama_id, message_key, message_link, raw_text, parsed_json,
+         (subscription_id, source_id, drama_id, message_key, message_link, raw_text,
           quality, size_bytes, attachment_key, attachment_name, verdict, reason, review_state,
           season_number, episode_number, first_seen_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       input.subscriptionId,
@@ -136,7 +136,6 @@ function insertCandidate(input: {
       input.spec.messageKey,
       `https://t.me/${CHANNEL_KEY}/${input.spec.messageKey}`,
       input.spec.text,
-      JSON.stringify({ season, episode }),
       input.spec.quality === undefined ? '1080p' : input.spec.quality,
       input.spec.content.length,
       input.spec.attachmentKey,

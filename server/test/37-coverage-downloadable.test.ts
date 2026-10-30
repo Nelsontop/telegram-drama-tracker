@@ -95,10 +95,10 @@ async function createScene(): Promise<Scene> {
       const now = nowIso();
       run(
         `INSERT INTO candidates (
-           subscription_id, source_id, drama_id, message_key, message_link, raw_text, parsed_json,
+           subscription_id, source_id, drama_id, message_key, message_link, raw_text,
            quality, size_bytes, attachment_key, attachment_name, verdict, reason, review_state,
            season_number, episode_number, first_seen_at, updated_at
-         ) VALUES (?, ?, ?, ?, NULL, ?, '{}', '1080p', 1024, ?, ?, ?, '测试', ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, NULL, ?, '1080p', 1024, ?, ?, ?, '测试', ?, ?, ?, ?, ?)`,
         spec.subscriptionId,
         sourceId,
         spec.dramaId,
