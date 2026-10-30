@@ -16,9 +16,11 @@
 
 import { all, get, run } from '../../db/index.ts';
 import { recordEvent, subscribeEvents, type AppEvent } from '../../events.ts';
+import { formatEpisodeRanges } from '../../lib/episodes.ts';
 import { nowIso } from '../../lib/util.ts';
 import { getSettings } from '../settings.ts';
 import { computeDramaCoverage } from '../catalog.ts';
+import { queryArchivedEpisodeNumbers, type CoverageDTO } from '../coverage.ts';
 import { truncateReplyText, sanitizeReplyText } from './commands.ts';
 import { isActiveBackoffResult, qqErrorCodeFromMessage } from './official.ts';
 import { getQqTransport } from './transport.ts';
@@ -121,6 +123,73 @@ function episodeLabel(task: TaskInfo): string {
   return `第 ${episode.episode_number} 集`;
 }
 
+export interface CompletionCardInput {
+  dramaTitle: string;
+  coverage: Pick<
+    CoverageDTO,
+    'have' | 'total' | 'totalKnown' | 'missingTotal' | 'knownAiredEpisode' | 'season'
+  >;
+  /** Season-scoped archived episode numbers already filtered to [start..aired]. */
+  archivedEpisodes: number[];
+  liveTasks: number;
+}
+
+/**
+ * Pure completion-card decision. Returns `null` when this task did not finish a
+ * coverage milestone (gaps remain, total unknown, or other tasks are still live),
+ * so the caller falls back to the single-episode message.
+ *
+ * Distinguishes "caught up to the observed aired boundary" (`已追平更新`, e.g. a
+ * 33-episode series still airing with 20-23 archived) from "whole series done"
+ * (`已全部完成`, have >= total). The card names the actual archived episodes
+ * instead of only counting them; when no episode number resolves it keeps the
+ * old count fallback.
+ *
+ * Multi-season limitation: the caller only passes the primary season's episodes
+ * (coverage is primary-season based), so numbers are never summed across seasons.
+ */
+export function buildCompletionCard(input: CompletionCardInput): string | null {
+  const { coverage, liveTasks } = input;
+  if (liveTasks > 0) return null;
+  if (!coverage.totalKnown || coverage.missingTotal > 0) return null;
+
+  const wholeSeries = coverage.have >= coverage.total;
+  // task-26: plain-text card, no error codes / technical terms.
+  const headline = wholeSeries
+    ? `✅ 《${input.dramaTitle}》已全部完成`
+    : `✅ 《${input.dramaTitle}》已追平更新`;
+
+  const episodes = [
+    ...new Set(
+      input.archivedEpisodes.filter((episode) => Number.isFinite(episode) && episode > 0),
+    ),
+  ].sort((left, right) => left - right);
+  if (episodes.length === 0) {
+    return `${headline}\n\n📺 共 ${coverage.have} 集已入库`;
+  }
+  return `${headline}\n\n📺 第 ${formatEpisodeRanges(episodes)} 集已入库（共 ${episodes.length} 集）`;
+}
+
+/**
+ * Archived episodes of the primary season limited to the tracked window
+ * `[start_episode .. min(total, knownAiredEpisode)]`, so the card only names
+ * episodes that count as "已入库" for this coverage.
+ */
+function completionCardEpisodes(dramaId: number, coverage: CoverageDTO): number[] {
+  const subscription = get<{ start_episode: number | null }>(
+    `SELECT start_episode FROM subscriptions
+      WHERE drama_id = ? AND kind = 'primary' ORDER BY id ASC LIMIT 1`,
+    dramaId,
+  );
+  const start = Math.max(1, Math.trunc(subscription?.start_episode ?? 1));
+  const aired = Math.max(0, Math.trunc(coverage.knownAiredEpisode));
+  const end = coverage.totalKnown && coverage.total > 0 ? Math.min(coverage.total, aired) : aired;
+  // Primary season only (see buildCompletionCard's multi-season note).
+  return queryArchivedEpisodeNumbers(dramaId, coverage.season).filter(
+    (episode) => episode >= start && episode <= end,
+  );
+}
+
 function milestoneText(
   task: TaskInfo,
   milestone: Milestone,
@@ -136,9 +205,15 @@ function milestoneText(
     );
     const remaining = Number(live?.n ?? 0);
     const coverage = task.drama_id === null ? null : computeDramaCoverage(task.drama_id);
-    if (coverage && coverage.totalKnown && coverage.missingTotal === 0 && remaining === 0) {
-      // task-26: plain-text card, no error codes / technical terms.
-      return `✅ 《${dramaTitle}》已全部完成\n\n📺 共 ${coverage.have} 集已入库`;
+    if (coverage) {
+      const card = buildCompletionCard({
+        dramaTitle,
+        coverage,
+        archivedEpisodes:
+          task.drama_id === null ? [] : completionCardEpisodes(task.drama_id, coverage),
+        liveTasks: remaining,
+      });
+      if (card) return card;
     }
     return `✅ 《${dramaTitle}》${label}已入库`;
   }

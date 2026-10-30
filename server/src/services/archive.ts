@@ -6,6 +6,7 @@ import { all, get, run } from '../db/index.ts';
 import { recordEvent } from '../events.ts';
 import { nowIso, newId, sha256File, safeUnlink } from '../lib/util.ts';
 import { archiveExtensionFor, probeMediaFile } from '../lib/media.ts';
+import { computeCoverage, deriveAiredBoundary } from './coverage.ts';
 import { getSettings, probeStorage } from './settings.ts';
 import {
   clearTaskArchiveProgress,
@@ -437,6 +438,52 @@ async function cleanupStaging(stagedPath: string): Promise<void> {
 }
 
 /**
+ * Keep `subscriptions.missing_json` in step with the media set right after an
+ * archive. Before this, the column kept whatever the last scan wrote, so the web
+ * "缺集" view could still list an episode that had just been archived while the
+ * QQ completion card said "已追平/已全部完成".
+ *
+ * Read-only boundary derivation (`deriveAiredBoundary`) and `computeCoverage`:
+ * no events, no scheduler cycles, no status writes — unlike catalog's
+ * `recomputeCoverage`. Primary subscription only; a drama without one (manual
+ * library entries) has nothing to refresh. Best-effort: a coverage failure must
+ * never turn a successful archive into an error.
+ *
+ * Multi-season limitation: coverage is primary-season based, so only the primary
+ * season's missing list is persisted.
+ */
+function refreshPrimarySubscriptionMissing(dramaId: number): void {
+  try {
+    const subscription = get<{ id: number; start_episode: number | null }>(
+      `SELECT id, start_episode FROM subscriptions
+        WHERE drama_id = ? AND kind = 'primary' ORDER BY id ASC LIMIT 1`,
+      dramaId,
+    );
+    if (!subscription) return;
+    const drama = get<{ total_episodes: number | null }>(
+      'SELECT total_episodes FROM dramas WHERE id = ?',
+      dramaId,
+    );
+    if (!drama) return;
+    const boundary = deriveAiredBoundary(dramaId);
+    const coverage = computeCoverage({
+      dramaId,
+      totalEpisodes: drama.total_episodes,
+      startEpisode: subscription.start_episode,
+      airedBoundary: boundary.boundary.boundary,
+      airedBoundarySource: boundary.boundary.source,
+    });
+    run(
+      'UPDATE subscriptions SET missing_json = ? WHERE id = ?',
+      JSON.stringify(coverage.missingEpisodes),
+      subscription.id,
+    );
+  } catch {
+    /* coverage refresh is best-effort; archive success must not depend on it */
+  }
+}
+
+/**
  * Run the whole archive pipeline for one verified staging file.
  * Applies task state transitions itself so the worker and the recovery path
  * share exactly one implementation.
@@ -672,6 +719,8 @@ export async function archiveTask(
       sha256: input.expectedSha256,
     },
   });
+  // Web「缺集」and the QQ completion card must agree immediately after archiving.
+  refreshPrimarySubscriptionMissing(episode.drama_id);
 
   return {
     kind: 'completed',

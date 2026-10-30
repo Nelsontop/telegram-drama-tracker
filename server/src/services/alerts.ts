@@ -16,6 +16,7 @@
 import { hostname } from 'node:os';
 import { all, get, getDb, isDbInitialized, run } from '../db/index.ts';
 import { recordEvent, subscribeEvents, type AppEvent } from '../events.ts';
+import { formatEpisodeRanges } from '../lib/episodes.ts';
 import { newId } from '../lib/util.ts';
 import { getSettings } from './settings.ts';
 import { sanitizeReplyText } from './qq/commands.ts';
@@ -620,25 +621,11 @@ export function buildDailyAdditions(
     }));
 }
 
-/** `[1,3,4,5]` → `1、3-5`; consecutive runs compress to `a-b`. */
-export function formatEpisodeRanges(episodes: number[]): string {
-  const sorted = [...new Set(episodes.filter((value) => Number.isFinite(value) && value > 0))].sort(
-    (a, b) => a - b,
-  );
-  const parts: string[] = [];
-  let index = 0;
-  while (index < sorted.length) {
-    const start = sorted[index]!;
-    let end = start;
-    while (index + 1 < sorted.length && sorted[index + 1] === end + 1) {
-      index += 1;
-      end = sorted[index]!;
-    }
-    parts.push(start === end ? String(start) : `${start}-${end}`);
-    index += 1;
-  }
-  return parts.join('、');
-}
+/**
+ * `formatEpisodeRanges` moved to `lib/episodes.ts` (shared with the QQ progress
+ * notifier); re-exported here so existing callers/tests keep their import path.
+ */
+export { formatEpisodeRanges } from '../lib/episodes.ts';
 
 /** One card line for a drama: movie → `《X》电影`, tv → `《X》第 3、5-7 集`. */
 export function formatDailyAdditionLine(addition: DailyAddition): string {

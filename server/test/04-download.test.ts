@@ -308,6 +308,63 @@ test('VS04: 手动下载候选 → 归档字节/哈希正确、media_files 写�
   }
 });
 
+test('VS04: 归档成功后立即刷新 subscriptions.missing_json（网页缺集与 QQ 完成卡一致）', async () => {
+  const content = video(1);
+  const scene = await createScene(
+    [
+      {
+        messageKey: '101',
+        attachmentKey: 'att-1',
+        fileName: 'ep01.mp4',
+        text: '第1集 1080p',
+        content,
+      },
+    ],
+    { totalEpisodes: 3 },
+  );
+  try {
+    // Enable the subscription so the web list counts its `missing_json`, but keep
+    // it far from due so the scheduler tick does not rescan/rewrite coverage.
+    getDb()
+      .prepare('UPDATE subscriptions SET enabled = 1, next_run_at = ? WHERE id = ?')
+      .run(new Date(Date.now() + 3600_000).toISOString(), scene.subscriptionId);
+    // Stale coverage written by an earlier scan: episode 1 is still listed as
+    // missing even though this test is about to archive it.
+    getDb()
+      .prepare('UPDATE subscriptions SET missing_json = ? WHERE id = ?')
+      .run(JSON.stringify([{ season: 1, episode: 1 }]), scene.subscriptionId);
+    const before = await scene.api.get('/api/dramas');
+    const beforeDrama = (before.body.dramas as any[]).find((drama) => drama.id === scene.dramaId);
+    assert.equal(beforeDrama?.progress?.missing, 1, 'precondition: stale missing_json is visible');
+
+    const created = await scene.api.post(`/api/candidates/${scene.candidateIds['att-1']}/download`);
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const taskId = created.body.task.id as number;
+    await scene.tick();
+
+    const detail = await scene.api.get(`/api/tasks/${taskId}`);
+    assert.equal(detail.body.task.state, 'completed', JSON.stringify(detail.body));
+
+    const stored = getDb()
+      .prepare('SELECT missing_json FROM subscriptions WHERE id = ?')
+      .get(scene.subscriptionId) as { missing_json: string };
+    const missing = JSON.parse(stored.missing_json) as { season: number; episode: number }[];
+    assert.deepEqual(
+      missing.filter((entry) => entry.episode === 1),
+      [],
+      'archived episode must disappear from missing_json immediately',
+    );
+    // Only episode 1 is aired (observed boundary); episode 2-3 are not missing.
+    assert.deepEqual(missing, []);
+
+    const after = await scene.api.get('/api/dramas');
+    const afterDrama = (after.body.dramas as any[]).find((drama) => drama.id === scene.dramaId);
+    assert.equal(afterDrama?.progress?.missing, 0, 'web 缺集 count must agree right away');
+  } finally {
+    await scene.close();
+  }
+});
+
 test('VS04: 伪装媒体（无 MP4/MKV 头）不发布、不写库存、进入 needs_review', async () => {
   const fake = Buffer.concat([
     Buffer.from('just some text pretending to be a video. '),

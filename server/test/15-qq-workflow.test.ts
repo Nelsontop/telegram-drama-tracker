@@ -943,7 +943,11 @@ test('QQ02: 入库进展主动消息（单集/全部完成）+ 去重与节流',
     const complete = scene.fake.sent.find(
       (item) => item.kind === 'active' && item.text.includes('全部完成'),
     );
-    assert.equal(complete?.text, '✅ 《测试剧》已全部完成\n\n📺 共 2 集已入库', JSON.stringify(complete));
+    assert.equal(
+      complete?.text,
+      '✅ 《测试剧》已全部完成\n\n📺 第 1-2 集已入库（共 2 集）',
+      JSON.stringify(complete),
+    );
     assert.doesNotMatch(complete?.text ?? '', /\*\*|```|【P/);
 
     // Direct duplicate event: same milestone must not be sent twice.

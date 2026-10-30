@@ -244,6 +244,23 @@ function queryArchivedEpisodes(dramaId: number, season: number): Set<number> {
   return new Set(rows.map((row) => Number(row.episode_number)));
 }
 
+/**
+ * Sorted distinct episode numbers of `season` that already have a usable
+ * archived file (same `verify_state <> 'missing'` rule as coverage).
+ *
+ * Used by the QQ completion card so it can name the episodes instead of only
+ * counting them. Multi-season limitation: coverage is primary-season based, so
+ * this returns one season only — callers must pass `coverage.season` and must
+ * not sum numbers across seasons.
+ */
+export function queryArchivedEpisodeNumbers(
+  dramaId: number,
+  season?: number | null,
+): number[] {
+  const target = season ?? primarySeason(dramaId);
+  return [...queryArchivedEpisodes(dramaId, target)].sort((left, right) => left - right);
+}
+
 interface DramaStateRow {
   id: number;
   status: string;
