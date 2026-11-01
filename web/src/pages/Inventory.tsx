@@ -353,15 +353,7 @@ export function InventoryPage() {
       <AsyncSection loading={library.loading} error={library.error} onRetry={library.reload}>
         {groups.length === 0 ? (
           <Card>
-            <EmptyState
-              icon="inventory"
-              title="媒体库为空"
-              action={
-                <Link className="btn btn-secondary" to="/import">
-                  导入旧项目
-                </Link>
-              }
-            />
+            <EmptyState icon="inventory" title="媒体库为空" />
           </Card>
         ) : views.length === 0 ? (
           <Card>

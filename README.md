@@ -6,12 +6,12 @@
 
 > 本仓库正在把旧的 Windows 单剧脚本改造成「NAS 常驻 + 网页管理」的新系统。本节是新系统的
 > 运行方式；**再往下的章节是旧 Windows 脚本的历史说明（旧脚本已于 2026-10-27 移除，仅作迁移对照）**，
-> 新系统验收前不要让两个执行器同时写同一个媒体目录（切换步骤见旧数据导入）。
+> 新系统验收前不要让两个执行器同时写同一个媒体目录。
 
 ### 组成
 
 - 后端 `server/src/`：Fastify 5 + Node 24 原生 TypeScript（strip-only）+ `node:sqlite`；API、下载 worker、
-  调度、备份/恢复、旧项目导入。默认端口 `8787`。
+  调度、备份/恢复。默认端口 `8787`。
 - 前端 `web/src/`：React 19 + Vite，iOS 风格；构建产物输出 `public/`，生产模式由后端同源提供并做 SPA 回退。
 - Telegram 接入：Playwright + 专用无头 Chromium 承载官方 Web K（受控测试用 mock 适配器；真实扫码仍需人工验收）。
 - 存储：SQLite 业务库在数据目录（本地文件系统），视频在媒体目录；二者分离，备份不含视频。
@@ -75,26 +75,11 @@ docker compose up -d --build
 不能放在远程 SMB/NFS 上。**注意：当前未在真实 Docker/NAS 上构建验证**，状态见
 [验证记录](docs/implementation/verification.md)。
 
-### 旧项目导入（VS08）
+### 旧项目导入（已移除，2026-11-01）
 
-**仓库不再内置旧 JSON 样本**（`config.json` / `episodes.json` / `state.json` /
-`archive-state.json` 已于 2026-10-27 清理时删除）。导入时请把旧 JSON 放到任意可访问目录
-（如仓库外的 `legacy-data/`，容器内建议 `/config/legacy`），并把该目录传给导入接口/页面：
-
-- 网页「导入」页先 dry-run 预览（不写库），或 `GET /api/import/legacy/preview?dir=/config/legacy`；
-- `POST /api/import/legacy/run { dir, confirm: true }` 正式导入；同一输入（目录 + 旧 JSON 哈希）
-  重复导入返回原批次，不重复建剧/集/媒体。
-- 未显式传 `dir` 时预览会回退到默认目录；仓库根已无旧 JSON，会返回“没有可识别的旧项目数据文件”，
-  属预期，请改用 `dir` 指定包含旧 JSON 的目录。
-
-认领规则：只有「文件存在 + 大小一致 + 旧记录可信 SHA-256 与实际文件一致」才记为已入库；
-缺文件、缺哈希、state 与 archive-state 记录冲突一律进入待核对；旧 JSON 与旧视频只读，
-不移动、不改名；导入的订阅默认未启用，需人工确认后开启。切换写入方前务必停掉旧调度与旧归档执行器。
-
-预览扫描有边界：只扫描当前媒体根与可本地解析的旧媒体根，显式跳过 `node_modules`、`.venv`、
-`.git`、`research`、`artifacts`、`public`、`data`、`docs`、`web`、`server`、`tools`、`scripts` 等目录，
-最多索引 5000 个媒体文件（超出会截断并在 `warnings` 说明）；不可达的 UNC/NAS 路径不会被主动探测，
-旧文件按文件名映射到当前媒体目录。响应中的 `scan` 字段可查看本次扫描的根与文件数。
+旧版 JSON 一次性迁移（VS08 的 `/import` 页面与 `/api/import/*` 接口）已随导入场景下线一起删除：
+当前部署没有历史数据需要导入。`import_batches` / `import_mappings` 表结构保留，仅用于只读保留既有
+批次记录；如将来仍要迁移旧项目，需要从 git 历史恢复该切片后重新接入。
 
 ### 备份 / 恢复（VS09）
 

@@ -235,13 +235,13 @@ partial 暂存（无 sha / 大小不符 / 文件缺失）。归档 copy/目标�
 
 ---
 
-## 6. VS08：旧项目导入（owner: integration）
+## 6. VS08：旧项目导入（已于 2026-11-01 移除）
 
-- `GET /api/import/legacy/preview?dir=`（`dir` 指向包含 4 个旧 JSON 的目录；不传时回退 `APP_LEGACY_DIR`/仓库根。**仓库不再内置旧 JSON 样本**，逐日清理后默认目录为空，应显式传 `dir`）→ dry-run：解析 `config.json`、`episodes.json`、`state.json`、`archive-state.json` + 扫描媒体目录，返回 `{dryRun:true, sources:[], dramas:[], media:[{path,size,sha256|null,verified}], conflicts:[], warnings:[]}`；不写库。
-- `POST /api/import/legacy/run` body `{dir?, dryRun?:boolean, confirm:true}` → 写 `import_batches`（`idempotency_key` 基于目录+文件哈希），幂等；已存在文件认领规则：文件存在且大小一致 + 有可信 sha256 记录（旧 JSON 或现算）→ `media_files`；仅大小一致无哈希 → 待核对（不认领）；路径不存在 → 待核对。返回 `{batchId, summary, mappings}`。
-- `GET /api/import/batches` → 批次列表。
-
-测试（`08-import.test.ts`）：用自建夹具旧目录（与旧项目 JSON 结构一致，不依赖仓库根样本）dry-run 不写库；正式导入建剧/媒体/订阅；重复导入幂等；JSON 冲突与缺文件进入待核对；旧文件哈希不变。
+- `GET /api/import/legacy/preview`、`POST /api/import/legacy/run`、`GET /api/import/batches` 及前端
+  `/import` 页面已删除，请求这些路径返回 404（契约不再覆盖）。
+- `import_batches` / `import_mappings` 两张表保留，既有批次记录只读保留；不写迁移、不删表。
+- 移除理由：当前部署没有需要迁移的历史数据；如将来需要，可从 git 历史恢复该切片后重新接入并补测试。
+- 原切片测试 `08-import.test.ts` 随功能删除；删除前基线为 539 通过（含 08 的用例），删除后全量用例数相应减少。
 
 ## 7. VS09：备份与恢复（owner: integration）
 
@@ -267,6 +267,6 @@ partial 暂存（无 sha / 大小不符 / 文件缺失）。归档 copy/目标�
 
 ## 9. 前端（owner: frontend）
 
-React 19 + Vite，`web/` 目录，API 客户端统一放 `web/src/api.ts`（自动带 `x-dsh-client: web`、cookie）。路由用 `history` 手写简易路由（不新增依赖）。页面：首次初始化、登录、首页、追剧库、剧集详情（规则/预览/候选/集数/文件）、任务中心、来源管理（Telegram 扫码轮询/频道/诊断）、媒体库存、导入、备份、设置。iOS 风格：系统字体、分组列表、大标题、底部 Tab（首页/追剧/任务/设置）、深色模式、44px 触控目标、空状态/错误状态齐全；SSE 进度 + 定时拉取兜底。
+React 19 + Vite，`web/` 目录，API 客户端统一放 `web/src/api.ts`（自动带 `x-dsh-client: web`、cookie）。路由用 `history` 手写简易路由（不新增依赖）。页面：首次初始化、登录、首页、追剧库、剧集详情（规则/预览/候选/集数/文件）、任务中心、来源管理（Telegram 扫码轮询/频道/诊断）、媒体库存、备份、设置。iOS 风格：系统字体、分组列表、大标题、底部 Tab（首页/追剧/任务/设置）、深色模式、44px 触控目标、空状态/错误状态齐全；SSE 进度 + 定时拉取兜底。
 
 构建产物输出到 `public/`（`npm run build:web` 已配置）。前端只读 API；不得直接访问数据库。

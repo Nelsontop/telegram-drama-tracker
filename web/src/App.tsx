@@ -27,9 +27,6 @@ const SourcesPage = lazy(() =>
 const InventoryPage = lazy(() =>
   import('./pages/Inventory.tsx').then((module) => ({ default: module.InventoryPage })),
 );
-const ImportPage = lazy(() =>
-  import('./pages/Import.tsx').then((module) => ({ default: module.ImportPage })),
-);
 const BackupPage = lazy(() =>
   import('./pages/Backup.tsx').then((module) => ({ default: module.BackupPage })),
 );
@@ -51,7 +48,6 @@ function routeTitle(path: string): string {
   if (path === '/tasks') return '任务';
   if (path === '/sources') return '来源';
   if (path === '/inventory') return '媒体库';
-  if (path === '/import') return '导入';
   if (path === '/backup') return '备份';
   if (path === '/settings') return '设置';
   return '未找到页面';
@@ -68,7 +64,6 @@ function RouteContent({ path }: { path: string }) {
   if (path === '/tasks') return <TasksPage />;
   if (path === '/sources') return <SourcesPage />;
   if (path === '/inventory') return <InventoryPage />;
-  if (path === '/import') return <ImportPage />;
   if (path === '/backup') return <BackupPage />;
   if (path === '/settings') return <SettingsPage />;
   return <NotFoundPage />;

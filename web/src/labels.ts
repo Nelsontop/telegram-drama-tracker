@@ -102,18 +102,6 @@ export function backupStateMeta(value?: string | null): StatusMeta {
   return pick(BACKUP_STATES, value);
 }
 
-const IMPORT_STATES: Record<string, StatusMeta> = {
-  completed: { label: '已完成', tone: 'green' },
-  running: { label: '导入中', tone: 'blue' },
-  failed: { label: '失败', tone: 'red' },
-  dry_run: { label: '预览', tone: 'blue' },
-  pending: { label: '等待中', tone: 'orange' },
-};
-
-export function importStateMeta(value?: string | null): StatusMeta {
-  return pick(IMPORT_STATES, value);
-}
-
 const SEVERITIES: Record<string, StatusMeta> = {
   info: { label: '信息', tone: 'blue' },
   warning: { label: '提醒', tone: 'orange' },
