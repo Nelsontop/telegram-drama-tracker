@@ -402,7 +402,7 @@ test('旧海报索引损坏：保留文件并记录 warning，不抛出', async 
 const MIGRATION_017 = '017_drop_legacy_json.sql';
 const MIGRATION_019 = '019_drop_candidate_intent_revision_json.sql';
 /** Latest migration of the production sequence (bumped when a new one is added). */
-const MIGRATION_LATEST = '022_movie_completion.sql';
+const MIGRATION_LATEST = '023_auto_switch_source.sql';
 
 function tableColumns(db: DatabaseSync, table: string): string[] {
   return (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map(
@@ -534,7 +534,7 @@ test('迁移 017：删除旧 JSON 列与 settings 表，新表数据和审计 JS
   }
 });
 
-test('生产迁移序列跑到 022：schema 版本与新表存在，旧列不存在', async () => {
+test('生产迁移序列跑到 023：schema 版本与新表存在，旧列不存在', async () => {
   const t = await createTestApp({ initialized: true });
   try {
     assert.equal(schemaVersion(), MIGRATION_LATEST);

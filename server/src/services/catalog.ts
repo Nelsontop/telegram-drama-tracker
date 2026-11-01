@@ -73,6 +73,11 @@ interface SubscriptionRow {
   kind: string;
   /** Temporary bypass of the global minimum download size floor (migration 020). */
   allow_small_files: number;
+  /** Automatic source-switch bookkeeping (migration 023; scheduler writes it). */
+  auto_switch_probe_at: string | null;
+  auto_switch_seen_max: number;
+  auto_switch_at: string | null;
+  auto_switch_count: number;
   created_at: string;
   updated_at: string;
 }
@@ -950,6 +955,7 @@ export function saveSubscription(dramaId: number, input: SubscriptionInput): Sub
             SET kind = 'primary', source_id = ?,
                 quality_pref = ?, start_episode = ?, schedule_interval_seconds = ?,
                 timezone = ?, enabled = ?, rule_version = ?, allow_small_files = ?,
+                auto_switch_probe_at = NULL, auto_switch_seen_max = 0,
                 updated_at = ?
           WHERE id = ? AND kind = 'fallback'`,
         input.sourceId,
@@ -1030,6 +1036,15 @@ export function saveSubscription(dramaId: number, input: SubscriptionInput): Sub
       insertSubscriptionRevision(existing.id, ruleVersion, input, now);
     }
     if (existing.source_id !== input.sourceId) {
+      // A manual source change restarts the automatic switch bookkeeping: the new
+      // channel is the baseline again (`auto_switch_at/count` stay as history).
+      run(
+        `UPDATE subscriptions
+            SET auto_switch_probe_at = NULL, auto_switch_seen_max = 0, updated_at = ?
+          WHERE id = ?`,
+        now,
+        existing.id,
+      );
       // Old candidates point at messages of another channel; keep human decisions,
       // drop machine verdicts so a new preview can rebuild them.
       run(

@@ -41,7 +41,7 @@ import {
 
 const migrationsDir = path.join(import.meta.dirname, '..', 'src', 'db', 'migrations');
 const MIGRATION_022 = '022_movie_completion.sql';
-const MIGRATION_LATEST = MIGRATION_022;
+const MIGRATION_LATEST = '023_auto_switch_source.sql';
 const PASSWORD = 'test-password-123';
 const CHANNEL_KEY = 'movie-completion-channel';
 
@@ -538,7 +538,7 @@ test('归档链路：电影入库后 status=completed 并写 1 条自动完结�
 /* production migration sequence                                       */
 /* ------------------------------------------------------------------ */
 
-test('生产迁移序列跑到 022：schema 版本为 022_movie_completion.sql', async () => {
+test('生产迁移序列跑到 023：schema 版本为 023_auto_switch_source.sql', async () => {
   const t = await createTestApp({ initialized: true });
   try {
     assert.equal(schemaVersion(), MIGRATION_LATEST);

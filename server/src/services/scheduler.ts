@@ -4,7 +4,7 @@ import { all, get, run, transaction } from '../db/index.ts';
 import { recordEvent } from '../events.ts';
 import { nowIso } from '../lib/util.ts';
 import { getAdapter } from '../runtime.ts';
-import type { WebMessage } from '../adapters/types.ts';
+import { isAdapterError, type WebAdapter, type WebMessage } from '../adapters/types.ts';
 import { createTask, isMaintenanceActive, transitionTask, type TaskDTO, type TaskRow } from './task-queue.ts';
 import { computeCoverage, syncAiredCompletion } from './coverage.ts';
 import {
@@ -19,6 +19,7 @@ import {
   compareCandidatesByPreference,
   matchMessage,
   normalizeQuality,
+  qualityRank,
   type MatchContext,
   type MatchRules,
   type Quality,
@@ -59,6 +60,14 @@ export interface SubscriptionRow {
   kind: string;
   /** Temporary bypass of the global minimum download size floor (migration 020). */
   allow_small_files: number;
+  /** Last automatic source-switch probe, ISO (migration 023; cooldown anchor). */
+  auto_switch_probe_at: string | null;
+  /** Highest episode the current source was ever seen at (migration 023, monotonic). */
+  auto_switch_seen_max: number;
+  /** Last successful automatic switch, ISO (migration 023, history only). */
+  auto_switch_at: string | null;
+  /** Successful automatic switches (migration 023, history only). */
+  auto_switch_count: number;
   created_at: string;
   updated_at: string;
 }
@@ -118,6 +127,34 @@ function clampEnvInt(name: string, fallback: number, min: number, max: number): 
 function fallbackMaxSources(): number {
   return clampEnvInt('FALLBACK_MAX_SOURCES', 2, 1, 5);
 }
+
+/* ------------------------------------------- automatic source switch (023) */
+
+/**
+ * Automatic source switch (docs/implementation/auto-switch-source-plan.md).
+ *
+ * All three knobs are read at call time (same convention as the catch-up knobs
+ * above) so tests and an operator can tune behaviour without a redeploy; the
+ * only persistent state lives in the `subscriptions.auto_switch_*` columns.
+ */
+function autoSwitchSourceEnabled(): boolean {
+  const raw = process.env.AUTO_SWITCH_SOURCE;
+  if (raw === undefined || raw.trim() === '') return true;
+  return !['0', 'false', 'off', 'no'].includes(raw.trim().toLowerCase());
+}
+
+/** Minimum interval between two probes of the same subscription (default 6h). */
+function autoSwitchCooldownSeconds(): number {
+  return clampEnvInt('AUTO_SWITCH_COOLDOWN_SECONDS', 21600, 300, 604800);
+}
+
+/** Other sources probed per lag (default 3). */
+function autoSwitchMaxSources(): number {
+  return clampEnvInt('AUTO_SWITCH_MAX_SOURCES', 3, 1, 5);
+}
+
+/** One search page per query: discovery, not a full channel sweep. */
+const AUTO_SWITCH_SEARCH_LIMIT = 50;
 
 /**
  * Target episodes of a fallback subscription (`subscription_fallback_episodes`).
@@ -1727,6 +1764,639 @@ export function startMovieDownload(
   };
 }
 
+/* --------------------------------------- automatic source switch (023) */
+
+/** Why the bound source looked lagging. */
+export type AutoSwitchMode = 'target_ahead' | 'stalled';
+
+/**
+ * Outcome code of one lag check. Exported for tests/diagnostics; only
+ * `'switched'` changes the subscription (the switch writes its own event).
+ */
+export type AutoSwitchReason =
+  | 'switched'
+  | 'disabled'
+  | 'already_running'
+  | 'not_eligible'
+  | 'nothing_covered'
+  | 'not_lagging'
+  | 'cooldown'
+  | 'no_candidate_source'
+  | 'no_better_source'
+  | 'lost_race'
+  | 'flood_wait'
+  | 'error';
+
+/** One probed source, as recorded in the switch event / result. */
+export interface AutoSwitchProbeSource {
+  sourceId: number;
+  sourceTitle: string;
+  /** Highest matched episode above the baseline. */
+  maxEpisode: number;
+  /** Accepted episode numbers above the baseline, ascending. */
+  episodes: number[];
+  /** Best quality rank among the accepted hits (0 = unlabelled). */
+  qualityRank: number;
+}
+
+export interface AutoSwitchResult {
+  switched: boolean;
+  reason: AutoSwitchReason;
+  mode: AutoSwitchMode | null;
+  fromSourceId: number | null;
+  toSourceId: number | null;
+  /** Highest episode of the *current* source (matched/confirmed candidates). */
+  fromMax: number;
+  /** Highest episode found on the winning source. */
+  toMax: number;
+  /** Only hits above this episode may win (`max(coveredMax, currentMax)`). */
+  baseline: number;
+  /** Episodes the new source adds (ascending). */
+  episodes: number[];
+  /** Every probed source (source id order). */
+  probe: AutoSwitchProbeSource[];
+  /** Statistics of the immediate re-scan on the new source (merged into the tick). */
+  rescan: { scanned: number; ingested: number; tasksCreated: number };
+}
+
+/** Source row shape the probe needs (`channel_key` for the search call). */
+interface AutoSwitchSource {
+  id: number;
+  title: string;
+  channel_key: string;
+}
+
+/** One accepted search hit: the message plus its episode/quality. */
+interface AutoSwitchHit {
+  message: WebMessage;
+  episode: number;
+  quality: number;
+}
+
+interface AutoSwitchSourceHit extends AutoSwitchProbeSource {
+  /** Seed messages of this source (`matched` hits above the baseline). */
+  messages: WebMessage[];
+}
+
+interface AutoSwitchProbeOutcome {
+  hits: AutoSwitchSourceHit[];
+  /** Telegram told us to back off: stop probing immediately. */
+  floodWait: boolean;
+}
+
+/**
+ * Re-entrancy guard: the automatic switch kicks off an immediate re-scan of the
+ * new source, and that re-scan must never probe again (one switch per tick).
+ */
+const autoSwitchInFlight = new Set<number>();
+
+function emptyAutoSwitchResult(reason: AutoSwitchReason): AutoSwitchResult {
+  return {
+    switched: false,
+    reason,
+    mode: null,
+    fromSourceId: null,
+    toSourceId: null,
+    fromMax: 0,
+    toMax: 0,
+    baseline: 0,
+    episodes: [],
+    probe: [],
+    rescan: { scanned: 0, ingested: 0, tasksCreated: 0 },
+  };
+}
+
+/**
+ * Automatic primary-source switch (plan §2–§4).
+ *
+ * Called after a scheduled scan succeeded. If the bound source lags behind the
+ * aired boundary (`target_ahead`) or stopped growing (`stalled`), the other
+ * configured sources are searched once; the source that is furthest ahead is
+ * persisted on the subscription ("fixed") and re-scanned immediately so the new
+ * episodes are queued in the same tick.
+ *
+ * Never throws: probe/rescan problems are recorded as warning events so a
+ * Telegram hiccup cannot fail the whole scheduler tick.
+ */
+export async function autoSwitchLaggingSource(
+  subscriptionId: number,
+  now: Date = new Date(),
+): Promise<AutoSwitchResult> {
+  if (!autoSwitchSourceEnabled()) return emptyAutoSwitchResult('disabled');
+  if (autoSwitchInFlight.has(subscriptionId)) return emptyAutoSwitchResult('already_running');
+  autoSwitchInFlight.add(subscriptionId);
+  try {
+    return await checkAndSwitchLaggingSource(subscriptionId, now);
+  } catch (error) {
+    const message = (error as Error)?.message ?? String(error);
+    recordEvent({
+      category: 'scheduler',
+      severity: 'warning',
+      refType: 'subscription',
+      refId: subscriptionId,
+      message: `订阅 #${subscriptionId} 自动换源检查失败：${message}`,
+    });
+    return emptyAutoSwitchResult('error');
+  } finally {
+    autoSwitchInFlight.delete(subscriptionId);
+  }
+}
+
+/** Highest episode of one source for this subscription (matched/confirmed only). */
+function maxMatchedEpisodeOfSource(subscriptionId: number, sourceId: number): number {
+  const row = get<{ ep: number | null }>(
+    `SELECT MAX(episode_number) AS ep FROM candidates
+      WHERE subscription_id = ? AND source_id = ? AND episode_number IS NOT NULL
+        AND (verdict = 'matched' OR review_state = 'confirmed')`,
+    subscriptionId,
+    sourceId,
+  );
+  const value = row?.ep ?? null;
+  return typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : 0;
+}
+
+/**
+ * Highest archived episode of a drama (any source).
+ *
+ * "Archived" follows the coverage/reconcile rule (`verify_state <> 'missing'`):
+ * a row whose file disappeared is not a usable episode, so it must not raise the
+ * baseline and hide a genuine source lag.
+ */
+function maxArchivedEpisode(dramaId: number): number {
+  const row = get<{ ep: number | null }>(
+    `SELECT MAX(e.episode_number) AS ep
+       FROM media_files m JOIN episodes e ON e.id = m.episode_id
+      WHERE m.drama_id = ? AND m.verify_state <> 'missing'`,
+    dramaId,
+  );
+  const value = row?.ep ?? null;
+  return typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : 0;
+}
+
+/** Highest episode of a non-retired task of a drama (any source). */
+function maxActiveTaskEpisode(dramaId: number): number {
+  const row = get<{ ep: number | null }>(
+    `SELECT MAX(e.episode_number) AS ep
+       FROM download_tasks t JOIN episodes e ON e.id = t.episode_id
+      WHERE t.drama_id = ? AND t.state NOT IN ('failed', 'cancelled')`,
+    dramaId,
+  );
+  const value = row?.ep ?? null;
+  return typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : 0;
+}
+
+/**
+ * Aired target of the drama (`null` = unknown, the only case where `stalled`
+ * applies): a manual `aired_episodes` always wins; a completed drama knows its
+ * total; anything else cannot say what "latest" means.
+ */
+function autoSwitchTarget(airedEpisodes: number | null, drama: DramaRow): number | null {
+  const aired = Number(airedEpisodes ?? 0);
+  if (Number.isFinite(aired) && aired > 0) return Math.trunc(aired);
+  if (
+    drama.status === 'completed' &&
+    drama.total_episodes !== null &&
+    Number(drama.total_episodes) > 0
+  ) {
+    return Math.trunc(Number(drama.total_episodes));
+  }
+  return null;
+}
+
+/**
+ * `target_ahead`: we know what has aired and the current source is behind it.
+ * `stalled`: nothing tells us the latest episode, so a source that has not grown
+ * since the last scan (`seenMax`) is suspected of lagging — the cooldown check
+ * keeps this from probing every tick.
+ */
+function resolveAutoSwitchMode(input: {
+  target: number | null;
+  coveredMax: number;
+  currentMax: number;
+  seenMax: number;
+  totalEpisodes: number | null;
+}): AutoSwitchMode | null {
+  if (input.target !== null) {
+    return input.target > input.coveredMax ? 'target_ahead' : null;
+  }
+  if (input.currentMax <= 0) return null;
+  const total = input.totalEpisodes === null ? null : Number(input.totalEpisodes);
+  if (total !== null && input.currentMax >= total) return null;
+  // Growth on the current source means it is alive: no reason to probe yet.
+  if (input.currentMax > input.seenMax) return null;
+  return 'stalled';
+}
+
+/** `true` when enough time passed since the last probe (or there was none). */
+function autoSwitchCooldownElapsed(probeAt: string | null, now: Date): boolean {
+  if (probeAt === null || probeAt.trim() === '') return true;
+  const last = Date.parse(probeAt);
+  if (!Number.isFinite(last)) return true;
+  return now.getTime() - last >= autoSwitchCooldownSeconds() * 1000;
+}
+
+/**
+ * Sources eligible for a switch: not the current one, healthy, and without any
+ * subscription row of this drama (`UNIQUE(drama_id, source_id)` would otherwise
+ * collide; a per-episode fallback row counts too).
+ */
+function autoSwitchCandidateSources(dramaId: number, currentSourceId: number): AutoSwitchSource[] {
+  return all<AutoSwitchSource>(
+    `SELECT s.id, s.title, s.channel_key
+       FROM sources s
+      WHERE s.id <> ?
+        AND COALESCE(s.health, '') <> 'reauth_required'
+        AND NOT EXISTS (
+          SELECT 1 FROM subscriptions sub WHERE sub.drama_id = ? AND sub.source_id = s.id
+        )
+      ORDER BY s.id ASC
+      LIMIT ?`,
+    currentSourceId,
+    dramaId,
+    autoSwitchMaxSources(),
+  );
+}
+
+/** Search plan: title + aliases, de-duplicated, at most two queries (plan §3). */
+function autoSwitchQueries(drama: DramaRow): string[] {
+  const queries: string[] = [];
+  const seen = new Set<string>();
+  for (const candidate of [drama.title, ...dramaAliases(drama.id)]) {
+    const value = String(candidate ?? '').trim();
+    const key = value.toLowerCase();
+    if (value === '' || seen.has(key)) continue;
+    seen.add(key);
+    queries.push(value);
+    if (queries.length >= 2) break;
+  }
+  return queries;
+}
+
+/**
+ * One search page per query on one source. The matcher context (keywords,
+ * quality, size, season/episode rules) is the same one the normal scan uses, so
+ * a probe can never accept something the scan itself would reject.
+ */
+async function searchSourceForAutoSwitch(
+  adapter: WebAdapter,
+  context: MatchContext,
+  source: AutoSwitchSource,
+  queries: string[],
+  baseline: number,
+): Promise<AutoSwitchHit[]> {
+  const hits = new Map<string, AutoSwitchHit>();
+  for (const query of queries) {
+    const page = await adapter.search({
+      channelKey: source.channel_key,
+      query,
+      cursor: null,
+      limit: AUTO_SWITCH_SEARCH_LIMIT,
+    });
+    for (const message of page.messages) {
+      for (const attachment of message.attachments) {
+        const decision = matchMessage(context, message, {
+          attachmentKey: attachment.attachmentKey,
+          fileName: attachment.fileName ?? '',
+          sizeBytes: attachment.sizeBytes ?? null,
+        });
+        const episode = decision.episodeNumber;
+        if (decision.verdict !== 'matched' || episode === null || episode <= baseline) continue;
+        const quality = qualityRank(decision.quality);
+        const existing = hits.get(message.messageKey);
+        // The same message can show up for both queries (title + alias): keep
+        // the best rated attachment instead of counting it twice.
+        if (!existing || quality > existing.quality) {
+          hits.set(message.messageKey, { message, episode, quality });
+        }
+      }
+    }
+  }
+  return [...hits.values()];
+}
+
+/**
+ * Aggregate the accepted hits of one source into the comparable probe shape.
+ * Returns `null` when the source had no accepted hit (it is still reported as a
+ * probed source with `maxEpisode: 0`, so the audit shows what was searched).
+ */
+function rankAutoSwitchHits(
+  source: AutoSwitchSource,
+  hits: AutoSwitchHit[],
+): AutoSwitchSourceHit | null {
+  if (hits.length === 0) return null;
+  const episodes = [...new Set(hits.map((hit) => hit.episode))].sort((left, right) => left - right);
+  return {
+    sourceId: source.id,
+    sourceTitle: source.title,
+    maxEpisode: episodes[episodes.length - 1] as number,
+    episodes,
+    qualityRank: hits.reduce((best, hit) => Math.max(best, hit.quality), 0),
+    messages: hits.map((hit) => hit.message),
+  };
+}
+
+/**
+ * Probe every candidate source. A failing source is skipped (warning event);
+ * `flood_wait` aborts the whole probe because the next calls would only make
+ * Telegram angrier.
+ */
+async function probeAutoSwitchSources(
+  subscription: SubscriptionRow,
+  drama: DramaRow,
+  sources: AutoSwitchSource[],
+  baseline: number,
+): Promise<AutoSwitchProbeOutcome> {
+  const adapter = getAdapter();
+  const context = buildMatchContext(subscription, drama);
+  const queries = autoSwitchQueries(drama);
+  const hits: AutoSwitchSourceHit[] = [];
+  for (const source of sources) {
+    try {
+      const matches = await searchSourceForAutoSwitch(adapter, context, source, queries, baseline);
+      // Every probed source is reported (zero matches included): the event then
+      // proves which sources were searched, not only which ones had hits.
+      hits.push(
+        rankAutoSwitchHits(source, matches) ?? {
+          sourceId: source.id,
+          sourceTitle: source.title,
+          maxEpisode: 0,
+          episodes: [],
+          qualityRank: 0,
+          messages: [],
+        },
+      );
+    } catch (error) {
+      const message = (error as Error)?.message ?? String(error);
+      if (isAdapterError(error) && error.code === 'flood_wait') {
+        recordEvent({
+          category: 'scheduler',
+          severity: 'warning',
+          refType: 'subscription',
+          refId: subscription.id,
+          message: `订阅 #${subscription.id} 自动换源探测被限流中止（来源「${source.title}」）：${message}`,
+          data: { subscriptionId: subscription.id, dramaId: drama.id, sourceId: source.id },
+        });
+        return { hits, floodWait: true };
+      }
+      recordEvent({
+        category: 'scheduler',
+        severity: 'warning',
+        refType: 'subscription',
+        refId: subscription.id,
+        message: `订阅 #${subscription.id} 自动换源探测来源「${source.title}」失败：${message}`,
+        data: { subscriptionId: subscription.id, dramaId: drama.id, sourceId: source.id },
+      });
+    }
+  }
+  return { hits, floodWait: false };
+}
+
+/** Negative when `left` is the better source (see the comment for the order). */
+function compareAutoSwitchHits(left: AutoSwitchSourceHit, right: AutoSwitchSourceHit): number {
+  // Furthest ahead → more new episodes → better quality → smaller source id.
+  if (left.maxEpisode !== right.maxEpisode) return right.maxEpisode - left.maxEpisode;
+  if (left.episodes.length !== right.episodes.length) {
+    return right.episodes.length - left.episodes.length;
+  }
+  if (left.qualityRank !== right.qualityRank) return right.qualityRank - left.qualityRank;
+  return left.sourceId - right.sourceId;
+}
+
+function pickAutoSwitchWinner(hits: AutoSwitchSourceHit[]): AutoSwitchSourceHit | null {
+  let winner: AutoSwitchSourceHit | null = null;
+  for (const hit of hits) {
+    if (winner === null || compareAutoSwitchHits(hit, winner) < 0) winner = hit;
+  }
+  return winner;
+}
+
+/** Strip the seed messages from the probe entry recorded in the event/result. */
+function toProbeSummary(hit: AutoSwitchSourceHit): AutoSwitchProbeSource {
+  return {
+    sourceId: hit.sourceId,
+    sourceTitle: hit.sourceTitle,
+    maxEpisode: hit.maxEpisode,
+    episodes: [...hit.episodes],
+    qualityRank: hit.qualityRank,
+  };
+}
+
+/**
+ * Oldest hit as a numeric Telegram message id: the hourly backfill continues
+ * towards older history from there instead of re-sweeping the channel head.
+ * Non-numeric (fixture) keys are ignored — a bogus position would skip messages.
+ */
+function oldestNumericMid(messages: WebMessage[]): string | null {
+  let oldest: number | null = null;
+  for (const message of messages) {
+    const key = String(message.messageKey ?? '').trim();
+    if (!/^\d+$/.test(key)) continue;
+    const value = Number(key);
+    if (oldest === null || value < oldest) oldest = value;
+  }
+  return oldest === null ? null : String(oldest);
+}
+
+/** `9–10` for a contiguous span, `9、11` otherwise. */
+function episodeSpanLabel(episodes: number[]): string {
+  if (episodes.length === 0) return '无';
+  if (episodes.length === 1) return String(episodes[0]);
+  const contiguous = episodes.every(
+    (episode, index) => index === 0 || episode === (episodes[index - 1] as number) + 1,
+  );
+  return contiguous
+    ? `${episodes[0]}–${episodes[episodes.length - 1]}`
+    : episodes.join('、');
+}
+
+async function checkAndSwitchLaggingSource(
+  subscriptionId: number,
+  now: Date,
+): Promise<AutoSwitchResult> {
+  const subscription = get<SubscriptionRow>(
+    'SELECT * FROM subscriptions WHERE id = ?',
+    subscriptionId,
+  );
+  if (!subscription) return emptyAutoSwitchResult('not_eligible');
+  const drama = findDrama(subscription.drama_id);
+  if (!drama) return emptyAutoSwitchResult('not_eligible');
+  const mediaType = drama.media_type === 'movie' ? 'movie' : 'tv';
+  // Only a live TV tracking rule takes part: a movie is one resource, a paused
+  // (or dropped) drama needs no new episodes, and fallbacks are per-episode.
+  if (
+    subscription.kind !== 'primary' ||
+    subscription.enabled !== 1 ||
+    mediaType !== 'tv' ||
+    drama.status !== 'watching'
+  ) {
+    return emptyAutoSwitchResult('not_eligible');
+  }
+
+  const currentMax = maxMatchedEpisodeOfSource(subscription.id, subscription.source_id);
+  // Monotonic history (plan §2). Written on every scan so `stalled` compares
+  // against the last observation, not against whatever is currently stored.
+  const seenMax = Number(subscription.auto_switch_seen_max ?? 0);
+  run(
+    'UPDATE subscriptions SET auto_switch_seen_max = MAX(auto_switch_seen_max, ?) WHERE id = ?',
+    currentMax,
+    subscriptionId,
+  );
+
+  const coveredMax = Math.max(
+    currentMax,
+    maxArchivedEpisode(drama.id),
+    maxActiveTaskEpisode(drama.id),
+  );
+  const result: AutoSwitchResult = {
+    ...emptyAutoSwitchResult('not_lagging'),
+    fromSourceId: subscription.source_id,
+    fromMax: currentMax,
+    toMax: currentMax,
+    baseline: coveredMax,
+  };
+  // Nothing in the library at all: a brand-new subscription must not fan out a
+  // probe on its first scan (plan §2 gate 3).
+  if (coveredMax <= 0) return { ...result, reason: 'nothing_covered' };
+
+  const airedRow = get<{ aired_episodes: number | null }>(
+    'SELECT aired_episodes FROM dramas WHERE id = ?',
+    drama.id,
+  );
+  const target = autoSwitchTarget(airedRow?.aired_episodes ?? null, drama);
+  const mode = resolveAutoSwitchMode({
+    target,
+    coveredMax,
+    currentMax,
+    seenMax,
+    totalEpisodes: drama.total_episodes,
+  });
+  if (mode === null) return result;
+  const withMode: AutoSwitchResult = { ...result, mode };
+  if (!autoSwitchCooldownElapsed(subscription.auto_switch_probe_at, now)) {
+    return { ...withMode, reason: 'cooldown' };
+  }
+
+  const sources = autoSwitchCandidateSources(drama.id, subscription.source_id);
+  if (sources.length === 0) return { ...withMode, reason: 'no_candidate_source' };
+
+  const baseline = Math.max(coveredMax, currentMax);
+  const probe = await probeAutoSwitchSources(subscription, drama, sources, baseline);
+  const probed: AutoSwitchResult = {
+    ...withMode,
+    baseline,
+    probe: probe.hits.map(toProbeSummary),
+  };
+  if (probe.floodWait) {
+    // The cooldown must also cover an aborted probe: otherwise every tick would
+    // immediately hit the same flood wait again while Telegram is still angry.
+    run(
+      'UPDATE subscriptions SET auto_switch_probe_at = ? WHERE id = ?',
+      now.toISOString(),
+      subscriptionId,
+    );
+    return { ...probed, reason: 'flood_wait' };
+  }
+
+  const winner = pickAutoSwitchWinner(probe.hits);
+  if (!winner || winner.maxEpisode <= baseline) {
+    // No better source: only remember the probe. An info event every cooldown
+    // would be pure noise; probe failures already wrote their own warning.
+    run(
+      'UPDATE subscriptions SET auto_switch_probe_at = ? WHERE id = ?',
+      now.toISOString(),
+      subscriptionId,
+    );
+    return { ...probed, reason: 'no_better_source' };
+  }
+
+  const fromSourceTitle = findSource(subscription.source_id)?.title ?? `#${subscription.source_id}`;
+  const stamp = now.toISOString();
+  // Optimistic lock on `source_id`: a concurrent manual switch wins (we give up
+  // instead of overwriting the operator's choice).
+  const switched = transaction(() => {
+    const updated = run(
+      `UPDATE subscriptions
+          SET source_id = ?, auto_switch_at = ?, auto_switch_probe_at = ?,
+              auto_switch_seen_max = ?, auto_switch_count = auto_switch_count + 1,
+              updated_at = ?
+        WHERE id = ? AND source_id = ?`,
+      winner.sourceId,
+      stamp,
+      stamp,
+      Math.max(seenMax, winner.maxEpisode),
+      nowIso(),
+      subscriptionId,
+      subscription.source_id,
+    );
+    if (updated.changes !== 1) return false;
+    // Message ids belong to the channel: a position produced by channel A would
+    // make the next sweep of channel B skip everything.
+    run('DELETE FROM subscription_cursors WHERE subscription_id = ?', subscriptionId);
+    seedSubscriptionBackfill(subscriptionId, oldestNumericMid(winner.messages));
+    return true;
+  });
+  if (!switched) return { ...probed, reason: 'lost_race' };
+
+  const switchedResult: AutoSwitchResult = {
+    ...probed,
+    switched: true,
+    reason: 'switched',
+    toSourceId: winner.sourceId,
+    toMax: winner.maxEpisode,
+    episodes: [...winner.episodes],
+  };
+  recordEvent({
+    category: 'scheduler',
+    refType: 'subscription',
+    refId: subscriptionId,
+    message: `订阅 #${subscriptionId} 来源「${fromSourceTitle}」落后（最高 E${currentMax}），已自动切换并固定到「${winner.sourceTitle}」（最高 E${winner.maxEpisode}，命中第 ${episodeSpanLabel(winner.episodes)} 集）`,
+    data: {
+      subscriptionId,
+      dramaId: drama.id,
+      fromSourceId: subscription.source_id,
+      fromSourceTitle,
+      fromMax: currentMax,
+      toSourceId: winner.sourceId,
+      toSourceTitle: winner.sourceTitle,
+      toMax: winner.maxEpisode,
+      episodes: winner.episodes,
+      baseline,
+      mode,
+      probe: switchedResult.probe,
+    },
+  });
+
+  // Same tick hand-off: the new channel is searched-seeded, so its episodes get
+  // candidates and tasks now instead of on the next tick. A failure here must
+  // not undo the switch (the next tick simply scans the new source).
+  const refreshed = get<SubscriptionRow>(
+    'SELECT * FROM subscriptions WHERE id = ?',
+    subscriptionId,
+  );
+  if (!refreshed) return switchedResult;
+  try {
+    const outcome = await runSubscription(refreshed, now, {
+      seedMessages: winner.messages,
+      queueMissing: true,
+    });
+    switchedResult.rescan = {
+      scanned: outcome.scanned,
+      ingested: outcome.ingested,
+      tasksCreated: outcome.tasksCreated,
+    };
+  } catch (error) {
+    recordEvent({
+      category: 'scheduler',
+      severity: 'warning',
+      refType: 'subscription',
+      refId: subscriptionId,
+      message: `订阅 #${subscriptionId} 自动切换来源后重扫失败（来源已切换为「${winner.sourceTitle}」，下一轮继续）：${(error as Error)?.message ?? String(error)}`,
+      data: { subscriptionId, dramaId: drama.id, toSourceId: winner.sourceId },
+    });
+  }
+  return switchedResult;
+}
+
 /**
  * One scheduler tick: every due enabled subscription is scanned once.
  * A missed run is naturally caught up exactly once because `next_run_at` is
@@ -1756,6 +2426,24 @@ export async function tickScheduler(
       result.scanned += outcome.scanned;
       result.ingested += outcome.ingested;
       result.tasksCreated += outcome.tasksCreated;
+      // Lag check after a *successful* scan (plan §2). It has its own catch: a
+      // probe/limit problem must never turn the tick into an error.
+      try {
+        const auto = await autoSwitchLaggingSource(subscription.id, now);
+        if (auto.switched) {
+          result.scanned += auto.rescan.scanned;
+          result.ingested += auto.rescan.ingested;
+          result.tasksCreated += auto.rescan.tasksCreated;
+        }
+      } catch (error) {
+        recordEvent({
+          category: 'scheduler',
+          severity: 'warning',
+          refType: 'subscription',
+          refId: subscription.id,
+          message: `订阅 #${subscription.id} 自动换源检查异常（本轮跳过）：${(error as Error)?.message ?? String(error)}`,
+        });
+      }
     } catch (error) {
       result.errors += 1;
       const message = (error as Error).message;
