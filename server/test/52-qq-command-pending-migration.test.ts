@@ -28,7 +28,7 @@ import { createTestApp } from '../src/testing/harness.ts';
 const migrationsDir = path.join(import.meta.dirname, '..', 'src', 'db', 'migrations');
 const MIGRATION_021 = '021_qq_command_pending_state.sql';
 /** Latest migration of the production sequence (bumped when a new one is added). */
-const MIGRATION_LATEST = '022_movie_completion.sql';
+const MIGRATION_LATEST = '023_auto_switch_source.sql';
 const STAMP = '2026-11-01T00:00:00.000Z';
 
 type Dict = Record<string, unknown>;
@@ -477,7 +477,7 @@ test('迁移 021：删除命令级联清空四张待答子表', async () => {
 /* production sequence                                                 */
 /* ------------------------------------------------------------------ */
 
-test('生产迁移序列跑到 022：新列/新表存在，args_json 仍保留', async () => {
+test('生产迁移序列跑到 023：新列/新表存在，args_json 仍保留', async () => {
   const t = await createTestApp({ initialized: true });
   try {
     assert.equal(schemaVersion(), MIGRATION_LATEST);

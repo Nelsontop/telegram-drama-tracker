@@ -32,7 +32,7 @@ const migrationsDir = path.join(import.meta.dirname, '..', 'src', 'db', 'migrati
 const MIGRATION_018 = '018_candidate_intent_revision_tables.sql';
 const MIGRATION_019 = '019_drop_candidate_intent_revision_json.sql';
 /** Latest migration of the production sequence (bumped when a new one is added). */
-const MIGRATION_LATEST = '022_movie_completion.sql';
+const MIGRATION_LATEST = '023_auto_switch_source.sql';
 const STAMP = '2026-10-30T00:00:00.000Z';
 
 function migrationFilesBefore(target: string): string[] {
@@ -399,7 +399,7 @@ test('迁移 019：删除三个旧 JSON 列，数据与保留 JSON 列保持', a
   }
 });
 
-test('生产迁移序列跑到 022：业务 JSON 列全部消失，schema 版本为 022', async () => {
+test('生产迁移序列跑到 023：业务 JSON 列全部消失，schema 版本为 023', async () => {
   const t = await createTestApp({ initialized: true });
   try {
     assert.equal(schemaVersion(), MIGRATION_LATEST);
