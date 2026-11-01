@@ -524,10 +524,14 @@ async function previewDrama(
   };
 }
 
-async function listCandidates(id: number, reviewState?: string): Promise<CandidateDTO[]> {
+async function listCandidates(
+  id: number,
+  reviewState?: string,
+  verdict?: string,
+): Promise<CandidateDTO[]> {
   const data = await request<unknown>(
     'GET',
-    `/api/dramas/${id}/candidates${buildQuery({ reviewState })}`,
+    `/api/dramas/${id}/candidates${buildQuery({ reviewState, verdict })}`,
   );
   return unwrapList<CandidateDTO>(data, ['candidates']);
 }

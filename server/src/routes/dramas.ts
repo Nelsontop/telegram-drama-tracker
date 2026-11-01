@@ -73,6 +73,9 @@ const CONFIRM_REVIEW_STATES = ['confirmed'] as const;
 /** task-36 frontend contract: only these review-state filters are accepted. */
 const CANDIDATE_FILTER_STATES = ['needs_review', 'confirmed', 'rejected'] as const;
 
+/** Matcher outcomes accepted by `?verdict=` (excluded = hidden from the default tabs). */
+const CANDIDATE_VERDICTS = ['matched', 'needs_review', 'excluded', 'rejected'] as const;
+
 /** task-35: tv/movie classification vocabulary (unknown = not classified yet). */
 const DRAMA_MEDIA_TYPES = ['unknown', 'tv', 'movie'] as const;
 type DramaMediaType = (typeof DRAMA_MEDIA_TYPES)[number];
@@ -519,16 +522,22 @@ export function register(app: FastifyInstance): void {
   app.get('/api/dramas/:id/candidates', async (request) => {
     const id = pathId(request.params);
     const query = readQuery(request);
+    // Optional `?verdict=` narrows to one matcher outcome (e.g. `excluded` shows
+    // the size-blocked candidates the default tabs hide). Combines with reviewState.
+    const verdict =
+      oneOf({ verdict: query.verdict }, 'verdict', CANDIDATE_VERDICTS, '判定结果') ?? null;
     // task-36: server-side filter `?reviewState=needs_review|confirmed|rejected`
-    // (invalid values are a client error; absent = all).
+    // (invalid values are a client error; absent = all). With `?verdict=` the state
+    // facet also accepts `auto` — that is the state matcher-excluded rows carry, so
+    // `?verdict=excluded&reviewState=auto` can isolate untouched size-blocked candidates.
     const reviewState =
       oneOf(
         { reviewState: query.reviewState },
         'reviewState',
-        CANDIDATE_FILTER_STATES,
+        verdict ? CANDIDATE_REVIEW_STATES : CANDIDATE_FILTER_STATES,
         '审核状态',
       ) ?? null;
-    return { candidates: listCandidates(id, reviewState) };
+    return { candidates: listCandidates(id, reviewState, verdict) };
   });
 
   app.post('/api/candidates/:id/confirm', async (request) => {
