@@ -79,7 +79,7 @@ export function reviewStateMeta(value?: string | null): StatusMeta {
 
 const DRAMA_STATUS: Record<string, StatusMeta> = {
   watching: { label: '追更中', tone: 'green' },
-  completed: { label: '已看完', tone: 'blue' },
+  completed: { label: '已完结', tone: 'blue' },
   paused: { label: '已暂停', tone: 'orange' },
   dropped: { label: '已弃剧', tone: 'gray' },
   planned: { label: '待开播', tone: 'blue' },

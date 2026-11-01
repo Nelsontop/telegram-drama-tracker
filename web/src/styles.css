@@ -1657,9 +1657,11 @@ a.stat:hover {
 
 .drama-grid {
   display: grid;
-  /* auto-fit (not auto-fill): the last row's cards stretch across the content
-     width instead of leaving empty columns on the right. */
-  grid-template-columns: repeat(auto-fit, minmax(142px, 1fr));
+  /* auto-fill + a capped track keeps the card size stable on every branch:
+     single-type views and 1–2 item sections no longer stretch into giant
+     posters, and every grid on the page uses the same card width. */
+  grid-template-columns: repeat(auto-fill, minmax(142px, 220px));
+  justify-content: start;
   gap: 14px;
 }
 
@@ -1677,8 +1679,67 @@ a.stat:hover {
   margin-left: auto;
 }
 
+/* Type + status tabs: side by side when the row has room, one tab strip per
+   line on narrow viewports so neither turns into a 2-tab scroller. */
+.library-filters {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+@media (max-width: 640px) {
+  .library-filters {
+    width: 100%;
+  }
+
+  .library-filters > .segmented {
+    flex: 1 1 100%;
+  }
+
+  /* Full-width track: spread the tabs instead of leaving a half-empty pill. */
+  .library-filters > .segmented > button {
+    flex: 1 1 0;
+    justify-content: center;
+  }
+}
+
+/* Type sections under 全部. Headings are part of the flow (never sticky) and a
+   section with no cards is not rendered at all. */
+.library-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.library-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.library-section-title {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+
+.library-section-count {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
 @media (max-width: 520px) {
-  /* Phones keep exactly two columns, whatever the viewport. */
+  /* Phones keep exactly two columns, whatever the viewport. Section grids
+     inherit this rule — the track rule lives on `.drama-grid` alone. */
   .drama-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -3054,10 +3115,6 @@ button.episode-cell:disabled {
   .qr-layout {
     flex-direction: row;
     align-items: flex-start;
-  }
-
-  .drama-grid {
-    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
   }
 
   .page-title {

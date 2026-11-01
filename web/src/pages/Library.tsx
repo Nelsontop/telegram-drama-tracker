@@ -1,10 +1,10 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import { api, dramaPosterSrc, toApiError } from '../api.ts';
 import { dramaStatusMeta } from '../labels.ts';
 import { formatRelative, initialOf, percent } from '../format.ts';
 import { useAsyncData, useDebouncedValue, useFlash } from '../hooks.ts';
 import { Link, useEnumSearchParam, useSearchParam } from '../router.tsx';
-import type { DramaCreatePayload, DramaDTO, DramaProgressDTO } from '../types.ts';
+import type { DramaCreatePayload, DramaDTO } from '../types.ts';
 import {
   AsyncSection,
   Button,
@@ -25,14 +25,26 @@ import {
 import { Icon } from '../components/Icons.tsx';
 
 type StatusFilter = 'all' | 'watching' | 'completed' | 'paused';
+type MediaTypeFilter = 'all' | 'tv' | 'movie';
 type SortKey = 'updated' | 'progress' | 'title';
 
 const STATUS_OPTIONS: ReadonlyArray<{ value: StatusFilter; label: string }> = [
   { value: 'all', label: '全部' },
   { value: 'watching', label: '追更中' },
-  { value: 'completed', label: '已看完' },
+  { value: 'completed', label: '已完结' },
   { value: 'paused', label: '已暂停' },
 ];
+
+const STATUS_KEYS = ['all', 'watching', 'completed', 'paused'] as const;
+
+/** `unknown` is deliberately absent: it only shows under 全部, never guessed. */
+const MEDIA_TYPE_OPTIONS: ReadonlyArray<{ value: MediaTypeFilter; label: string }> = [
+  { value: 'all', label: '全部' },
+  { value: 'tv', label: '电视剧' },
+  { value: 'movie', label: '电影' },
+];
+
+const MEDIA_TYPE_KEYS = ['all', 'tv', 'movie'] as const;
 
 const SORT_KEYS = ['updated', 'progress', 'title'] as const;
 
@@ -40,6 +52,24 @@ const SORT_OPTIONS: ReadonlyArray<{ value: SortKey; label: string }> = [
   { value: 'updated', label: '最近更新' },
   { value: 'progress', label: '进度' },
   { value: 'title', label: '标题' },
+];
+
+/**
+ * Fixed section order under 全部: 电视剧 → 电影 → 未分类 (only when non-empty).
+ * `未分类` collects everything that is neither tv nor movie; nothing is guessed.
+ */
+const LIBRARY_SECTIONS: ReadonlyArray<{
+  key: string;
+  title: string;
+  match: (drama: DramaDTO) => boolean;
+}> = [
+  { key: 'tv', title: '电视剧', match: (drama) => drama.mediaType === 'tv' },
+  { key: 'movie', title: '电影', match: (drama) => drama.mediaType === 'movie' },
+  {
+    key: 'unknown',
+    title: '未分类',
+    match: (drama) => drama.mediaType !== 'tv' && drama.mediaType !== 'movie',
+  },
 ];
 
 const POSTER_GRADIENTS = [
@@ -114,11 +144,12 @@ function compareDramas(left: DramaDTO, right: DramaDTO, sort: SortKey): number {
 }
 
 export function LibraryPage() {
-  const [status, setStatus] = useEnumSearchParam<StatusFilter>(
-    'status',
-    ['all', 'watching', 'completed', 'paused'],
+  const [mediaType, setMediaType] = useEnumSearchParam<MediaTypeFilter>(
+    'type',
+    MEDIA_TYPE_KEYS,
     'all',
   );
+  const [status, setStatus] = useEnumSearchParam<StatusFilter>('status', STATUS_KEYS, 'all');
   const [query, setQuery] = useSearchParam('q');
   const [missingParam, setMissingParam] = useSearchParam('missing');
   const [sort, setSort] = useEnumSearchParam<SortKey>('sort', SORT_KEYS, 'updated');
@@ -130,21 +161,52 @@ export function LibraryPage() {
   const [submitting, setSubmitting] = useState(false);
   const { flash, showFlash } = useFlash();
 
-  const dramas = useAsyncData(
-    () =>
-      api.listDramas({
-        status: status === 'all' ? undefined : status,
-        q: debouncedQuery.trim() || undefined,
-      }),
-    [status, debouncedQuery],
-  );
+  // The list endpoint returns the whole library; every filter below is applied
+  // client-side so type/status/search/missing compose without extra requests.
+  const dramas = useAsyncData(() => api.listDramas(), []);
 
   const visibleDramas = useMemo(() => {
-    const items = (dramas.data ?? []).filter(
-      (drama) => !missingOnly || (drama.progress?.missing ?? 0) > 0,
-    );
+    const needle = debouncedQuery.trim().toLowerCase();
+    const items = (dramas.data ?? []).filter((drama) => {
+      // `unknown` (or a missing field) matches no type tab on purpose: only 全部
+      // lists it, we never guess tv/movie.
+      if (mediaType !== 'all' && drama.mediaType !== mediaType) return false;
+      if (status !== 'all' && drama.status !== status) return false;
+      if (missingOnly && (drama.progress?.missing ?? 0) <= 0) return false;
+      if (needle) {
+        const haystack = [drama.title ?? '', ...(drama.aliases ?? [])];
+        if (!haystack.some((text) => text.toLowerCase().includes(needle))) return false;
+      }
+      return true;
+    });
     return items.sort((left, right) => compareDramas(left, right, sort));
-  }, [dramas.data, missingOnly, sort]);
+  }, [dramas.data, mediaType, status, missingOnly, debouncedQuery, sort]);
+
+  // Under 全部 the filtered list splits into fixed-order sections; a type filter
+  // renders one grid only, because the active tab already names the type.
+  const sections = useMemo(() => {
+    if (mediaType !== 'all') return null;
+    return LIBRARY_SECTIONS.map((section) => ({
+      ...section,
+      items: visibleDramas.filter(section.match),
+    })).filter((section) => section.items.length > 0);
+  }, [mediaType, visibleDramas]);
+  const sectionId = useId();
+
+  const renderGrid = (items: DramaDTO[]) => (
+    <div className="drama-grid">
+      {items.map((drama) => (
+        <DramaCard key={drama.id} drama={drama} />
+      ))}
+    </div>
+  );
+
+  const clearFilters = () => {
+    setMediaType('all');
+    setStatus('all');
+    setQuery('');
+    setMissingParam('');
+  };
 
   const openSheet = () => {
     setForm(EMPTY_FORM);
@@ -219,7 +281,20 @@ export function LibraryPage() {
             </button>
           ) : null}
         </div>
-        <SegmentedControl options={STATUS_OPTIONS} value={status} onChange={setStatus} />
+        <div className="library-filters">
+          <SegmentedControl
+            ariaLabel="剧集类型"
+            options={MEDIA_TYPE_OPTIONS}
+            value={mediaType}
+            onChange={setMediaType}
+          />
+          <SegmentedControl
+            ariaLabel="追剧状态"
+            options={STATUS_OPTIONS}
+            value={status}
+            onChange={setStatus}
+          />
+        </div>
         <div className="library-actions">
           <Button
             size="sm"
@@ -246,19 +321,50 @@ export function LibraryPage() {
 
       <AsyncSection loading={dramas.loading} error={dramas.error} onRetry={dramas.reload}>
         {visibleDramas.length > 0 ? (
-          <div className="drama-grid">
-            {visibleDramas.map((drama) => (
-              <DramaCard key={drama.id} drama={drama} />
-            ))}
-          </div>
+          sections ? (
+            <div className="library-sections">
+              {sections.map((section) => (
+                <section
+                  key={section.key}
+                  className="library-section"
+                  aria-labelledby={`${sectionId}-${section.key}`}
+                >
+                  <h2 className="library-section-title" id={`${sectionId}-${section.key}`}>
+                    {section.title} <span className="library-section-count">{section.items.length}</span>
+                  </h2>
+                  {renderGrid(section.items)}
+                </section>
+              ))}
+            </div>
+          ) : (
+            renderGrid(visibleDramas)
+          )
         ) : (
           <Group>
             <EmptyState
               icon="library"
-              title={missingOnly ? '没有缺集' : query ? '没有匹配的剧集' : '追剧库还是空的'}
-              description={missingOnly || query ? undefined : '先添加一部剧，再配置来源订阅。'}
+              title={
+                mediaType !== 'all'
+                  ? mediaType === 'movie'
+                    ? '还没有电影'
+                    : '还没有电视剧'
+                  : missingOnly
+                    ? '没有缺集'
+                    : query
+                      ? '没有匹配的剧集'
+                      : '追剧库还是空的'
+              }
+              description={
+                mediaType !== 'all' || missingOnly || query
+                  ? undefined
+                  : '先添加一部剧，再配置来源订阅。'
+              }
               action={
-                missingOnly ? (
+                mediaType !== 'all' ? (
+                  <Button variant="secondary" onClick={clearFilters}>
+                    清除筛选
+                  </Button>
+                ) : missingOnly ? (
                   <Button variant="secondary" onClick={() => setMissingParam('')}>
                     显示全部
                   </Button>
@@ -325,7 +431,7 @@ export function LibraryPage() {
           <Field label="状态">
             <Select value={form.status} onChange={(event) => setForm({ ...form, status: event.target.value })}>
               <option value="watching">追更中</option>
-              <option value="completed">已看完</option>
+              <option value="completed">已完结</option>
               <option value="paused">已暂停</option>
               <option value="dropped">已弃剧</option>
             </Select>
@@ -414,15 +520,33 @@ function DramaCard({ drama }: { drama: DramaDTO }) {
           {typeMeta ? <Pill meta={typeMeta} dot={false} /> : null}
           {drama.status ? <Pill meta={statusMeta} dot={false} /> : null}
         </span>
-        <DramaProgress progress={drama.progress} />
+        <DramaProgress drama={drama} />
       </span>
     </Link>
   );
 }
 
-function DramaProgress({ progress }: { progress?: DramaProgressDTO | null }) {
+function DramaProgress({ drama }: { drama: DramaDTO }) {
+  const progress = drama.progress;
   if (!progress) return null;
   const { have, total, latestArchivedAt, missing } = progress;
+
+  // A movie is a single file: no episode ratio, no missing badge, and an empty
+  // archive is not worth a line of copy.
+  if (drama.mediaType === 'movie') {
+    if (have <= 0) return null;
+    return (
+      <>
+        <span className="drama-progress">
+          <span className="drama-progress-label">已入库</span>
+        </span>
+        {latestArchivedAt ? (
+          <span className="drama-archived">最近入库 {formatRelative(latestArchivedAt)}</span>
+        ) : null}
+      </>
+    );
+  }
+
   const counted = total !== null && total > 1;
   const ratio = counted ? percent(have, total) : null;
   let label: string;

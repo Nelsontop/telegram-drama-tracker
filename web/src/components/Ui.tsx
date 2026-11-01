@@ -384,14 +384,21 @@ export function SegmentedControl<T extends string>({
   value,
   onChange,
   className,
+  ariaLabel,
 }: {
   options: ReadonlyArray<SegmentedOption<T>>;
   value: T;
   onChange: (value: T) => void;
   className?: string;
+  /** Accessible name of the tab list; the visible tabs do not carry one. */
+  ariaLabel?: string;
 }) {
   return (
-    <div className={['segmented', className ?? ''].filter(Boolean).join(' ')} role="tablist">
+    <div
+      className={['segmented', className ?? ''].filter(Boolean).join(' ')}
+      role="tablist"
+      aria-label={ariaLabel}
+    >
       {options.map((option) => {
         const active = option.value === value;
         return (
