@@ -723,7 +723,7 @@ test('QQ02: 默认来源优先（即使其它来源命中更多）', async () =>
   }
 });
 
-test('QQ02: 无默认来源时按命中集数打分选来源；近似并列时要求 选 N', async () => {
+test('QQ02: 无默认来源时按命中集数打分选来源；近似并列时自动选覆盖更多的频道', async () => {
   const fixturesWith = (keyA: number, keyB: number): FixtureSpec => ({
     channels: [
       {
@@ -763,22 +763,29 @@ test('QQ02: 无默认来源时按命中集数打分选来源；近似并列时�
     await scored.close();
   }
 
-  // 3 vs 2 → ambiguous, wait for 选 N.
+  // 3 vs 2 → near tie, still a clear coverage winner: auto-picked, no 选 N.
   const tied = await createScene(fixturesWith(3, 2));
   try {
     const result = await tied.dispatch('想看 测试剧');
-    assert.equal(result.state, 'awaiting_source_choice', JSON.stringify(result));
-    assert.match(result.replies.join('\n'), /有多个频道都有《测试剧》/);
-    assert.match(result.replies.join('\n'), /回复：选 1/);
-    const pending = getDb()
-      .prepare('SELECT * FROM qq_commands ORDER BY id DESC LIMIT 1')
-      .get() as any;
-    assert.equal(pending.state, 'awaiting_source_choice');
-    const chosen = await tied.dispatch('选 2');
-    assert.equal(chosen.state, 'done', JSON.stringify(chosen));
+    assert.equal(result.state, 'done', JSON.stringify(result));
+    assert.match(result.replies.join('\n'), /《测试剧》找到了/);
+    assert.doesNotMatch(result.replies.join('\n'), /有多个频道都有|回复：选 1/);
     const drama = listDramas()[0]!;
     const subscription = getSubscriptionForDrama(drama.id);
-    assert.equal(subscription?.sourceId, tied.sourceIds['channel-b']);
+    assert.equal(subscription?.sourceId, tied.sourceIds['channel-a']);
+    assert.equal(
+      count("SELECT COUNT(*) AS n FROM qq_commands WHERE state = 'awaiting_source_choice'"),
+      0,
+    );
+    const command = getDb()
+      .prepare("SELECT args_json FROM qq_commands WHERE command = 'watch' ORDER BY id DESC LIMIT 1")
+      .get() as { args_json: string };
+    const args = JSON.parse(command.args_json) as {
+      autoPickedSource?: boolean;
+      consideredSources?: number;
+    };
+    assert.equal(args.autoPickedSource, true);
+    assert.equal(args.consideredSources, 2);
   } finally {
     await tied.close();
   }
