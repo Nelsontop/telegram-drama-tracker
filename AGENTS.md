@@ -39,7 +39,7 @@
 - 实施契约：`docs/implementation/api-contract.md`
 - 证据与已知缺口：`docs/implementation/verification.md`
 - 代码：`server/src`（Fastify + node:sqlite）、`web/src`（React + Vite）
-- 常用验证命令（由子 agent 执行）：`npm test`、`npx tsc -p tsconfig.json --noEmit`、`npm run build:web`、`node scripts/e2e-controlled.mjs`
+- 常用验证命令（由子 agent 执行）：`npm test`（全量，约 260s，**仅在 L 级改动时使用**）、`npx tsc -p tsconfig.json --noEmit`、`npm run build:web`、`node scripts/e2e-controlled.mjs`；测试集合按 §7 分级选择。
 
 ## 6. UI 文案与视觉层级规范（强制，适用于所有前端页面与改造）
 
@@ -58,4 +58,50 @@
 - 新页面/改版 PR 的自检项必须包含：逐屏删除可删的说明性文字；确认主操作在视觉上唯一且明确；危险操作有后果提示；表单/按钮有可访问名称。
 - 已有的夸张空状态文案、卡片副标题、字段 hint 若只是重复标签含义，应删除或收进 info tooltip。
 - 本规范优先于“把话说清楚”的旧习惯；只有删减后确实影响理解时才加回文字。
+
+## 7. 测试选择策略（强制，避免小改动跑全量）
+
+全量 `npm test` 约 260s。**默认不跑全量**：先判断改动影响面，再按影响面选择测试集合。
+
+### 7.1 三步判定
+
+1. **看 diff 定位模块**：改了哪个文件、哪个导出函数/路由/表/字段。
+2. **推导测试集合**：
+   - `grep -l "services/<module>" server/test/*.ts` 得到直接依赖该模块的用例；
+   - 再按 §7.2 的语义清单补上“行为相关但没直接 import”的用例（如迁移版本断言、路由静态交付）。
+3. **按 §7.3 分级执行**，并在回报里写清“跑了哪些文件、为什么、哪些没跑及风险”。
+
+### 7.2 模块 → 最小必跑集合（精选）
+
+| 改动位置 | 必跑 |
+| --- | --- |
+| `services/matcher.ts`（解析/匹配/画质/体积） | `55` `51` `03` `18` `28` |
+| `services/scheduler.ts`（tick/扫描/补集/seed/换源） | `54` `44` `40` `38` `36` `05` `39` `32-missing-episode-governance` |
+| `services/catalog.ts`（订阅/剧集读写，共享数据层） | 先 `grep -l` 收窄；涉及订阅行/写入时至少 `03` `04` `05` `17` `27` `36` `38` `40` `44` `50` `51` `54` |
+| `services/coverage.ts`（覆盖/完结/进度） | `17` `20` `28` `37` `45` `53` |
+| `services/download.ts` + `task-queue.ts`（任务/推送/退役） | `04` `13` `34` `39` `49` `07` |
+| `services/qq/**`（工作流/绑定/命令） | `15` `21` `32-qq-reliability` `35` `43` `50` `51` `52` |
+| `services/metadata/**` | `22` `23` `24` `26` `27` `29` `30-metadata-merge` |
+| 归档/存储/对账（`archive.ts` `reconcile.ts`） | `06` `07` `31-storage-free-bytes` `33-json-compression` |
+| 备份/恢复（`backup.ts`） | `09` `06` |
+| Telegram 适配/会话恢复 | `02` `10` `12` |
+| 访问/认证/静态交付/代理 | `00` `01` `31-static-delivery` `11` |
+| 前端 `web/src/**` | `npx tsc -p tsconfig.json --noEmit` + `npm run build:web` + 相关 `scripts/e2e-controlled.mjs` 段；不动服务端时**不必**跑 node 测试 |
+| 新增/改动 `db/migrations/*.sql` 或迁移版本号 | 所有含 `MIGRATION_LATEST` 的用例（`grep -l MIGRATION_LATEST server/test/*.ts`）+ 迁移相关用例（`46` `47` `48` `52` `53`） |
+
+### 7.3 分级（S / M / L）
+
+| 级别 | 判定 | 命令集 |
+| --- | --- | --- |
+| **S 小改** | 单模块、无对外接口/schema 变化（纯函数、单页 UI、文案/样式） | 该模块测试文件 + `tsc --noEmit`（改前端再加 `build:web`） |
+| **M 中改** | 跨 2–3 模块，或改共享接缝（`catalog`/`scheduler`/`matcher`/`task-queue`/路由注册） | §7.2 受影响集合（可含多个文件）+ `tsc` + 前端改动时 `build:web` |
+| **L 大改** | schema/迁移、`app.ts`/`db/index.ts`/测试基座、依赖/工具链、跨 4+ 模块或大范围重构 | 全量 `npm test` + `tsc` + `build:web` + 相关 e2e |
+
+### 7.4 硬性要求
+
+- **禁止“顺手跑全量”**：没有在回报里写明影响面判定理由的全量执行，视为违反本规则。
+- 每个切片至少跑**自己的**测试文件；同一会话内重复修改同一模块，沿用上次的集合，不必重跑无关模块。
+- 判断不了影响面 → 按 L 处理，并说明“无法收窄”的原因。
+- 提交到 main 前：S/M 由实现者与验收者各跑一次选定集合；L 需要全量。
+- 回报模板固定为：`影响面 → 级别(S/M/L) → 命令与实际 pass/fail → 未覆盖风险`。
 
