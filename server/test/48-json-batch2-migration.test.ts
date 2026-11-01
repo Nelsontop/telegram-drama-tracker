@@ -31,6 +31,8 @@ import { createTestApp } from '../src/testing/harness.ts';
 const migrationsDir = path.join(import.meta.dirname, '..', 'src', 'db', 'migrations');
 const MIGRATION_018 = '018_candidate_intent_revision_tables.sql';
 const MIGRATION_019 = '019_drop_candidate_intent_revision_json.sql';
+/** Latest migration of the production sequence (bumped when a new one is added). */
+const MIGRATION_LATEST = '020_size_floor_accept.sql';
 const STAMP = '2026-10-30T00:00:00.000Z';
 
 function migrationFilesBefore(target: string): string[] {
@@ -397,10 +399,10 @@ test('迁移 019：删除三个旧 JSON 列，数据与保留 JSON 列保持', a
   }
 });
 
-test('生产迁移序列跑到 019：业务 JSON 列全部消失，schema 版本为 019', async () => {
+test('生产迁移序列跑到 020：业务 JSON 列全部消失，schema 版本为 020', async () => {
   const t = await createTestApp({ initialized: true });
   try {
-    assert.equal(schemaVersion(), MIGRATION_019);
+    assert.equal(schemaVersion(), MIGRATION_LATEST);
     assert.equal(tableColumns(getDb(), 'candidates').includes('parsed_json'), false);
     assert.equal(tableColumns(getDb(), 'qq_commands').includes('intent_json'), false);
     assert.equal(

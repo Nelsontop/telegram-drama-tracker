@@ -167,6 +167,12 @@ export interface MatchDecision {
   episodeNumber: number | null;
   quality: Quality | null;
   parsed: ParsedInfo;
+  /**
+   * Why an otherwise-recognized attachment was excluded. `'size'` means the
+   * global minimum size floor rejected it; the QQ watch flow may offer a
+   * per-subscription temporary bypass for these (title/include already passed).
+   */
+  blockedBy?: 'size';
 }
 
 const CN_DIGITS: Record<string, number> = {
@@ -503,10 +509,13 @@ export function matchMessage(
   // Applies to tv and movie alike; an unknown size is never guessed at.
   const minFileSize = context.minFileSizeBytes ?? 0;
   if (minFileSize > 0 && attachment.sizeBytes != null && attachment.sizeBytes < minFileSize) {
-    return decide(
-      'excluded',
-      `文件体积 ${formatBytes(attachment.sizeBytes)} 小于最小下载限制 ${formatBytes(minFileSize)}，已跳过`,
-    );
+    return {
+      ...decide(
+        'excluded',
+        `文件体积 ${formatBytes(attachment.sizeBytes)} 小于最小下载限制 ${formatBytes(minFileSize)}，已跳过`,
+      ),
+      blockedBy: 'size',
+    };
   }
 
   // 3.5) movie mode (task-36): a single movie file has no episode/season. A title

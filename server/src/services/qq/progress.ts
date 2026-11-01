@@ -1,11 +1,15 @@
 /**
  * QQ progress notifier (QQ02, research §3.5): turns download/archive task events
- * into active group messages for dramas that were requested from this group in
- * the last 24 hours.
+ * into active group messages as soon as a task reaches its final state, so a
+ * continuing series is never silent until the daily summary.
  *
  * Rules:
  *  - only `completed` / `failed` / `needs_review` task transitions are reported;
- *  - per (group, drama) at most one active message per 60 seconds;
+ *  - targets: any group that ever commanded this drama (no time/state window);
+ *    when the drama was created on the web UI (no command references it) fall
+ *    back to groups with any command in the last 7 days (same window as alerts);
+ *  - no per-(group, drama) throttle by default: every episode milestone is sent
+ *    (`throttleMs` is kept for tests only; > 0 restores the old drop semantics);
  *  - active-message permission/quota errors (40034105 / 40034100) put that group
  *    into a 30-minute backoff: audited once, never retried in a loop, and the
  *    passive command flow keeps working normally;
@@ -18,15 +22,16 @@ import { all, get, run } from '../../db/index.ts';
 import { recordEvent, subscribeEvents, type AppEvent } from '../../events.ts';
 import { formatEpisodeRanges } from '../../lib/episodes.ts';
 import { nowIso } from '../../lib/util.ts';
-import { getSettings } from '../settings.ts';
+import { ALERT_TARGET_GROUP_WINDOW_MS } from '../alerts.ts';
 import { computeDramaCoverage } from '../catalog.ts';
 import { queryArchivedEpisodeNumbers, type CoverageDTO } from '../coverage.ts';
+import { getSettings } from '../settings.ts';
 import { truncateReplyText, sanitizeReplyText } from './commands.ts';
 import { isActiveBackoffResult, qqErrorCodeFromMessage } from './official.ts';
 import { getQqTransport } from './transport.ts';
 
-const DAY_MS = 24 * 60 * 60 * 1000;
-const ACTIVE_GROUP_WINDOW_MS = 60_000;
+/** Default "no throttle": consecutive episodes each get their own message. */
+const DEFAULT_THROTTLE_MS = 0;
 /** 40034105 (no active-message permission) / 40034100 (active quota) cooldown. */
 const DEFAULT_ACTIVE_BACKOFF_MS = 30 * 60 * 1000;
 const DAILY_ACTIVE_LIMIT = 1000;
@@ -57,7 +62,7 @@ interface TrackedCommand {
 }
 
 let unsubscribe: (() => void) | null = null;
-let activeWindowMs = ACTIVE_GROUP_WINDOW_MS;
+let activeWindowMs = DEFAULT_THROTTLE_MS;
 let activeBackoffMs = DEFAULT_ACTIVE_BACKOFF_MS;
 const lastActiveAt = new Map<string, number>();
 const sentMilestones = new Set<string>();
@@ -65,7 +70,11 @@ const sentMilestones = new Set<string>();
 const activeBackoffUntil = new Map<string, number>();
 
 export interface ProgressNotifierOptions {
-  /** Minimum gap between active messages for the same (group, drama). */
+  /**
+   * Minimum gap between active messages for the same (group, drama).
+   * Defaults to 0 (no throttle: every milestone is sent). A positive value is
+   * kept for tests only and restores the old "drop the message" semantics.
+   */
   throttleMs?: number;
   /** Cooldown after 40034105/40034100 (default 30 minutes, tests use small values). */
   permissionBackoffMs?: number;
@@ -75,7 +84,7 @@ export interface ProgressNotifierOptions {
 export function startProgressNotifier(options: ProgressNotifierOptions = {}): () => void {
   // Options are applied even on a repeated call so a leaked/kept subscription
   // never keeps stale throttles (defensive; runtime stops this module on disable).
-  activeWindowMs = Math.max(0, options.throttleMs ?? ACTIVE_GROUP_WINDOW_MS);
+  activeWindowMs = Math.max(0, options.throttleMs ?? DEFAULT_THROTTLE_MS);
   activeBackoffMs = Math.max(
     0,
     options.permissionBackoffMs ?? DEFAULT_ACTIVE_BACKOFF_MS,
@@ -90,7 +99,7 @@ export function startProgressNotifier(options: ProgressNotifierOptions = {}): ()
 export function stopProgressNotifier(): void {
   if (unsubscribe) unsubscribe();
   unsubscribe = null;
-  activeWindowMs = ACTIVE_GROUP_WINDOW_MS;
+  activeWindowMs = DEFAULT_THROTTLE_MS;
   activeBackoffMs = DEFAULT_ACTIVE_BACKOFF_MS;
   lastActiveAt.clear();
   sentMilestones.clear();
@@ -223,19 +232,48 @@ function milestoneText(
   return `⚠️ 《${dramaTitle}》${label}需要人工处理\n\n请在网页任务中心处理`;
 }
 
-function groupsTrackingDrama(dramaId: number, since: string): TrackedCommand[] {
-  const rows = all<TrackedCommand>(
-    `SELECT id, group_openid FROM qq_commands
-     WHERE drama_id = ? AND state = 'done' AND created_at >= ?
-     ORDER BY id DESC`,
-    dramaId,
-    since,
-  );
+/** Keep the newest command row per group (the audit row milestone replies attach to). */
+function latestCommandPerGroup(rows: TrackedCommand[]): TrackedCommand[] {
   const byGroup = new Map<string, TrackedCommand>();
   for (const row of rows) {
+    if (!row.group_openid) continue;
     if (!byGroup.has(row.group_openid)) byGroup.set(row.group_openid, row);
   }
   return [...byGroup.values()];
+}
+
+/**
+ * Groups that should receive this drama's milestones.
+ *
+ * 1. Every group that ever commanded this drama (`drama_id` match, any state,
+ *    no time window) — a continuing series keeps pushing after the command is
+ *    days old instead of going silent until the daily summary.
+ * 2. Fallback for dramas created on the web UI (no command references it):
+ *    groups with any command in the last 7 days, mirroring alert delivery.
+ *
+ * Rows are ordered newest-first, so the returned command id is the newest one
+ * per group and `qq_replies` audit rows stay attached to a real command.
+ */
+function resolveTargetGroups(dramaId: number): TrackedCommand[] {
+  const tracked = latestCommandPerGroup(
+    all<TrackedCommand>(
+      `SELECT id, group_openid FROM qq_commands
+       WHERE drama_id = ? AND group_openid <> ''
+       ORDER BY id DESC`,
+      dramaId,
+    ),
+  );
+  if (tracked.length > 0) return tracked;
+
+  const since = new Date(Date.now() - ALERT_TARGET_GROUP_WINDOW_MS).toISOString();
+  return latestCommandPerGroup(
+    all<TrackedCommand>(
+      `SELECT id, group_openid FROM qq_commands
+       WHERE created_at >= ? AND group_openid <> ''
+       ORDER BY id DESC`,
+      since,
+    ),
+  );
 }
 
 function activeSentToday(groupOpenId: string): number {
@@ -276,8 +314,7 @@ async function handleAppEvent(event: AppEvent): Promise<void> {
     const clean = sanitizeReplyText(truncateReplyText(text), 900);
     if (clean === '') return;
 
-    const since = new Date(Date.now() - DAY_MS).toISOString();
-    const targets = groupsTrackingDrama(task.drama_id, since);
+    const targets = resolveTargetGroups(task.drama_id);
     if (targets.length === 0) {
       sentMilestones.add(dedupeKey);
       return;

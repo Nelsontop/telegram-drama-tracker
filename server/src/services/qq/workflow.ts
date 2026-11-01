@@ -14,7 +14,7 @@ import { recordEvent } from '../../events.ts';
 import { nowIso } from '../../lib/util.ts';
 import type { QqIncomingMessage } from './transport.ts';
 import { getQqTransport } from './transport.ts';
-import { getSettings } from '../settings.ts';
+import { getSettings, minDownloadSizeBytes } from '../settings.ts';
 import { enqueueDramaMetadata } from '../metadata/queue.ts';
 import {
   computeDramaCoverage,
@@ -29,6 +29,7 @@ import {
   getInitialCatchupRemaining,
   requestImmediateScan,
   scanSubscriptionNow,
+  seedDiscoveredMessages,
   seedSubscriptionBackfill,
   type ManualScanResult,
 } from '../scheduler.ts';
@@ -38,12 +39,15 @@ import {
   bindSourceForDrama,
   bindToSource,
   scanMovieResourceHints,
+  type BindCandidate,
   type BindInput,
   type BindResult,
   type MovieResourceHint,
+  type SizeBlockedMatch,
 } from './bind.ts';
 import { createDramaForTitle, getDramaById, normalizeDramaTitle, resolveDramaTitle } from './resolve.ts';
 import {
+  normalizeCommandText,
   parseQqCommand,
   sanitizeReplyText,
   truncateReplyText,
@@ -76,6 +80,33 @@ const FINAL_REPLY_RETRY_MS_DEFAULT = 30_000;
 const ACTIVE_BACKOFF_MS_DEFAULT = 30 * 60 * 1000;
 const FINAL_REPLY_FLUSH_MS_DEFAULT = 30_000;
 const PENDING_CHOICE_STATES = ['awaiting_choice', 'awaiting_source_choice'];
+/** A size-floor question stays answerable for 30 minutes (plan §4.1). */
+const SIZE_ACCEPT_WINDOW_MS = 30 * 60 * 1000;
+/**
+ * Bare accept/decline replies only. Checked before normal parsing/LLM while a
+ * `awaiting_size_accept` command exists for the group; anything else falls
+ * through (the pending question stays open).
+ *
+ * Decline wins: any refusal token anywhere in the message means no, so
+ * "好的，不下载了" is a decline even though it starts with 好. Accept is an
+ * exact-ish affirmative (one accept word plus optional trailing 吧/啊/呀/的/了
+ * and edge punctuation) — never a prefix of an arbitrary sentence, so
+ * "好可惜" is not an acceptance.
+ */
+const SIZE_DECLINE_TOKENS = [
+  '取消',
+  '不要',
+  '不下载',
+  '不用',
+  '算了',
+  '不了',
+  '拒绝',
+  '放弃',
+];
+const SIZE_ACCEPT_EXACT =
+  /^(?:接受|同意|确认|确定|可以|行|好|要|下载|开始)(?:吧|啊|呀|的|了)*$/u;
+const SIZE_REPLY_EDGE_PUNCT =
+  /^[\s，,。.！!？?、:：;；~～…\-—_（）()【】\[\]「」『』“”"'']+|[\s，,。.！!？?、:：;；~～…\-—_（）()【】\[\]「」『』“”"'']+$/gu;
 
 const UNKNOWN_REPLY = '没听懂这条指令。可用：想看 <剧名> / 状态 [剧名] / 选 N / 帮助。';
 const CHOOSE_FORMAT_REPLY = '请回复 选 1、选 2 这样的数字。';
@@ -996,6 +1027,7 @@ function subscriptionInputFrom(
   scheduleIntervalSeconds: number;
   timezone: string;
   enabled: boolean;
+  allowSmallFiles: boolean;
 } {
   return {
     sourceId: overrides.sourceId ?? sub.sourceId,
@@ -1008,6 +1040,7 @@ function subscriptionInputFrom(
       overrides.scheduleIntervalSeconds ?? sub.scheduleIntervalSeconds,
     timezone: overrides.timezone ?? sub.timezone,
     enabled: overrides.enabled ?? sub.enabled,
+    allowSmallFiles: overrides.allowSmallFiles ?? sub.allowSmallFiles,
   };
 }
 
@@ -1349,6 +1382,313 @@ function buildNoMatchLines(
   return lines;
 }
 
+/* --------------------------------------- multi-source auto-pick (slice B) */
+
+/**
+ * A near-tie bind (`ambiguous`) is no longer a question: `bind.candidates` is
+ * already ordered by matched episodes desc → quality desc → source id asc
+ * (`resultFromCandidates`), which is the user-confirmed "coverage first" rule.
+ * Promote the first hit to a regular `bound` result; `candidates` keeps the
+ * full ordered list for the audit trail.
+ */
+function autoPickSource(bind: BindResult): BindResult {
+  const top = bind.candidates[0];
+  if (bind.status !== 'ambiguous' || top === undefined) return bind;
+  return {
+    ...bind,
+    status: 'bound',
+    sourceId: top.sourceId,
+    sourceTitle: top.sourceTitle,
+    matchedEpisodes: top.matchedEpisodes,
+    matched: top.matched,
+    sizeBlocked: top.sizeBlocked,
+    sizeBlockedMessages: top.sizeBlockedMessages,
+    bestQuality: top.bestQuality,
+    qualityFallback: top.qualityFallback,
+    matchedMessages: top.matchedMessages,
+    matchedKeywords: top.matchedKeywords,
+    search: top.search,
+    usedFallbackScan: top.usedFallbackScan,
+    candidates: bind.candidates,
+  };
+}
+
+/* ------------------------------------------- size-floor acceptance (slice C) */
+
+interface SizeAcceptArgs {
+  kind: 'size_accept';
+  title: string;
+  sourceId: number;
+  sourceTitle: string;
+  sizeFloorBytes: number;
+  /** Set when the question came from an existing drama (`continueWatch`). */
+  dramaId: number | null;
+  episodes: SizeBlockedMatch[];
+  /**
+   * The discovery messages themselves (serializable WebMessage shape). Storing
+   * them lets acceptance ingest the exact posts even when they are far outside
+   * the initial catch-up window.
+   */
+  messages: WebMessage[];
+}
+
+/** Bounded pending payload: 95 posts are fine, thousands are not. */
+const MAX_SIZE_ACCEPT_MESSAGES = 500;
+
+/** Plain JSON copy of the discovery messages (no adapter objects/functions). */
+function serializeSizeBlockedMessages(messages: WebMessage[]): WebMessage[] {
+  const seen = new Set<string>();
+  const result: WebMessage[] = [];
+  for (const message of messages) {
+    if (typeof message?.messageKey !== 'string' || seen.has(message.messageKey)) continue;
+    seen.add(message.messageKey);
+    result.push({
+      messageKey: message.messageKey,
+      link: message.link ?? null,
+      text: String(message.text ?? ''),
+      postedAt: String(message.postedAt ?? ''),
+      attachments: (message.attachments ?? []).map((attachment) => ({
+        attachmentKey: String(attachment.attachmentKey ?? ''),
+        fileName: String(attachment.fileName ?? ''),
+        sizeBytes:
+          typeof attachment.sizeBytes === 'number' && Number.isFinite(attachment.sizeBytes)
+            ? attachment.sizeBytes
+            : null,
+        mimeType: attachment.mimeType ?? null,
+      })),
+    });
+    if (result.length >= MAX_SIZE_ACCEPT_MESSAGES) break;
+  }
+  return result;
+}
+
+/** Defensive parse of the stored messages; malformed entries are dropped. */
+function parseSizeAcceptMessages(raw: unknown): WebMessage[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const result: WebMessage[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'object' || item === null) continue;
+    const record = item as Partial<WebMessage>;
+    if (typeof record.messageKey !== 'string' || record.messageKey === '') continue;
+    if (seen.has(record.messageKey)) continue;
+    const attachments = Array.isArray(record.attachments)
+      ? record.attachments
+          .filter((attachment) => typeof attachment === 'object' && attachment !== null)
+          .map((attachment) => ({
+            attachmentKey:
+              typeof attachment.attachmentKey === 'string' ? attachment.attachmentKey : '',
+            fileName: typeof attachment.fileName === 'string' ? attachment.fileName : '',
+            sizeBytes:
+              typeof attachment.sizeBytes === 'number' && Number.isFinite(attachment.sizeBytes)
+                ? attachment.sizeBytes
+                : null,
+            mimeType: typeof attachment.mimeType === 'string' ? attachment.mimeType : null,
+          }))
+      : [];
+    seen.add(record.messageKey);
+    result.push({
+      messageKey: record.messageKey,
+      link: typeof record.link === 'string' ? record.link : null,
+      text: typeof record.text === 'string' ? record.text : '',
+      postedAt: typeof record.postedAt === 'string' ? record.postedAt : '',
+      attachments,
+    });
+    if (result.length >= MAX_SIZE_ACCEPT_MESSAGES) break;
+  }
+  return result;
+}
+
+function parseSizeAcceptArgs(raw: string): SizeAcceptArgs | null {
+  try {
+    const parsed = JSON.parse(raw) as Partial<SizeAcceptArgs> | null;
+    if (!parsed || parsed.kind !== 'size_accept') return null;
+    const title = typeof parsed.title === 'string' ? parsed.title.trim() : '';
+    if (title === '') return null;
+    if (typeof parsed.sourceId !== 'number' || !Number.isInteger(parsed.sourceId)) return null;
+    if (!Array.isArray(parsed.episodes)) return null;
+    const episodes: SizeBlockedMatch[] = [];
+    for (const item of parsed.episodes) {
+      if (typeof item !== 'object' || item === null) continue;
+      const { season, episode, quality, sizeBytes, fileName } = item as SizeBlockedMatch;
+      if (typeof season !== 'number' || typeof episode !== 'number') continue;
+      if (!Number.isFinite(season) || !Number.isFinite(episode)) continue;
+      episodes.push({
+        season: Math.trunc(season),
+        episode: Math.trunc(episode),
+        quality: quality ?? null,
+        sizeBytes: typeof sizeBytes === 'number' && sizeBytes > 0 ? sizeBytes : 0,
+        fileName: typeof fileName === 'string' ? fileName : '',
+      });
+    }
+    if (episodes.length === 0) return null;
+    return {
+      kind: 'size_accept',
+      title,
+      sourceId: parsed.sourceId,
+      sourceTitle: typeof parsed.sourceTitle === 'string' ? parsed.sourceTitle : '',
+      sizeFloorBytes:
+        typeof parsed.sizeFloorBytes === 'number' && parsed.sizeFloorBytes > 0
+          ? parsed.sizeFloorBytes
+          : 0,
+      dramaId:
+        typeof parsed.dramaId === 'number' && Number.isInteger(parsed.dramaId)
+          ? parsed.dramaId
+          : null,
+      episodes,
+      messages: parseSizeAcceptMessages(parsed.messages),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Latest size-floor question of the group, answerable for 30 minutes. */
+function findPendingSizeAccept(groupOpenId: string): QqCommandRow | null {
+  const cutoff = new Date(Date.now() - SIZE_ACCEPT_WINDOW_MS).toISOString();
+  return (
+    get<QqCommandRow>(
+      `SELECT * FROM qq_commands
+       WHERE group_openid = ? AND state = 'awaiting_size_accept' AND updated_at >= ?
+       ORDER BY id DESC LIMIT 1`,
+      groupOpenId,
+      cutoff,
+    ) ?? null
+  );
+}
+
+/** Bare-text accept/decline decision; anything else leaves the question open. */
+function sizeAcceptAction(raw: string): 'accept' | 'decline' | null {
+  const value = normalizeCommandText(raw).trim();
+  if (value === '') return null;
+  // Decline first: a refusal token anywhere wins ("好的，不下载了" starts with 好).
+  if (SIZE_DECLINE_TOKENS.some((token) => value.includes(token))) return 'decline';
+  // Accept only whole-message affirmatives (plus trailing particles/punctuation).
+  const compact = value.replace(SIZE_REPLY_EDGE_PUNCT, '').trim();
+  if (SIZE_ACCEPT_EXACT.test(compact)) return 'accept';
+  return null;
+}
+
+/** Source offering the most below-floor episodes (ties keep the earlier source). */
+function pickSizeBlockedCandidate(bind: BindResult): BindCandidate | null {
+  let best: BindCandidate | null = null;
+  for (const candidate of bind.candidates) {
+    if (candidate.sizeBlocked.length === 0) continue;
+    if (best === null || candidate.sizeBlocked.length > best.sizeBlocked.length) {
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+function megabytesLabel(bytes: number): number {
+  return Math.max(1, Math.round(bytes / (1024 * 1024)));
+}
+
+function buildSizeFloorPrompt(
+  title: string,
+  episodes: SizeBlockedMatch[],
+  sizeFloorBytes: number,
+): string {
+  const sizes = episodes
+    .map((episode) => episode.sizeBytes)
+    .filter((size) => Number.isFinite(size) && size > 0);
+  const minMb = megabytesLabel(sizes.length > 0 ? Math.min(...sizes) : 0);
+  const maxMb = megabytesLabel(sizes.length > 0 ? Math.max(...sizes) : 0);
+  const floorMb = megabytesLabel(sizeFloorBytes);
+  return `《${title}》找到了 ${episodes.length} 集，但每集约 ${minMb}–${maxMb} MB，低于当前 ${floorMb}MB 下载下限。接受这些小文件并开始下载吗？回复「接受」或「取消」。`;
+}
+
+/** Ask before creating anything: no subscription until the user accepts. */
+async function promptSizeAccept(
+  ctx: CommandContext,
+  title: string,
+  candidate: BindCandidate,
+  dramaId: number | null = null,
+): Promise<void> {
+  const args: SizeAcceptArgs = {
+    kind: 'size_accept',
+    title,
+    sourceId: candidate.sourceId,
+    sourceTitle: candidate.sourceTitle,
+    sizeFloorBytes: minDownloadSizeBytes(),
+    dramaId,
+    episodes: candidate.sizeBlocked.map((episode) => ({ ...episode })),
+    messages: serializeSizeBlockedMessages(candidate.sizeBlockedMessages),
+  };
+  await reply(ctx, buildSizeFloorPrompt(title, args.episodes, args.sizeFloorBytes));
+  updateCommand(ctx.command.id, {
+    state: 'awaiting_size_accept',
+    argsJson: JSON.stringify(args),
+  });
+}
+
+/**
+ * Accept: create (or reuse) the drama, save the subscription with the temporary
+ * floor bypass, re-ingest the discovery messages and request a scan (the
+ * scheduler restores the floor once its catch-up batch is queued).
+ * Decline: close the pending question with no side effects.
+ */
+async function handleSizeAcceptAnswer(
+  ctx: CommandContext,
+  pending: QqCommandRow,
+  args: SizeAcceptArgs,
+  action: 'accept' | 'decline',
+): Promise<void> {
+  if (action === 'decline') {
+    updateCommand(pending.id, { state: 'declined' });
+    updateCommand(ctx.command.id, { command: 'decline', state: 'done' });
+    await reply(ctx, '好的，不下载了。');
+    return;
+  }
+
+  let drama: DramaDTO;
+  if (args.dramaId !== null) {
+    // The question came from `continueWatch`: the drama already exists.
+    drama = getDramaById(args.dramaId);
+  } else {
+    drama = createDramaForTitle(args.title, 'QQ 群');
+    // Same bounded metadata wait as the normal new-title flow.
+    await waitForMetadataBeforeBind(enqueueMetadataForNewDrama(drama.id));
+  }
+  updateCommand(pending.id, { dramaId: drama.id });
+
+  const subscription = saveSubscription(drama.id, {
+    sourceId: args.sourceId,
+    include: uniqueKeywords([drama.title, ...drama.aliases]).slice(0, 12),
+    exclude: [],
+    qualityPref: null,
+    startEpisode: 1,
+    scheduleIntervalSeconds: ctx.settings.schedulerIntervalSeconds,
+    timezone: ctx.settings.timezone,
+    enabled: true,
+    allowSmallFiles: true,
+  });
+  // Re-ingest exactly what discovery found. The 100-page catch-up cannot be
+  // relied on for old posts (e.g. 2024 uploads); these messages are ingested
+  // under the new subscription (matcher floor disabled, quality null) and their
+  // episodes are queued immediately. The scheduled catch-up still runs later
+  // for other content; task idempotency keys prevent duplicates.
+  if (args.messages.length > 0) {
+    seedDiscoveredMessages(subscription.id, args.messages, { queueMissing: true });
+  }
+  requestImmediateScan(subscription.id);
+
+  await reply(ctx, `好的，已接受小文件，正在为你回补/下载《${drama.title}》…`);
+  updateCommand(pending.id, {
+    state: 'done',
+    dramaId: drama.id,
+    subscriptionId: subscription.id,
+    argsJson: JSON.stringify({ ...args, action: 'accept', subscriptionId: subscription.id }),
+  });
+  updateCommand(ctx.command.id, {
+    command: 'accept',
+    state: 'done',
+    dramaId: drama.id,
+    subscriptionId: subscription.id,
+  });
+}
+
 /** `A、B、C` with a stable order; capped so long channel names stay readable. */
 async function handleWatch(
   ctx: CommandContext,
@@ -1412,6 +1752,16 @@ async function startWatchForNewTitle(ctx: CommandContext, title: string): Promis
     updateCommand(ctx.command.id, { state: 'no_source', error: 'no_sources' });
     return;
   }
+  // Only below-floor matches: ask instead of saying "not found", and create no
+  // drama/subscription until the user accepts (slice C). A matched candidate
+  // always wins — that source is auto-picked without asking (slice B).
+  if (bind.matchedEpisodes === 0) {
+    const sizeBlocked = pickSizeBlockedCandidate(bind);
+    if (sizeBlocked !== null) {
+      await promptSizeAccept(ctx, title, sizeBlocked);
+      return;
+    }
+  }
   if (bind.status === 'no_match' || bind.candidates.length === 0) {
     const failedCount = bind.candidates.filter(
       (candidate) => typeof candidate.scanError === 'string' && candidate.scanError !== '',
@@ -1462,44 +1812,17 @@ async function startWatchForNewTitle(ctx: CommandContext, title: string): Promis
   const inferredApplied =
     inferred !== null ? backfillInferredMediaType(created.id, inferred, bind) : false;
 
-  if (bind.status === 'ambiguous') {
-    await replyWithSourceChoice(ctx, created.title, bind);
-    return;
-  }
+  // Near-tie source hits never ask: coverage first (see `autoPickSource`).
+  const autoPick =
+    bind.status === 'ambiguous' ? { consideredSources: bind.candidates.length } : null;
+  const picked = autoPick !== null ? autoPickSource(bind) : bind;
   await startSubscriptionForSource(
     ctx,
     created.id,
-    bind,
+    picked,
     inferredApplied ? inferred : null,
+    autoPick,
   );
-}
-
-async function replyWithSourceChoice(
-  ctx: CommandContext,
-  title: string,
-  bind: BindResult,
-): Promise<void> {
-  const lines = [`有多个频道都有《${title}》，回复序号告诉我用哪个：`];
-  bind.candidates.forEach((candidate, index) => {
-    const unit = candidate.movieFiles.length > 0 ? '个版本' : '集';
-    lines.push(`${index + 1}) ${candidate.sourceTitle}（${candidate.matchedEpisodes} ${unit}）`);
-  });
-  lines.push('回复：选 1');
-  await reply(ctx, lines.join('\n'));
-  const candidates = bind.candidates.map(
-    (candidate): ChoiceCandidate => ({
-      kind: 'source',
-      sourceId: candidate.sourceId,
-      title: candidate.sourceTitle,
-      matchedEpisodes: candidate.matchedEpisodes,
-      bestQuality: candidate.bestQuality,
-      qualityFallback: candidate.qualityFallback,
-    }),
-  );
-  updateCommand(ctx.command.id, {
-    state: 'awaiting_source_choice',
-    argsJson: JSON.stringify({ kind: 'source', candidates } satisfies ChoiceArgs),
-  });
 }
 
 async function continueWatch(ctx: CommandContext, dramaId: number): Promise<void> {
@@ -1640,6 +1963,12 @@ async function continueWatch(ctx: CommandContext, dramaId: number): Promise<void
     return;
   }
   if (bind.status === 'no_match') {
+    // Only below-floor hits: ask before creating a subscription (slice C).
+    const sizeBlocked = bind.matchedEpisodes === 0 ? pickSizeBlockedCandidate(bind) : null;
+    if (sizeBlocked !== null) {
+      await promptSizeAccept(ctx, drama.title, sizeBlocked, drama.id);
+      return;
+    }
     const scanned = bind.candidates;
     const failed = scanned.filter(
       (candidate) => typeof candidate.scanError === 'string' && candidate.scanError !== '',
@@ -1661,7 +1990,14 @@ async function continueWatch(ctx: CommandContext, dramaId: number): Promise<void
     return;
   }
   if (bind.status === 'ambiguous') {
-    await replyWithSourceChoice(ctx, drama.title, bind);
+    // Near-tie source hits never ask: coverage first (see `autoPickSource`).
+    await startSubscriptionForSource(
+      ctx,
+      drama.id,
+      autoPickSource(bind),
+      inferredApplied ? inferred : null,
+      { consideredSources: bind.candidates.length },
+    );
     return;
   }
 
@@ -1673,6 +2009,7 @@ async function startSubscriptionForSource(
   dramaId: number,
   bind: BindResult,
   inferredMediaType: 'tv' | 'movie' | null = null,
+  autoPick: { consideredSources: number } | null = null,
 ): Promise<void> {
   let drama = getDramaById(dramaId);
   const settings = ctx.settings;
@@ -1802,6 +2139,9 @@ async function startSubscriptionForSource(
       seedMessages: seed.length,
       skippedCatchup: scan?.skippedCatchup ?? false,
       ...(inferredMediaType === null ? {} : { inferredMediaType }),
+      ...(autoPick === null
+        ? {}
+        : { autoPickedSource: true, consideredSources: autoPick.consideredSources }),
     }),
   });
 }
@@ -2164,6 +2504,24 @@ async function processCommand(
 ): Promise<QqCommandKind> {
   let kind = parsed.kind;
   try {
+    // A pending size-floor question owns bare accept/decline replies. This check
+    // runs BEFORE normal parsing/LLM; any other text falls through and leaves the
+    // question open (plan §4.1).
+    const pendingSize = findPendingSizeAccept(ctx.msg.groupOpenId);
+    if (pendingSize !== null) {
+      const action = sizeAcceptAction(ctx.msg.text ?? '');
+      if (action !== null) {
+        const args = parseSizeAcceptArgs(pendingSize.args_json);
+        if (args === null) {
+          updateCommand(pendingSize.id, { state: 'done' });
+          updateCommand(ctx.command.id, { command: 'unknown', state: 'done' });
+          await reply(ctx, '刚才的小文件确认已经失效了，请重新发「想看 <剧名>」。');
+        } else {
+          await handleSizeAcceptAnswer(ctx, pendingSize, args, action);
+        }
+        return 'unknown';
+      }
+    }
     // Whitelist + rate limit already passed: only now may the LLM be called, so
     // ignored/throttled messages never cost a request (§5.1).
     const intent = await analyzeQqText({

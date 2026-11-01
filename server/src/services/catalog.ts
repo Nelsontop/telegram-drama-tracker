@@ -71,6 +71,8 @@ interface SubscriptionRow {
   next_run_at: string | null;
   /** 'primary' (drama rule) or 'fallback' (per-episode helper, migration 015). */
   kind: string;
+  /** Temporary bypass of the global minimum download size floor (migration 020). */
+  allow_small_files: number;
   created_at: string;
   updated_at: string;
 }
@@ -174,6 +176,8 @@ export interface SubscriptionDTO {
   backfillPages: number;
   /** Pages the first-creation catch-up still has to read (`0` = none pending). */
   initialCatchupRemaining: number;
+  /** Temporary per-subscription bypass of the global minimum download size floor. */
+  allowSmallFiles: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -258,6 +262,11 @@ export interface SubscriptionInput {
   scheduleIntervalSeconds: number;
   timezone: string;
   enabled: boolean;
+  /**
+   * Create/keep a temporary bypass of the global size floor. Omitted on an
+   * update keeps the stored value (migration 020).
+   */
+  allowSmallFiles?: boolean;
 }
 
 export interface PreviewOptions {
@@ -628,6 +637,7 @@ function toSubscriptionDto(row: SubscriptionRow): SubscriptionDTO {
     backfillDone: cursor.backfillDone,
     backfillPages: cursor.backfillPages,
     initialCatchupRemaining: cursor.initialCatchupRemaining,
+    allowSmallFiles: row.allow_small_files === 1,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -939,7 +949,8 @@ export function saveSubscription(dramaId: number, input: SubscriptionInput): Sub
         `UPDATE subscriptions
             SET kind = 'primary', source_id = ?,
                 quality_pref = ?, start_episode = ?, schedule_interval_seconds = ?,
-                timezone = ?, enabled = ?, rule_version = ?, updated_at = ?
+                timezone = ?, enabled = ?, rule_version = ?, allow_small_files = ?,
+                updated_at = ?
           WHERE id = ? AND kind = 'fallback'`,
         input.sourceId,
         input.qualityPref,
@@ -948,6 +959,11 @@ export function saveSubscription(dramaId: number, input: SubscriptionInput): Sub
         input.timezone,
         input.enabled ? 1 : 0,
         ruleVersion,
+        input.allowSmallFiles === undefined
+          ? target.allow_small_files
+          : input.allowSmallFiles
+            ? 1
+            : 0,
         now,
         target.id,
       );
@@ -990,7 +1006,7 @@ export function saveSubscription(dramaId: number, input: SubscriptionInput): Sub
       `UPDATE subscriptions
        SET source_id = ?, quality_pref = ?,
            start_episode = ?, schedule_interval_seconds = ?, timezone = ?, enabled = ?,
-           rule_version = ?, updated_at = ?
+           rule_version = ?, allow_small_files = ?, updated_at = ?
        WHERE id = ?`,
       input.sourceId,
       input.qualityPref,
@@ -999,6 +1015,11 @@ export function saveSubscription(dramaId: number, input: SubscriptionInput): Sub
       input.timezone,
       input.enabled ? 1 : 0,
       ruleVersion,
+      input.allowSmallFiles === undefined
+        ? existing.allow_small_files
+        : input.allowSmallFiles
+          ? 1
+          : 0,
       now,
       existing.id,
     );
@@ -1022,8 +1043,8 @@ export function saveSubscription(dramaId: number, input: SubscriptionInput): Sub
       `INSERT INTO subscriptions (
          drama_id, source_id, quality_pref, start_episode,
          schedule_interval_seconds, timezone, enabled, rule_version,
-         created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+         allow_small_files, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
       dramaId,
       input.sourceId,
       input.qualityPref,
@@ -1031,6 +1052,7 @@ export function saveSubscription(dramaId: number, input: SubscriptionInput): Sub
       input.scheduleIntervalSeconds,
       input.timezone,
       input.enabled ? 1 : 0,
+      input.allowSmallFiles === true ? 1 : 0,
       now,
       now,
     );

@@ -12,7 +12,9 @@
  *  4. the default quality (4K) is tried first; if a source has no 4K match we
  *     rescan without a quality preference and report the best available quality
  *     so the caller can explain the downgrade;
- *  5. sources with a near-tie score are returned as choices instead of guessing;
+ *  5. sources with a near-tie score keep the ordered candidate list and the
+ *     status `ambiguous`; the QQ workflow auto-picks the first hit (coverage
+ *     first, quality as the tie-break) instead of asking the user;
  *  6. task-11: the drama's media type is passed to the matcher. When it is still
  *     `unknown`, tv rules are tried first; only if they find nothing do we run a
  *     movie-rule pass and report `inferredMediaType` so the workflow can persist
@@ -41,7 +43,7 @@ import { translateTitlesForSearch, type TitleTranslation } from './translate.ts'
 const MAX_PAGES_PER_SOURCE = 2;
 const SCAN_LIMIT = 50;
 const MAX_SOURCES = 6;
-/** Scores closer than this are treated as ambiguous (ask the user). */
+/** Scores closer than this are reported as ambiguous (ordered by coverage). */
 const AMBIGUITY_GAP = 2;
 
 /** Search-first discovery bounds (per source; keep the worst case bounded). */
@@ -66,6 +68,19 @@ export interface MatchedEpisode {
   season: number;
   episode: number;
   quality: Quality | null;
+}
+
+/**
+ * One episode excluded only by the global minimum-size floor (title/include
+ * already matched). The QQ watch flow may ask the user to temporarily bypass
+ * the floor for a new subscription.
+ */
+export interface SizeBlockedMatch {
+  season: number;
+  episode: number;
+  quality: Quality | null;
+  sizeBytes: number;
+  fileName: string;
 }
 
 /** One matched movie file: no season/episode semantics (movie mode, task-36). */
@@ -94,6 +109,14 @@ export interface BindCandidate {
   /** True when no 4K match existed and the fallback scan found another quality. */
   qualityFallback: boolean;
   matched: MatchedEpisode[];
+  /** Episodes excluded only because they are below the global size floor. */
+  sizeBlocked: SizeBlockedMatch[];
+  /**
+   * Actual source messages that produced the size-blocked decisions. The accept
+   * flow re-ingests them under the new subscription, so discovery results are
+   * downloadable even when they are older than the initial catch-up window.
+   */
+  sizeBlockedMessages: WebMessage[];
   /** Movie-rule matches (only populated when this scan used movie rules). */
   movieFiles: MatchedMovieFile[];
   scanError: string | null;
@@ -139,6 +162,10 @@ export interface BindResult {
   sourceTitle: string | null;
   matchedEpisodes: number;
   matched: MatchedEpisode[];
+  /** Episodes excluded only by the global size floor (aggregated/deduped). */
+  sizeBlocked: SizeBlockedMatch[];
+  /** Messages behind the size-blocked episodes (selected/aggregated source). */
+  sizeBlockedMessages: WebMessage[];
   bestQuality: Quality | null;
   qualityFallback: boolean;
   usedDefaultSource: boolean;
@@ -165,6 +192,8 @@ export interface BindResult {
 
 interface ScannedSource {
   matches: MatchedEpisode[];
+  sizeBlocked: SizeBlockedMatch[];
+  sizeBlockedMessages: WebMessage[];
   movieFiles: MatchedMovieFile[];
   matchedMessages: WebMessage[];
   matchedKeywords: string[];
@@ -270,12 +299,33 @@ function looksLikeTvEpisode(decision: {
 
 interface MatchCollection {
   found: Map<string, MatchedEpisode>;
+  sizeBlocked: Map<string, SizeBlockedMatch>;
+  /** Episode key → the message that carried the below-floor attachment. */
+  sizeBlockedMessages: Map<string, WebMessage>;
   movieFiles: MatchedMovieFile[];
   matchedMessages: Map<string, WebMessage>;
 }
 
 function newCollection(): MatchCollection {
-  return { found: new Map(), movieFiles: [], matchedMessages: new Map() };
+  return {
+    found: new Map(),
+    sizeBlocked: new Map(),
+    sizeBlockedMessages: new Map(),
+    movieFiles: [],
+    matchedMessages: new Map(),
+  };
+}
+
+/** Stable dedupe by the platform message key (one message can carry episodes). */
+function dedupeMessages(messages: WebMessage[]): WebMessage[] {
+  const seen = new Set<string>();
+  const result: WebMessage[] = [];
+  for (const message of messages) {
+    if (seen.has(message.messageKey)) continue;
+    seen.add(message.messageKey);
+    result.push(message);
+  }
+  return result;
 }
 
 /**
@@ -299,6 +349,23 @@ function collectMatches(
         sizeBytes: attachment.sizeBytes ?? null,
       });
       if (decision.verdict === 'needs_review') sawReview = true;
+      if (decision.blockedBy === 'size' && decision.episodeNumber !== null) {
+        // Title/include already passed (the floor runs after both), so this is a
+        // real episode offered by the source that only the size floor rejected.
+        const season = decision.seasonNumber ?? 1;
+        const key = `${season}x${decision.episodeNumber}`;
+        if (!collection.sizeBlocked.has(key)) {
+          collection.sizeBlocked.set(key, {
+            season,
+            episode: decision.episodeNumber,
+            quality: decision.quality,
+            sizeBytes: attachment.sizeBytes ?? 0,
+            fileName: attachment.fileName,
+          });
+          // Keep the source message so acceptance can re-ingest it directly.
+          collection.sizeBlockedMessages.set(key, message);
+        }
+      }
       if (decision.verdict !== 'matched') continue;
       if (movieMode) {
         if (looksLikeTvEpisode(decision)) continue;
@@ -474,6 +541,10 @@ async function discoverSource(
     matches: [...collection.found.values()].sort(
       (left, right) => left.season - right.season || left.episode - right.episode,
     ),
+    sizeBlocked: [...collection.sizeBlocked.values()].sort(
+      (left, right) => left.season - right.season || left.episode - right.episode,
+    ),
+    sizeBlockedMessages: dedupeMessages([...collection.sizeBlockedMessages.values()]),
     movieFiles: collection.movieFiles,
     matchedMessages: [...collection.matchedMessages.values()],
     matchedKeywords,
@@ -513,6 +584,8 @@ function buildCandidate(
     bestQuality: movieMode ? bestQualityOfFiles(scan.movieFiles) : bestQualityOf(scan.matches),
     qualityFallback,
     matched: movieMode ? [] : scan.matches,
+    sizeBlocked: scan.sizeBlocked,
+    sizeBlockedMessages: scan.sizeBlockedMessages,
     movieFiles: movieMode ? scan.movieFiles : [],
     scanError: scan.error,
     matchedMessages: scan.matchedMessages,
@@ -571,6 +644,25 @@ function hintsFromCandidates(candidates: BindCandidate[]): MovieResourceHint[] {
     }));
 }
 
+/** Union of per-source size-blocked episodes, deduped by season/episode. */
+function aggregateSizeBlocked(candidates: BindCandidate[]): SizeBlockedMatch[] {
+  const seen = new Map<string, SizeBlockedMatch>();
+  for (const candidate of candidates) {
+    for (const match of candidate.sizeBlocked) {
+      const key = `${match.season}x${match.episode}`;
+      if (!seen.has(key)) seen.set(key, match);
+    }
+  }
+  return [...seen.values()].sort(
+    (left, right) => left.season - right.season || left.episode - right.episode,
+  );
+}
+
+/** Union of per-source size-blocked messages, deduped by message key. */
+function aggregateSizeBlockedMessages(candidates: BindCandidate[]): WebMessage[] {
+  return dedupeMessages(candidates.flatMap((candidate) => candidate.sizeBlockedMessages));
+}
+
 function emptyResult(status: BindStatus, candidates: BindCandidate[] = []): BindResult {
   return {
     status,
@@ -578,6 +670,8 @@ function emptyResult(status: BindStatus, candidates: BindCandidate[] = []): Bind
     sourceTitle: null,
     matchedEpisodes: 0,
     matched: [],
+    sizeBlocked: aggregateSizeBlocked(candidates),
+    sizeBlockedMessages: aggregateSizeBlockedMessages(candidates),
     bestQuality: null,
     qualityFallback: false,
     usedDefaultSource: false,
@@ -599,6 +693,8 @@ function boundFrom(candidate: BindCandidate, usedDefaultSource: boolean, all: Bi
     sourceTitle: candidate.sourceTitle,
     matchedEpisodes: candidate.matchedEpisodes,
     matched: candidate.matched,
+    sizeBlocked: candidate.sizeBlocked,
+    sizeBlockedMessages: candidate.sizeBlockedMessages,
     bestQuality: candidate.bestQuality,
     qualityFallback: candidate.qualityFallback,
     usedDefaultSource,
@@ -640,6 +736,8 @@ function resultFromCandidates(
       ...emptyResult('ambiguous', hits.slice(0, 5)),
       matchedEpisodes: top.matchedEpisodes,
       matched: top.matched,
+      sizeBlocked: top.sizeBlocked,
+      sizeBlockedMessages: top.sizeBlockedMessages,
       bestQuality: top.bestQuality,
       qualityFallback: top.qualityFallback,
       matchedMessages: top.matchedMessages,

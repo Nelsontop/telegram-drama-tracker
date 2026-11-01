@@ -57,6 +57,8 @@ export interface SubscriptionRow {
   next_run_at: string | null;
   /** 'primary' (drama rule) or 'fallback' (per-episode helper, migration 015). */
   kind: string;
+  /** Temporary bypass of the global minimum download size floor (migration 020). */
+  allow_small_files: number;
   created_at: string;
   updated_at: string;
 }
@@ -342,7 +344,9 @@ export function buildMatchContext(subscription: SubscriptionRow, drama: DramaRow
     // task-36: movie mode ignores episode/season semantics in the matcher.
     mediaType: drama.media_type === 'movie' ? 'movie' : 'tv',
     // Global size floor: tiny attachments are skipped for tv and movie alike.
-    minFileSizeBytes: minDownloadSizeBytes(),
+    // A QQ size-floor acceptance bypasses it for this subscription until the
+    // initial catch-up has queued its batch (migration 020).
+    minFileSizeBytes: subscription.allow_small_files === 1 ? 0 : minDownloadSizeBytes(),
   };
 }
 
@@ -433,6 +437,74 @@ export function ingestCandidateMessages(
     }
   }
   return ingested;
+}
+
+export interface SeedDiscoveredResult {
+  ingested: number;
+  matchedCandidates: number;
+  tasksCreated: number;
+  taskIds: number[];
+}
+
+/**
+ * QQ size-floor acceptance: re-ingest the exact messages discovery found under
+ * the new subscription, then queue their episodes immediately.
+ *
+ * This deliberately does not depend on the initial catch-up window: the real
+ * matches may be years old and far outside the 100-page sweep. The scheduled
+ * catch-up still runs later (`requestImmediateScan`) for other content; the
+ * idempotency keys keep it from duplicating these tasks.
+ */
+export function seedDiscoveredMessages(
+  subscriptionId: number,
+  messages: WebMessage[],
+  options: { queueMissing?: boolean } = {},
+): SeedDiscoveredResult {
+  const subscription = get<SubscriptionRow>(
+    'SELECT * FROM subscriptions WHERE id = ?',
+    subscriptionId,
+  );
+  if (!subscription) throw new Error('订阅规则不存在');
+  const source = findSource(subscription.source_id);
+  if (!source) throw new Error('订阅来源不存在');
+  const drama = findDrama(subscription.drama_id);
+  if (!drama) throw new Error('订阅剧集不存在');
+
+  const now = new Date();
+  const ingested = ingestCandidateMessages(subscription, source, drama, messages, now);
+  const matchedCandidates = countMatchedCandidates(subscription.id);
+  if (options.queueMissing === false || messages.length === 0) {
+    return { ingested, matchedCandidates, tasksCreated: 0, taskIds: [] };
+  }
+
+  // Seed candidates are authoritative observations of what the source offers;
+  // sync first so the aired boundary is derived from them (the messages may be
+  // far older than the current head).
+  const sync = syncAiredCompletion(drama.id);
+  const missing = computeMissingEpisodes(subscription, drama, sync.boundary.boundary, now);
+  // QQ watch tasks are manual (matches the normal immediate-scan behaviour).
+  const queued = enqueueMissingTasks(subscription, drama, missing, false);
+  recordEvent({
+    category: 'scheduler',
+    refType: 'subscription',
+    refId: subscription.id,
+    message: `订阅 #${subscription.id} 已导入搜索命中的小文件 ${messages.length} 条，创建任务 ${queued.created} 个`,
+    data: {
+      subscriptionId: subscription.id,
+      dramaId: drama.id,
+      seedMessages: messages.length,
+      ingested,
+      matchedCandidates,
+      taskIds: queued.taskIds,
+      discovery: 'size_accept',
+    },
+  });
+  return {
+    ingested,
+    matchedCandidates,
+    tasksCreated: queued.created,
+    taskIds: queued.taskIds,
+  };
 }
 
 /** Options of one subscription scan (scheduler tick / manual scan / QQ watch). */
@@ -753,6 +825,23 @@ async function runSubscription(
   const tasksCreated = queued.created;
   if (catchUpActive) {
     persistInitialCatchupRemaining(subscription.id, catchUpFinished ? 0 : catchUpRemainingAfter);
+  }
+  // Size-floor acceptance is temporary: once the initial catch-up has queued its
+  // batch (finished / channel end / 100-page cap, or no sweep pending at all),
+  // restore the global floor. Tasks and media created by this scan are unaffected.
+  if (subscription.allow_small_files === 1 && !catchUpContinues) {
+    run(
+      'UPDATE subscriptions SET allow_small_files = 0, updated_at = ? WHERE id = ?',
+      nowIso(),
+      subscription.id,
+    );
+    recordEvent({
+      category: 'scheduler',
+      refType: 'subscription',
+      refId: subscription.id,
+      message: `订阅 #${subscription.id} 小文件临时放行已结束，恢复最小下载体积限制`,
+      data: { subscriptionId: subscription.id, tasksCreated },
+    });
   }
 
   // Fallbacks never publish drama coverage: their `subscription_missing` stays
@@ -1428,6 +1517,15 @@ function subscriptionQualityPref(subscriptionId: number): Quality | null {
   return raw === null ? null : (normalizeQuality(raw) ?? null);
 }
 
+/** True while the subscription temporarily bypasses the global size floor. */
+function subscriptionAllowsSmallFiles(subscriptionId: number): boolean {
+  const row = get<{ allow_small_files: number }>(
+    'SELECT allow_small_files FROM subscriptions WHERE id = ?',
+    subscriptionId,
+  );
+  return Number(row?.allow_small_files ?? 0) === 1;
+}
+
 /**
  * Best candidate for one episode. Ordering (see `compareCandidatesByPreference`):
  * preferred quality → downgrade chain (2160p → 1080p → 720p → 480p) → upgrades →
@@ -1453,7 +1551,7 @@ export function pickBestCandidate(
   );
   if (rows.length === 0) return null;
   const pref = subscriptionQualityPref(subscriptionId);
-  const minBytes = minDownloadSizeBytes();
+  const minBytes = subscriptionAllowsSmallFiles(subscriptionId) ? 0 : minDownloadSizeBytes();
   const eligible = rows.filter(
     (row) => minBytes <= 0 || row.size_bytes === null || row.size_bytes >= minBytes,
   );
@@ -1480,7 +1578,7 @@ export function pickMovieCandidate(subscriptionId: number): CandidateRow | null 
   );
   if (rows.length === 0) return null;
   const pref = subscriptionQualityPref(subscriptionId);
-  const minBytes = minDownloadSizeBytes();
+  const minBytes = subscriptionAllowsSmallFiles(subscriptionId) ? 0 : minDownloadSizeBytes();
   const eligible = rows.filter(
     (row) => minBytes <= 0 || row.size_bytes === null || row.size_bytes >= minBytes,
   );
