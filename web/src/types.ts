@@ -665,43 +665,6 @@ export interface HomeSummary {
 }
 
 /* ------------------------------------------------------------------ */
-/* §6 legacy import                                                   */
-/* ------------------------------------------------------------------ */
-
-export interface ImportMediaItem {
-  path?: string;
-  size?: number;
-  sizeBytes?: number;
-  sha256?: string | null;
-  verified?: boolean;
-}
-
-export interface ImportPreview {
-  dryRun?: boolean;
-  sources?: unknown[];
-  dramas?: unknown[];
-  media?: ImportMediaItem[];
-  conflicts?: unknown[];
-  warnings?: unknown[];
-}
-
-export interface ImportRunResult {
-  batchId?: number | string;
-  summary?: unknown;
-  mappings?: unknown[];
-}
-
-export interface ImportBatchDTO {
-  id: number;
-  state?: string;
-  sourceDir?: string;
-  dryRun?: boolean;
-  summary?: unknown;
-  createdAt?: string;
-  finishedAt?: string | null;
-}
-
-/* ------------------------------------------------------------------ */
 /* §7 backup                                                          */
 /* ------------------------------------------------------------------ */
 

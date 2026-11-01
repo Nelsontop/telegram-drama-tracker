@@ -28,10 +28,6 @@ import type {
   HealthDTO,
   HealthReadyDTO,
   HomeSummary,
-  ImportBatchDTO,
-  ImportMediaItem,
-  ImportPreview,
-  ImportRunResult,
   LibraryGroupDTO,
   ManualScanResponse,
   ManualTaskResponse,
@@ -787,42 +783,6 @@ async function getRecentEvents(limit = 20): Promise<AppEventDTO[]> {
 }
 
 /* ------------------------------------------------------------------ */
-/* §6 import                                                          */
-/* ------------------------------------------------------------------ */
-
-async function previewLegacyImport(dir?: string): Promise<ImportPreview> {
-  const data = await request<unknown>('GET', `/api/import/legacy/preview${buildQuery({ dir })}`);
-  const record = asRecord(data);
-  return {
-    dryRun: record.dryRun === undefined ? true : Boolean(record.dryRun),
-    sources: asArray(record.sources),
-    dramas: asArray(record.dramas),
-    media: unwrapList<ImportMediaItem>(record, ['media']),
-    conflicts: asArray(record.conflicts),
-    warnings: asArray(record.warnings),
-  };
-}
-
-async function runLegacyImport(input: { dir?: string; dryRun?: boolean }): Promise<ImportRunResult> {
-  const data = await request<unknown>('POST', '/api/import/legacy/run', {
-    ...(input.dir ? { dir: input.dir } : {}),
-    dryRun: input.dryRun ?? false,
-    confirm: true,
-  });
-  const record = asRecord(data);
-  return {
-    batchId: (record.batchId ?? record.id) as number | string | undefined,
-    summary: record.summary,
-    mappings: asArray(record.mappings),
-  };
-}
-
-async function listImportBatches(): Promise<ImportBatchDTO[]> {
-  const data = await request<unknown>('GET', '/api/import/batches');
-  return unwrapList<ImportBatchDTO>(data, ['batches', 'items']);
-}
-
-/* ------------------------------------------------------------------ */
 /* §7 backup                                                          */
 /* ------------------------------------------------------------------ */
 
@@ -1206,10 +1166,6 @@ export const api = {
   getLibraryDrama,
   getHomeSummary,
   getRecentEvents,
-  // import
-  previewLegacyImport,
-  runLegacyImport,
-  listImportBatches,
   // backup
   createBackup,
   listBackups,

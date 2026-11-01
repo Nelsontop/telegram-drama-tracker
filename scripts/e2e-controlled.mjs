@@ -232,7 +232,7 @@ function freePort() {
 }
 
 async function startServer(options) {
-  const { dataDir, mediaDir, downloadsDir, port, legacyDir } = options;
+  const { dataDir, mediaDir, downloadsDir, port } = options;
   const env = {
     ...process.env,
     APP_DATA_DIR: dataDir,
@@ -247,7 +247,6 @@ async function startServer(options) {
     APP_LOG_LEVEL: 'warn',
     APP_ALLOW_TEST_ROUTES: '1',
     APP_SESSION_SECRET: `e2e-controlled-session-secret-${dataDir}`,
-    APP_LEGACY_DIR: legacyDir ?? path.join(dataDir, 'legacy-fixture'),
   };
   const child = spawn(process.execPath, ['server/src/index.ts'], {
     cwd: REPO_ROOT,
@@ -308,7 +307,6 @@ class Harness {
     this.dataDir = options.dataDir;
     this.mediaDir = options.mediaDir;
     this.downloadsDir = options.downloadsDir;
-    this.legacyDir = options.legacyDir;
     this.server = null;
     this.api = null;
     this.serverStarts = 0;
@@ -321,7 +319,6 @@ class Harness {
       dataDir: this.dataDir,
       mediaDir: this.mediaDir,
       downloadsDir: this.downloadsDir,
-      legacyDir: this.legacyDir,
       port: options.port ?? (await freePort()),
     });
     this.lastPort = this.server.port;
@@ -407,7 +404,6 @@ function dbCounts(dataDir) {
       mediaFiles: db.count('media_files'),
       archiveOps: db.count('archive_operations'),
       events: db.count('events'),
-      importBatches: db.count('import_batches'),
       backups: db.count('backups'),
     };
   } finally {
@@ -1397,198 +1393,6 @@ async function sliceVS07(rec, h) {
   rec.note('受控故障注入：媒体目录临时移走、同名文件由测试预置；真实 NAS 卸载/竞争写入仍需真实共享环境验收');
 }
 
-async function sliceVS08(rec, h) {
-  const legacyDir = path.join(h.dataDir, 'legacy-project');
-  await mkdir(legacyDir, { recursive: true });
-  const episodesPlan = [
-    { episode: 9, fileName: '尚公主.E09.4K.mp4', inSubdir: true, claim: true },
-    { episode: 10, fileName: '尚公主.E10.4K.mp4', inSubdir: false, claim: true },
-    { episode: 11, fileName: '尚公主.E11.4K.mp4', inSubdir: true, claim: false },
-    { episode: 12, fileName: '尚公主.E12.4K.mp4', inSubdir: false, claim: false },
-  ];
-  const written = [];
-  for (const plan of episodesPlan) {
-    if (plan.episode <= 10) {
-      const content = mp4Buffer(2048 + plan.episode * 64, plan.episode);
-      const absolute = plan.inSubdir
-        ? path.join(h.mediaDir, DRAMA_TITLE, plan.fileName)
-        : path.join(h.mediaDir, plan.fileName);
-      await mkdir(path.dirname(absolute), { recursive: true });
-      await writeFile(absolute, content);
-      written.push({ ...plan, absolute, sha256: sha256Buffer(content), size: content.length });
-    } else {
-      written.push({ ...plan, absolute: null, sha256: 'c'.repeat(64), size: 3000 });
-    }
-  }
-  const unc = (name) => `\\\\legacy-nas\\影视\\电视剧\\${DRAMA_TITLE}\\${name}`;
-  const entries = [9, 10, 11, 12].map((episode) => {
-    const item = written.find((row) => row.episode === episode);
-    return {
-      mid: 4294977400 + episode,
-      id: 10100 + episode,
-      text: `#尚公主     第${episode}集    #电视剧   #4k`,
-      date: 1792928000 + episode,
-      documentId: `62648540248${episode}573066`,
-      size: item.size,
-      video: true,
-      width: 3840,
-      height: 2160,
-      episode,
-    };
-  });
-  const completed = {};
-  for (const item of written) {
-    if (item.claim) {
-      completed[String(item.episode)] = {
-        filename: unc(item.fileName),
-        size: item.size,
-        documentId: `62648540248${item.episode}573066`,
-        messageUrl: `https://t.me/${CHANNEL_KEY}/${10100 + item.episode}`,
-        completedAt: '2026-10-25T15:40:24.401Z',
-        sha256: item.sha256,
-        archivedAt: '2026-10-25T15:42:14.166Z',
-      };
-    } else if (item.episode === 11) {
-      completed['11'] = {
-        filename: unc(item.fileName),
-        size: item.size,
-        documentId: '6264854024811573066',
-        messageUrl: `https://t.me/${CHANNEL_KEY}/10111`,
-        completedAt: '2026-10-25T15:40:24.401Z',
-        sha256: item.sha256,
-        archivedAt: '2026-10-25T15:42:14.166Z',
-      };
-    } else {
-      completed['12'] = {
-        filename: unc(item.fileName),
-        size: item.size,
-        documentId: '6264854024812573066',
-        messageUrl: `https://t.me/${CHANNEL_KEY}/10112`,
-        completedAt: '2026-10-25T15:40:24.401Z',
-        archivedAt: '2026-10-25T15:42:14.166Z',
-      };
-    }
-  }
-  const docs = {
-    'config.json': {
-      title: DRAMA_TITLE,
-      query: '#尚公主',
-      channel: CHANNEL_KEY,
-      quality: '4k',
-      dailyTime: '22:30',
-      downloadDir: 'D:\\电视剧\\尚公主',
-      nasDir: '\\\\legacy-nas\\影视\\电视剧\\尚公主',
-    },
-    'episodes.json': { checkedAt: '2026-10-25T14:45:52.044Z', channel: CHANNEL_KEY, query: '#尚公主', entries },
-    'state.json': { completed },
-    'archive-state.json': {
-      completed: Object.fromEntries(
-        Object.entries(completed).map(([episode, value]) => [
-          episode,
-          { filename: value.filename, size: value.size, sha256: value.sha256, archivedAt: value.archivedAt },
-        ]),
-      ),
-    },
-  };
-  const legacyHashesBefore = {};
-  for (const [name, doc] of Object.entries(docs)) {
-    const raw = `${JSON.stringify(doc, null, 2)}\n`;
-    await writeFile(path.join(legacyDir, name), raw);
-    legacyHashesBefore[name] = sha256Buffer(raw);
-  }
-  const mediaHashesBefore = {};
-  for (const item of written) {
-    if (item.absolute) mediaHashesBefore[item.absolute] = await sha256File(item.absolute);
-  }
-
-  const preview = await expectStatus(
-    rec,
-    await h.api.get(`/api/import/legacy/preview?dir=${encodeURIComponent(legacyDir)}`),
-    200,
-    'GET /api/import/legacy/preview（dry-run）',
-    { dependency: true },
-  );
-  rec.assert('预览标记 dryRun', preview.dryRun === true, preview.dryRun);
-  rec.assert('预览识别 2 个可认领文件', preview.summary?.mediaClaimed === 2, preview.summary);
-  rec.assert('预览识别 2 个待核对项', preview.summary?.mediaNeedsReview === 2, preview.summary);
-  rec.addEvidence('preview', {
-    summary: preview.summary,
-    conflicts: preview.conflicts,
-    media: (preview.media ?? []).map((item) => ({
-      episode: item.episode,
-      decision: item.decision,
-      verified: item.verified,
-      reason: item.reason,
-    })),
-  });
-  const dbAfterPreview = h.db();
-  try {
-    rec.assert('dry-run 不写 import_batches', dbAfterPreview.count('import_batches') === 0, {
-      batches: dbAfterPreview.count('import_batches'),
-    });
-    rec.assert('dry-run 不写 media_files', dbAfterPreview.count('media_files', 'task_id IS NULL') === 0, null);
-  } finally {
-    dbAfterPreview.close();
-  }
-
-  const run = await expectStatus(
-    rec,
-    await h.api.post('/api/import/legacy/run', { dir: legacyDir, confirm: true }),
-    200,
-    'POST /api/import/legacy/run',
-    { dependency: true },
-  );
-  rec.assert('正式导入非重复批次', run.duplicate === false, run.duplicate);
-  rec.assert('导入认领 2 个文件', run.summary?.mediaClaimed === 2, run.summary);
-  rec.assert('导入产生待核对项', run.summary?.mediaNeedsReview === 2, run.summary);
-
-  const runAgain = await h.api.post('/api/import/legacy/run', { dir: legacyDir, confirm: true });
-  rec.assert('重复导入幂等（duplicate=true）', runAgain.body?.duplicate === true, runAgain.body);
-  rec.assert('重复导入不产生新批次', runAgain.body?.batchId === run.batchId, {
-    first: run.batchId,
-    second: runAgain.body?.batchId,
-  });
-  const batches = await expectStatus(rec, await h.api.get('/api/import/batches'), 200, 'GET /api/import/batches', {
-    dependency: true,
-  });
-  rec.assert('导入批次列表有 1 条完成记录', (batches.batches ?? []).length === 1 && batches.batches[0].state === 'completed', batches.batches);
-
-  for (const [name, hash] of Object.entries(legacyHashesBefore)) {
-    rec.assert(`旧 JSON 未被修改: ${name}`, (await sha256File(path.join(legacyDir, name))) === hash, null);
-  }
-  for (const [absolute, hash] of Object.entries(mediaHashesBefore)) {
-    rec.assert(`旧视频未被修改: ${path.basename(absolute)}`, (await sha256File(absolute)) === hash, null);
-  }
-
-  const db = h.db();
-  try {
-    const importedEpisodes = db.query('SELECT episode_number FROM episodes WHERE season_number = 1 ORDER BY episode_number');
-    rec.assert(
-      '导入创建第 9–12 集记录',
-      [9, 10, 11, 12].every((episode) => importedEpisodes.some((row) => row.episode_number === episode)),
-      importedEpisodes,
-    );
-    const claimed = db.query("SELECT path, sha256 FROM media_files WHERE verify_state = 'verified' AND task_id IS NULL");
-    rec.assert('导入认领的媒体记录带可信哈希', claimed.length === 2, claimed);
-    for (const row of claimed) {
-      const expected = written.find((item) => item.absolute && path.basename(item.absolute) === path.basename(row.path));
-      rec.assert(`导入媒体哈希正确: ${path.basename(row.path)}`, Boolean(expected) && row.sha256 === expected.sha256, row);
-    }
-    const mappingRows = db.count('import_mappings');
-    rec.assert('导入映射可追溯', mappingRows >= 4, { mappingRows });
-    rec.addEvidence('db', {
-      batches: db.count('import_batches'),
-      episodes: importedEpisodes,
-      claimed,
-      mappingRows,
-      tasks: db.count('download_tasks'),
-    });
-  } finally {
-    db.close();
-  }
-  rec.note('导入夹具模拟旧项目 JSON 结构；旧 JSON 与旧视频未变更，缺文件/缺哈希项进入待核对');
-}
-
 async function sliceVS09(rec, h) {
   const restoreDir = await mkdtemp(path.join(tmpdir(), 'drama-e2e-restore-'));
   let restoredServer = null;
@@ -1691,7 +1495,7 @@ async function sliceVS09(rec, h) {
       before: factsBefore.schema,
       after: restoredFacts.schema,
     });
-    for (const key of ['admins', 'dramas', 'episodes', 'subscriptions', 'sources', 'mediaFiles', 'tasks', 'importBatches', 'backups']) {
+    for (const key of ['admins', 'dramas', 'episodes', 'subscriptions', 'sources', 'mediaFiles', 'tasks', 'backups']) {
       rec.assert(`恢复后 ${key} 数量一致`, restoredFacts[key] === factsBefore[key], {
         before: factsBefore[key],
         after: restoredFacts[key],
@@ -1715,7 +1519,6 @@ async function sliceVS09(rec, h) {
       dataDir: restoreDir,
       mediaDir: h.mediaDir,
       downloadsDir: h.downloadsDir,
-      legacyDir: h.legacyDir,
       port: await freePort(),
     });
     restoredClient = new ApiClient(restoredServer.baseUrl, cookieBefore);
@@ -1800,7 +1603,6 @@ const SLICES = [
   { id: 'VS05', title: '订阅自动补集与暂停', run: sliceVS05 },
   { id: 'VS06', title: '下载中断、取消与恢复', run: sliceVS06 },
   { id: 'VS07', title: '存储故障与同名冲突恢复', run: sliceVS07 },
-  { id: 'VS08', title: '旧项目导入（dry-run/幂等/待核对）', run: sliceVS08 },
   { id: 'VS09', title: '备份、校验与空目录恢复', run: sliceVS09 },
 ];
 
@@ -1961,7 +1763,6 @@ async function main() {
     dataDir,
     mediaDir,
     downloadsDir,
-    legacyDir: path.join(dataDir, 'legacy-fixture'),
   });
   harness.fixtures = fixtures;
 
