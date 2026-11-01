@@ -277,7 +277,29 @@ const EPISODE_WORD = /episode\s*(\d{1,4})/;
 const CJK_COUNT_MARKER = new RegExp(`第\\s*(\\d{1,3}|[${CN_NUMBER_CLASS}]{1,4})\\s*[集话話]`);
 const BARE_COUNT_MARKER = /(?:^|[^\d])(\d{1,3})\s*集/;
 
-/** Extracts an episode number from text. Order: SxxEyy → 02x03 → 第N集 → EPn → N集. */
+/**
+ * Last-resort conventions used by some channels:
+ * - the attachment name is just `46.mp4` / `07.mkv`;
+ * - the post is `《#破冰行动 46》` (quoted title, space, episode number).
+ *
+ * Both are deliberately matched *after* every explicit pattern (`S01E46`,
+ * `2x03`, `第46集`, `EP46`, `46集`): a bare number carries no unit, and the same
+ * digits also show up in years, resolutions and season labels. Running them
+ * last guarantees an explicit marker always wins and these only fill in a gap
+ * the explicit rules left unparsed (e.g. `S01E12` → 12, never `《… 46》`-style
+ * guessing).
+ *
+ * The `\d{1,3}` cap is what keeps them safe: `2019.mp4` (a year), `1080p.mp4`
+ * and `1234.mkv` must not become episodes 201/108/123, and a real episode
+ * number never exceeds three digits (`validEpisode` allows 1–999).
+ */
+const BARE_FILE_EPISODE = /^(\d{1,3})\.(?:mp4|mkv|webm|avi|mov)$/i;
+const BARE_QUOTED_EPISODE = /《\s*#?[^》\n]{1,40}?\s+(\d{1,3})\s*》/;
+
+/**
+ * Extracts an episode number from text.
+ * Order: SxxEyy → 02x03 → 第N集 → EPn → N集 → bare conventions.
+ */
 export function parseEpisode(text: string): number | null {
   const value = normalizeText(text);
   const sxxeyy = SXXEYY.exec(value);
@@ -292,6 +314,11 @@ export function parseEpisode(text: string): number | null {
   if (marker) return validEpisode(Number.parseInt(marker[1] ?? '', 10));
   const bare = BARE_COUNT_MARKER.exec(value);
   if (bare) return validEpisode(Number.parseInt(bare[1] ?? '', 10));
+  // Bare-number fallbacks; only reached when no explicit marker matched.
+  const quoted = BARE_QUOTED_EPISODE.exec(value);
+  if (quoted) return validEpisode(Number.parseInt(quoted[1] ?? '', 10));
+  const file = BARE_FILE_EPISODE.exec(value);
+  if (file) return validEpisode(Number.parseInt(file[1] ?? '', 10));
   return null;
 }
 
