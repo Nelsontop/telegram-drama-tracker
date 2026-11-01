@@ -1045,6 +1045,12 @@ export function saveSubscription(dramaId: number, input: SubscriptionInput): Sub
         now,
         existing.id,
       );
+      // Cursors are message positions of the *old* channel. Keeping them would
+      // make the first sweep of the new channel resume from a foreign position
+      // and silently skip every message that is newer than it (the E11 blind
+      // spot). Dropping the row makes the next scan start over from the head
+      // (`backfill_pages === 0`, same as an automatic source switch).
+      run('DELETE FROM subscription_cursors WHERE subscription_id = ?', existing.id);
       // Old candidates point at messages of another channel; keep human decisions,
       // drop machine verdicts so a new preview can rebuild them.
       run(
