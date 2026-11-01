@@ -104,6 +104,19 @@
 - `GET /api/dramas/:id/candidates?reviewState=` → `{candidates}`。
 - `POST /api/dramas/:id/coverage/recompute` → 写 `subscription_missing`（已入库集之外、`startEpisode` 之内、≤ totalEpisodes 的缺集）。
 
+### 剧集类型与完结语义（迁移 022）
+
+- `dramas.mediaType` 仍为 `tv | movie | unknown`；`unknown` 不猜类型，只在「全部」视图出现。
+- **电影（`movie`）是单资源**：只要存在**可用**归档媒体（`media_files.verify_state <> 'missing'`，与覆盖率/QQ/对账同一口径），`status` 即为 `completed`（已完结）。
+  - 写路径：`archiveTask` 成功归档电影后立即 `syncAiredCompletion`（best-effort，不影响归档结果）；调度扫描/手动重算同样幂等落库，只写 1 条「已自动识别完结：电影已入库」事件。
+  - 读路径：`GET /api/dramas/:id` 由 `deriveAiredBoundary` 派生（`auto_completed` + `watching` → `completed`），不写库、不写事件。
+  - 电影**不自动回退**：媒体缺失（`missing`）或删除不会把 `completed` 改回 `watching`；`paused/dropped/planned` 不被改写。
+  - 存量回填：`022_movie_completion.sql` 只把「movie + watching + 有可用媒体」改为 completed，不改 `updated_at`、不写事件。
+- 电视剧完结仍按「已观测集数 ≥ `total_episodes`」判定，语义不变。
+- 前端状态文案：`completed` 统一显示「已完结」（追剧库卡片、筛选、详情一致）。
+- 追剧库的「全部 / 电视剧 / 电影」是客户端筛选（`?type=all|tv|movie`），与状态、搜索、缺集、排序组合；`GET /api/dramas` 契约不变，仍返回全量列表。
+- 已知缺口：`reconcile`/`import` 直接写 `media_files` 的恢复路径不触发完结同步，这类电影要等下一次扫描或重算才落库（详情读路径已即时派生）。
+
 ### coverage 可补 / 未定位口径（Task B）
 
 `coverage` 在 `have/missing/missingTotal/total/totalKnown` 之外新增：
@@ -244,9 +257,11 @@ partial 暂存（无 sha / 大小不符 / 文件缺失）。归档 copy/目标�
 - `scripts/e2e-controlled.mjs`：受控应用 E2E（真实 HTTP + 真实 SQLite + 真实文件系统 + mock Telegram），逐片输出到 `artifacts/e2e/<VSxx>/<timestamp>/report.json` + `summary.md`，并汇总 `artifacts/e2e/summary.json`。
 - `docs/implementation/verification.md`：证据等级、已通过项、真实环境待验收项（真实 Telegram 扫码、真实 NAS、ARM64 原生、大文件）。
 
-### 数据存储（迁移 016–019 后）
+### 数据存储（迁移 016–021 后）
 
-业务数组/对象状态一律存关系表（`drama_aliases` / `drama_cast` / `drama_directors` / `drama_genres` / `subscription_include` / `subscription_exclude` / `subscription_missing` / `subscription_fallback_episodes` / `subscription_revision_include` / `subscription_revision_exclude` / `qq_command_tasks` / `app_settings` / `qq_group_allowlist` / `maintenance_state` / `poster_assets`）。候选解析快照/QQ 意图/订阅规则历史改为带类型的标量列（`candidates.parsed_*`、`qq_commands.intent_*`、`subscription_revisions.quality_pref`/`start_episode`）。仍保留的 JSON 列是**有意的审计/缓存/备份格式**：`events.data_json`、`import_batches.summary_json`、`backups.manifest_json`、`qq_commands.args_json`、`metadata_cache.result_json`。`candidates[].parsed` 与 `qq_commands[].intent` 的 wire 形状不变。
+业务数组/对象状态一律存关系表（`drama_aliases` / `drama_cast` / `drama_directors` / `drama_genres` / `subscription_include` / `subscription_exclude` / `subscription_missing` / `subscription_fallback_episodes` / `subscription_revision_include` / `subscription_revision_exclude` / `qq_command_tasks` / `qq_command_choices` / `qq_command_size_episodes` / `qq_command_size_messages` / `qq_command_size_attachments` / `app_settings` / `qq_group_allowlist` / `maintenance_state` / `poster_assets`）。候选解析快照/QQ 意图/订阅规则历史/QQ 待答状态改为带类型的标量列（`candidates.parsed_*`、`qq_commands.intent_*`、`subscription_revisions.quality_pref`/`start_episode`、`qq_commands.pending_*`）。
+
+仍保留的 JSON 列是**有意的审计/缓存/备份格式**：`events.data_json`、`import_batches.summary_json`、`backups.manifest_json`、`qq_commands.args_json`（迁移 021 后仅存 QQ 回复事实，如 `source/action/archivedCount/tasksCreated`，不再承载待答状态）、`metadata_cache.result_json`。`candidates[].parsed`、`qq_commands[].intent`、`GET /api/qq/messages` 的 `args` wire 形状不变：待答行由 `pending_*` 与 4 张子表重建，其余行仍读 `args_json` 事实。
 
 ---
 

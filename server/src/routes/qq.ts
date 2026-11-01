@@ -87,7 +87,15 @@ interface CommandRow {
   member_role: string | null;
   raw_text: string;
   command: string | null;
+  /** Reply facts audit only (migration 021 moved pending state to columns). */
   args_json: string;
+  pending_kind: string | null;
+  pending_action: string | null;
+  pending_title: string | null;
+  pending_source_id: number | null;
+  pending_source_title: string | null;
+  pending_size_floor_bytes: number | null;
+  pending_drama_id: number | null;
   state: string;
   drama_id: number | null;
   subscription_id: number | null;
@@ -108,6 +116,151 @@ interface CommandRow {
   final_reply_at: string | null;
   created_at: string;
   updated_at: string;
+}
+
+/* Pending question rows (migration 021). Loaded for the whole page in one query
+   per table so the DTO assembly stays O(pages), not N+1. */
+
+interface ChoiceRow {
+  command_id: number;
+  sort_order: number;
+  kind: string;
+  drama_id: number | null;
+  title: string | null;
+  source_id: number | null;
+  matched_episodes: number | null;
+  best_quality: string | null;
+  quality_fallback: number | null;
+}
+
+interface SizeEpisodeRow {
+  command_id: number;
+  sort_order: number;
+  season: number;
+  episode: number;
+  quality: string | null;
+  size_bytes: number | null;
+  file_name: string;
+}
+
+interface SizeMessageRow {
+  command_id: number;
+  sort_order: number;
+  message_key: string;
+  link: string | null;
+  text: string;
+  posted_at: string;
+}
+
+interface SizeAttachmentRow {
+  command_id: number;
+  message_order: number;
+  sort_order: number;
+  attachment_key: string;
+  file_name: string;
+  size_bytes: number | null;
+  mime_type: string | null;
+}
+
+/** Everything needed to rebuild a pending question's `args` field. */
+export interface PendingChildren {
+  choices?: ChoiceRow[];
+  episodes?: SizeEpisodeRow[];
+  messages?: Array<SizeMessageRow & { attachments?: SizeAttachmentRow[] }>;
+  attachments?: SizeAttachmentRow[];
+}
+
+/** The command row subset `commandArgsDto` reads. */
+export type CommandArgsRow = Pick<
+  CommandRow,
+  | 'args_json'
+  | 'pending_kind'
+  | 'pending_action'
+  | 'pending_title'
+  | 'pending_source_id'
+  | 'pending_source_title'
+  | 'pending_size_floor_bytes'
+  | 'pending_drama_id'
+  | 'subscription_id'
+>;
+
+function choiceCandidateDto(row: ChoiceRow): Record<string, unknown> {
+  const candidate: Record<string, unknown> = { kind: row.kind };
+  // Absent keys stay absent: only non-NULL columns become JSON keys.
+  if (row.drama_id !== null) candidate.dramaId = Number(row.drama_id);
+  if (row.title !== null) candidate.title = row.title;
+  if (row.source_id !== null) candidate.sourceId = Number(row.source_id);
+  if (row.matched_episodes !== null) {
+    candidate.matchedEpisodes = Number(row.matched_episodes);
+  }
+  if (row.best_quality !== null) candidate.bestQuality = row.best_quality;
+  if (row.quality_fallback !== null) {
+    candidate.qualityFallback = Number(row.quality_fallback) !== 0;
+  }
+  return candidate;
+}
+
+/**
+ * Rebuilds `args` for a command. Pending questions (migration 021) come from
+ * columns + child rows with the exact pre-migration wire shape; every other row
+ * still returns its audited reply facts from `args_json`.
+ */
+export function commandArgsDto(
+  row: CommandArgsRow,
+  pending: PendingChildren = {},
+): Record<string, unknown> {
+  if (row.pending_kind === 'drama' || row.pending_kind === 'source') {
+    return {
+      kind: row.pending_kind,
+      candidates: (pending.choices ?? []).map(choiceCandidateDto),
+    };
+  }
+  if (row.pending_kind === 'size_accept') {
+    const attachmentsByMessage = new Map<number, Record<string, unknown>[]>();
+    for (const attachment of pending.attachments ?? []) {
+      const list = attachmentsByMessage.get(Number(attachment.message_order)) ?? [];
+      list.push({
+        attachmentKey: attachment.attachment_key,
+        fileName: attachment.file_name,
+        sizeBytes:
+          attachment.size_bytes === null ? null : Number(attachment.size_bytes),
+        mimeType: attachment.mime_type,
+      });
+      attachmentsByMessage.set(Number(attachment.message_order), list);
+    }
+    const args: Record<string, unknown> = {
+      kind: 'size_accept',
+      title: row.pending_title,
+      sourceId: row.pending_source_id,
+      sourceTitle: row.pending_source_title,
+      sizeFloorBytes: row.pending_size_floor_bytes,
+      dramaId: row.pending_drama_id,
+      episodes: (pending.episodes ?? []).map((episode) => ({
+        season: Number(episode.season),
+        episode: Number(episode.episode),
+        quality: episode.quality,
+        sizeBytes: episode.size_bytes === null ? null : Number(episode.size_bytes),
+        fileName: episode.file_name,
+      })),
+      messages: (pending.messages ?? []).map((message) => ({
+        messageKey: message.message_key,
+        link: message.link,
+        text: message.text,
+        postedAt: message.posted_at,
+        attachments:
+          message.attachments ??
+          attachmentsByMessage.get(Number(message.sort_order)) ??
+          [],
+      })),
+    };
+    // The accepted subscription is only meaningful once the user answered.
+    if (row.pending_action !== null) {
+      args.action = row.pending_action;
+      args.subscriptionId = row.subscription_id;
+    }
+    return args;
+  }
+  return safeJsonParse<Record<string, unknown>>(row.args_json, {});
 }
 
 interface ReplyRow {
@@ -158,6 +311,7 @@ function commandDto(
   groupTitles: Map<string, string | null>,
   replies: Record<string, unknown>[],
   taskIds: number[],
+  pending: PendingChildren,
 ): Record<string, unknown> {
   const successful = replies.filter((reply) => reply.ok === true);
   const lastReply = successful.length > 0 ? successful[successful.length - 1] : undefined;
@@ -174,7 +328,7 @@ function commandDto(
     memberRole: row.member_role,
     rawText: row.raw_text,
     command: row.command,
-    args: safeJsonParse<Record<string, unknown>>(row.args_json, {}),
+    args: commandArgsDto(row, pending),
     state: row.state,
     result,
     dramaId: row.drama_id,
@@ -628,12 +782,68 @@ export function register(app: FastifyInstance): void {
       list.push({ ...replyDto(reply), kind: replyKind(reply) });
       repliesByCommand.set(reply.command_id, list);
     }
+
+    // Pending questions: one query per child table for the whole page (no N+1).
+    const pendingByCommand = new Map<number, PendingChildren>();
+    const pendingFor = (commandId: number): PendingChildren => {
+      const existing = pendingByCommand.get(commandId);
+      if (existing) return existing;
+      const created: PendingChildren = {};
+      pendingByCommand.set(commandId, created);
+      return created;
+    };
+    const choiceCommandIds = rows
+      .filter((row) => row.pending_kind === 'drama' || row.pending_kind === 'source')
+      .map((row) => row.id);
+    if (choiceCommandIds.length > 0) {
+      const placeholders = choiceCommandIds.map(() => '?').join(', ');
+      for (const choice of all<ChoiceRow>(
+        `SELECT * FROM qq_command_choices WHERE command_id IN (${placeholders})
+          ORDER BY command_id ASC, sort_order ASC`,
+        ...choiceCommandIds,
+      )) {
+        const pending = pendingFor(choice.command_id);
+        pending.choices = [...(pending.choices ?? []), choice];
+      }
+    }
+    const sizeCommandIds = rows
+      .filter((row) => row.pending_kind === 'size_accept')
+      .map((row) => row.id);
+    if (sizeCommandIds.length > 0) {
+      const placeholders = sizeCommandIds.map(() => '?').join(', ');
+      for (const episode of all<SizeEpisodeRow>(
+        `SELECT * FROM qq_command_size_episodes WHERE command_id IN (${placeholders})
+          ORDER BY command_id ASC, sort_order ASC`,
+        ...sizeCommandIds,
+      )) {
+        const pending = pendingFor(episode.command_id);
+        pending.episodes = [...(pending.episodes ?? []), episode];
+      }
+      for (const message of all<SizeMessageRow>(
+        `SELECT * FROM qq_command_size_messages WHERE command_id IN (${placeholders})
+          ORDER BY command_id ASC, sort_order ASC`,
+        ...sizeCommandIds,
+      )) {
+        const pending = pendingFor(message.command_id);
+        pending.messages = [...(pending.messages ?? []), message];
+      }
+      for (const attachment of all<SizeAttachmentRow>(
+        `SELECT * FROM qq_command_size_attachments WHERE command_id IN (${placeholders})
+          ORDER BY command_id ASC, message_order ASC, sort_order ASC`,
+        ...sizeCommandIds,
+      )) {
+        const pending = pendingFor(attachment.command_id);
+        pending.attachments = [...(pending.attachments ?? []), attachment];
+      }
+    }
+
     const commands = rows.map((row) =>
       commandDto(
         row,
         titles,
         repliesByCommand.get(row.id) ?? [],
         taskIdsByCommand.get(row.id) ?? [],
+        pendingByCommand.get(row.id) ?? {},
       ),
     );
     return {

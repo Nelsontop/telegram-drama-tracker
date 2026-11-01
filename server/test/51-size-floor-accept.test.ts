@@ -248,6 +248,25 @@ function pendingSizeCommand(): Record<string, unknown> | undefined {
     .get() as Record<string, unknown> | undefined;
 }
 
+/** `args` of a command as `/api/qq/messages` rebuilds it from columns/tables. */
+async function apiCommandArgs(
+  scene: Scene,
+  commandId: number,
+): Promise<Record<string, unknown>> {
+  if (!scene.t.client.authenticated) {
+    const login = await scene.t.client.login('admin', 'test-password-123');
+    assert.equal(login.status, 200, JSON.stringify(login.body));
+  }
+  const response = await scene.t.client.get('/api/qq/messages?limit=50');
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  const body = response.body as {
+    commands: Array<{ id: number; args: Record<string, unknown> }>;
+  };
+  const command = body.commands.find((item) => item.id === commandId);
+  assert.ok(command, `command ${commandId} must be listed`);
+  return command.args;
+}
+
 /* ------------------------------------------------------------------ */
 /* matcher: blockedBy                                                 */
 /* ------------------------------------------------------------------ */
@@ -342,7 +361,7 @@ test('discovery: only below-floor episodes → bind.sizeBlocked + prompt, no dra
 
     const pending = pendingSizeCommand();
     assert.ok(pending, 'the watch command must wait for acceptance');
-    const args = JSON.parse(String(pending.args_json)) as {
+    const args = (await apiCommandArgs(scene, Number(pending.id))) as unknown as {
       kind: string;
       title: string;
       sourceId: number;
@@ -470,7 +489,7 @@ test('accept seeds deep-history discovery (outside the catch-up window)', async 
     assert.equal(asked.state, 'awaiting_size_accept', JSON.stringify(asked));
     const pending = pendingSizeCommand();
     assert.ok(pending);
-    const pendingArgs = JSON.parse(String(pending.args_json)) as {
+    const pendingArgs = (await apiCommandArgs(scene, Number(pending.id))) as unknown as {
       messages: Array<{ messageKey: string }>;
     };
     assert.equal(pendingArgs.messages.length, 1);
@@ -559,7 +578,9 @@ test('accept reuses an existing drama instead of creating a duplicate', async ()
     assert.equal(asked.state, 'awaiting_size_accept', JSON.stringify(asked));
     const pending = pendingSizeCommand();
     assert.ok(pending);
-    const args = JSON.parse(String(pending.args_json)) as { dramaId: number | null };
+    const args = (await apiCommandArgs(scene, Number(pending.id))) as unknown as {
+      dramaId: number | null;
+    };
     assert.equal(args.dramaId, drama.id, 'the question must remember the existing drama');
 
     const accepted = await scene.dispatch('接受');

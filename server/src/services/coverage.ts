@@ -13,6 +13,13 @@
  *      never auto-reverted);
  *   4. otherwise (serialized/watching) → boundary = observedMax.
  *
+ * Movie exception (task-37): `media_type='movie'` is a single resource, so the
+ * boundary is driven by archived media instead of episodes — a usable archived
+ * media row (`media_files.verify_state <> 'missing'`, the same rule as coverage,
+ * QQ and reconcile) means "已完结" (boundary `1`, source `auto_completed`); no
+ * such row means "nothing yet" (boundary `0`, source `observed`). Movies never
+ * auto-revert.
+ *
  * `observedMax` = max episode number seen in matched/confirmed candidates, the
  * `episodes` table or archived `media_files`; 0 when nothing was observed.
  *
@@ -76,7 +83,8 @@ export interface CoverageDTO {
   airedBoundarySource: AiredBoundarySource;
   /**
    * True only when the boundary came from the *automatic* completion rule
-   * (observedMax >= totalEpisodes). The web UI shows an "自动判定" badge for it.
+   * (tv: observedMax >= totalEpisodes; movie: a usable archived media row exists,
+   * i.e. `verify_state <> 'missing'`). The web UI shows an "自动判定" badge for it.
    */
   completedAutoDetected: boolean;
   /** Episodes beyond the aired boundary but within the total (未播出，不建任务). */
@@ -278,6 +286,26 @@ function getDramaState(dramaId: number): DramaStateRow | undefined {
 const AUTO_COMPLETED_EVENT_PREFIX = '已自动识别完结';
 const AUTO_REVERT_EVENT_PREFIX = '已自动回退';
 
+/**
+ * task-37: movie completion anchor. A movie is a single resource, so the first
+ * usable archived `media_files` row means "已完结".
+ *
+ * "Archived" uses the system-wide rule `verify_state <> 'missing'` (same as
+ * `queryArchivedEpisodes`, QQ's `countArchivedMedia` and `reconcile`, which flags
+ * lost files as `missing`): a row whose file disappeared must not complete the
+ * movie.
+ */
+function firstArchivedMediaFileId(dramaId: number): number | null {
+  const row = get<{ id: number }>(
+    `SELECT id FROM media_files
+      WHERE drama_id = ? AND verify_state <> 'missing'
+      ORDER BY id ASC LIMIT 1`,
+    dramaId,
+  );
+  const value = row?.id;
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
 /** True when the most recent auto-boundary event says "auto completed" (not reverted). */
 function wasAutoCompleted(dramaId: number): boolean {
   const row = get<{ message: string }>(
@@ -300,6 +328,47 @@ export interface AiredSyncResult {
 }
 
 /**
+ * task-37: persists the movie rule — a usable archived file (the
+ * `verify_state <> 'missing'` rule above) means "已完结".
+ *
+ * Only `watching` moves; `paused`/`dropped`/`planned` keep their status. A
+ * completed movie is never auto-reverted, not even when its media row becomes
+ * `missing` (movies have no episode arithmetic, so there is no "total grew"
+ * signal). Idempotent: the event is written only on the watching → completed
+ * flip.
+ */
+function syncMovieCompletion(dramaId: number, drama: DramaStateRow): AiredSyncResult {
+  const observed = queryObservedMaxEpisode(dramaId);
+  const mediaFileId = firstArchivedMediaFileId(dramaId);
+  let statusChanged: 'watching' | 'completed' | null = null;
+  if (mediaFileId !== null && drama.status === 'watching') {
+    run(
+      'UPDATE dramas SET status = ?, updated_at = ? WHERE id = ?',
+      'completed',
+      nowIso(),
+      dramaId,
+    );
+    recordEvent({
+      category: 'catalog',
+      refType: 'drama',
+      refId: dramaId,
+      message: `${AUTO_COMPLETED_EVENT_PREFIX}：电影已入库`,
+      data: { autoCompletion: true, mediaType: 'movie', mediaFileId },
+    });
+    statusChanged = 'completed';
+  }
+  return {
+    statusChanged,
+    observedMaxEpisode: observed,
+    totalEpisodes: drama.total_episodes,
+    boundary:
+      mediaFileId === null
+        ? { boundary: 0, source: 'observed' }
+        : { boundary: 1, source: 'auto_completed' },
+  };
+}
+
+/**
  * Persists the *automatic* completion decision (watching → completed) or the
  * automatic revert when `total_episodes` grew beyond what was observed.
  *
@@ -318,6 +387,11 @@ export function syncAiredCompletion(dramaId: number): AiredSyncResult {
       totalEpisodes: null,
       boundary: { boundary: 0, source: 'observed' },
     };
+  }
+  // task-37: movies complete on archived media, never on an episode count, and
+  // never auto-revert (removing the file keeps the completed status).
+  if (resolveDramaMediaType(dramaId) === 'movie') {
+    return syncMovieCompletion(dramaId, drama);
   }
   const observed = queryObservedMaxEpisode(dramaId);
   const total = drama.total_episodes;
@@ -393,6 +467,18 @@ export function deriveAiredBoundary(
     input.totalEpisodes !== undefined ? input.totalEpisodes : (drama?.total_episodes ?? null);
   const aired =
     input.airedEpisodes !== undefined ? input.airedEpisodes : (drama?.aired_episodes ?? null);
+  // task-37: a movie boundary is its single archived resource, not an episode count.
+  if (resolveDramaMediaType(dramaId) === 'movie') {
+    return {
+      statusChanged: null,
+      observedMaxEpisode: observed,
+      totalEpisodes: total,
+      boundary:
+        firstArchivedMediaFileId(dramaId) === null
+          ? { boundary: 0, source: 'observed' }
+          : { boundary: 1, source: 'auto_completed' },
+    };
+  }
   return {
     statusChanged: null,
     observedMaxEpisode: observed,
@@ -417,7 +503,10 @@ export function computeCoverage(input: CoverageInput): CoverageDTO {
   // task-36: a movie is a single resource. It has no missing/upcoming episodes and
   // never participates in aired-boundary accounting; `have` counts archived files
   // (the internal single-resource anchor) only.
+  // task-37: a usable archived file (`verify_state <> 'missing'`) is what makes a
+  // movie "已完结" (auto-detected).
   if (mediaType === 'movie') {
+    const completed = firstArchivedMediaFileId(input.dramaId) !== null;
     return {
       have: archived.size,
       missing: [],
@@ -430,8 +519,8 @@ export function computeCoverage(input: CoverageInput): CoverageDTO {
       season,
       missingEpisodes: [],
       knownAiredEpisode: 0,
-      airedBoundarySource: 'observed',
-      completedAutoDetected: false,
+      airedBoundarySource: completed ? 'auto_completed' : 'observed',
+      completedAutoDetected: completed,
       upcoming: [],
       upcomingCount: 0,
       airedMissing: [],

@@ -683,3 +683,87 @@ SQLite 备份快照读取（未写生产库、未改用户配置、未重启 878
 - 线上验证：`qq_bot_state` 由 **connecting → connected**（`connected_at=2026-10-27T15:41:43.304Z`）；实例锁由死 PID 立即接管（事件 303，`reason=holder_pid_dead`，无需等 90s TTL）；Telegram 恢复（事件 307）；PID 87124 连续 60 秒稳定；`server.err.log` 0 字节。
 
 边界：本节为真实本机部署证据，仍不覆盖真实 QQ 平台投递回执、真实扫码、Docker/NAS 容器与 ARM64。
+
+## 18. 第三批 JSON→表迁移（QQ 待答状态，迁移 021，2026-11-01）
+
+范围：把 `qq_commands.args_json` 中**待答状态**（剧集/来源选择、小文件确认）迁到 `pending_*` 列与 4 张子表；回复事实继续留在 `args_json` 作审计，无删列迁移。方案见 [json-to-tables-plan.md](json-to-tables-plan.md) §6.2。
+
+证据等级：**单元/集成测试 + 生产库副本演练**。尚未部署到运行中的 8787 进程（需重启才会应用 021），因此不声称线上已生效。
+
+### 18.1 实现者证据
+
+- 运行命令：`npm test`、`npx tsc -p tsconfig.json --noEmit`。
+- 结果：`npm test` **513 通过 / 0 失败**（新增 `52-qq-command-pending-migration.test.ts` 7 条）；tsc **0 错误**。
+- wire 对照：剧集选择、来源选择（含显式 `qualityFallback:false`）、size_accept（episodes+messages+attachments）、accept 后（`action`/`subscriptionId`）、纯事实行，5/5 与旧 `JSON.parse(args_json)` 深度相等。
+- 路径：`artifacts/e2e/json-batch3/20261101T052514Z/`（`npm-test.log`、`tsc.log`、`wire-compare.mjs`、`wire-compare.log`、`report.md`）。
+
+### 18.2 独立验收证据
+
+实现与验收由不同 agent 完成；验收方自行跑命令、自行查库，未复用实现者脚本。
+
+- `npm test` **513/513**，tsc **0**（自行执行，日志 `npm-test.log` / `tsc.log`）。
+- 生产库副本（`data/app.db` + WAL/SHM 复制到临时目录）020→021 演练两次：迁移前 32 行 `qq_commands`、12 行非空 `args_json`、1 行 `kind=source`；迁移后版本 021、`quick_check=ok`、`foreign_key_check` 空，除 `schema_migrations` 与 4 张新表外 47 张表行数 0 变化。
+- 逐行核对：待答行 1/1 → `args_json='{}'` 且 2 条 choices（顺序、`matched_episodes` 21/20、`best_quality` 2160p、`quality_fallback=0`）；事实行 31/31 `args_json` 逐字节未变；32 行 × 30 个非 `args` 列 = 960 个值 0 差异。
+- wire 对照：自建 6 类合成输入 6/6 深等 + 生产副本 32/32 深等；`qualityFallback:false`、`matchedEpisodes:0` 未被丢成缺键。
+- 运行期补验：`prompt→接受` 后 `args.action='accept'`、`args.subscriptionId` 与库一致、episodes/messages 保留；`取消` 后无 `action`/`subscriptionId`、未建剧/订阅（17/17）。
+- 级联：删除命令后 4 张子表归零；按 `alerts.ts` 保留期原样 SQL 删除后子表全 0、`foreign_key_check` 空。
+- 生产库未被改动：`data/app.db` md5 与 mtime 验收前后一致（WAL/SHM 变化来自运行中的服务进程）。
+- 路径：`artifacts/lead-acceptance/json-batch3/20261101T053302Z/`（`report.md` + 全部原始日志与脚本）。
+
+### 18.3 已知非阻塞缺口
+
+1. `pending_action='accept'` 后订阅被删除时，重建的 `args.subscriptionId` 为 `null`（旧 JSON 保留陈旧数字）。
+2. 上游 `bestQuality: null` 与「键不存在」在列中均落 NULL，重建时统一省略。
+3. 「021 回填的历史 `kind=source` 行 + 选 N」未串成端到端用例（已在生产副本用 DTO/列映射间接验证）。
+4. 30 分钟待答窗口与 pending 写入失败注入无专项测试。
+5. `size_accept.messages` 的 500 条上限与去重由写路径保证，读路径不再重复处理。
+
+### 18.4 部署提示
+
+重启服务后迁移 021 才会应用；本批只增列/建表并有守卫回填，可单独上线。重启属于影响线上状态的操作，需用户确认后执行。
+
+## 19. 追剧库类型分区 + 电影入库即完结（2026-11-01）
+
+需求：追剧库把电视剧与电影分开浏览；电影下载（入库）后状态默认为「已完结」。方案见 [ADR 0006](../adr/0006-movie-completion.md) 与 [api-contract §剧集类型与完结语义](api-contract.md)。
+
+证据等级：**临时库/受控应用测试 + 前端 fixture 受控 E2E + 生产库副本迁移演练**。前端静态产物已落盘，但服务端与迁移 022 需重启后才生效；本节不声称线上已具备电影完结行为。
+
+### 19.1 实现
+
+- 服务端：`coverage.ts` 新增电影完结判定（`firstArchivedMediaFileId` 使用 `verify_state <> 'missing'`、`syncMovieCompletion` 只在 `watching` 时落库并写 1 条事件），`deriveAiredBoundary` / `computeCoverage` 同步电影口径；`archive.ts` 在电影归档成功后 best-effort 同步；新增迁移 `022_movie_completion.sql`（静默回填、不改 `updated_at`）。
+- 前端：`Library.tsx` 新增「全部 / 电视剧 / 电影」类型筛选（`?type=` 深链，客户端组合过滤），`labels.ts` 的 `completed` 统一为「已完结」，`SegmentedControl` 支持可访问名称，移动端两个分段各占一行。
+- 测试：新增 `53-movie-completion.test.ts`（12 条，含 missing 口径、迁移回填、真实归档链路）。
+
+### 19.2 验收证据
+
+| 项 | 结果 |
+| --- | --- |
+| `npm test`（实现者与验收者各跑一次） | **525 通过 / 0 失败** |
+| `npx tsc -p tsconfig.json --noEmit` | 0 错误 |
+| `npx vite build` | 51 modules，exit 0 |
+| 服务端语义（验收者自建临时库） | 14/14；归档链路 5/5 |
+| 迁移 022 生产副本（021→022） | 仅 2 部 movie watching→completed（ID 4「空枪」、5「老江湖」）；`updated_at`/`events`/其它类型 0 变化；重复执行 0 变化；`quick_check=ok`、`foreign_key_check=0` |
+| 前端独立 E2E（当前 `public/` 产物） | 32/32；控制台 0 错误；390px 无溢出；类型 tab 宽度 117/117/117 |
+| 产物一致性 | `index.html` 引用与磁盘一致；CSS 含移动端均分规则；旧哈希已清理 |
+
+证据：`artifacts/e2e/movie-split/server/20261101T060517Z/`、`artifacts/e2e/movie-split/web/20261101T062200Z/`、`artifacts/lead-acceptance/movie-split/20261101T061150Z/`（含 `recheck/`）。
+
+### 19.3 已知缺口（非阻塞）
+
+1. `reconcile`/`import` 直接写 `media_files` 的恢复路径不触发完结同步，需等下一次扫描/重算；详情读路径已即时派生。
+2. `paused/dropped` 电影有可用媒体时 `coverage.completedAutoDetected=true`（状态不改），API 语义略宽。
+3. 卡片进度 `archiveProgressByDrama` 仍把 `missing` 行计入「已入库」（既有口径，未在本批修改）。
+4. `GET /api/dramas` 无分页，类型筛选为客户端过滤；库变大后需迁回服务端。
+5. ~~`coverage.ts` 模块头注释「any media_files row」已过时~~——已修正为 `verify_state <> 'missing'` 口径（注释修正，无行为变化；`artifacts/e2e/movie-split/server/20261101T062829Z/`）。
+
+### 19.4 上线记录（2026-11-01 14:47 CST）
+
+- 用户确认后重启 `drama-tracker.service`：PID **3968276 → 332354**，schema **021 → 022**，健康检查首达 **2.18s**，NRestarts 0。
+- 迁移 022 静默回填 **id 4「空枪」、id 5「老江湖」** 为 `completed`；两行只有 `status` 变化，6 行 `updated_at` 全部不变，无完结事件；`quick_check=ok`、`foreign_key_check=0`。
+- 部署后 events 新增 5 条均为重启生命周期（qq×3、recovery×1、telegram×1）；`qq_commands` 32 行、11 条事实行哈希 0 差异（021 批数据未受影响）；非目标表行数全等。
+- 静态产物：`/` 引用 `index-BcyETMJv.js` + `index-BtgEN8-o.css`，服务端返回与磁盘 sha256 全等，移动端规则命中；`/api/dramas` 401（未登录）。
+- 运行期：重启后日志 warn/error/fatal 0、sqlite/migration 失败 0；实例锁 owner=332354；QQ connected；Telegram 会话恢复；60 秒 uptime 单调递增、PID 不变。
+- 独立验收：`artifacts/lead-acceptance/movie-deploy/20261101T065348Z/`（另用副本注入 missing-only/无媒体/已完结/tv 四类反例，022 均不动，10/10 通过；连续 `syncAiredCompletion` no-op）。
+- 部署证据：`artifacts/deploy/20261101-144716/`（含部署前快照 `app-before-022.db`）。
+
+仍未验证：真实登录态前端 E2E、真实 QQ/Telegram 收发；线上观察窗内无定时扫描（后续完结补写路径在副本上验证）。

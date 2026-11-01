@@ -6,7 +6,7 @@ import { all, get, run } from '../db/index.ts';
 import { recordEvent } from '../events.ts';
 import { nowIso, newId, sha256File, safeUnlink } from '../lib/util.ts';
 import { archiveExtensionFor, probeMediaFile } from '../lib/media.ts';
-import { computeCoverage, deriveAiredBoundary } from './coverage.ts';
+import { computeCoverage, deriveAiredBoundary, syncAiredCompletion } from './coverage.ts';
 import { replaceSubscriptionMissing } from './catalog.ts';
 import { getSettings, probeStorage } from './settings.ts';
 import {
@@ -481,6 +481,25 @@ function refreshPrimarySubscriptionMissing(dramaId: number): void {
 }
 
 /**
+ * task-37: movies are single resources — a successful archive means "已完结".
+ * Only `media_type='movie'` dramas are touched (TV keeps the episode-count rule
+ * inside `syncAiredCompletion`). Best-effort: a failure here must not affect the
+ * archive outcome, so callers wrap it and errors are swallowed.
+ */
+function syncMovieCompletionAfterArchive(dramaId: number): void {
+  try {
+    const drama = get<{ media_type: string | null }>(
+      'SELECT media_type FROM dramas WHERE id = ?',
+      dramaId,
+    );
+    if (drama?.media_type !== 'movie') return;
+    syncAiredCompletion(dramaId);
+  } catch {
+    /* completion bookkeeping is best-effort; archive success must not depend on it */
+  }
+}
+
+/**
  * Run the whole archive pipeline for one verified staging file.
  * Applies task state transitions itself so the worker and the recovery path
  * share exactly one implementation.
@@ -718,6 +737,10 @@ export async function archiveTask(
   });
   // Web「缺集」and the QQ completion card must agree immediately after archiving.
   refreshPrimarySubscriptionMissing(episode.drama_id);
+  // task-37: a movie is a single resource — the first archived file completes it.
+  // Best-effort: status bookkeeping must never turn a successful archive into an
+  // error nor change the returned outcome.
+  syncMovieCompletionAfterArchive(episode.drama_id);
 
   return {
     kind: 'completed',

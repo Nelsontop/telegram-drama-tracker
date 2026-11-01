@@ -33,7 +33,7 @@ import {
   seedSubscriptionBackfill,
   type ManualScanResult,
 } from '../scheduler.ts';
-import type { WebMessage } from '../../adapters/types.ts';
+import type { AttachmentInfo, WebMessage } from '../../adapters/types.ts';
 import type { Quality } from '../matcher.ts';
 import {
   bindSourceForDrama,
@@ -322,7 +322,17 @@ export interface QqCommandRow {
   member_role: string | null;
   raw_text: string;
   command: string | null;
-  args_json: string;
+  /**
+   * Pending question state (migration 021). Reply facts are audited in
+   * `args_json`, which no longer carries pending state.
+   */
+  pending_kind: string | null;
+  pending_action: string | null;
+  pending_title: string | null;
+  pending_source_id: number | null;
+  pending_source_title: string | null;
+  pending_size_floor_bytes: number | null;
+  pending_drama_id: number | null;
   state: string;
   drama_id: number | null;
   subscription_id: number | null;
@@ -455,7 +465,12 @@ function updateCommand(
   commandId: number,
   patch: {
     command?: string;
-    argsJson?: string;
+    /** Reply facts audit only (`args_json`). Pending state uses `pending`. */
+    factsJson?: string;
+    /** Replaces the whole pending question (scalars + child rows) atomically. */
+    pending?: ChoiceArgs | SizeAcceptArgs | null;
+    /** Pending answer bookkeeping (e.g. `accept`), independent of `pending`. */
+    pendingAction?: string | null;
     state?: string;
     dramaId?: number | null;
     subscriptionId?: number | null;
@@ -467,70 +482,344 @@ function updateCommand(
     intent?: QqIntent | null;
   },
 ): void {
-  const sets: string[] = [];
-  const params: (string | number | null)[] = [];
-  if (patch.command !== undefined) {
-    sets.push('command = ?');
-    params.push(patch.command);
+  const apply = (): void => {
+    const sets: string[] = [];
+    const params: (string | number | null)[] = [];
+    if (patch.command !== undefined) {
+      sets.push('command = ?');
+      params.push(patch.command);
+    }
+    if (patch.factsJson !== undefined) {
+      sets.push('args_json = ?');
+      params.push(patch.factsJson);
+    }
+    if (patch.state !== undefined) {
+      sets.push('state = ?');
+      params.push(patch.state);
+    }
+    if (patch.dramaId !== undefined) {
+      sets.push('drama_id = ?');
+      params.push(patch.dramaId);
+    }
+    if (patch.subscriptionId !== undefined) {
+      sets.push('subscription_id = ?');
+      params.push(patch.subscriptionId);
+    }
+    if (patch.error !== undefined) {
+      sets.push('error = ?');
+      params.push(patch.error);
+    }
+    if (patch.replyCount !== undefined) {
+      sets.push('reply_count = ?');
+      params.push(patch.replyCount);
+    }
+    // A typed intent carries its own `source`, so it supersedes `intentSource`;
+    // never push the same column twice into one UPDATE.
+    if (patch.intent !== undefined) {
+      const intent = patch.intent;
+      sets.push(
+        'intent_source = ?',
+        'intent_kind = ?',
+        'intent_title = ?',
+        'intent_choice_index = ?',
+        'intent_reason = ?',
+        'intent_model = ?',
+        'intent_latency_ms = ?',
+        'intent_error = ?',
+      );
+      params.push(
+        intent?.source ?? null,
+        intent?.kind ?? null,
+        intent?.dramaTitle ?? null,
+        intent?.choiceIndex ?? null,
+        intent?.reason ?? null,
+        intent?.model ?? null,
+        intent?.latencyMs ?? null,
+        intent?.error ?? null,
+      );
+    } else if (patch.intentSource !== undefined) {
+      sets.push('intent_source = ?');
+      params.push(patch.intentSource);
+    }
+    if (patch.pendingAction !== undefined) {
+      sets.push('pending_action = ?');
+      params.push(patch.pendingAction);
+    }
+    if (patch.pending !== undefined) {
+      for (const [column, value] of pendingScalarColumns(patch.pending)) {
+        // `pendingAction` above wins when both are supplied.
+        if (column === 'pending_action' && patch.pendingAction !== undefined) continue;
+        sets.push(`${column} = ?`);
+        params.push(value);
+      }
+    }
+    sets.push('updated_at = ?');
+    params.push(nowIso());
+    params.push(commandId);
+    run(`UPDATE qq_commands SET ${sets.join(', ')} WHERE id = ?`, ...params);
+    // `qq_command_tasks` is the only storage for the command's task ids.
+    if (patch.taskIds !== undefined) replaceCommandTasks(commandId, patch.taskIds);
+    if (patch.pending !== undefined) replacePending(commandId, patch.pending);
+  };
+  // Scalars + child rows of a pending question must land together.
+  if (getDb().isTransaction) apply();
+  else transaction(apply);
+}
+
+/** Scalar columns of `qq_commands` owned by the pending question. */
+function pendingScalarColumns(
+  pending: ChoiceArgs | SizeAcceptArgs | null,
+): Array<[string, string | number | null]> {
+  if (pending !== null && pending.kind === 'size_accept') {
+    return [
+      ['pending_kind', 'size_accept'],
+      ['pending_action', null],
+      ['pending_title', pending.title],
+      ['pending_source_id', pending.sourceId],
+      ['pending_source_title', pending.sourceTitle],
+      ['pending_size_floor_bytes', pending.sizeFloorBytes],
+      ['pending_drama_id', pending.dramaId],
+    ];
   }
-  if (patch.argsJson !== undefined) {
-    sets.push('args_json = ?');
-    params.push(patch.argsJson);
+  return [
+    ['pending_kind', pending === null ? null : pending.kind],
+    ['pending_action', null],
+    ['pending_title', null],
+    ['pending_source_id', null],
+    ['pending_source_title', null],
+    ['pending_size_floor_bytes', null],
+    ['pending_drama_id', null],
+  ];
+}
+
+const PENDING_CHILD_TABLES = [
+  'qq_command_choices',
+  'qq_command_size_episodes',
+  'qq_command_size_messages',
+  'qq_command_size_attachments',
+] as const;
+
+function clearPendingChildren(commandId: number): void {
+  for (const table of PENDING_CHILD_TABLES) {
+    run(`DELETE FROM ${table} WHERE command_id = ?`, commandId);
   }
-  if (patch.state !== undefined) {
-    sets.push('state = ?');
-    params.push(patch.state);
+}
+
+/**
+ * Rewrites the child rows of a pending question (`sort_order` = array index,
+ * `message_order` = index in the messages array). Caller owns the transaction.
+ */
+function replacePending(commandId: number, pending: ChoiceArgs | SizeAcceptArgs | null): void {
+  clearPendingChildren(commandId);
+  if (pending === null) return;
+  if (pending.kind === 'size_accept') {
+    pending.episodes.forEach((episode, index) => {
+      const sizeBytes =
+        typeof episode.sizeBytes === 'number' && Number.isFinite(episode.sizeBytes)
+          ? Math.trunc(episode.sizeBytes)
+          : 0;
+      run(
+        `INSERT INTO qq_command_size_episodes
+           (command_id, sort_order, season, episode, quality, size_bytes, file_name)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        commandId,
+        index,
+        Math.trunc(episode.season),
+        Math.trunc(episode.episode),
+        episode.quality ?? null,
+        sizeBytes,
+        typeof episode.fileName === 'string' ? episode.fileName : '',
+      );
+    });
+    pending.messages.forEach((message, messageOrder) => {
+      run(
+        `INSERT INTO qq_command_size_messages
+           (command_id, sort_order, message_key, link, text, posted_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        commandId,
+        messageOrder,
+        String(message.messageKey ?? ''),
+        typeof message.link === 'string' ? message.link : null,
+        String(message.text ?? ''),
+        String(message.postedAt ?? ''),
+      );
+      (message.attachments ?? []).forEach((attachment, sortOrder) => {
+        run(
+          `INSERT INTO qq_command_size_attachments
+             (command_id, message_order, sort_order, attachment_key, file_name, size_bytes, mime_type)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          commandId,
+          messageOrder,
+          sortOrder,
+          String(attachment.attachmentKey ?? ''),
+          String(attachment.fileName ?? ''),
+          typeof attachment.sizeBytes === 'number' && Number.isFinite(attachment.sizeBytes)
+            ? Math.trunc(attachment.sizeBytes)
+            : null,
+          attachment.mimeType ?? null,
+        );
+      });
+    });
+    return;
   }
-  if (patch.dramaId !== undefined) {
-    sets.push('drama_id = ?');
-    params.push(patch.dramaId);
-  }
-  if (patch.subscriptionId !== undefined) {
-    sets.push('subscription_id = ?');
-    params.push(patch.subscriptionId);
-  }
-  if (patch.error !== undefined) {
-    sets.push('error = ?');
-    params.push(patch.error);
-  }
-  if (patch.replyCount !== undefined) {
-    sets.push('reply_count = ?');
-    params.push(patch.replyCount);
-  }
-  // A typed intent carries its own `source`, so it supersedes `intentSource`;
-  // never push the same column twice into one UPDATE.
-  if (patch.intent !== undefined) {
-    const intent = patch.intent;
-    sets.push(
-      'intent_source = ?',
-      'intent_kind = ?',
-      'intent_title = ?',
-      'intent_choice_index = ?',
-      'intent_reason = ?',
-      'intent_model = ?',
-      'intent_latency_ms = ?',
-      'intent_error = ?',
+  pending.candidates.forEach((candidate, index) => {
+    run(
+      `INSERT INTO qq_command_choices
+         (command_id, sort_order, kind, drama_id, title, source_id, matched_episodes,
+          best_quality, quality_fallback)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      commandId,
+      index,
+      candidate.kind,
+      typeof candidate.dramaId === 'number' ? candidate.dramaId : null,
+      candidate.title ?? null,
+      typeof candidate.sourceId === 'number' ? candidate.sourceId : null,
+      typeof candidate.matchedEpisodes === 'number' ? candidate.matchedEpisodes : null,
+      candidate.bestQuality ?? null,
+      // `undefined`/`null` means "key absent"; 0/false stays explicit.
+      candidate.qualityFallback === undefined || candidate.qualityFallback === null
+        ? null
+        : candidate.qualityFallback
+          ? 1
+          : 0,
     );
-    params.push(
-      intent?.source ?? null,
-      intent?.kind ?? null,
-      intent?.dramaTitle ?? null,
-      intent?.choiceIndex ?? null,
-      intent?.reason ?? null,
-      intent?.model ?? null,
-      intent?.latencyMs ?? null,
-      intent?.error ?? null,
-    );
-  } else if (patch.intentSource !== undefined) {
-    sets.push('intent_source = ?');
-    params.push(patch.intentSource);
+  });
+}
+
+/** Rebuilds the pending drama/source choice from columns + child rows. */
+function loadChoiceArgs(commandId: number): ChoiceArgs | null {
+  const row = get<{ pending_kind: string | null }>(
+    'SELECT pending_kind FROM qq_commands WHERE id = ?',
+    commandId,
+  );
+  const kind = row?.pending_kind;
+  if (kind !== 'drama' && kind !== 'source') return null;
+  const rows = all<{
+    kind: string;
+    drama_id: number | null;
+    title: string | null;
+    source_id: number | null;
+    matched_episodes: number | null;
+    best_quality: string | null;
+    quality_fallback: number | null;
+  }>(
+    `SELECT kind, drama_id, title, source_id, matched_episodes, best_quality, quality_fallback
+       FROM qq_command_choices WHERE command_id = ? ORDER BY sort_order ASC`,
+    commandId,
+  );
+  const candidates: ChoiceCandidate[] = rows.map((item) => {
+    const candidate: ChoiceCandidate = {
+      kind: item.kind === 'drama' || item.kind === 'source' ? item.kind : kind,
+    };
+    // Absent keys never come back as explicit null/undefined keys (wire shape).
+    if (item.drama_id !== null) candidate.dramaId = Number(item.drama_id);
+    if (item.title !== null) candidate.title = item.title;
+    if (item.source_id !== null) candidate.sourceId = Number(item.source_id);
+    if (item.matched_episodes !== null) {
+      candidate.matchedEpisodes = Number(item.matched_episodes);
+    }
+    if (item.best_quality !== null) candidate.bestQuality = item.best_quality;
+    if (item.quality_fallback !== null) {
+      candidate.qualityFallback = Number(item.quality_fallback) !== 0;
+    }
+    return candidate;
+  });
+  return { kind, candidates };
+}
+
+/** Rebuilds a pending size-floor question from columns + child rows. */
+function loadSizeAcceptArgs(commandId: number): SizeAcceptArgs | null {
+  const row = get<{
+    pending_kind: string | null;
+    pending_title: string | null;
+    pending_source_id: number | null;
+    pending_source_title: string | null;
+    pending_size_floor_bytes: number | null;
+    pending_drama_id: number | null;
+  }>(
+    `SELECT pending_kind, pending_title, pending_source_id, pending_source_title,
+            pending_size_floor_bytes, pending_drama_id
+       FROM qq_commands WHERE id = ?`,
+    commandId,
+  );
+  if (!row || row.pending_kind !== 'size_accept') return null;
+  const title = (row.pending_title ?? '').trim();
+  if (title === '') return null;
+  if (row.pending_source_id === null || !Number.isInteger(row.pending_source_id)) return null;
+
+  const episodes: SizeBlockedMatch[] = all<{
+    season: number;
+    episode: number;
+    quality: string | null;
+    size_bytes: number | null;
+    file_name: string;
+  }>(
+    `SELECT season, episode, quality, size_bytes, file_name
+       FROM qq_command_size_episodes WHERE command_id = ? ORDER BY sort_order ASC`,
+    commandId,
+  ).map((item) => ({
+    season: Number(item.season),
+    episode: Number(item.episode),
+    quality: item.quality as Quality | null,
+    sizeBytes: Number(item.size_bytes ?? 0) > 0 ? Number(item.size_bytes) : 0,
+    fileName: item.file_name,
+  }));
+  if (episodes.length === 0) return null;
+
+  const attachmentsByMessage = new Map<number, AttachmentInfo[]>();
+  for (const attachment of all<{
+    message_order: number;
+    attachment_key: string;
+    file_name: string;
+    size_bytes: number | null;
+    mime_type: string | null;
+  }>(
+    `SELECT message_order, attachment_key, file_name, size_bytes, mime_type
+       FROM qq_command_size_attachments
+      WHERE command_id = ? ORDER BY message_order ASC, sort_order ASC`,
+    commandId,
+  )) {
+    const list = attachmentsByMessage.get(Number(attachment.message_order)) ?? [];
+    list.push({
+      attachmentKey: attachment.attachment_key,
+      fileName: attachment.file_name,
+      sizeBytes: attachment.size_bytes === null ? null : Number(attachment.size_bytes),
+      mimeType: attachment.mime_type,
+    });
+    attachmentsByMessage.set(Number(attachment.message_order), list);
   }
-  sets.push('updated_at = ?');
-  params.push(nowIso());
-  params.push(commandId);
-  run(`UPDATE qq_commands SET ${sets.join(', ')} WHERE id = ?`, ...params);
-  // `qq_command_tasks` is the only storage for the command's task ids.
-  if (patch.taskIds !== undefined) replaceCommandTasks(commandId, patch.taskIds);
+
+  const messages: WebMessage[] = all<{
+    sort_order: number;
+    message_key: string;
+    link: string | null;
+    text: string;
+    posted_at: string;
+  }>(
+    `SELECT sort_order, message_key, link, text, posted_at
+       FROM qq_command_size_messages WHERE command_id = ? ORDER BY sort_order ASC`,
+    commandId,
+  ).map((item) => ({
+    messageKey: item.message_key,
+    link: item.link,
+    text: item.text,
+    postedAt: item.posted_at,
+    attachments: attachmentsByMessage.get(Number(item.sort_order)) ?? [],
+  }));
+
+  return {
+    kind: 'size_accept',
+    title,
+    sourceId: Number(row.pending_source_id),
+    sourceTitle: row.pending_source_title ?? '',
+    sizeFloorBytes:
+      Number(row.pending_size_floor_bytes ?? 0) > 0
+        ? Number(row.pending_size_floor_bytes)
+        : 0,
+    dramaId: row.pending_drama_id === null ? null : Number(row.pending_drama_id),
+    episodes,
+    messages,
+  };
 }
 
 /** Task ids of a command, in stored order (`qq_command_tasks`). */
@@ -1462,87 +1751,6 @@ function serializeSizeBlockedMessages(messages: WebMessage[]): WebMessage[] {
   return result;
 }
 
-/** Defensive parse of the stored messages; malformed entries are dropped. */
-function parseSizeAcceptMessages(raw: unknown): WebMessage[] {
-  if (!Array.isArray(raw)) return [];
-  const seen = new Set<string>();
-  const result: WebMessage[] = [];
-  for (const item of raw) {
-    if (typeof item !== 'object' || item === null) continue;
-    const record = item as Partial<WebMessage>;
-    if (typeof record.messageKey !== 'string' || record.messageKey === '') continue;
-    if (seen.has(record.messageKey)) continue;
-    const attachments = Array.isArray(record.attachments)
-      ? record.attachments
-          .filter((attachment) => typeof attachment === 'object' && attachment !== null)
-          .map((attachment) => ({
-            attachmentKey:
-              typeof attachment.attachmentKey === 'string' ? attachment.attachmentKey : '',
-            fileName: typeof attachment.fileName === 'string' ? attachment.fileName : '',
-            sizeBytes:
-              typeof attachment.sizeBytes === 'number' && Number.isFinite(attachment.sizeBytes)
-                ? attachment.sizeBytes
-                : null,
-            mimeType: typeof attachment.mimeType === 'string' ? attachment.mimeType : null,
-          }))
-      : [];
-    seen.add(record.messageKey);
-    result.push({
-      messageKey: record.messageKey,
-      link: typeof record.link === 'string' ? record.link : null,
-      text: typeof record.text === 'string' ? record.text : '',
-      postedAt: typeof record.postedAt === 'string' ? record.postedAt : '',
-      attachments,
-    });
-    if (result.length >= MAX_SIZE_ACCEPT_MESSAGES) break;
-  }
-  return result;
-}
-
-function parseSizeAcceptArgs(raw: string): SizeAcceptArgs | null {
-  try {
-    const parsed = JSON.parse(raw) as Partial<SizeAcceptArgs> | null;
-    if (!parsed || parsed.kind !== 'size_accept') return null;
-    const title = typeof parsed.title === 'string' ? parsed.title.trim() : '';
-    if (title === '') return null;
-    if (typeof parsed.sourceId !== 'number' || !Number.isInteger(parsed.sourceId)) return null;
-    if (!Array.isArray(parsed.episodes)) return null;
-    const episodes: SizeBlockedMatch[] = [];
-    for (const item of parsed.episodes) {
-      if (typeof item !== 'object' || item === null) continue;
-      const { season, episode, quality, sizeBytes, fileName } = item as SizeBlockedMatch;
-      if (typeof season !== 'number' || typeof episode !== 'number') continue;
-      if (!Number.isFinite(season) || !Number.isFinite(episode)) continue;
-      episodes.push({
-        season: Math.trunc(season),
-        episode: Math.trunc(episode),
-        quality: quality ?? null,
-        sizeBytes: typeof sizeBytes === 'number' && sizeBytes > 0 ? sizeBytes : 0,
-        fileName: typeof fileName === 'string' ? fileName : '',
-      });
-    }
-    if (episodes.length === 0) return null;
-    return {
-      kind: 'size_accept',
-      title,
-      sourceId: parsed.sourceId,
-      sourceTitle: typeof parsed.sourceTitle === 'string' ? parsed.sourceTitle : '',
-      sizeFloorBytes:
-        typeof parsed.sizeFloorBytes === 'number' && parsed.sizeFloorBytes > 0
-          ? parsed.sizeFloorBytes
-          : 0,
-      dramaId:
-        typeof parsed.dramaId === 'number' && Number.isInteger(parsed.dramaId)
-          ? parsed.dramaId
-          : null,
-      episodes,
-      messages: parseSizeAcceptMessages(parsed.messages),
-    };
-  } catch {
-    return null;
-  }
-}
-
 /** Latest size-floor question of the group, answerable for 30 minutes. */
 function findPendingSizeAccept(groupOpenId: string): QqCommandRow | null {
   const cutoff = new Date(Date.now() - SIZE_ACCEPT_WINDOW_MS).toISOString();
@@ -1619,7 +1827,7 @@ async function promptSizeAccept(
   await reply(ctx, buildSizeFloorPrompt(title, args.episodes, args.sizeFloorBytes));
   updateCommand(ctx.command.id, {
     state: 'awaiting_size_accept',
-    argsJson: JSON.stringify(args),
+    pending: args,
   });
 }
 
@@ -1679,7 +1887,7 @@ async function handleSizeAcceptAnswer(
     state: 'done',
     dramaId: drama.id,
     subscriptionId: subscription.id,
-    argsJson: JSON.stringify({ ...args, action: 'accept', subscriptionId: subscription.id }),
+    pendingAction: 'accept',
   });
   updateCommand(ctx.command.id, {
     command: 'accept',
@@ -1723,7 +1931,7 @@ async function handleWatch(
     updateCommand(ctx.command.id, {
       command: 'watch',
       state: 'awaiting_choice',
-      argsJson: JSON.stringify({ kind: 'drama', candidates } satisfies ChoiceArgs),
+      pending: { kind: 'drama', candidates } satisfies ChoiceArgs,
     });
     return;
   }
@@ -1887,7 +2095,7 @@ async function continueWatch(ctx: CommandContext, dramaId: number): Promise<void
         state: 'scan_failed',
         subscriptionId: sub.id,
         error,
-        argsJson: JSON.stringify({ source: replyInfo.source, action: 'scan_failed' }),
+        factsJson: JSON.stringify({ source: replyInfo.source, action: 'scan_failed' }),
       });
       return;
     }
@@ -1930,7 +2138,7 @@ async function continueWatch(ctx: CommandContext, dramaId: number): Promise<void
       subscriptionId: sub.id,
       taskIds: retriedTaskId !== null ? [retriedTaskId] : (scan?.taskIds ?? []),
       error: null,
-      argsJson: JSON.stringify({
+      factsJson: JSON.stringify({
         source: replyInfo.source,
         action,
         archivedCount,
@@ -2128,7 +2336,7 @@ async function startSubscriptionForSource(
     subscriptionId: sub.id,
     taskIds: scan?.taskIds ?? [],
     error: error ?? null,
-    argsJson: JSON.stringify({
+    factsJson: JSON.stringify({
       sourceId: bind.sourceId,
       sourceTitle: bind.sourceTitle ?? null,
       matchedEpisodes: bind.matchedEpisodes,
@@ -2147,17 +2355,6 @@ async function startSubscriptionForSource(
 }
 
 /* ----------------------------------------------------------- choice flow */
-
-function parseChoiceArgs(raw: string): ChoiceArgs | null {
-  try {
-    const parsed = JSON.parse(raw) as Partial<ChoiceArgs>;
-    if (!parsed || !Array.isArray(parsed.candidates)) return null;
-    if (parsed.kind !== 'drama' && parsed.kind !== 'source') return null;
-    return { kind: parsed.kind, candidates: parsed.candidates as ChoiceCandidate[] };
-  } catch {
-    return null;
-  }
-}
 
 function findPendingChoice(groupOpenId: string): QqCommandRow | null {
   return (
@@ -2179,7 +2376,7 @@ function pendingChoiceContext(
 ): { kind: 'drama' | 'source'; labels: string[] } | null {
   const pending = findPendingChoice(groupOpenId);
   if (!pending) return null;
-  const choice = parseChoiceArgs(pending.args_json);
+  const choice = loadChoiceArgs(pending.id);
   if (!choice || choice.candidates.length === 0) return null;
   const labels = choice.candidates.map((candidate, index) => {
     if (choice.kind === 'source') {
@@ -2202,7 +2399,7 @@ async function handleChoose(
     updateCommand(ctx.command.id, { command: 'choose', state: 'nothing_pending' });
     return;
   }
-  const choice = parseChoiceArgs(pending.args_json);
+  const choice = loadChoiceArgs(pending.id);
   if (!choice || choice.candidates.length === 0) {
     updateCommand(pending.id, { state: 'done' });
     await reply(ctx, '刚才的选择失效了，请重新发「想看 <剧名>」。');
@@ -2511,7 +2708,7 @@ async function processCommand(
     if (pendingSize !== null) {
       const action = sizeAcceptAction(ctx.msg.text ?? '');
       if (action !== null) {
-        const args = parseSizeAcceptArgs(pendingSize.args_json);
+        const args = loadSizeAcceptArgs(pendingSize.id);
         if (args === null) {
           updateCommand(pendingSize.id, { state: 'done' });
           updateCommand(ctx.command.id, { command: 'unknown', state: 'done' });

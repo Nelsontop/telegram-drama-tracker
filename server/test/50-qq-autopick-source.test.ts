@@ -334,40 +334,24 @@ test('compat: a legacy awaiting_source_choice command completes through 选 N', 
     // Historical row: the old flow asked before creating the subscription, so the
     // drama exists but nothing else does.
     const now = nowIso();
-    getDb()
+    const inserted = getDb()
       .prepare(
         `INSERT INTO qq_commands
            (provider, group_openid, message_id, member_openid, member_role, raw_text,
-            command, args_json, state, drama_id, reply_count, created_at, updated_at)
+            command, pending_kind, state, drama_id, reply_count, created_at, updated_at)
          VALUES ('official', 'group-autopick', 'legacy-source-choice', 'member-1', 'member',
-                 '想看 测试剧', 'watch', ?, 'awaiting_source_choice', ?, 1, ?, ?)`,
+                 '想看 测试剧', 'watch', 'source', 'awaiting_source_choice', ?, 1, ?, ?)`,
       )
-      .run(
-        JSON.stringify({
-          kind: 'source',
-          candidates: [
-            {
-              kind: 'source',
-              sourceId: scene.sourceIds['channel-a'],
-              title: '频道A',
-              matchedEpisodes: 1,
-              bestQuality: '2160p',
-              qualityFallback: false,
-            },
-            {
-              kind: 'source',
-              sourceId: scene.sourceIds['channel-b'],
-              title: '频道B',
-              matchedEpisodes: 2,
-              bestQuality: '2160p',
-              qualityFallback: false,
-            },
-          ],
-        }),
-        drama.id,
-        now,
-        now,
-      );
+      .run(drama.id, now, now);
+    const pendingCommandId = Number(inserted.lastInsertRowid);
+    const insertChoice = getDb().prepare(
+      `INSERT INTO qq_command_choices
+         (command_id, sort_order, kind, drama_id, title, source_id, matched_episodes,
+          best_quality, quality_fallback)
+       VALUES (?, ?, 'source', NULL, ?, ?, ?, '2160p', 0)`,
+    );
+    insertChoice.run(pendingCommandId, 0, '频道A', scene.sourceIds['channel-a'], 1);
+    insertChoice.run(pendingCommandId, 1, '频道B', scene.sourceIds['channel-b'], 2);
 
     const chosen = await scene.dispatch('选 2');
     assert.equal(chosen.state, 'done', JSON.stringify(chosen));

@@ -779,28 +779,23 @@ test('LLM choose：预置待选后按序号执行；无待选时给出格式提�
     );
     const dramaId = get<{ id: number }>("SELECT id FROM dramas WHERE title = '测试剧'")?.id;
     assert.ok(dramaId);
-    run(
+    const pendingCommand = run(
       `INSERT INTO qq_commands
          (provider, group_openid, message_id, member_openid, member_role, raw_text, command,
-          args_json, state, drama_id, subscription_id, reply_count, created_at, updated_at)
+          pending_kind, state, drama_id, subscription_id, reply_count, created_at, updated_at)
        VALUES ('official', 'group-main', 'pending-choice-1', 'member-1', 'member', '想看 测试剧', 'watch',
-               ?, 'awaiting_source_choice', ?, NULL, 0, ?, ?)`,
-      JSON.stringify({
-        kind: 'source',
-        candidates: [
-          {
-            kind: 'source',
-            sourceId,
-            title: '测试频道A',
-            matchedEpisodes: 2,
-            bestQuality: '2160p',
-            qualityFallback: false,
-          },
-        ],
-      }),
+               'source', 'awaiting_source_choice', ?, NULL, 0, ?, ?)`,
       dramaId,
       stamp,
       stamp,
+    );
+    run(
+      `INSERT INTO qq_command_choices
+         (command_id, sort_order, kind, drama_id, title, source_id, matched_episodes,
+          best_quality, quality_fallback)
+       VALUES (?, 0, 'source', NULL, '测试频道A', ?, 2, '2160p', 0)`,
+      pendingCommand.lastInsertRowid,
+      sourceId,
     );
 
     scene.llm.push({ kind: 'intent', intent: { intent: 'choose', choiceIndex: 1 } });
