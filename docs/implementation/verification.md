@@ -767,3 +767,71 @@ SQLite 备份快照读取（未写生产库、未改用户配置、未重启 878
 - 部署证据：`artifacts/deploy/20261101-144716/`（含部署前快照 `app-before-022.db`）。
 
 仍未验证：真实登录态前端 E2E、真实 QQ/Telegram 收发；线上观察窗内无定时扫描（后续完结补写路径在副本上验证）。
+
+## 20. 自动换源 / 裸集号解析 / 导入下线 / 换源游标 / 被拦候选 / 日志周切分（2026-11-01）
+
+### 20.1 定时扫描自动换源（迁移 023）
+
+- 实现：`scheduler.ts` 新增 `autoSwitch*` 判定与探测（`target_ahead` / `stalled`），换源后 seed 重扫；`catalog.ts` 手动换源与自动换源同步重置 `auto_switch_*` 记账；迁移 `023_auto_switch_source.sql` 新增 4 列。
+- 关键口径：只作用于 `primary + enabled + tv + watching`；`verify_state='missing'` 不计入 baseline；`flood_wait` 也落 `probe_at`；旧候选与活动任务保留，只重置游标。
+- 验证（实现者自验）：`54-auto-switch-source.test.ts` **14/14**，`npm test` **538/538**，`tsc` 0 错，迁移 023 在副本上一次性应用并可重复打开。
+- 证据：`artifacts/e2e/auto-switch-source/20261101T-081032Z/`。
+
+### 20.2 裸集号解析（matcher 兜底）
+
+- 背景：主线缺少旧分支 `worktree-agent-a4012cb609ff46280` 里的最后兜底，`46.mp4` / `《#破冰行动 46》` 解析不出集号（`第N集`/`EP`/`SxxEyy` 等既有规则优先）。
+- 实现：`matcher.parseEpisode` 末尾新增 `BARE_QUOTED_EPISODE`、`BARE_FILE_EPISODE`（仅 1–3 位数字，`2019.mp4` 仍不解析）。
+- 验证：`55-bare-episode-parse.test.ts` **5/5**，`51-size-floor-accept` + `03-catalog` 回归 **27/27**，全量 **544/544**，`tsc` 0 错。
+- 证据：`artifacts/e2e/bare-episode-parse/20261101T140031Z/`。
+
+### 20.3 旧项目导入（VS08）下线
+
+- 决策：当前部署没有历史数据要导入，前后端一起删；`import_batches` / `import_mappings` 表保留（不写迁移、不删表）。
+- 删除：`routes/import.ts`、`services/import.ts`、`test/08-import.test.ts`、`web/pages/Import.tsx`；导航/设置/首页/媒体库空态入口、前端 import API 与类型、`scripts/e2e-controlled.mjs` 的 VS08 场景一并移除，`/api/import/*` 现为 404，`/import` 走 SPA 回退渲染“页面不存在”。
+- 验证：`tsc` 0 错、`build:web` 0、`00-smoke/01-access/31-static-delivery` **27/27**、残留 grep 为空；`/api/import/batches` 未登录 401 / 已登录 404（副本 `app.inject`），`/import` 200 且与 `/` 字节一致。
+- 证据：`artifacts/e2e/remove-legacy-import/20261101T141241Z/`、`artifacts/lead-acceptance/20261101T142818Z/`。
+
+### 20.4 手动换源重置订阅游标
+
+- 缺陷：`saveSubscription` 换源未重置 `subscription_cursors`，新来源会从旧来源的旧回补位置继续，导致“比旧游标新”的消息永久漏扫（小城良方第 11 集即此例）；自动换源路径本来已重置。
+- 修复：换源分支 `DELETE FROM subscription_cursors WHERE subscription_id = ?`，与 `scheduler.ts` 自动换源一致。
+- 验证：新增 `56-source-change-reset-cursor.test.ts` **4/4**（修复前 2 条失败），回归 8 文件 **69/69**，`tsc` 0 错。
+- 证据：`artifacts/e2e/source-change-reset-cursor/20261101T143333Z/`。
+
+### 20.5 详情页「被拦」候选页签
+
+- 实现：`GET /api/dramas/:id/candidates` 支持 `?verdict=matched|needs_review|excluded|rejected`（非法值 400），`listCandidates` 增加 `verdict` 参数；详情页新增只读「被拦」页签，展示集号/画质/体积/原因原文/原消息链接，无确认-拒绝-下载操作。
+- 验证：`57-candidate-verdict-filter.test.ts` **6/6**，`03-catalog` + `28-movie-mode` **25/25**，`tsc` 0 错，`build:web` 0；受控浏览器检查 **18/18**（三个页签计数、被拦行 3 个操作按钮为 0、390px 无横向溢出）。
+- 证据：`artifacts/e2e/show-size-blocked/20261101T143932Z/`。
+
+### 20.6 运行时日志按周切分
+
+- 实现：`scripts/rotate-logs.mjs`（copy → fsync → ftruncate，按 mtime 的 ISO 周命名 `<name>-YYYY-Www.log`，同周追加、默认保留 12 周、`--dry-run`、`.rotate.lock` 并发保护）；user 级 `drama-log-rotate.timer`（**每周一 00:05**，`Persistent=true`），unit 副本与安装说明在 `deploy/systemd/`。
+- 生产首轮：旋转前 **2,935,516 B / 14,140 行**，周文件 `app-2026-W44.log` 字节级一致（sha256 相同），`app.log` 截断为 0 且 inode 不变；之后 90s 内服务继续追加 **112 行 / 23,610 B**，`MainPID` 不变、`NRestarts=0`。
+- 验证：`58-log-rotate.test.ts` **9/9**，`tsc` 0 错；timer 下次触发 `Mon 2026-11-02 00:05 CST`。
+- 证据：`artifacts/ops/log-rotate/20261101T145253Z/`。
+
+### 20.7 小城良方第 11 集“找不到资源”诊断（未闭环）
+
+- 结论：**被最小下载体积门槛挡掉 + 换源未重置游标**。剧 8 共 29 集只缺第 11 集；来源 1 的唯一 4K 附件 `11-4k-0001.mp4` = 565 MiB，低于当时 600 MiB / 现 800 MiB 门槛，matcher 在体积步骤返回 `excluded(blockedBy='size')`，从未产生可下载候选；来源 3 虽有 1281 MiB 版本，但换源（14:12）后游标未重置，且该订阅已于 14:29 又被切回来源 1，常规扫描只读最新页 + 1 页回补，永远补不到。
+- 受控补偿尝试：重置订阅 7 游标后扫描 2 次，第 11 集真实帖子确实落库，但只能落成 `excluded`（565 MiB）；`matched` 候选 0，未建任务。扫描随即停止（第 11 集已比最新页更老，继续扫不会再有该集）。
+- 未闭环项：需要用户在「切回来源 3 下载 1281 MiB 版本」与「放行 565 MiB 小文件」之间决策；订阅 7 游标当前为 `backfill_done=0`（调度器会每小时回补 1 页来源 1 历史），原值已记录在 `03-cursor-reset.log`，可一键恢复。
+- 证据：`artifacts/diagnosis/xiaocheng-ep11/20261101T142122Z/`、`artifacts/ops/xiaocheng-ep11/20261101T145502Z/`。
+
+### 20.8 上线记录（2026-11-01）
+
+| 时间(CST) | HEAD | 旧 PID → 新 PID | 首次健康 | 结果 |
+| --- | --- | --- | --- | --- |
+| 21:55 | `feat/auto-switch-source` | 332354 → 28911 | 21.2s | 迁移 023 应用，schema 023，行数不变 |
+| 22:29 | `9c90a1f`（导入下线 + 裸集号） | 28911 → 340549 | 20.5s | `/api/import/*` 404，静态产物字节一致 |
+| 22:47 | `4f53c85`（游标重置 + 被拦页签） | 340549 → 504734 | 1.2s | `?verdict=excluded` 8218 条（副本），`build:web` 零变更 |
+
+- 三次重启后 `warn/error/fatal` 均为 0，sqlite/migration 失败 0，实例锁 owner 跟随 PID，QQ connected、Telegram ready。
+- 证据：`artifacts/lead-acceptance/20261101T134942Z/`、`20261101T142818Z/`、`20261101T144545Z/`。
+
+### 20.9 已知缺口（非阻塞）
+
+1. `scripts/e2e-controlled.mjs` 在 main 上有**既有红灯**（VS04–VS07、VS09）：fixture 体积是 KB 级而默认 `minDownloadSizeMb=500`，与本批改动无关；把该设置临时设为 0 后 **8/8 通过**。需要单独切片修 fixture 或脚本设置。
+2. 「被拦」页签只有受控浏览器检查（mock 适配器）+ 构建产物核验，未做真实登录态人工视觉验收。
+3. 真实 Telegram/QQ 端到端、自动换源的真实触发、备份恢复演练仍未验证。
+4. 测试策略改为分级（AGENTS.md §7）：S/M 只跑受影响集合，全量仅在 L 级改动时执行；本批除自动换源与裸集号外均未跑全量。
