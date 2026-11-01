@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly log rotation for drama-tracker (copy+truncate logs/*.log)
+Documentation=file:///vol3/1000/workspace/telegram-drama-tracker/scripts/rotate-logs.mjs
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/vol3/1000/workspace/telegram-drama-tracker
+Environment=PATH=/home/jingqi/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/jingqi/.local/bin/node /vol3/1000/workspace/telegram-drama-tracker/scripts/rotate-logs.mjs
+Nice=10
