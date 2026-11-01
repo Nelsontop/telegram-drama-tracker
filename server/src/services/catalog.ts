@@ -1333,15 +1333,27 @@ export async function previewCandidates(
 
 /* ----------------------------------------------------------- candidates */
 
-export function listCandidates(dramaId: number, reviewState?: string | null): CandidateDTO[] {
+export function listCandidates(
+  dramaId: number,
+  reviewState?: string | null,
+  verdict?: string | null,
+): CandidateDTO[] {
   getDramaOrThrow(dramaId);
-  const rows = reviewState
-    ? all<CandidateRow>(
-        'SELECT * FROM candidates WHERE drama_id = ? AND review_state = ? ORDER BY id ASC',
-        dramaId,
-        reviewState,
-      )
-    : all<CandidateRow>('SELECT * FROM candidates WHERE drama_id = ? ORDER BY id ASC', dramaId);
+  const conditions: string[] = [];
+  const params: (string | number)[] = [dramaId];
+  if (reviewState) {
+    conditions.push('review_state = ?');
+    params.push(reviewState);
+  }
+  if (verdict) {
+    conditions.push('verdict = ?');
+    params.push(verdict);
+  }
+  const where = conditions.length > 0 ? ` AND ${conditions.join(' AND ')}` : '';
+  const rows = all<CandidateRow>(
+    `SELECT * FROM candidates WHERE drama_id = ?${where} ORDER BY id ASC`,
+    ...params,
+  );
   return rows.map(toCandidateDto);
 }
 

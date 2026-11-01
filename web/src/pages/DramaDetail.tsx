@@ -99,15 +99,18 @@ interface EditFormState {
   notes: string;
 }
 
-type CandidateFilter = 'needs_review' | 'matched';
+type CandidateFilter = 'needs_review' | 'matched' | 'excluded';
 
 type CandidateAction = { mode: 'confirm' | 'download' | 'reject'; candidate: CandidateDTO };
 
-function candidateReviewState(filter: CandidateFilter): string {
-  return filter === 'needs_review' ? 'needs_review' : 'confirmed';
+/** Server-side filter for a tab: the excluded tab queries by verdict, others by review state. */
+function candidateQuery(filter: CandidateFilter): { reviewState?: string; verdict?: string } {
+  if (filter === 'excluded') return { verdict: 'excluded' };
+  return { reviewState: filter === 'needs_review' ? 'needs_review' : 'confirmed' };
 }
 
 function matchesCandidateFilter(candidate: CandidateDTO, filter: CandidateFilter): boolean {
+  if (filter === 'excluded') return candidate.verdict === 'excluded';
   // Old backends may ignore reviewState; excluded/rejected candidates never show in either tab.
   if (candidate.verdict === 'excluded' || candidate.reviewState === 'rejected') return false;
   if (filter === 'needs_review') return candidate.verdict === 'needs_review';
@@ -247,7 +250,10 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
   // Candidates are fetched per-filter: the default is needs_review only, so a huge
   // rejected list never lands in the first paint.
   const candidateList = useAsyncData(
-    () => api.listCandidates(dramaId, candidateReviewState(candidateFilter)),
+    () => {
+      const query = candidateQuery(candidateFilter);
+      return api.listCandidates(dramaId, query.reviewState, query.verdict);
+    },
     [dramaId, candidateFilter],
   );
 
@@ -313,11 +319,21 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
     return {
       needs_review: source.filter((item) => matchesCandidateFilter(item, 'needs_review')).length,
       matched: source.filter((item) => matchesCandidateFilter(item, 'matched')).length,
+      excluded: source.filter((item) => matchesCandidateFilter(item, 'excluded')).length,
     };
   }, [allCandidates, candidateList.data]);
   const candidates = useMemo(() => {
     const loaded = candidateList.data ?? [];
-    const source = loaded.length > 0 || candidateList.error ? allCandidates : loaded;
+    // The excluded tab is served by the verdict query; fall back to the drama payload
+    // so backends that ignore `verdict` still show something.
+    const source =
+      candidateFilter === 'excluded'
+        ? loaded.length > 0
+          ? loaded
+          : allCandidates
+        : loaded.length > 0 || candidateList.error
+          ? allCandidates
+          : loaded;
     return source.filter((item) => matchesCandidateFilter(item, candidateFilter));
   }, [allCandidates, candidateFilter, candidateList.data, candidateList.error]);
   const visibleCandidates = candidates.slice(0, candidatePageSize);
@@ -757,6 +773,7 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
   const candidateFilterOptions = [
     { value: 'needs_review' as const, label: `待核对 ${candidateCounts.needs_review}` },
     { value: 'matched' as const, label: `已匹配 ${candidateCounts.matched}` },
+    { value: 'excluded' as const, label: `被拦 ${candidateCounts.excluded}` },
   ];
 
   return (
@@ -1025,9 +1042,6 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                     setCandidatePageSize(50);
                   }}
                 />
-                <span className="muted">
-                  待核对 {candidateCounts.needs_review} · 已匹配 {candidateCounts.matched}
-                </span>
               </div>
               {visibleCandidates.length > 0 ? (
                 visibleCandidates.map((candidate) => {
@@ -1105,16 +1119,20 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                   title={
                     candidateFilter === 'needs_review'
                       ? '没有待核对的候选'
-                      : '没有已匹配的候选'
+                      : candidateFilter === 'matched'
+                        ? '没有已匹配的候选'
+                        : '没有被拦下的候选'
                   }
                   description={
                     candidateFilter === 'needs_review'
                       ? candidateCounts.matched > 0
                         ? '可切换到「已匹配」查看已确认的候选。'
                         : '保存订阅规则后点击「预览候选」执行一次扫描，预览不会创建下载任务。'
-                      : candidateCounts.needs_review > 0
-                        ? '可切换到「待核对」处理新候选。'
-                        : '还没有已匹配的候选，先到「待核对」确认资源。'
+                      : candidateFilter === 'matched'
+                        ? candidateCounts.needs_review > 0
+                          ? '可切换到「待核对」处理新候选。'
+                          : '还没有已匹配的候选，先到「待核对」确认资源。'
+                        : undefined
                   }
                   action={
                     candidateFilter === 'needs_review' && candidateCounts.matched > 0 ? (
