@@ -339,7 +339,7 @@ test('VS05: 同一目标的自动任务与手动任务去重（不同幂等键�
   }
 });
 
-test('VS05: migration 017 删除 sources.cursor_json，调度只推进订阅游标', async () => {
+test('VS05: 调度只推进订阅游标', async () => {
   const scene = await createScheduleScene([
     { messageKey: '101', attachmentKey: 'att-1', fileName: 'ep01.mp4', text: '测试剧 第1集 1080p', content: video(1) },
   ]);
@@ -349,11 +349,6 @@ test('VS05: migration 017 删除 sources.cursor_json，调度只推进订阅游�
     await scene.tick();
     assert.equal(count('SELECT COUNT(*) AS n FROM candidates'), 1);
     assert.equal(count('SELECT COUNT(*) AS n FROM download_tasks'), 1);
-
-    const sourceColumns = (
-      getDb().prepare('PRAGMA table_info(sources)').all() as { name: string }[]
-    ).map((row) => row.name);
-    assert.equal(sourceColumns.includes('cursor_json'), false, 'legacy source cursor is dropped');
 
     const cursor = getDb()
       .prepare('SELECT latest_scanned_at FROM subscription_cursors WHERE subscription_id = ?')

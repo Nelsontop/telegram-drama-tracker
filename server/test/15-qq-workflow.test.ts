@@ -588,7 +588,6 @@ test('QQ02: 想看 → 建剧/绑定来源/建订阅/立即建任务/阶段回�
     assert.equal(command.state, 'done');
     assert.equal(command.drama_id, dramas[0]!.id);
     assert.equal(commandTaskIds(command.id).length, 2);
-    assert.equal('task_ids_json' in command, false, 'legacy task_ids_json column is dropped by 017');
 
     // Replies never contain URLs.
     for (const reply of result.replies) assert.equal(/https?:\/\//i.test(reply), false);
@@ -624,10 +623,6 @@ test('phase2A: qq_commands 任务 ID 写入 qq_command_tasks，重复更新替�
       count('SELECT COUNT(*) AS n FROM qq_command_tasks WHERE command_id = ?', command.id),
       1,
     );
-    const mirrored = getDb()
-      .prepare("SELECT COUNT(*) AS n FROM pragma_table_info('qq_commands') WHERE name = 'task_ids_json'")
-      .get() as { n: number };
-    assert.equal(Number(mirrored.n), 0, 'legacy task_ids_json column is dropped');
 
     // Reordering and de-duplication keep the first occurrence's order.
     setCommandTaskIdsForTests(command.id, [taskIds[0]!, 999, taskIds[0]!]);

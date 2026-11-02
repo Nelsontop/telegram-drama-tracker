@@ -87,7 +87,7 @@
 | Telegram 适配/会话恢复 | `02` `10` `12` |
 | 访问/认证/静态交付/代理 | `00` `01` `31-static-delivery` `11` |
 | 前端 `web/src/**` | `npx tsc -p tsconfig.json --noEmit` + `npm run build:web` + 相关 `scripts/e2e-controlled.mjs` 段；不动服务端时**不必**跑 node 测试 |
-| 新增/改动 `db/migrations/*.sql` 或迁移版本号 | 所有含 `MIGRATION_LATEST` 的用例（`grep -l MIGRATION_LATEST server/test/*.ts`）+ 迁移相关用例（`46` `47` `48` `52` `53`） |
+| 新增/改动 `db/migrations/*.sql` 或迁移版本号 | 旧库升级路径用例已于 2026-11-02 退场（全新安装由每个 `createTestApp` 跑完整迁移序列覆盖）；schema 改动跑上面的受影响模块集合 + `00` `01` `47` + `npx tsc -p tsconfig.json --noEmit` |
 
 ### 7.3 分级（S / M / L）
 

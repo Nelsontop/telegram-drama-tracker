@@ -144,11 +144,6 @@ test('新订阅回补位初始为 NULL：不再继承 source 级 cursor', async 
     assert.equal(cursor.backfill_pages, 0);
     assert.equal(cursor.backfill_done, 0);
     assert.equal(cursor.backfill_scanned_at, null, 'fromLatest must not touch the backfill side');
-
-    const sourceColumns = (
-      getDb().prepare('PRAGMA table_info(sources)').all() as { name: string }[]
-    ).map((row) => row.name);
-    assert.equal(sourceColumns.includes('cursor_json'), false, 'legacy source cursor is dropped');
   } finally {
     await scene.close();
   }
@@ -216,11 +211,6 @@ test('回归 ep6 盲区：首次回补从最新页末尾连续向老翻，忽略
     assert.equal(cursor.backfill_pages, 1);
     assert.equal(cursor.backfill_done, 1);
     assert.ok(cursor.backfill_scanned_at, 'backfill position must be persisted');
-
-    const sourceColumns = (
-      getDb().prepare('PRAGMA table_info(sources)').all() as { name: string }[]
-    ).map((row) => row.name);
-    assert.equal(sourceColumns.includes('cursor_json'), false, 'legacy column is dropped by 017');
   } finally {
     await scene.close();
   }

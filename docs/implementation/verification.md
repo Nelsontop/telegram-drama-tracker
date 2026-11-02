@@ -838,3 +838,42 @@ SQLite 备份快照读取（未写生产库、未改用户配置、未重启 878
 3. 真实 Telegram/QQ 端到端、自动换源的真实触发、备份恢复演练仍未验证。
 4. 测试策略改为分级（AGENTS.md §7）：S/M 只跑受影响集合，全量仅在 L 级改动时执行；本批除自动换源与裸集号外均未跑全量。
 5. 手动下载接口（`POST /api/dramas/:id/episodes/:season/:episode/download`、`POST /api/candidates/:id/download`）只认**全局** `minDownloadSizeMb`，不认订阅级 `allow_small_files`；本次靠 14 秒全局降门槛窗口完成第 11 集下载。建议后续让手动下载沿用订阅级临时放行（S/M 级切片），避免运维手工改全局设置。
+
+## 21. 旧库升级迁移测试退场（2026-11-02）
+
+### 21.1 决策与理由
+
+生产库已完成到 schema 023 的迁移，不再有旧库需要升级；继续维护「先造旧库、再跑某一版 SQL」的升级路径用例只会锁死历史 schema，且与当前行为测试重复。决定删除旧库升级路径用例，保留其中验证**当前行为**的部分。
+
+### 21.2 删除
+
+- `46-json-tables-migration.test.ts`：删除 5 个升级测试（016 子表回填、016 settings 回填、旧海报索引损坏、017 删列、生产序列跑到 023），文件只保留旧海报索引导入并改名为 `46-legacy-poster-index.test.ts`。
+- `48-json-batch2-migration.test.ts`：移走 3 个当前行为用例后整文件删除（其余 018/019 回填/删列用例共 5 个）。
+- `52-qq-command-pending-migration.test.ts`：移走级联删除用例后整文件删除（其余 021 回填/生产序列用例共 6 个）。
+- `53-movie-completion.test.ts`：删除迁移 022 回填用例与生产序列版本断言，其余 10 个行为用例保留。
+- 业务测试中的「旧列已删除」断言：`05-schedule`（`sources.cursor_json`）、`15-qq-workflow`（`task_ids_json`）、`32-missing-episode-governance`（两处 `cursor_json`）、`36-initial-backfill`（两处 `cursor_json`）。
+
+### 21.3 迁移到当前行为测试
+
+- `app_settings` 往返 → `47-json-tables-phase2.test.ts`。
+- `candidateParsed`、`listCandidates` DTO、订阅规则历史快照 → `47-json-tables-phase2.test.ts`。
+- `qq_commands` 删除时级联清空四张待答子表 → `21-qq-llm-intent.test.ts`（改为直接插入子表行，不读迁移文件）。
+
+### 21.4 未删除
+
+- `server/src/db/migrations/*.sql` 全部保留；每个 `createTestApp` 仍会跑完整迁移序列，因此全新安装的 schema 始终被覆盖。
+- `47` 的关系表读写行为、`53` 的电影完结行为、`21` 的 QQ 待答行为均保留。
+
+### 21.5 实测
+
+- 基线（HEAD `a81f5c5`，独立 worktree，`node --test --test-concurrency=1 "server/test/**/*.test.ts"`）：**561/561 通过**，`duration_ms=283669`。
+- 退场后：**543/543 通过，0 失败**，`duration_ms=212498`（约 3 分 32 秒）。
+- 验收修复后（`21` + `53`）：**36/36 通过，0 失败**，`duration_ms=14345`。
+- `npx tsc -p tsconfig.json --noEmit`：0 错（修复前后各一次）。
+- `grep -rn "MIGRATION_LATEST" server/test`、旧文件名 grep：`server/test` 内无残留引用（文档历史记录除外）。
+- 证据：`artifacts/lead-acceptance/migration-test-retirement/20261102T044718Z/`（`npm-test.log`、`npm-test-baseline.log`、`tsc.log`、`tsc-after-fix.log`、`affected-after-fix.log`、`test-count.txt`、`changed-files.txt`）。
+
+### 21.6 残余风险
+
+旧库从任意历史版本升级到当前 schema 的路径不再有自动化测试；若未来需要支持旧库升级，应重新引入针对性的迁移测试，而不是恢复整套历史用例。
+

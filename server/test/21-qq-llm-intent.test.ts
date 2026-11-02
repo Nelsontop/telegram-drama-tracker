@@ -824,6 +824,88 @@ test('LLM choose：预置待选后按序号执行；无待选时给出格式提�
   }
 });
 
+test('待答子表：删除 qq_commands 级联清空四张表', async () => {
+  const t = await createTestApp({ initialized: true });
+  try {
+    const stamp = nowIso();
+    const commandIds = ['cascade-1', 'cascade-2'].map((messageId) =>
+      run(
+        `INSERT INTO qq_commands
+           (provider, group_openid, message_id, raw_text, command, state, created_at, updated_at)
+         VALUES ('official', 'group-main', ?, '测试', 'watch', 'received', ?, ?)`,
+        messageId,
+        stamp,
+        stamp,
+      ).lastInsertRowid,
+    );
+
+    for (const [index, commandId] of commandIds.entries()) {
+      run(
+        `INSERT INTO qq_command_choices (command_id, sort_order, kind, title)
+         VALUES (?, 0, 'source', ?)`,
+        commandId,
+        `频道${index + 1}`,
+      );
+      run(
+        `INSERT INTO qq_command_size_episodes (command_id, sort_order, season, episode, file_name)
+         VALUES (?, 0, 1, ?, ?)`,
+        commandId,
+        index + 1,
+        `ep${index + 1}.mp4`,
+      );
+      run(
+        `INSERT INTO qq_command_size_messages
+           (command_id, sort_order, message_key, text, posted_at)
+         VALUES (?, 0, ?, ?, ?)`,
+        commandId,
+        `m-${index + 1}`,
+        `测试剧 第${index + 1}集`,
+        stamp,
+      );
+      run(
+        `INSERT INTO qq_command_size_attachments
+           (command_id, message_order, sort_order, attachment_key, file_name)
+         VALUES (?, 0, 0, ?, ?)`,
+        commandId,
+        `att-${index + 1}`,
+        `ep${index + 1}.mp4`,
+      );
+    }
+
+    const tables = [
+      'qq_command_choices',
+      'qq_command_size_episodes',
+      'qq_command_size_messages',
+      'qq_command_size_attachments',
+    ];
+    for (const table of tables) {
+      for (const commandId of commandIds) {
+        assert.equal(
+          count(`SELECT COUNT(*) AS n FROM ${table} WHERE command_id = ?`, commandId),
+          1,
+          `${table} seeded for command ${commandId}`,
+        );
+      }
+    }
+
+    for (const commandId of commandIds) {
+      run('DELETE FROM qq_commands WHERE id = ?', commandId);
+    }
+
+    for (const table of tables) {
+      for (const commandId of commandIds) {
+        assert.equal(
+          count(`SELECT COUNT(*) AS n FROM ${table} WHERE command_id = ?`, commandId),
+          0,
+          `${table} cascade for command ${commandId}`,
+        );
+      }
+    }
+  } finally {
+    await t.close();
+  }
+});
+
 /* ============================================================= 7. LLM reject */
 
 test('LLM reject：回复「只处理追剧」，业务表零副作用', async () => {

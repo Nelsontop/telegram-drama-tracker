@@ -11,20 +11,14 @@
  *      auto-reverts and never touches paused/dropped/planned;
  *   3. movie coverage reports `completedAutoDetected` from archived media;
  *   4. a movie is completed by the archive path itself;
- *   5. migration 022 backfills pre-existing movie rows silently;
- *   6. TV behavior is unchanged (a TV drama with unknown total is not completed).
+ *   5. TV behavior is unchanged (a TV drama with unknown total is not completed).
  *
  * Run: node --test server/test/53-movie-completion.test.ts
  */
 
 import assert from 'node:assert/strict';
-import { DatabaseSync } from 'node:sqlite';
-import { readFileSync, readdirSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
 import { test } from 'node:test';
-import { get, getDb, run, schemaVersion } from '../src/db/index.ts';
+import { get, run } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
 import { updateSettings } from '../src/services/settings.ts';
 import {
@@ -39,9 +33,6 @@ import {
   type TestApp,
 } from '../src/testing/harness.ts';
 
-const migrationsDir = path.join(import.meta.dirname, '..', 'src', 'db', 'migrations');
-const MIGRATION_022 = '022_movie_completion.sql';
-const MIGRATION_LATEST = '023_auto_switch_source.sql';
 const PASSWORD = 'test-password-123';
 const CHANNEL_KEY = 'movie-completion-channel';
 
@@ -368,90 +359,6 @@ test('电视剧回归：total_episodes=null 且有媒体时不自动完结', asy
 });
 
 /* ------------------------------------------------------------------ */
-/* f) migration 022 backfill                                           */
-/* ------------------------------------------------------------------ */
-
-function migrationFilesBefore(target: string): string[] {
-  return readdirSync(migrationsDir)
-    .filter((name) => /^\d+.*\.sql$/.test(name) && name < target)
-    .sort();
-}
-
-test('迁移 022：只把「movie+watching+有归档媒体（非 missing）」回填为 completed，其余不变（静默、不写事件）', async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'drama-mig022-'));
-  const db = new DatabaseSync(path.join(dir, 'app.db'));
-  try {
-    db.exec('PRAGMA foreign_keys = ON');
-    for (const file of migrationFilesBefore(MIGRATION_022)) {
-      db.exec(readFileSync(path.join(migrationsDir, file), 'utf8'));
-    }
-    const stamp = '2026-01-01T00:00:00.000Z';
-    const seed = db.prepare(
-      `INSERT INTO dramas (id, title, status, media_type, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-    );
-    seed.run(1, '电影-有媒体', 'watching', 'movie', stamp, stamp);
-    seed.run(2, '电影-无媒体', 'watching', 'movie', stamp, stamp);
-    seed.run(3, '电视剧-有媒体', 'watching', 'tv', stamp, stamp);
-    seed.run(4, '电影-暂停', 'paused', 'movie', stamp, stamp);
-    seed.run(5, '电影-文件丢失', 'watching', 'movie', stamp, stamp);
-
-    const episode = db.prepare(
-      'INSERT INTO episodes (id, drama_id, season_number, episode_number) VALUES (?, ?, 1, 1)',
-    );
-    const media = db.prepare(
-      `INSERT INTO media_files
-         (drama_id, episode_id, quality, path, size_bytes, sha256, verify_state, archived_at, created_at)
-       VALUES (?, ?, '1080p', ?, 1024, ?, ?, ?, ?)`,
-    );
-    episode.run(1, 1);
-    media.run(1, 1, '/media/1/movie.mp4', 'sha-1', 'verified', stamp, stamp);
-    episode.run(2, 3);
-    media.run(3, 2, '/media/3/ep1.mp4', 'sha-3', 'verified', stamp, stamp);
-    episode.run(3, 4);
-    media.run(4, 3, '/media/4/movie.mp4', 'sha-4', 'verified', stamp, stamp);
-    episode.run(4, 5);
-    media.run(5, 4, '/media/5/movie-missing.mp4', 'sha-5', 'missing', stamp, stamp);
-
-    db.exec(readFileSync(path.join(migrationsDir, MIGRATION_022), 'utf8'));
-
-    const rows = db
-      .prepare('SELECT id, status, updated_at FROM dramas ORDER BY id ASC')
-      .all() as { id: number; status: string; updated_at: string }[];
-    assert.deepEqual(
-      rows.map((row) => ({ id: Number(row.id), status: row.status })),
-      [
-        { id: 1, status: 'completed' },
-        { id: 2, status: 'watching' },
-        { id: 3, status: 'watching' },
-        { id: 4, status: 'paused' },
-        { id: 5, status: 'watching' },
-      ],
-      'verify_state=missing 的行不算已归档',
-    );
-    assert.ok(
-      rows.every((row) => row.updated_at === stamp),
-      '回填不得修改 updated_at',
-    );
-    assert.equal(
-      Number((db.prepare('SELECT COUNT(*) AS n FROM events').get() as { n: number }).n),
-      0,
-      '迁移不得写审计事件',
-    );
-
-    // Idempotent: running it twice changes nothing.
-    db.exec(readFileSync(path.join(migrationsDir, MIGRATION_022), 'utf8'));
-    assert.equal(
-      (db.prepare('SELECT status FROM dramas WHERE id = 1').get() as { status: string }).status,
-      'completed',
-    );
-  } finally {
-    db.close();
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-/* ------------------------------------------------------------------ */
 /* g) archive path completes the movie                                 */
 /* ------------------------------------------------------------------ */
 
@@ -529,20 +436,6 @@ test('归档链路：电影入库后 status=completed 并写 1 条自动完结�
     assert.equal(rescan.status, 200, JSON.stringify(rescan.body));
     assert.equal(statusOf(dramaId), 'completed');
     assert.equal(autoCompleteEventCount(dramaId), 1);
-  } finally {
-    await t.close();
-  }
-});
-
-/* ------------------------------------------------------------------ */
-/* production migration sequence                                       */
-/* ------------------------------------------------------------------ */
-
-test('生产迁移序列跑到 023：schema 版本为 023_auto_switch_source.sql', async () => {
-  const t = await createTestApp({ initialized: true });
-  try {
-    assert.equal(schemaVersion(), MIGRATION_LATEST);
-    assert.equal(getDb().prepare('SELECT 1').get() !== undefined, true);
   } finally {
     await t.close();
   }

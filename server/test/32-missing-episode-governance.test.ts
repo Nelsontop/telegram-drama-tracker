@@ -309,13 +309,6 @@ test('包一: 回补位每 tick 单向前进一页，最新位不覆盖回补位
     assert.equal(cursor?.backfill_cursor, '100', 'backfill keeps its deepest position');
     assert.equal(cursor?.backfill_pages, 2);
     assert.equal(cursor?.backfill_done, 1, 'history exhausted after the second page');
-
-    // Migration 017 dropped the shared legacy column: per-subscription cursors
-    // are the only scan position.
-    const sourceColumns = (
-      getDb().prepare('PRAGMA table_info(sources)').all() as { name: string }[]
-    ).map((item) => item.name);
-    assert.equal(sourceColumns.includes('cursor_json'), false);
   } finally {
     await scene.close();
   }
@@ -463,11 +456,6 @@ test('包一: fromLatest 扫描不推进回补位（source 级 cursor 已删除�
     assert.equal(cursor?.backfill_pages, 4);
     assert.equal(cursor?.backfill_done, 0);
     assert.equal(cursor?.latest_cursor, '50', 'latest position may still be recorded');
-
-    const sourceColumns = (
-      getDb().prepare('PRAGMA table_info(sources)').all() as { name: string }[]
-    ).map((item) => item.name);
-    assert.equal(sourceColumns.includes('cursor_json'), false, 'legacy column is dropped by 017');
   } finally {
     await scene.close();
   }

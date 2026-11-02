@@ -20,12 +20,15 @@ import { test } from 'node:test';
 import { all, getDb, run } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
 import {
+  candidateParsed,
   createDrama,
   dramaAliases,
+  listCandidates,
   listDramas,
   recomputeCoverage,
   replaceSubscriptionFallbackEpisodes,
   replaceSubscriptionMissing,
+  revisionKeywords,
   saveSubscription,
   subscriptionFallbackEpisodes,
   subscriptionKeywords,
@@ -33,6 +36,12 @@ import {
   updateDrama,
 } from '../src/services/catalog.ts';
 import { applyManualMetadata, metadataAuditRecord } from '../src/services/metadata/index.ts';
+import {
+  defaultSettings,
+  getSettings,
+  resetSettingsCache,
+  updateSettings,
+} from '../src/services/settings.ts';
 import { createTestApp, type TestApp } from '../src/testing/harness.ts';
 
 function insertSource(channelKey: string): number {
@@ -357,6 +366,269 @@ test('phase2: 元数据 cast/directors/genres 只写子表并按 sort_order 读�
     );
     assert.equal(all('SELECT genre FROM drama_genres WHERE drama_id = ?', drama.id).length, 0);
     assert.deepEqual(metadataAuditRecord(drama.id).directors, ['导演甲'], 'untouched field kept');
+  } finally {
+    await t.close();
+  }
+});
+
+test('app_settings 往返：布尔/数字/null/白名单顺序，未知键不暴露', async () => {
+  const t = await createTestApp({ initialized: true });
+  try {
+    updateSettings({
+      autoArchive: false,
+      networkProxyPort: null,
+      qqDefaultSourceId: 7,
+      qqBotGroupAllowlist: ['group-b', ' group-a '],
+      minDownloadSizeMb: 321,
+    });
+    getDb()
+      .prepare(
+        "INSERT INTO app_settings (key, value, updated_at) VALUES ('legacyNotify', '1', ?)",
+      )
+      .run(new Date().toISOString());
+    resetSettingsCache();
+
+    const settings = getSettings();
+    assert.equal(settings.autoArchive, false);
+    assert.equal(settings.networkProxyPort, null);
+    assert.equal(settings.qqDefaultSourceId, 7);
+    assert.equal(settings.minDownloadSizeMb, 321);
+    assert.deepEqual(settings.qqBotGroupAllowlist, ['group-b', 'group-a']);
+    assert.equal('legacyNotify' in settings, false);
+
+    const humanized = getDb()
+      .prepare("SELECT value FROM app_settings WHERE key = 'autoArchive'")
+      .get() as { value: string };
+    assert.equal(humanized.value, '0');
+    const stored = getDb()
+      .prepare("SELECT value FROM app_settings WHERE key = 'networkProxyPort'")
+      .get() as { value: string };
+    assert.equal(stored.value, '');
+    const allowRows = (
+      getDb()
+        .prepare('SELECT group_openid, sort_order FROM qq_group_allowlist ORDER BY sort_order')
+        .all() as { group_openid: string; sort_order: number }[]
+    ).map((row) => ({ ...row }));
+    assert.deepEqual(allowRows, [
+      { group_openid: 'group-b', sort_order: 0 },
+      { group_openid: 'group-a', sort_order: 1 },
+    ]);
+    // Defaults remain the baseline for untouched keys.
+    assert.equal(settings.timezone, defaultSettings().timezone);
+  } finally {
+    await t.close();
+  }
+});
+
+test('candidateParsed：由列重建的 parsed 与旧 API 形状一致', () => {
+  assert.deepEqual(
+    candidateParsed({
+      parsed_season: 2,
+      parsed_episode: 5,
+      parsed_range_from: 5,
+      parsed_range_to: 12,
+      parsed_quality: '2160p',
+      parsed_collection: 1,
+    }),
+    {
+      season: 2,
+      episode: 5,
+      episodeRange: { from: 5, to: 12 },
+      quality: '2160p',
+      collection: true,
+    },
+  );
+  assert.deepEqual(
+    candidateParsed({
+      parsed_season: null,
+      parsed_episode: null,
+      parsed_range_from: null,
+      parsed_range_to: null,
+      parsed_quality: null,
+      parsed_collection: 0,
+    }),
+    { season: null, episode: null, episodeRange: null, quality: null, collection: false },
+  );
+  // Half a range never fabricates a range object.
+  assert.equal(
+    candidateParsed({
+      parsed_season: 1,
+      parsed_episode: 3,
+      parsed_range_from: 3,
+      parsed_range_to: null,
+      parsed_quality: '720p',
+      parsed_collection: 0,
+    }).episodeRange,
+    null,
+  );
+});
+
+test('候选 DTO：listCandidates 从 parsed_* 列返回同一 parsed 对象', async () => {
+  const t = await createTestApp({ initialized: true });
+  try {
+    const now = nowIso();
+    const drama = createDrama({
+      title: '候选列剧',
+      aliases: [],
+      year: 2026,
+      totalEpisodes: 12,
+      status: 'watching',
+      posterUrl: null,
+      notes: null,
+    });
+    const sourceId = run(
+      `INSERT INTO sources (channel_key, title, health, created_at, updated_at)
+       VALUES ('candidate-columns', '候选频道', 'healthy', ?, ?)`,
+      now,
+      now,
+    ).lastInsertRowid;
+    const subscriptionId = run(
+      `INSERT INTO subscriptions
+         (drama_id, source_id, schedule_interval_seconds, timezone, enabled, created_at, updated_at)
+       VALUES (?, ?, 3600, 'Asia/Shanghai', 1, ?, ?)`,
+      drama.id,
+      sourceId,
+      now,
+      now,
+    ).lastInsertRowid;
+    run(
+      `INSERT INTO candidates
+         (subscription_id, source_id, drama_id, message_key, message_link, raw_text,
+          parsed_season, parsed_episode, parsed_range_from, parsed_range_to,
+          parsed_quality, parsed_collection,
+          quality, size_bytes, attachment_key, attachment_name, verdict, reason, review_state,
+          season_number, episode_number, first_seen_at, updated_at)
+       VALUES (?, ?, ?, 'cand-1', NULL, '候选列剧 第5-12集 2160p',
+               1, 5, 5, 12, '2160p', 1,
+               '2160p', NULL, 'att-1', 'pack.mp4', 'matched', '命中', 'auto',
+               1, 5, ?, ?)`,
+      subscriptionId,
+      sourceId,
+      drama.id,
+      now,
+      now,
+    );
+
+    const [candidate] = listCandidates(drama.id);
+    assert.ok(candidate);
+    assert.deepEqual(candidate.parsed, {
+      season: 1,
+      episode: 5,
+      episodeRange: { from: 5, to: 12 },
+      quality: '2160p',
+      collection: true,
+    });
+    assert.equal(candidate.season, 1);
+    assert.equal(candidate.episode, 5);
+    assert.equal(candidate.quality, '2160p');
+    assert.equal('parsedJson' in candidate, false, 'no parsed_json leaks into the DTO');
+  } finally {
+    await t.close();
+  }
+});
+
+test('订阅规则历史：rule_version + 标量 + include/exclude 子表快照', async () => {
+  const t = await createTestApp({ initialized: true });
+  try {
+    const now = nowIso();
+    const drama = createDrama({
+      title: '规则历史剧',
+      aliases: [],
+      year: 2026,
+      totalEpisodes: 12,
+      status: 'watching',
+      posterUrl: null,
+      notes: null,
+    });
+    const sourceId = run(
+      `INSERT INTO sources (channel_key, title, health, created_at, updated_at)
+       VALUES ('revision-columns', '规则频道', 'healthy', ?, ?)`,
+      now,
+      now,
+    ).lastInsertRowid;
+
+    const first = saveSubscription(drama.id, {
+      sourceId,
+      include: [' 规则剧 ', '规则剧', '4K'],
+      exclude: ['预告'],
+      qualityPref: '2160p',
+      startEpisode: 2,
+      scheduleIntervalSeconds: 3600,
+      timezone: 'Asia/Shanghai',
+      enabled: true,
+    });
+    assert.equal(first.ruleVersion, 1);
+
+    // Changing the rules bumps the version and appends a second snapshot.
+    const second = saveSubscription(drama.id, {
+      sourceId,
+      include: ['4K', '规则剧'],
+      exclude: [],
+      qualityPref: '1080p',
+      startEpisode: 4,
+      scheduleIntervalSeconds: 3600,
+      timezone: 'Asia/Shanghai',
+      enabled: true,
+    });
+    assert.equal(second.ruleVersion, 2);
+
+    const revisions = all<{
+      id: number;
+      rule_version: number;
+      quality_pref: string | null;
+      start_episode: number | null;
+    }>(
+      `SELECT id, rule_version, quality_pref, start_episode FROM subscription_revisions
+        WHERE subscription_id = ? ORDER BY rule_version ASC`,
+      first.id,
+    );
+    assert.equal(revisions.length, 2, 'one snapshot per rule change');
+    assert.deepEqual(
+      revisions.map((row) => ({
+        rule_version: Number(row.rule_version),
+        quality_pref: row.quality_pref,
+        start_episode: row.start_episode,
+      })),
+      [
+        { rule_version: 1, quality_pref: '2160p', start_episode: 2 },
+        { rule_version: 2, quality_pref: '1080p', start_episode: 4 },
+      ],
+    );
+
+    const firstRevision = revisions[0]!;
+    const secondRevision = revisions[1]!;
+    assert.deepEqual(revisionKeywords(firstRevision.id, 'include'), ['规则剧', '4K']);
+    assert.deepEqual(revisionKeywords(firstRevision.id, 'exclude'), ['预告']);
+    assert.deepEqual(revisionKeywords(secondRevision.id, 'include'), ['4K', '规则剧']);
+    assert.deepEqual(revisionKeywords(secondRevision.id, 'exclude'), []);
+    assert.deepEqual(
+      all<{ sort_order: number }>(
+        `SELECT sort_order FROM subscription_revision_include
+          WHERE revision_id = ? ORDER BY sort_order ASC`,
+        secondRevision.id,
+      ).map((row) => Number(row.sort_order)),
+      [0, 1],
+      'array order is preserved as sort_order',
+    );
+
+    // Unchanged rules must not add a third snapshot.
+    saveSubscription(drama.id, {
+      sourceId,
+      include: ['4K', '规则剧'],
+      exclude: [],
+      qualityPref: '1080p',
+      startEpisode: 4,
+      scheduleIntervalSeconds: 3600,
+      timezone: 'Asia/Shanghai',
+      enabled: true,
+    });
+    assert.equal(
+      all<{ n: number }>(
+        'SELECT COUNT(*) AS n FROM subscription_revisions WHERE subscription_id = ?',
+        first.id,
+      )[0]?.n,
+      2,
+    );
   } finally {
     await t.close();
   }
