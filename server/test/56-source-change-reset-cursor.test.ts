@@ -11,7 +11,8 @@
  * Covered here:
  *  1. manual A → B drops the cursor row (latest/backfill/backfill_pages reset to
  *     "never scanned"), rewrites `source_id` and restarts `auto_switch_probe_at`
- *     / `auto_switch_seen_max` while keeping `auto_switch_at/count` history;
+ *     / `auto_switch_seen_max` / `auto_switch_probe_outcome` while keeping
+ *     `auto_switch_at/count` history;
  *  2. saving the same source again must not touch the cursor (no over-delete);
  *  3. the change still keeps human decisions on old candidates and drops only
  *     machine verdicts (existing behaviour, not a side effect of the fix);
@@ -106,29 +107,43 @@ function seedOldSourceCursor(subscriptionId: number): void {
 
 function seedAutoSwitchBookkeeping(
   subscriptionId: number,
-  values: { probeAt: string; seenMax: number; at: string; count: number },
+  values: {
+    probeAt: string;
+    seenMax: number;
+    at: string;
+    count: number;
+    outcome?: string | null;
+  },
 ): void {
   getDb()
     .prepare(
       `UPDATE subscriptions
           SET auto_switch_probe_at = ?, auto_switch_seen_max = ?,
-              auto_switch_at = ?, auto_switch_count = ?
+              auto_switch_at = ?, auto_switch_count = ?, auto_switch_probe_outcome = ?
         WHERE id = ?`,
     )
-    .run(values.probeAt, values.seenMax, values.at, values.count, subscriptionId);
+    .run(
+      values.probeAt,
+      values.seenMax,
+      values.at,
+      values.count,
+      values.outcome === undefined ? 'no_better_source' : values.outcome,
+      subscriptionId,
+    );
 }
 
 function subscriptionRow(subscriptionId: number): {
   source_id: number;
   auto_switch_probe_at: string | null;
   auto_switch_seen_max: number;
+  auto_switch_probe_outcome: string | null;
   auto_switch_at: string | null;
   auto_switch_count: number;
 } {
   const row = getDb()
     .prepare(
       `SELECT source_id, auto_switch_probe_at, auto_switch_seen_max,
-              auto_switch_at, auto_switch_count
+              auto_switch_probe_outcome, auto_switch_at, auto_switch_count
          FROM subscriptions WHERE id = ?`,
     )
     .get(subscriptionId) as
@@ -136,6 +151,7 @@ function subscriptionRow(subscriptionId: number): {
         source_id: number;
         auto_switch_probe_at: string | null;
         auto_switch_seen_max: number;
+        auto_switch_probe_outcome: string | null;
         auto_switch_at: string | null;
         auto_switch_count: number;
       }
@@ -225,6 +241,11 @@ test('手动换源 A→B：删除旧来源游标，重置 probe_at/seen_max，�
     assert.equal(getBackfillPages(subscription.id), 0, 'next scan re-backfills from the head');
     assert.equal(row.auto_switch_probe_at, null, 'manual change restarts the probe cooldown');
     assert.equal(row.auto_switch_seen_max, 0);
+    assert.equal(
+      row.auto_switch_probe_outcome,
+      null,
+      'the last probe outcome belongs to the old source and is cleared',
+    );
     assert.equal(row.auto_switch_at, historyAt, 'switch history is kept');
     assert.equal(row.auto_switch_count, 2);
   } finally {
@@ -265,6 +286,11 @@ test('同来源重新保存：不动游标（防误删）', async () => {
     const row = subscriptionRow(subscription.id);
     assert.equal(row.auto_switch_probe_at, '2026-10-31T12:00:00.000Z', 'no reset without a source change');
     assert.equal(row.auto_switch_seen_max, 8);
+    assert.equal(
+      row.auto_switch_probe_outcome,
+      'no_better_source',
+      'keeping the source keeps the last outcome as well',
+    );
   } finally {
     await scene.close();
   }
@@ -300,9 +326,17 @@ test('再次换源 B→A：同样删除新来源留存的游标', async () => {
   try {
     const subscription = subscribe(scene.dramaId, scene.sourceA, '二次换源剧');
     seedOldSourceCursor(subscription.id);
+    seedAutoSwitchBookkeeping(subscription.id, {
+      probeAt: '2026-10-31T12:00:00.000Z',
+      seenMax: 8,
+      at: '2026-10-30T00:00:00.000Z',
+      count: 2,
+      outcome: 'switched',
+    });
 
     subscribe(scene.dramaId, scene.sourceB, '二次换源剧');
     assert.equal(cursorRow(subscription.id), undefined, 'first change drops the A cursor');
+    assert.equal(subscriptionRow(subscription.id).auto_switch_probe_outcome, null);
     seedOldSourceCursor(subscription.id);
     assert.equal(
       cursorRow(subscription.id)?.latest_cursor,
@@ -318,6 +352,7 @@ test('再次换源 B→A：同样删除新来源留存的游标', async () => {
     assert.equal(getBackfillPages(subscription.id), 0);
     assert.equal(row.auto_switch_probe_at, null);
     assert.equal(row.auto_switch_seen_max, 0);
+    assert.equal(row.auto_switch_probe_outcome, null);
   } finally {
     await scene.close();
   }

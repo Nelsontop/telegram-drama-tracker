@@ -19,8 +19,12 @@
  *  8. `flood_wait` aborts the probe with a warning, starts the cooldown and does
  *     not fail the tick;
  *  9. a manual source change (plain or primary/fallback swap) restarts the
- *     bookkeeping: `probe_at`/`seen_max` are cleared, `at`/`count` are history;
- * 10. a lost archive file (`verify_state='missing'`) does not raise the baseline.
+ *     bookkeeping: `probe_at`/`seen_max`/`probe_outcome` are cleared,
+ *     `at`/`count` are history;
+ * 10. a lost archive file (`verify_state='missing'`) does not raise the baseline;
+ * 11. probe cadence (migration 024): `target_ahead` retries after 30min, a
+ *     `stalled` source after 1h, `no_better_source` waits 6h only in `stalled`
+ *     mode, and `flood_wait` always waits 6h; every probe records its outcome.
  *
  * Everything runs against the mock Telegram adapter (keyword search is a
  * case-insensitive substring match over the fixture message text); no real
@@ -55,6 +59,7 @@ const CHANNEL_C = 'auto-src-c';
 const CHANNEL_D = 'auto-src-d';
 
 const HOUR = 3600_000;
+const MINUTE = 60_000;
 /** Fixed "now" of the first tick: cooldown assertions work on absolute stamps. */
 const T0 = '2026-11-01T08:00:00.000Z';
 
@@ -74,6 +79,14 @@ const CHANNELS: ChannelSpec[] = [
 
 function plusHours(iso: string, hours: number): string {
   return new Date(Date.parse(iso) + hours * HOUR).toISOString();
+}
+
+function plusMinutes(iso: string, minutes: number): string {
+  return new Date(Date.parse(iso) + minutes * MINUTE).toISOString();
+}
+
+function plusMs(iso: string, ms: number): string {
+  return new Date(Date.parse(iso) + ms).toISOString();
 }
 
 /** `base + episode` keeps message keys numeric (the backfill seed needs a mid). */
@@ -133,6 +146,7 @@ interface SubscriptionDbRow {
   next_run_at: string | null;
   auto_switch_probe_at: string | null;
   auto_switch_seen_max: number;
+  auto_switch_probe_outcome: string | null;
   auto_switch_at: string | null;
   auto_switch_count: number;
 }
@@ -365,6 +379,7 @@ test('自动换源：已播第 9 集而当前来源只到 E8 → 搜索并固定
     assert.equal(row.auto_switch_count, 1);
     assert.equal(row.auto_switch_at, T0);
     assert.equal(row.auto_switch_probe_at, T0);
+    assert.equal(row.auto_switch_probe_outcome, 'switched', 'the successful switch is audited');
     assert.equal(row.auto_switch_seen_max, 9);
 
     assert.deepEqual(taskEpisodes(dramaId), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
@@ -426,6 +441,7 @@ test('自动换源：没有更靠前的来源 → 不换源，只写 probe_at，
     assert.equal(row.auto_switch_count, 0);
     assert.equal(row.auto_switch_at, null);
     assert.equal(row.auto_switch_probe_at, T0, 'the probe itself is remembered');
+    assert.equal(row.auto_switch_probe_outcome, 'no_better_source');
     assert.equal(row.auto_switch_seen_max, 8);
 
     assert.equal(
@@ -459,11 +475,24 @@ test('自动换源：没有更靠前的来源 → 不换源，只写 probe_at，
       ],
     );
     assert.equal(subscriptionRow(subscriptionId).auto_switch_probe_at, T0);
+    assert.equal(subscriptionRow(subscriptionId).auto_switch_probe_outcome, 'no_better_source');
 
-    // Cooldown: right after the probe nothing is probed again.
-    const again = await autoSwitchLaggingSource(subscriptionId, new Date(plusHours(T0, 1)));
-    assert.equal(again.switched, false);
-    assert.equal(again.reason, 'cooldown');
+    // Cadence: a known aired target must be re-probed after 30 minutes, not
+    // after the old 6h window (that wait hid 尚公主 E22).
+    const tooEarly = await autoSwitchLaggingSource(
+      subscriptionId,
+      new Date(plusMinutes(T0, 29)),
+    );
+    assert.equal(tooEarly.switched, false);
+    assert.equal(tooEarly.reason, 'cooldown', '29 minutes is inside the target cooldown');
+
+    const retried = await autoSwitchLaggingSource(
+      subscriptionId,
+      new Date(plusMinutes(T0, 31)),
+    );
+    assert.equal(retried.switched, false);
+    assert.equal(retried.reason, 'no_better_source', 'target_ahead probes again after 30min');
+    assert.equal(subscriptionRow(subscriptionId).auto_switch_probe_at, plusMinutes(T0, 31));
   } finally {
     await scene.close();
   }
@@ -494,6 +523,7 @@ test('自动换源 stalled：总集数未知且来源本轮没有增长 → 冷�
     const row = subscriptionRow(subscriptionId);
     assert.equal(row.source_id, sourceB);
     assert.equal(row.auto_switch_count, 1);
+    assert.equal(row.auto_switch_probe_outcome, 'switched');
     const events = switchEvents(subscriptionId);
     assert.equal(events.length, 1);
     const data = JSON.parse(events[0]?.data_json ?? '{}') as { mode: string };
@@ -539,6 +569,125 @@ test('自动换源：探测时间在冷却期内 → 即使来源停滞也不探
     const direct = await autoSwitchLaggingSource(subscriptionId, new Date(T0));
     assert.equal(direct.switched, false);
     assert.equal(direct.reason, 'cooldown');
+  } finally {
+    await scene.close();
+  }
+});
+
+/* ------------------------------ 3b. probe cadence per mode and outcome (024) */
+
+test('自动换源 stalled：距上次探测不足 1 小时不探测，满 1 小时后探测并换源', async () => {
+  const scene = await createScene();
+  try {
+    const title = '一小时剧';
+    const dramaId = scene.addDrama({ title, totalEpisodes: null, airedEpisodes: null });
+    const sourceA = scene.sources[CHANNEL_A] as number;
+    const sourceB = scene.sources[CHANNEL_B] as number;
+    await scene.setMessages(CHANNEL_A, episodes(title, 1, 8, 1000));
+    await scene.setMessages(CHANNEL_B, []);
+    const subscriptionId = scene.subscribe(dramaId, sourceA, title);
+    // The seeding tick cannot probe yet (no growth history, `seenMax = 0`).
+    await scene.tick(T0);
+    assert.equal(subscriptionRow(subscriptionId).auto_switch_probe_at, null);
+
+    await scene.setMessages(CHANNEL_B, [episodeMessage(title, 9, 2000)]);
+
+    updateSubscription(
+      subscriptionId,
+      'auto_switch_probe_at = ?, auto_switch_seen_max = 8, auto_switch_probe_outcome = NULL',
+      plusMinutes(T0, -59),
+    );
+    const early = await autoSwitchLaggingSource(subscriptionId, new Date(T0));
+    assert.equal(early.switched, false);
+    assert.equal(early.mode, 'stalled');
+    assert.equal(early.reason, 'cooldown', '59 minutes is inside the 1h stalled cooldown');
+
+    updateSubscription(subscriptionId, 'auto_switch_probe_at = ?', plusMinutes(T0, -61));
+    const late = await autoSwitchLaggingSource(subscriptionId, new Date(T0));
+    assert.equal(late.mode, 'stalled');
+    assert.equal(late.switched, true, JSON.stringify(late));
+    const row = subscriptionRow(subscriptionId);
+    assert.equal(row.source_id, sourceB);
+    assert.equal(row.auto_switch_probe_outcome, 'switched');
+  } finally {
+    await scene.close();
+  }
+});
+
+test('自动换源 stalled：上次无更优来源 → 6 小时长冷却内不再探测', async () => {
+  const scene = await createScene();
+  try {
+    const title = '长冷却剧';
+    const dramaId = scene.addDrama({ title, totalEpisodes: null, airedEpisodes: null });
+    const sourceA = scene.sources[CHANNEL_A] as number;
+    await scene.setMessages(CHANNEL_A, episodes(title, 1, 8, 1000));
+    const subscriptionId = scene.subscribe(dramaId, sourceA, title);
+    await scene.tick(T0);
+    updateSubscription(
+      subscriptionId,
+      'auto_switch_probe_at = NULL, auto_switch_seen_max = 8, auto_switch_probe_outcome = NULL',
+    );
+
+    const probed = await autoSwitchLaggingSource(subscriptionId, new Date(T0));
+    assert.equal(probed.mode, 'stalled');
+    assert.equal(probed.reason, 'no_better_source');
+    let row = subscriptionRow(subscriptionId);
+    assert.equal(row.auto_switch_probe_at, T0);
+    assert.equal(row.auto_switch_probe_outcome, 'no_better_source');
+
+    const oneHour = await autoSwitchLaggingSource(subscriptionId, new Date(plusHours(T0, 1)));
+    assert.equal(oneHour.reason, 'cooldown', 'an empty stalled probe is not retried after 1h');
+    const justBefore = await autoSwitchLaggingSource(
+      subscriptionId,
+      new Date(plusMs(T0, 6 * HOUR - MINUTE)),
+    );
+    assert.equal(justBefore.reason, 'cooldown', 'the 6h window is still running');
+    const afterLong = await autoSwitchLaggingSource(
+      subscriptionId,
+      new Date(plusMs(T0, 6 * HOUR + MINUTE)),
+    );
+    assert.equal(afterLong.reason, 'no_better_source', 'the long cooldown expired');
+    row = subscriptionRow(subscriptionId);
+    assert.equal(row.auto_switch_probe_at, plusMs(T0, 6 * HOUR + MINUTE));
+    assert.equal(row.auto_switch_probe_outcome, 'no_better_source');
+  } finally {
+    await scene.close();
+  }
+});
+
+test('自动换源 stalled：上次被限流 → 仍按 6 小时长冷却', async () => {
+  const scene = await createScene();
+  try {
+    const title = '限流长冷却剧';
+    const dramaId = scene.addDrama({ title, totalEpisodes: null, airedEpisodes: null });
+    const sourceA = scene.sources[CHANNEL_A] as number;
+    const sourceB = scene.sources[CHANNEL_B] as number;
+    await scene.setMessages(CHANNEL_A, episodes(title, 1, 8, 1000));
+    const subscriptionId = scene.subscribe(dramaId, sourceA, title);
+    await scene.tick(T0);
+    updateSubscription(
+      subscriptionId,
+      'auto_switch_probe_at = NULL, auto_switch_seen_max = 8, auto_switch_probe_outcome = NULL',
+    );
+
+    await scene.setFaults({ floodWaitSeconds: 30 });
+    const flooded = await autoSwitchLaggingSource(subscriptionId, new Date(T0));
+    assert.equal(flooded.reason, 'flood_wait');
+    assert.equal(subscriptionRow(subscriptionId).auto_switch_probe_outcome, 'flood_wait');
+
+    await scene.setFaults({});
+    await scene.setMessages(CHANNEL_B, [episodeMessage(title, 9, 2000)]);
+
+    const oneHour = await autoSwitchLaggingSource(subscriptionId, new Date(plusHours(T0, 1)));
+    assert.equal(oneHour.reason, 'cooldown', 'flood_wait keeps the long cooldown in stalled mode');
+    const recovered = await autoSwitchLaggingSource(
+      subscriptionId,
+      new Date(plusMs(T0, 6 * HOUR + MINUTE)),
+    );
+    assert.equal(recovered.switched, true, JSON.stringify(recovered));
+    const row = subscriptionRow(subscriptionId);
+    assert.equal(row.source_id, sourceB);
+    assert.equal(row.auto_switch_probe_outcome, 'switched');
   } finally {
     await scene.close();
   }
@@ -866,7 +1015,7 @@ test('自动换源：丢失的归档文件（verify_state=missing）不抬高 ba
 
 /* ------------------------------------- 7. flood_wait aborts the probe only */
 
-test('自动换源：探测遇到 flood_wait → 中止、写 warning 并落 probe_at；冷却内不再探测，冷却后可换源', async () => {
+test('自动换源：探测遇到 flood_wait → 中止、写 warning 并落 probe_at；target_ahead 也按 6h 长冷却', async () => {
   const scene = await createScene();
   try {
     const title = '限流剧';
@@ -886,6 +1035,7 @@ test('自动换源：探测遇到 flood_wait → 中止、写 warning 并落 pro
     const flooded = await autoSwitchLaggingSource(subscriptionId, new Date(floodAt));
     assert.equal(flooded.switched, false);
     assert.equal(flooded.reason, 'flood_wait');
+    assert.equal(flooded.mode, 'target_ahead', 'the aired target is still ahead (E9 > E8)');
     assert.equal(subscriptionRow(subscriptionId).source_id, sourceA, 'the switch is postponed');
     assert.equal(subscriptionRow(subscriptionId).auto_switch_count, 0);
     assert.equal(
@@ -893,12 +1043,18 @@ test('自动换源：探测遇到 flood_wait → 中止、写 warning 并落 pro
       floodAt,
       'an aborted probe still starts the cooldown',
     );
+    assert.equal(
+      subscriptionRow(subscriptionId).auto_switch_probe_outcome,
+      'flood_wait',
+      'the rate limit is remembered as the probe outcome',
+    );
     const warnings = warningEvents(subscriptionId, '限流中止');
     assert.equal(warnings.length, 1, 'the flood is audited as a warning');
     assert.equal(warnings[0]?.severity, 'warning');
 
-    // The flood is over, but the cooldown still applies: without it every tick
-    // would probe again during a rate-limit window.
+    // The flood is over, but the long cooldown still applies: `flood_wait`
+    // outranks `target_ahead`, otherwise the 30min target cadence would hammer
+    // a source Telegram is still rate-limiting.
     await scene.setFaults({});
     const duringCooldown = await autoSwitchLaggingSource(
       subscriptionId,
@@ -909,14 +1065,32 @@ test('自动换源：探测遇到 flood_wait → 中止、写 warning 并落 pro
     assert.equal(subscriptionRow(subscriptionId).source_id, sourceA);
     assert.equal(subscriptionRow(subscriptionId).auto_switch_probe_at, floodAt);
 
-    // After the cooldown the lag is still there and the switch happens.
+    const afterTargetCooldown = await autoSwitchLaggingSource(
+      subscriptionId,
+      new Date(Date.parse(floodAt) + 30 * MINUTE),
+    );
+    assert.equal(
+      afterTargetCooldown.reason,
+      'cooldown',
+      'the 30min target cadence must not override the flood cooldown',
+    );
+
+    const justBeforeLong = await autoSwitchLaggingSource(
+      subscriptionId,
+      new Date(Date.parse(floodAt) + 6 * HOUR - MINUTE),
+    );
+    assert.equal(justBeforeLong.reason, 'cooldown', '5h59m is still inside the flood cooldown');
+    assert.equal(subscriptionRow(subscriptionId).auto_switch_probe_at, floodAt);
+
+    // After the long cooldown the lag is still there and the switch happens.
     const recovered = await autoSwitchLaggingSource(
       subscriptionId,
-      new Date(Date.parse(floodAt) + 6 * HOUR + 60_000),
+      new Date(Date.parse(floodAt) + 6 * HOUR + MINUTE),
     );
     assert.equal(recovered.switched, true, JSON.stringify(recovered));
     assert.equal(subscriptionRow(subscriptionId).source_id, sourceB);
     assert.equal(subscriptionRow(subscriptionId).auto_switch_count, 1);
+    assert.equal(subscriptionRow(subscriptionId).auto_switch_probe_outcome, 'switched');
   } finally {
     await scene.close();
   }
@@ -968,7 +1142,8 @@ test('手动换源：普通换源与主/备换位都清空 probe_at/seen_max，�
     const historyAt = '2026-10-31T00:00:00.000Z';
     updateSubscription(
       subscriptionId,
-      'auto_switch_probe_at = ?, auto_switch_seen_max = 8, auto_switch_at = ?, auto_switch_count = 3',
+      `auto_switch_probe_at = ?, auto_switch_seen_max = 8, auto_switch_at = ?,
+       auto_switch_count = 3, auto_switch_probe_outcome = 'no_better_source'`,
       T0,
       historyAt,
     );
@@ -979,6 +1154,7 @@ test('手动换源：普通换源与主/备换位都清空 probe_at/seen_max，�
     assert.equal(row.source_id, sourceB);
     assert.equal(row.auto_switch_probe_at, null, 'a manual change restarts the probe cooldown');
     assert.equal(row.auto_switch_seen_max, 0);
+    assert.equal(row.auto_switch_probe_outcome, null, 'the previous judgment is dropped too');
     assert.equal(row.auto_switch_at, historyAt, 'switch history is kept');
     assert.equal(row.auto_switch_count, 3);
 
@@ -995,7 +1171,11 @@ test('手动换源：普通换源与主/备换位都清空 probe_at/seen_max，�
     const fallback = getDb()
       .prepare("SELECT id FROM subscriptions WHERE drama_id = ? AND source_id = ? AND kind = 'fallback'")
       .get(dramaId, sourceA) as { id: number };
-    updateSubscription(fallback.id, 'auto_switch_probe_at = ?, auto_switch_seen_max = 5', T0);
+    updateSubscription(
+      fallback.id,
+      "auto_switch_probe_at = ?, auto_switch_seen_max = 5, auto_switch_probe_outcome = 'flood_wait'",
+      T0,
+    );
 
     const swapped = scene.subscribe(dramaId, sourceA, title);
     assert.equal(swapped, fallback.id, 'the fallback row becomes the primary row');
@@ -1004,6 +1184,7 @@ test('手动换源：普通换源与主/备换位都清空 probe_at/seen_max，�
     assert.equal(row.source_id, sourceA);
     assert.equal(row.auto_switch_probe_at, null, 'the promoted row restarts from scratch');
     assert.equal(row.auto_switch_seen_max, 0);
+    assert.equal(row.auto_switch_probe_outcome, null);
     assert.equal(subscriptionRow(subscriptionId).kind, 'fallback', 'the old primary was demoted');
   } finally {
     await scene.close();

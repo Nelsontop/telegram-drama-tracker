@@ -40,8 +40,31 @@ target      = dramas.aired_episodes > 0
 1. `AUTO_SWITCH_SOURCE` 未关闭（默认开启）。
 2. 订阅是 `primary` + `enabled=1` + 剧是 tv + `status='watching'`。
 3. `coveredMax > 0`（至少有一集入库/候选/任务，避免新订阅首扫就全渠道探测）。
-4. 距 `auto_switch_probe_at` 已超过 `AUTO_SWITCH_COOLDOWN_SECONDS`（默认 21600 = 6h，范围 300–604800）。
+4. 距 `auto_switch_probe_at` 已超过**生效冷却**（见下表），默认值与范围见 §6。
 5. 存在至少一个可用候选来源（见 §3）。
+
+生效冷却按触发模式与上次探测结果区分（迁移 024 的 `auto_switch_probe_outcome`），判定顺序固定为：
+
+1. 上次结果 `flood_wait` → **一律长冷却**（任何模式）；
+2. 否则 `target_ahead` → target 冷却；
+3. 否则上次结果 `no_better_source` → 长冷却；
+4. 否则 → stalled 冷却。
+
+| 触发模式 | 上次探测结果 `auto_switch_probe_outcome` | 生效冷却 |
+|---|---|---|
+| 任意（含 `target_ahead`、`stalled`） | `flood_wait` | `AUTO_SWITCH_COOLDOWN_SECONDS`（长冷却，默认 21600 = 6h） |
+| `target_ahead` | `NULL` / `switched` / `no_better_source` | `AUTO_SWITCH_TARGET_COOLDOWN_SECONDS`（默认 1800 = 30min） |
+| `stalled` | `no_better_source` | `AUTO_SWITCH_COOLDOWN_SECONDS`（长冷却，默认 21600 = 6h） |
+| `stalled` | `NULL` / `switched` / 其它值 | `AUTO_SWITCH_STALLED_COOLDOWN_SECONDS`（默认 3600 = 1h） |
+
+两条优先级含义：
+
+- **`flood_wait` 永远长冷却**：被限流时继续探测只会延长封锁，哪怕已播目标仍然领先也先退避 6 小时。
+- **`no_better_source` 只在 `stalled` 下长冷却**；`target_ahead` 下仍按 30 分钟重探
+  （否则 E22 这类「探测之后才发布」的新集会被 6h 冷却挡住）。
+
+动机：已知「已播目标领先」是最强的内容信号，新集随时可能出现，30 分钟即可重试；
+来源只是停滞时用 1 小时；只有「整轮搜完确实没有更优来源」或「被 Telegram 限流」才值得退避 6 小时。
 
 每次扫描后都把 `auto_switch_seen_max = MAX(auto_switch_seen_max, currentMax)` 落库，用于 `stalled` 判定。
 
@@ -79,12 +102,21 @@ target      = dramas.aired_episodes > 0
    （自动换源只在 tick 收敛路径调用一次）。
 6. 重扫抛错不回滚换源：记录 warning 事件，下一 tick 用新来源正常扫描。
 
-无更优来源时：只更新 `auto_switch_probe_at`（和 `auto_switch_seen_max`），不换源、不写 info 事件
-（避免每 6 小时一条噪音）；只有探测报错（flood/网络）写 warning 事件。
+无更优来源时：只更新 `auto_switch_probe_at` 与 `auto_switch_probe_outcome='no_better_source'`（和 `auto_switch_seen_max`），
+不换源、不写 info 事件（避免每次冷却到期都一条噪音）；只有探测报错（flood/网络）写 warning 事件。
+
+探测结果写入 `subscriptions.auto_switch_probe_outcome`（迁移 024）：
+
+| 结果 | 写入值 |
+|---|---|
+| 无更优来源 | `no_better_source` |
+| 被限流中止（`flood_wait`） | `flood_wait` |
+| 换源成功（与 `source_id` 更新同一事务） | `switched` |
+| 手动换源重置 | `NULL` |
 
 手动在详情页改来源时（`catalog.saveSubscription` 的 source 变化分支，含主/备换源）：
-清空 `auto_switch_probe_at`、`auto_switch_seen_max=0`（保留 `auto_switch_at/count` 作为历史），
-让自动换源以新来源重新开始。
+清空 `auto_switch_probe_at`、`auto_switch_seen_max=0`、`auto_switch_probe_outcome=NULL`
+（保留 `auto_switch_at/count` 作为历史），让自动换源以新来源重新开始。
 
 ## 5. 数据模型
 
@@ -99,12 +131,22 @@ ALTER TABLE subscriptions ADD COLUMN auto_switch_count INTEGER NOT NULL DEFAULT 
 
 `SubscriptionRow`（scheduler.ts、catalog.ts）补对应字段；`toSubscriptionDto` 暂不新增字段（前端不展示）。
 
+迁移 `server/src/db/migrations/024_auto_switch_probe_outcome.sql`：
+
+```sql
+ALTER TABLE subscriptions ADD COLUMN auto_switch_probe_outcome TEXT;
+```
+
+取值 `NULL | 'no_better_source' | 'flood_wait' | 'switched'`（见 §2 的生效冷却表）。
+
 ## 6. 环境变量
 
 | 变量 | 默认 | 范围 | 作用 |
 |---|---|---|---|
 | `AUTO_SWITCH_SOURCE` | 开启 | `0/false/off/no` 关闭 | 总开关 |
-| `AUTO_SWITCH_COOLDOWN_SECONDS` | 21600 | 300–604800 | 同一订阅两次探测的最小间隔 |
+| `AUTO_SWITCH_TARGET_COOLDOWN_SECONDS` | 1800 | 300–86400 | `target_ahead` 模式下两次探测的最小间隔 |
+| `AUTO_SWITCH_STALLED_COOLDOWN_SECONDS` | 3600 | 300–86400 | `stalled` 模式下（上次无结论或刚换过源）的间隔 |
+| `AUTO_SWITCH_COOLDOWN_SECONDS` | 21600 | 300–604800 | **无结果/限流后的长冷却**：`flood_wait`（任何模式）或 `stalled` + `no_better_source` |
 | `AUTO_SWITCH_MAX_SOURCES` | 3 | 1–5 | 每次探测最多搜索的来源数 |
 
 沿用 `clampEnvInt` 风格；不新增设置页控件。
@@ -112,7 +154,10 @@ ALTER TABLE subscriptions ADD COLUMN auto_switch_count INTEGER NOT NULL DEFAULT 
 ## 7. 边界与风险（必须写进实现报告）
 
 1. 季集语义沿用现状：换源判定只比较集号，不区分季（与 coverage 的已知限制一致）。
-2. 未知总集数 + 周更剧：来源停滞时会按冷却周期探测（默认 6h），有搜索成本；可用环境变量调大。
+2. 未知目标（`stalled`）：未知总集数 + 周更剧时，来源停滞按 1h 探测一次；若上一轮探测
+   已确认「无更优来源」或刚被限流，则退避到 6h（`AUTO_SWITCH_COOLDOWN_SECONDS`）。
+   即「未知目标时 1h 探测一次，每次最多搜 `AUTO_SWITCH_MAX_SOURCES` 个来源」，
+   仍有搜索成本，可用环境变量调大。
 3. 换源保留旧来源候选：旧候选仍可参与选优/下载，不做人工 `needs_review` 决策的迁移。
 4. 备用订阅已存在的来源不参与自动换源（换到该来源会与 `UNIQUE` 冲突），需走人工/后续切片。
 5. 换源后 `subscription_missing` 由新来源重扫重算；旧来源的“可补”候选不会导致重复任务（幂等键不变）。
@@ -131,6 +176,10 @@ ALTER TABLE subscriptions ADD COLUMN auto_switch_count INTEGER NOT NULL DEFAULT 
 5. 保护：电影/暂停/`kind='fallback'`/`enabled=0` 不触发；B 已有该剧订阅行时不作为候选。
 6. 旧候选保留：换源不删除旧来源候选，旧任务 `candidate_id` 不变。
 7. 事件与统计：换源事件 message/data 字段、tick 合并重扫计数。
+8. 探测节奏（迁移 024）：`target_ahead` 29min 内不探测、31min 后重探；`stalled` 59min 内不探测、
+   61min 后换源；`stalled` 且 `no_better_source` 时 1h/5h59m 仍不探测、6h 后重探；
+   `flood_wait` 在任何模式下都按 6h 长冷却（`target_ahead` 30min/5h59m 内不探测、6h1m 后才重探）；
+   换源成功 `auto_switch_probe_outcome='switched'`；手动换源把它清成 `NULL`。
 
 ## 9. 验收命令与证据
 

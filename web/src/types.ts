@@ -306,6 +306,12 @@ export interface CoverageDTO {
   upcoming?: Array<number | CoverageMissing>;
   upcomingCount?: number;
   knownAiredEpisode?: number | null;
+  /** How the backend derived the boundary; old backends omit it. */
+  airedBoundarySource?: 'manual' | 'completed' | 'auto_completed' | 'observed' | 'cross_observed' | string;
+  /** Global max episode observed by the backend (additive; old backends omit). */
+  observedMaxEpisode?: number;
+  /** Max episode observed on sources other than the primary subscription. */
+  crossObservedMaxEpisode?: number;
   /** Backend inferred completion from total_episodes; optional display hint. */
   completedAutoDetected?: boolean;
   totalKnown?: boolean;

@@ -996,9 +996,13 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                       {completedByBoundary
                         ? '已完结'
                         : `已播到第 ${boundary?.episode ?? '—'} 集（${
-                            boundary?.source === 'manual' ? '人工设置' : '自动推断'
+                            boundary?.sourceDetail === 'manual'
+                              ? '人工设置'
+                              : boundary?.sourceDetail === 'cross'
+                                ? '其它来源'
+                                : '自动推断'
                           }）`}
-                      {' · '}未播出 {upcoming ?? '—'} 集{' · '}缺集 {missing ?? '—'} 集
+                      {' · '}待更新 {upcoming ?? '—'} 集{' · '}缺集 {missing ?? '—'} 集
                       {hasDownloadableInfo && missing !== null && missing > 0
                         ? `（可补 ${downloadableMissingCount} 集）`
                         : ''}
@@ -1090,7 +1094,7 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
               ) : null}
 
               {upcomingInfo ? (
-                <Notice tone="info" title="尚未播出" onDismiss={() => setUpcomingInfo(null)}>
+                <Notice tone="info" title="暂未观察到更新" onDismiss={() => setUpcomingInfo(null)}>
                   {upcomingInfo}
                 </Notice>
               ) : null}
@@ -1141,7 +1145,7 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                                   have
                                     ? `第 ${number} 集 · 已入库，不可重复下载`
                                     : isUpcoming
-                                      ? `第 ${number} 集 · 尚未播出${
+                                      ? `第 ${number} 集 · 暂未观察到更新${
                                           boundary ? `（已播到第 ${boundary.episode} 集）` : ''
                                         }，点击查看说明`
                                       : isCatchupPending
@@ -1155,8 +1159,8 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                                   if (isUpcoming) {
                                     setUpcomingInfo(
                                       boundary
-                                        ? `尚未播出（已播到第 ${boundary.episode} 集），暂不创建任务。`
-                                        : '尚未播出，暂不创建任务。',
+                                        ? `暂未观察到更新（已播到第 ${boundary.episode} 集），暂不创建任务。`
+                                        : '暂未观察到更新，暂不创建任务。',
                                     );
                                     return;
                                   }
@@ -1175,9 +1179,9 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                   <p className="muted episode-legend">
                     {hasDownloadableInfo
                       ? catchupActive
-                        ? '蓝色为已入库；橙色为可补缺集（点击下载）；灰色为待回补、未定位或未入库（点击重试）；虚线锁为未播出，不会创建任务。'
-                        : '蓝色为已入库；橙色为可补缺集（点击下载）；灰色为未定位或未入库（点击重试）；虚线锁为未播出，不会创建任务。'
-                      : '蓝色为已入库；橙色为已播范围内的缺集（点击下载）；灰色为未入库（点击手动创建任务）；虚线锁为未播出，不会创建任务。'}
+                        ? '蓝色为已入库；橙色为可补缺集（点击下载）；灰色为待回补、未定位或未入库（点击重试）；虚线锁为暂未观察到的更新，不会创建任务。'
+                        : '蓝色为已入库；橙色为可补缺集（点击下载）；灰色为未定位或未入库（点击重试）；虚线锁为暂未观察到的更新，不会创建任务。'
+                      : '蓝色为已入库；橙色为已播范围内的缺集（点击下载）；灰色为未入库（点击手动创建任务）；虚线锁为暂未观察到的更新，不会创建任务。'}
                   </p>
                 </>
               ) : (

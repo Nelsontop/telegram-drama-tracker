@@ -39,6 +39,7 @@ import {
   findSubscriptionByDrama,
   hasArchivedEpisode,
   pickCandidateForEpisode,
+  refreshCrossSourceCandidates,
   scanSubscriptionNow,
   startMovieDownload,
   type ManualScanResult,
@@ -927,8 +928,11 @@ export function register(app: FastifyInstance): void {
     const id = pathId(request.params);
     const body = optionalBody(request.body);
     const season = optionalInt(body, 'season', { min: 1, max: 99, label: '季号' }) ?? null;
+    // Reuse messages other dramas already stored so a missing episode can be
+    // filled without waiting for a source change (plan §C). Additive field.
+    const cross = refreshCrossSourceCandidates(id);
     // `{ coverage, hint }`: coverage structure is unchanged; `hint` explains why an
     // empty result happened (e.g. totalEpisodes unknown) and what to do next.
-    return recomputeCoverage(id, season);
+    return { ...recomputeCoverage(id, season), crossIngested: cross.ingested };
   });
 }

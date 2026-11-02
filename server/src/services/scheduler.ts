@@ -64,6 +64,12 @@ export interface SubscriptionRow {
   auto_switch_probe_at: string | null;
   /** Highest episode the current source was ever seen at (migration 023, monotonic). */
   auto_switch_seen_max: number;
+  /**
+   * How the last probe ended (migration 024): `null` (never probed / manual
+   * source change reset), `'no_better_source'`, `'flood_wait'` or `'switched'`.
+   * Drives the cooldown length.
+   */
+  auto_switch_probe_outcome: string | null;
   /** Last successful automatic switch, ISO (migration 023, history only). */
   auto_switch_at: string | null;
   /** Successful automatic switches (migration 023, history only). */
@@ -143,9 +149,58 @@ function autoSwitchSourceEnabled(): boolean {
   return !['0', 'false', 'off', 'no'].includes(raw.trim().toLowerCase());
 }
 
-/** Minimum interval between two probes of the same subscription (default 6h). */
+/** Minimum interval between two probes of the same subscription, in `target_ahead` mode (default 30min). */
+function autoSwitchTargetCooldownSeconds(): number {
+  return clampEnvInt('AUTO_SWITCH_TARGET_COOLDOWN_SECONDS', 1800, 300, 86400);
+}
+
+/** Interval between two probes while a source merely looks stalled (default 1h). */
+function autoSwitchStalledCooldownSeconds(): number {
+  return clampEnvInt('AUTO_SWITCH_STALLED_COOLDOWN_SECONDS', 3600, 300, 86400);
+}
+
+/**
+ * Long cooldown after a probe that produced nothing to act on — no better
+ * source (`stalled`) or a rate limit (default 6h).
+ */
 function autoSwitchCooldownSeconds(): number {
   return clampEnvInt('AUTO_SWITCH_COOLDOWN_SECONDS', 21600, 300, 604800);
+}
+
+/** Outcome codes persisted in `subscriptions.auto_switch_probe_outcome` (migration 024). */
+type AutoSwitchProbeOutcomeCode = 'no_better_source' | 'flood_wait' | 'switched';
+
+/**
+ * Cooldown of the *next* probe, given why this one is running and how the last
+ * one ended (plan §2):
+ * - a rate limit always wins: probing again while Telegram is still angry only
+ *   extends the block, so `flood_wait` uses the long pause in every mode;
+ * - a known aired target that is ahead is the next strongest signal → 30min
+ *   (even after an empty probe: new episodes can appear right after a probe);
+ * - a merely stalled source gets 1h, or the long pause when the last probe
+ *   already came back empty.
+ */
+function autoSwitchCooldownFor(mode: AutoSwitchMode, lastOutcome: string | null): number {
+  if (lastOutcome === 'flood_wait') return autoSwitchCooldownSeconds();
+  if (mode === 'target_ahead') return autoSwitchTargetCooldownSeconds();
+  if (lastOutcome === 'no_better_source') return autoSwitchCooldownSeconds();
+  return autoSwitchStalledCooldownSeconds();
+}
+
+/** Remember a probe that did not switch (its outcome selects the next cooldown). */
+function recordAutoSwitchProbeOutcome(
+  subscriptionId: number,
+  probeAt: string,
+  outcome: AutoSwitchProbeOutcomeCode,
+): void {
+  run(
+    `UPDATE subscriptions
+        SET auto_switch_probe_at = ?, auto_switch_probe_outcome = ?
+      WHERE id = ?`,
+    probeAt,
+    outcome,
+    subscriptionId,
+  );
 }
 
 /** Other sources probed per lag (default 3). */
@@ -476,6 +531,209 @@ export function ingestCandidateMessages(
   return ingested;
 }
 
+/* ------------------------------------- cross-source candidate reuse (C) */
+
+/**
+ * Cross-subscription message reuse (docs/implementation/cross-source-refresh-plan.md §C).
+ *
+ * A message another drama's scan already stored (often as `excluded` for that
+ * drama) can be a perfect match for a different drama. Re-matching it against
+ * *this* subscription's rules turns it into a normal candidate without waiting
+ * for a cooldown or re-searching the channel. The download worker resolves the
+ * channel from `candidates.source_id`, so the foreign origin is preserved.
+ *
+ * All knobs are read at call time (same convention as the catch-up knobs).
+ */
+function crossSourceIngestEnabled(): boolean {
+  const raw = process.env.CROSS_SOURCE_INGEST;
+  if (raw === undefined || raw.trim() === '') return true;
+  return !['0', 'false', 'off', 'no'].includes(raw.trim().toLowerCase());
+}
+
+/** How far back stored messages may be reused (default 7 days). */
+function crossSourceLookbackHours(): number {
+  return clampEnvInt('CROSS_SOURCE_LOOKBACK_HOURS', 168, 1, 720);
+}
+
+/** Hard bound on rows read per refresh (default 500). */
+function crossSourceMaxRows(): number {
+  return clampEnvInt('CROSS_SOURCE_MAX_ROWS', 500, 10, 2000);
+}
+
+/** `%`, `_` and `\` in a title/alias are literals of the LIKE pattern. */
+function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, (character) => `\\${character}`);
+}
+
+/** Stored candidate row the cross-source query reads (read-only projection). */
+interface CrossSourceCandidateRow {
+  id: number;
+  source_id: number;
+  message_key: string;
+  message_link: string | null;
+  raw_text: string;
+  parsed_season: number | null;
+  parsed_episode: number | null;
+  parsed_range_from: number | null;
+  parsed_range_to: number | null;
+  parsed_quality: string | null;
+  parsed_collection: number;
+  size_bytes: number | null;
+  attachment_key: string;
+  attachment_name: string | null;
+  first_seen_at: string;
+}
+
+export interface CrossSourceRefreshResult {
+  /** New candidate rows written for this drama's primary subscription. */
+  ingested: number;
+  /** De-duplicated stored rows examined by the matcher. */
+  scrutinized: number;
+}
+
+/**
+ * Reuse messages already stored for *other* dramas as candidates of this drama.
+ *
+ * Bounded and read-only towards the source: only rows whose `raw_text` mentions
+ * the title/alias inside the lookback window are read (never a full-table scan),
+ * each `(message_key, attachment_key)` is matched once, and only `matched`
+ * decisions are written. Existing rows are never updated (`DO NOTHING`), so a
+ * human review decision can never be overwritten.
+ */
+export function refreshCrossSourceCandidates(
+  dramaId: number,
+  now: Date = new Date(),
+): CrossSourceRefreshResult {
+  if (!crossSourceIngestEnabled()) return { ingested: 0, scrutinized: 0 };
+  const drama = findDrama(dramaId);
+  // A movie is a single resource with its own dedupe; no episode reuse.
+  if (!drama || drama.media_type === 'movie') return { ingested: 0, scrutinized: 0 };
+  const subscription = get<SubscriptionRow>(
+    "SELECT * FROM subscriptions WHERE drama_id = ? AND kind = 'primary' AND enabled = 1 ORDER BY id ASC LIMIT 1",
+    drama.id,
+  );
+  if (!subscription) return { ingested: 0, scrutinized: 0 };
+
+  const titles = [...new Set(
+    [drama.title, ...dramaAliases(drama.id)]
+      .map((title) => String(title ?? '').trim())
+      .filter((title) => title !== ''),
+  )];
+  if (titles.length === 0) return { ingested: 0, scrutinized: 0 };
+
+  const lookbackHours = crossSourceLookbackHours();
+  const cutoff = new Date(now.getTime() - lookbackHours * 3600_000).toISOString();
+  const likeClauses = titles.map(() => "c.raw_text LIKE ? ESCAPE '\\'").join(' OR ');
+  const rows = all<CrossSourceCandidateRow>(
+    `SELECT c.id, c.source_id, c.message_key, c.message_link, c.raw_text,
+            c.parsed_season, c.parsed_episode, c.parsed_range_from, c.parsed_range_to,
+            c.parsed_quality, c.parsed_collection, c.size_bytes,
+            c.attachment_key, c.attachment_name, c.first_seen_at
+       FROM candidates c
+      WHERE c.drama_id <> ?
+        AND c.source_id IS NOT NULL
+        AND c.attachment_key IS NOT NULL
+        AND c.first_seen_at >= ?
+        AND (${likeClauses})
+      ORDER BY c.first_seen_at DESC, c.id DESC
+      LIMIT ?`,
+    drama.id,
+    cutoff,
+    ...titles.map((title) => `%${escapeLikePattern(title)}%`),
+    crossSourceMaxRows(),
+  );
+
+  // The same attachment can be stored by several foreign subscriptions: match
+  // each `(message_key, attachment_key)` once, with the newest stored row.
+  const seen = new Set<string>();
+  const unique: CrossSourceCandidateRow[] = [];
+  for (const row of rows) {
+    const key = `${row.message_key}\u0000${row.attachment_key}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(row);
+  }
+
+  const matchContext = buildMatchContext(subscription, drama);
+  const stamp = now.toISOString();
+  let ingested = 0;
+  let maxEpisode = 0;
+  for (const row of unique) {
+    const decision = matchMessage(
+      matchContext,
+      {
+        messageKey: row.message_key,
+        link: row.message_link,
+        text: row.raw_text,
+        attachments: [
+          {
+            attachmentKey: row.attachment_key,
+            fileName: row.attachment_name ?? '',
+            sizeBytes: row.size_bytes,
+          },
+        ],
+      },
+      {
+        attachmentKey: row.attachment_key,
+        fileName: row.attachment_name ?? '',
+        sizeBytes: row.size_bytes,
+      },
+    );
+    // Ambiguous/excluded rows are silently dropped: reusing them would only add
+    // `needs_review` noise to a subscription that never scanned this message.
+    if (decision.verdict !== 'matched') continue;
+    const inserted = run(
+      `INSERT INTO candidates
+         (subscription_id, source_id, drama_id, message_key, message_link, raw_text,
+          parsed_season, parsed_episode, parsed_range_from, parsed_range_to,
+          parsed_quality, parsed_collection,
+          quality, size_bytes, attachment_key, attachment_name, verdict, reason, review_state,
+          season_number, episode_number, first_seen_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'matched', ?, 'auto', ?, ?, ?, ?)
+       ON CONFLICT(subscription_id, message_key, attachment_key) DO NOTHING`,
+      subscription.id,
+      // Never the subscription's own source: the download worker resolves the
+      // channel from here, and the message lives on the foreign one.
+      row.source_id,
+      drama.id,
+      row.message_key,
+      row.message_link,
+      row.raw_text,
+      row.parsed_season,
+      row.parsed_episode,
+      row.parsed_range_from,
+      row.parsed_range_to,
+      row.parsed_quality,
+      decision.parsed.collection ? 1 : 0,
+      decision.quality,
+      row.size_bytes,
+      row.attachment_key,
+      row.attachment_name,
+      decision.reason,
+      decision.seasonNumber,
+      decision.episodeNumber,
+      stamp,
+      stamp,
+    );
+    if (inserted.changes <= 0) continue;
+    ingested += 1;
+    if (decision.episodeNumber !== null) {
+      maxEpisode = Math.max(maxEpisode, decision.episodeNumber);
+    }
+  }
+
+  if (ingested > 0) {
+    recordEvent({
+      category: 'scheduler',
+      refType: 'subscription',
+      refId: subscription.id,
+      message: `订阅 #${subscription.id} 复用其它来源消息 ${ingested} 条（最高第 ${maxEpisode} 集）`,
+      data: { ingested, maxEpisode, lookbackHours },
+    });
+  }
+  return { ingested, scrutinized: unique.length };
+}
+
 export interface SeedDiscoveredResult {
   ingested: number;
   matchedCandidates: number;
@@ -585,6 +843,8 @@ interface RunSubscriptionOutcome {
   seedMessages: number;
   /** True when this scan skipped the first-creation catch-up (search seed). */
   skippedCatchup: boolean;
+  /** Candidates reused from messages another drama's scan already stored. */
+  crossIngested: number;
 }
 
 /**
@@ -748,6 +1008,10 @@ async function runSubscription(
   // hit that is also on the latest page is ingested once.
   const scanMessages = seedProvided ? mergeSeedMessages(seedMessages, messages) : messages;
   const ingested = ingestCandidateMessages(subscription, source, drama, scanMessages, now);
+  // Cross-subscription reuse (plan §C): messages another drama already stored
+  // may match this subscription. Runs before `syncAiredCompletion` so a reused
+  // episode immediately raises the aired boundary and becomes a missing episode.
+  const cross = refreshCrossSourceCandidates(drama.id, now);
   const seedPrefix = seedProvided ? `搜索命中 ${seedMessages.length} 条，跳过首建回补；` : '';
   const seedEventData = seedProvided
     ? {
@@ -809,6 +1073,7 @@ async function runSubscription(
       data: {
         ...seedEventData,
         ingested,
+        crossIngested: cross.ingested,
         mediaType: 'movie',
         pages,
         backfillPagesScanned,
@@ -833,6 +1098,7 @@ async function runSubscription(
       initialCatchupFinished: false,
       seedMessages: seedMessages.length,
       skippedCatchup: seedProvided,
+      crossIngested: cross.ingested,
     };
   }
 
@@ -918,6 +1184,7 @@ async function runSubscription(
     data: {
       ...seedEventData,
       ingested,
+      crossIngested: cross.ingested,
       missing: coverage.missing,
       downloadable: missing,
       pages,
@@ -949,6 +1216,7 @@ async function runSubscription(
     initialCatchupFinished: catchUpFinished,
     seedMessages: seedMessages.length,
     skippedCatchup: seedProvided,
+    crossIngested: cross.ingested,
   };
 }
 
@@ -1987,12 +2255,20 @@ function resolveAutoSwitchMode(input: {
   return 'stalled';
 }
 
-/** `true` when enough time passed since the last probe (or there was none). */
-function autoSwitchCooldownElapsed(probeAt: string | null, now: Date): boolean {
+/**
+ * `true` when enough time passed since the last probe (or there was none).
+ * The interval depends on the trigger mode and on how the last probe ended.
+ */
+function autoSwitchCooldownElapsed(
+  probeAt: string | null,
+  now: Date,
+  mode: AutoSwitchMode,
+  lastOutcome: string | null,
+): boolean {
   if (probeAt === null || probeAt.trim() === '') return true;
   const last = Date.parse(probeAt);
   if (!Number.isFinite(last)) return true;
-  return now.getTime() - last >= autoSwitchCooldownSeconds() * 1000;
+  return now.getTime() - last >= autoSwitchCooldownFor(mode, lastOutcome) * 1000;
 }
 
 /**
@@ -2272,7 +2548,14 @@ async function checkAndSwitchLaggingSource(
   });
   if (mode === null) return result;
   const withMode: AutoSwitchResult = { ...result, mode };
-  if (!autoSwitchCooldownElapsed(subscription.auto_switch_probe_at, now)) {
+  if (
+    !autoSwitchCooldownElapsed(
+      subscription.auto_switch_probe_at,
+      now,
+      mode,
+      subscription.auto_switch_probe_outcome,
+    )
+  ) {
     return { ...withMode, reason: 'cooldown' };
   }
 
@@ -2289,11 +2572,7 @@ async function checkAndSwitchLaggingSource(
   if (probe.floodWait) {
     // The cooldown must also cover an aborted probe: otherwise every tick would
     // immediately hit the same flood wait again while Telegram is still angry.
-    run(
-      'UPDATE subscriptions SET auto_switch_probe_at = ? WHERE id = ?',
-      now.toISOString(),
-      subscriptionId,
-    );
+    recordAutoSwitchProbeOutcome(subscriptionId, now.toISOString(), 'flood_wait');
     return { ...probed, reason: 'flood_wait' };
   }
 
@@ -2301,11 +2580,7 @@ async function checkAndSwitchLaggingSource(
   if (!winner || winner.maxEpisode <= baseline) {
     // No better source: only remember the probe. An info event every cooldown
     // would be pure noise; probe failures already wrote their own warning.
-    run(
-      'UPDATE subscriptions SET auto_switch_probe_at = ? WHERE id = ?',
-      now.toISOString(),
-      subscriptionId,
-    );
+    recordAutoSwitchProbeOutcome(subscriptionId, now.toISOString(), 'no_better_source');
     return { ...probed, reason: 'no_better_source' };
   }
 
@@ -2317,6 +2592,7 @@ async function checkAndSwitchLaggingSource(
     const updated = run(
       `UPDATE subscriptions
           SET source_id = ?, auto_switch_at = ?, auto_switch_probe_at = ?,
+              auto_switch_probe_outcome = 'switched',
               auto_switch_seen_max = ?, auto_switch_count = auto_switch_count + 1,
               updated_at = ?
         WHERE id = ? AND source_id = ?`,
@@ -2499,6 +2775,8 @@ export interface ManualScanResult {
   seedMessages: number;
   /** True when a search seed skipped the first-creation catch-up. */
   skippedCatchup: boolean;
+  /** Candidates reused from messages another drama's scan already stored. */
+  crossIngested: number;
 }
 
 export function findSubscriptionByDrama(dramaId: number): SubscriptionRow | undefined {
@@ -2580,5 +2858,6 @@ export async function scanSubscriptionNow(
     initialCatchupFinished: outcome.initialCatchupFinished,
     seedMessages: outcome.seedMessages,
     skippedCatchup: outcome.skippedCatchup,
+    crossIngested: outcome.crossIngested,
   };
 }

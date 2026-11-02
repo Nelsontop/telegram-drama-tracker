@@ -37,7 +37,12 @@ export interface CoverageEpisodeRef {
   episode: number;
 }
 
-export type AiredBoundarySource = 'manual' | 'completed' | 'auto_completed' | 'observed';
+export type AiredBoundarySource =
+  | 'manual'
+  | 'completed'
+  | 'auto_completed'
+  | 'observed'
+  | 'cross_observed';
 
 export interface AiredBoundaryInfo {
   /** Highest episode number considered already aired; `0` = nothing aired yet. */
@@ -54,6 +59,18 @@ export interface AiredBoundaryInput {
   totalEpisodes?: number | null;
   /** Global max episode number observed in candidates/episodes/media. */
   observedMaxEpisode?: number | null;
+  /**
+   * Max episode number observed in matched/confirmed candidates whose `source_id`
+   * differs from the drama's primary subscription source. Raises the observed
+   * boundary when another source is ahead of the subscribed one.
+   */
+  crossObservedMaxEpisode?: number | null;
+  /**
+   * Max episode number observed in the primary source's own candidates. Internal
+   * marker input: `crossObservedMaxEpisode` only becomes the boundary source when
+   * it is strictly higher than this value. Absent → no `cross_observed` marker.
+   */
+  ownSourceMaxEpisode?: number | null;
 }
 
 export interface CoverageDTO {
@@ -79,8 +96,16 @@ export interface CoverageDTO {
   missingEpisodes: CoverageEpisodeRef[];
   /** Aired boundary used for this calculation (`0` = nothing aired yet). */
   knownAiredEpisode: number;
-  /** How the boundary was derived: manual / completed / auto_completed / observed. */
+  /**
+   * How the boundary was derived: manual / completed / auto_completed / observed.
+   * `cross_observed` means another source's matched/confirmed candidate is ahead
+   * of the drama's own subscription source and therefore raised the boundary.
+   */
   airedBoundarySource: AiredBoundarySource;
+  /** Global max episode number observed (candidates/episodes/media); movie = 0. */
+  observedMaxEpisode: number;
+  /** Max episode number observed on sources other than the primary one; movie = 0. */
+  crossObservedMaxEpisode: number;
   /**
    * True only when the boundary came from the *automatic* completion rule
    * (tv: observedMax >= totalEpisodes; movie: a usable archived media row exists,
@@ -126,6 +151,10 @@ export interface CoverageInput {
   airedEpisodes?: number | null;
   status?: string | null;
   observedMaxEpisode?: number | null;
+  /** Cross-source evidence (other sources' matched/confirmed candidates). */
+  crossObservedMaxEpisode?: number | null;
+  /** Primary-source candidate max, only used to decide the `cross_observed` marker. */
+  ownSourceMaxEpisode?: number | null;
   /** Precomputed boundary (callers that already ran `syncAiredCompletion`). */
   airedBoundary?: number | null;
   airedBoundarySource?: AiredBoundarySource;
@@ -163,14 +192,25 @@ export function computeAiredBoundary(input: AiredBoundaryInput): AiredBoundaryIn
   if (manual !== null) return { boundary: manual, source: 'manual' };
 
   const total = toEpisodeCount(input.totalEpisodes);
-  const observed = toEpisodeCount(input.observedMaxEpisode) ?? 0;
+  const crossObserved = toEpisodeCount(input.crossObservedMaxEpisode) ?? 0;
+  const ownObserved = toEpisodeCount(input.ownSourceMaxEpisode);
+  const globalObserved = toEpisodeCount(input.observedMaxEpisode) ?? 0;
+  const observed = Math.max(globalObserved, crossObserved);
   if (total !== null && total > 0 && observed >= total) {
     return { boundary: total, source: 'auto_completed' };
   }
   if (input.status === 'completed' && total !== null) {
     return { boundary: total, source: 'completed' };
   }
-  return { boundary: observed, source: 'observed' };
+  // Only attribute the boundary to another source when cross-source evidence is
+  // strictly ahead of the drama's own source *and* is the highest observation.
+  // Without an explicit own-source max, fall back to the caller's global max
+  // (strictly greater) so direct callers still get the marker.
+  const crossDominates =
+    crossObserved > 0 &&
+    crossObserved >= globalObserved &&
+    (ownObserved === null ? crossObserved > globalObserved : crossObserved > ownObserved);
+  return { boundary: observed, source: crossDominates ? 'cross_observed' : 'observed' };
 }
 
 /**
@@ -197,6 +237,49 @@ export function queryObservedMaxEpisode(dramaId: number): number {
   );
   const value = row?.max_ep;
   return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0;
+}
+
+export interface CrossSourceEpisodeEvidence {
+  /** Max episode in the drama's primary-source candidates (0 when none). */
+  ownSourceMaxEpisode: number;
+  /** Max episode in candidates from any *other* source (0 when none/ no primary). */
+  crossSourceMaxEpisode: number;
+}
+
+/**
+ * Cross-source evidence in one pass: both maxima are computed with conditional
+ * aggregation over the same `candidates` scan. Only matched/confirmed candidates
+ * count (same rule as `queryObservedMaxEpisode`). Without a primary subscription
+ * both values are 0 (no source to compare against).
+ */
+export function queryCrossSourceEpisodeEvidence(dramaId: number): CrossSourceEpisodeEvidence {
+  const row = get<{ own_max: number | null; cross_max: number | null }>(
+    `SELECT
+       MAX(CASE WHEN c.source_id = ps.source_id THEN c.episode_number END) AS own_max,
+       MAX(CASE WHEN ps.source_id IS NOT NULL AND c.source_id <> ps.source_id
+                THEN c.episode_number END) AS cross_max
+     FROM candidates c
+     LEFT JOIN (
+       SELECT source_id FROM subscriptions
+        WHERE drama_id = ? AND kind = 'primary'
+        ORDER BY id ASC LIMIT 1
+     ) ps ON 1 = 1
+     WHERE c.drama_id = ? AND c.episode_number IS NOT NULL
+       AND (c.verdict = 'matched' OR c.review_state = 'confirmed')`,
+    dramaId,
+    dramaId,
+  );
+  const toCount = (value: unknown): number =>
+    typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0;
+  return {
+    ownSourceMaxEpisode: toCount(row?.own_max),
+    crossSourceMaxEpisode: toCount(row?.cross_max),
+  };
+}
+
+/** Max episode observed on sources other than the drama's primary subscription. */
+export function queryCrossSourceMaxEpisode(dramaId: number): number {
+  return queryCrossSourceEpisodeEvidence(dramaId).crossSourceMaxEpisode;
 }
 
 /**
@@ -323,6 +406,7 @@ function wasAutoCompleted(dramaId: number): boolean {
 export interface AiredSyncResult {
   statusChanged: 'watching' | 'completed' | null;
   observedMaxEpisode: number;
+  crossObservedMaxEpisode: number;
   totalEpisodes: number | null;
   boundary: AiredBoundaryInfo;
 }
@@ -360,6 +444,7 @@ function syncMovieCompletion(dramaId: number, drama: DramaStateRow): AiredSyncRe
   return {
     statusChanged,
     observedMaxEpisode: observed,
+    crossObservedMaxEpisode: 0,
     totalEpisodes: drama.total_episodes,
     boundary:
       mediaFileId === null
@@ -384,6 +469,7 @@ export function syncAiredCompletion(dramaId: number): AiredSyncResult {
     return {
       statusChanged: null,
       observedMaxEpisode: 0,
+      crossObservedMaxEpisode: 0,
       totalEpisodes: null,
       boundary: { boundary: 0, source: 'observed' },
     };
@@ -394,6 +480,7 @@ export function syncAiredCompletion(dramaId: number): AiredSyncResult {
     return syncMovieCompletion(dramaId, drama);
   }
   const observed = queryObservedMaxEpisode(dramaId);
+  const evidence = queryCrossSourceEpisodeEvidence(dramaId);
   const total = drama.total_episodes;
   let status = drama.status;
   let statusChanged: 'watching' | 'completed' | null = null;
@@ -438,12 +525,15 @@ export function syncAiredCompletion(dramaId: number): AiredSyncResult {
   return {
     statusChanged,
     observedMaxEpisode: observed,
+    crossObservedMaxEpisode: evidence.crossSourceMaxEpisode,
     totalEpisodes: total,
     boundary: computeAiredBoundary({
       airedEpisodes: drama.aired_episodes,
       status,
       totalEpisodes: total,
       observedMaxEpisode: observed,
+      crossObservedMaxEpisode: evidence.crossSourceMaxEpisode,
+      ownSourceMaxEpisode: evidence.ownSourceMaxEpisode,
     }),
   };
 }
@@ -472,6 +562,7 @@ export function deriveAiredBoundary(
     return {
       statusChanged: null,
       observedMaxEpisode: observed,
+      crossObservedMaxEpisode: 0,
       totalEpisodes: total,
       boundary:
         firstArchivedMediaFileId(dramaId) === null
@@ -479,15 +570,19 @@ export function deriveAiredBoundary(
           : { boundary: 1, source: 'auto_completed' },
     };
   }
+  const evidence = queryCrossSourceEpisodeEvidence(dramaId);
   return {
     statusChanged: null,
     observedMaxEpisode: observed,
+    crossObservedMaxEpisode: evidence.crossSourceMaxEpisode,
     totalEpisodes: total,
     boundary: computeAiredBoundary({
       airedEpisodes: aired,
       status,
       totalEpisodes: total,
       observedMaxEpisode: observed,
+      crossObservedMaxEpisode: evidence.crossSourceMaxEpisode,
+      ownSourceMaxEpisode: evidence.ownSourceMaxEpisode,
     }),
   };
 }
@@ -520,6 +615,8 @@ export function computeCoverage(input: CoverageInput): CoverageDTO {
       missingEpisodes: [],
       knownAiredEpisode: 0,
       airedBoundarySource: completed ? 'auto_completed' : 'observed',
+      observedMaxEpisode: 0,
+      crossObservedMaxEpisode: 0,
       completedAutoDetected: completed,
       upcoming: [],
       upcomingCount: 0,
@@ -529,6 +626,27 @@ export function computeCoverage(input: CoverageInput): CoverageDTO {
       special: 'movie',
     };
   }
+
+  // The DTO reports both the global observation and the cross-source evidence,
+  // even when the boundary itself was precomputed by a caller.
+  const crossProvided =
+    typeof input.crossObservedMaxEpisode === 'number'
+      ? (toEpisodeCount(input.crossObservedMaxEpisode) ?? 0)
+      : null;
+  const ownProvided =
+    typeof input.ownSourceMaxEpisode === 'number'
+      ? (toEpisodeCount(input.ownSourceMaxEpisode) ?? 0)
+      : null;
+  const queriedEvidence =
+    crossProvided === null || ownProvided === null
+      ? queryCrossSourceEpisodeEvidence(input.dramaId)
+      : null;
+  const crossObservedMaxEpisode = crossProvided ?? queriedEvidence?.crossSourceMaxEpisode ?? 0;
+  const ownSourceMaxEpisode = ownProvided ?? queriedEvidence?.ownSourceMaxEpisode ?? 0;
+  const observedMaxEpisode =
+    typeof input.observedMaxEpisode === 'number'
+      ? (toEpisodeCount(input.observedMaxEpisode) ?? 0)
+      : queryObservedMaxEpisode(input.dramaId);
 
   const boundaryInfo: AiredBoundaryInfo =
     typeof input.airedBoundary === 'number'
@@ -540,7 +658,9 @@ export function computeCoverage(input: CoverageInput): CoverageDTO {
           airedEpisodes: input.airedEpisodes,
           status: input.status,
           totalEpisodes: input.totalEpisodes,
-          observedMaxEpisode: input.observedMaxEpisode,
+          observedMaxEpisode,
+          crossObservedMaxEpisode,
+          ownSourceMaxEpisode,
         });
   const aired = boundaryInfo.boundary;
   const total = toEpisodeCount(input.totalEpisodes);
@@ -591,6 +711,8 @@ export function computeCoverage(input: CoverageInput): CoverageDTO {
     missingEpisodes: missing,
     knownAiredEpisode: aired,
     airedBoundarySource: boundaryInfo.source,
+    observedMaxEpisode,
+    crossObservedMaxEpisode,
     completedAutoDetected: boundaryInfo.source === 'auto_completed',
     upcoming,
     upcomingCount: upcoming.length,

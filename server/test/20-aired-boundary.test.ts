@@ -42,6 +42,7 @@ interface HintLike {
   upcomingCount?: number;
   knownAiredEpisode?: number;
   airedBoundary?: number;
+  crossObservedMaxEpisode?: number;
 }
 
 interface ScanBody {
@@ -144,6 +145,55 @@ async function setupBoundary(options: {
     await t.close();
     throw error;
   }
+}
+
+/**
+ * Another source's subscription with one matched candidate for `episode`.
+ * Models the cross-source observation that raises the aired boundary.
+ */
+function insertCrossSourceCandidate(
+  dramaId: number,
+  episode: number,
+  options: { verdict?: string; reviewState?: string } = {},
+): { sourceId: number; subscriptionId: number } {
+  const now = nowIso();
+  const suffix = `${dramaId}-${episode}`;
+  const sourceId = run(
+    'INSERT INTO sources (channel_key, title, health, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    `cross-channel-${suffix}`,
+    `外来源 ${suffix}`,
+    'healthy',
+    now,
+    now,
+  ).lastInsertRowid;
+  const subscriptionId = run(
+    `INSERT INTO subscriptions (drama_id, source_id, kind, created_at, updated_at)
+     VALUES (?, ?, 'primary', ?, ?)`,
+    dramaId,
+    sourceId,
+    now,
+    now,
+  ).lastInsertRowid;
+  run(
+    `INSERT INTO candidates (
+       subscription_id, source_id, drama_id, message_key, message_link, raw_text,
+       quality, size_bytes, attachment_key, attachment_name, verdict, reason, review_state,
+       season_number, episode_number, first_seen_at, updated_at
+     ) VALUES (?, ?, ?, ?, NULL, ?, '1080p', 1024, ?, ?, ?, '外来源命中', ?, 1, ?, ?, ?)`,
+    subscriptionId,
+    sourceId,
+    dramaId,
+    `cross-${suffix}`,
+    `测试剧 第${episode}集 1080p`,
+    `cross-att-${episode}`,
+    `cross-ep${episode}.mp4`,
+    options.verdict ?? 'matched',
+    options.reviewState ?? 'auto',
+    episode,
+    now,
+    now,
+  );
+  return { sourceId, subscriptionId };
 }
 
 async function scan(harness: BoundaryHarness): Promise<ScanBody> {
@@ -640,6 +690,74 @@ test('recompute / scan 的 hint 包含未播出（upcoming）说明', async () =
     assert.ok(rescanned.hint.message.includes('尚未播出'), rescanned.hint.message);
     assert.equal(rescanned.hint.upcomingCount, 30);
     assert.equal(rescanned.hint.airedBoundary, 10);
+  } finally {
+    await harness.t.close();
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* 11) cross-source observation raises the boundary                    */
+/* ------------------------------------------------------------------ */
+
+test('外来源候选抬到 E22：cross_observed、upcoming 不含 22、hint 标注其它来源', async () => {
+  const harness = await setupBoundary({ fixtureEpisodes: 21, totalEpisodes: 40 });
+  try {
+    await scan(harness);
+    const before = (await recompute(harness)).coverage;
+    assert.equal(before.knownAiredEpisode, 21);
+    assert.equal(before.airedBoundarySource, 'observed');
+    assert.equal(before.crossObservedMaxEpisode, 0);
+    assert.equal(before.observedMaxEpisode, 21);
+
+    insertCrossSourceCandidate(harness.dramaId, 22);
+
+    const recomputed = await recompute(harness);
+    const coverage = recomputed.coverage;
+    assert.equal(coverage.knownAiredEpisode, 22);
+    assert.equal(coverage.airedBoundarySource, 'cross_observed');
+    assert.equal(coverage.observedMaxEpisode, 22);
+    assert.equal(coverage.crossObservedMaxEpisode, 22);
+    assert.equal(coverage.missingTotal, 22);
+    assert.ok(
+      coverage.downloadableMissing.some((ref) => ref.episode === 22),
+      JSON.stringify(coverage.downloadableMissing),
+    );
+    assert.equal(coverage.upcomingCount, 18);
+    assert.ok(!coverage.upcoming.some((ref) => ref.episode === 22), JSON.stringify(coverage.upcoming));
+    assert.deepEqual(coverage.upcoming[0], { season: 1, episode: 23 });
+    assert.ok(
+      recomputed.hint.message.includes('（其它来源已到第 22 集）'),
+      recomputed.hint.message,
+    );
+    assert.equal(recomputed.hint.crossObservedMaxEpisode, 22);
+
+    // Detail read path derives the same boundary without writing status.
+    const detailBody = await detail(harness);
+    assert.equal(detailBody.coverage.knownAiredEpisode, 22);
+    assert.equal(detailBody.coverage.airedBoundarySource, 'cross_observed');
+    assert.equal(detailBody.coverage.crossObservedMaxEpisode, 22);
+  } finally {
+    await harness.t.close();
+  }
+});
+
+test('外来源证据低于自有来源：仍标 observed，边界不变', async () => {
+  const harness = await setupBoundary({ fixtureEpisodes: 10, totalEpisodes: 40 });
+  try {
+    await scan(harness);
+    insertCrossSourceCandidate(harness.dramaId, 8);
+
+    const recomputed = await recompute(harness);
+    const coverage = recomputed.coverage;
+    assert.equal(coverage.knownAiredEpisode, 10);
+    assert.equal(coverage.airedBoundarySource, 'observed');
+    assert.equal(coverage.observedMaxEpisode, 10);
+    assert.equal(coverage.crossObservedMaxEpisode, 8);
+    assert.deepEqual(coverage.upcoming[0], { season: 1, episode: 11 });
+    assert.ok(
+      !recomputed.hint.message.includes('其它来源已到第'),
+      recomputed.hint.message,
+    );
   } finally {
     await harness.t.close();
   }

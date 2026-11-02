@@ -1,0 +1,14 @@
+-- Outcome of the last automatic source-switch probe
+-- (docs/implementation/auto-switch-source-plan.md §2/§6).
+--
+-- The probe cooldown depends on *why* the last probe ended:
+--   NULL              never probed (or the bookkeeping was reset by a manual
+--                     source change) → no history to honour
+--   'no_better_source' every other source was searched and none was further
+--                     ahead → long cooldown (AUTO_SWITCH_COOLDOWN_SECONDS)
+--   'flood_wait'      Telegram rate-limited the probe → long cooldown
+--   'switched'        the probe found a better source and switched to it
+--                     (kept as an audit trail next to auto_switch_at/count)
+--
+-- Unrecognised/legacy values must be treated like NULL by the reader.
+ALTER TABLE subscriptions ADD COLUMN auto_switch_probe_outcome TEXT;

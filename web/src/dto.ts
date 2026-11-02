@@ -93,6 +93,8 @@ export function knownAiredEpisode(coverage?: CoverageDTO | null): number | null 
 export interface AiredBoundary {
   episode: number;
   source: 'manual' | 'auto';
+  /** `manual`, `auto` (own evidence) or `cross` (another source is ahead). */
+  sourceDetail: 'manual' | 'auto' | 'cross';
 }
 
 /**
@@ -102,10 +104,12 @@ export interface AiredBoundary {
 export function airedBoundary(drama: DramaDTO | null): AiredBoundary | null {
   if (!drama) return null;
   if (typeof drama.airedEpisodes === 'number' && Number.isFinite(drama.airedEpisodes)) {
-    return { episode: drama.airedEpisodes, source: 'manual' };
+    return { episode: drama.airedEpisodes, source: 'manual', sourceDetail: 'manual' };
   }
   const inferred = knownAiredEpisode(drama.coverage);
-  return inferred === null ? null : { episode: inferred, source: 'auto' };
+  if (inferred === null) return null;
+  const cross = drama.coverage?.airedBoundarySource === 'cross_observed';
+  return { episode: inferred, source: 'auto', sourceDetail: cross ? 'cross' : 'auto' };
 }
 
 export function coverageTotal(drama: DramaDTO | null): number | null {

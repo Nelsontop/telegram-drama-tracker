@@ -102,7 +102,7 @@
 - `PATCH /api/dramas/:id`、`DELETE /api/dramas/:id`（有媒体文件或任务时 `409`）；
 - `GET /api/dramas/:id/episodes` → `{episodes:[{season,episode,title,hasMedia,mediaFileId}]}`（`hasMedia` 用 `media_files` 关联）
 - `GET /api/dramas/:id/candidates?reviewState=` → `{candidates}`。
-- `POST /api/dramas/:id/coverage/recompute` → 写 `subscription_missing`（已入库集之外、`startEpisode` 之内、≤ totalEpisodes 的缺集）。
+- `POST /api/dramas/:id/coverage/recompute` → 写 `subscription_missing`（已入库集之外、`startEpisode` 之内、≤ totalEpisodes 的缺集）。响应 `{coverage, hint, crossIngested}`；`crossIngested` 为本次重算前从其它剧已入库消息复用为本订阅候选的条数（加法字段，旧客户端可忽略），重算发生在复用之后，因此新候选会立即抬高已播边界/可下载缺集。
 
 ### 剧集类型与完结语义（迁移 022）
 
@@ -129,9 +129,21 @@
 `missingTotal` 语义不变（已播范围内未入库的集数）；`total_episodes` 未知或 `media_type='movie'`
 时三者均为空数组 / `0`（不发明缺口）。列表接口的 `progress.missing` 保持原语义，不受影响。
 
+### coverage 已播证据来源（加法字段）
+
+`coverage` 追加两个只读字段，旧客户端可忽略：
+
+- `observedMaxEpisode: number`：全来源 observed max（matched/confirmed 候选、`episodes`、归档媒体），电影恒为 `0`；
+- `crossObservedMaxEpisode: number`：`source_id` 不同于该剧 primary 订阅来源的 matched/confirmed 候选最高集号，无跨来源证据或电影为 `0`。
+
+`airedBoundarySource` 追加取值 `cross_observed`：仅当跨来源证据严格高于本订阅自有来源最高集、且是当前最高观察值时使用；
+`manual` / `completed` / `auto_completed` 三条规则优先级不变。`missing` / `upcoming` 结构不变。
+`coverage/recompute` 的 `hint` 另带 `crossObservedMaxEpisode`；来源为 `cross_observed` 时 hint 文案末尾追加
+`（其它来源已到第 N 集）`，其余文案不变。
+
 ### 手动扫描与手动任务（不等定时调度）
 
-- `POST /api/dramas/:id/scan` body `{queueMissing?: boolean}`（默认 true）→ 立即按订阅规则扫描来源（推进游标、写入候选、重算覆盖率），`queueMissing=true` 时同时为「有 matched/confirmed 候选的缺集」创建任务（`automated=0`，手动来源）。返回 `{scan:{scanned,ingested,matchedCandidates,tasksCreated,taskIds},subscription:{id,enabled}}`；无订阅规则 409；Telegram 未授权 409；维护态 409。`ingested` 只计本次新增/变化的候选行，`matchedCandidates` 是订阅已有 `verdict='matched'` 候选总数（只读、加法字段），用于区分「频道无命中」与「重复扫描无新行」。
+- `POST /api/dramas/:id/scan` body `{queueMissing?: boolean}`（默认 true）→ 立即按订阅规则扫描来源（推进游标、写入候选、重算覆盖率），`queueMissing=true` 时同时为「有 matched/confirmed 候选的缺集」创建任务（`automated=0`，手动来源）。返回 `{scan:{scanned,ingested,matchedCandidates,tasksCreated,taskIds},subscription:{id,enabled}}`；无订阅规则 409；Telegram 未授权 409；维护态 409。`ingested` 只计本次新增/变化的候选行，`matchedCandidates` 是订阅已有 `verdict='matched'` 候选总数（只读、加法字段），用于区分「频道无命中」与「重复扫描无新行」。加法字段 `crossIngested: number`：本次扫描从其它剧已入库消息复用为本订阅候选的条数（0 表示无复用；旧客户端可忽略）。
   - **加法字段（详情页小体积资源）**：`sizeBlocked: SizeBlockedResource[]` 与 `sizeFloorBytes: number`。`SizeBlockedResource = {candidateId, mediaType:'tv'|'movie', season:number|null, episode:number|null, sizeBytes, minSizeBytes, quality:string|null, fileName:string|null, messageLink:string|null}`；只列「仅因低于下限被跳过」且仍可用的资源（排除合集包、已入库、已有进行中任务；同集已有合格候选则不列；剧集按每集一条取体积最大/最新，电影至多一条且 `season/episode` 为 `null`）。`sizeFloorBytes` 为该订阅的有效下限（`allowSmallFiles=1` 或全局下限为 0 时为 0）。旧客户端可忽略这两个字段。当 `scan.airedBoundary` 的来源仅为 `observed`（没有任何 matched/confirmed 候选，或后面还有仅因体积被排除的集）时，服务端用 `max(airedBoundary, 该订阅全部候选（含 excluded、排除合集包）的最大集号)` 兜底，保证「全部或部分资源太小」时仍能返回救援项；`manual`/`completed`/`auto_completed` 边界不回退。
 - `POST /api/dramas/:id/episodes/:season/:episode/download` body `{candidateId?: number, scan?: boolean, ignoreSizeFloor?: boolean}` → 为单集手动创建任务：优先使用已有 matched/confirmed 候选；没有时可自动刷新一次来源再查（`scan=false` 可关闭）；创建幂等键 `subscription:{subId}:episode:{season}x{episode}`，`automated=0`。已入库 409、无候选 409、候选待核对 409。返回 `{task, duplicate, candidate, scan}`（新建 201 / 重复 200）。
   - **仅因体积下限被拦截**：未传 `ignoreSizeFloor` 且没有合格候选、但存在 `sizeBlocked` 资源时，返回 `409`，`error.details = {reason:'size_floor', candidateId, season, episode, sizeBytes, minSizeBytes, quality, messageLink}`（加法字段；此前是通用「未找到候选」文案）。

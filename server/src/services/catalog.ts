@@ -76,6 +76,8 @@ interface SubscriptionRow {
   /** Automatic source-switch bookkeeping (migration 023; scheduler writes it). */
   auto_switch_probe_at: string | null;
   auto_switch_seen_max: number;
+  /** Outcome of the last probe (migration 024; scheduler writes it, manual reset clears it). */
+  auto_switch_probe_outcome: string | null;
   auto_switch_at: string | null;
   auto_switch_count: number;
   created_at: string;
@@ -956,6 +958,7 @@ export function saveSubscription(dramaId: number, input: SubscriptionInput): Sub
                 quality_pref = ?, start_episode = ?, schedule_interval_seconds = ?,
                 timezone = ?, enabled = ?, rule_version = ?, allow_small_files = ?,
                 auto_switch_probe_at = NULL, auto_switch_seen_max = 0,
+                auto_switch_probe_outcome = NULL,
                 updated_at = ?
           WHERE id = ? AND kind = 'fallback'`,
         input.sourceId,
@@ -1040,7 +1043,8 @@ export function saveSubscription(dramaId: number, input: SubscriptionInput): Sub
       // channel is the baseline again (`auto_switch_at/count` stay as history).
       run(
         `UPDATE subscriptions
-            SET auto_switch_probe_at = NULL, auto_switch_seen_max = 0, updated_at = ?
+            SET auto_switch_probe_at = NULL, auto_switch_seen_max = 0,
+                auto_switch_probe_outcome = NULL, updated_at = ?
           WHERE id = ?`,
         now,
         existing.id,
@@ -1524,6 +1528,8 @@ export function computeDramaCoverage(dramaId: number, season?: number | null): C
     downloadableEpisodes: queryDownloadableEpisodes(dramaId, season ?? null),
     airedBoundary: boundary.boundary.boundary,
     airedBoundarySource: boundary.boundary.source,
+    observedMaxEpisode: boundary.observedMaxEpisode,
+    crossObservedMaxEpisode: boundary.crossObservedMaxEpisode,
   });
 }
 
@@ -1543,8 +1549,10 @@ export interface CoverageHint {
   upcomingCount?: number;
   /** Aired boundary used by this calculation (`0` = nothing aired yet). */
   knownAiredEpisode?: number;
-  /** manual / completed / auto_completed / observed. */
+  /** manual / completed / auto_completed / observed / cross_observed. */
   airedBoundarySource?: string;
+  /** Cross-source observed max (additive; only meaningful for cross_observed). */
+  crossObservedMaxEpisode?: number;
 }
 
 export interface CoverageRecomputeResult {
@@ -1560,11 +1568,19 @@ function upcomingHintSuffix(coverage: CoverageDTO): string {
   return `；第 ${boundary + 1}–${coverage.total} 集尚未播出，暂不计入缺集（${coverage.upcomingCount} 集）`;
 }
 
+/** Additive note when another source is ahead of the subscribed one. */
+function crossSourceHintSuffix(coverage: CoverageDTO): string {
+  if (coverage.airedBoundarySource !== 'cross_observed') return '';
+  return `（其它来源已到第 ${coverage.crossObservedMaxEpisode} 集）`;
+}
+
 function buildCoverageHint(drama: DramaRow, coverage: CoverageDTO): CoverageHint {
   const boundaryFields = {
     knownAiredEpisode: coverage.knownAiredEpisode,
     airedBoundarySource: coverage.airedBoundarySource,
+    crossObservedMaxEpisode: coverage.crossObservedMaxEpisode,
   };
+  const crossSuffix = crossSourceHintSuffix(coverage);
   if (drama.total_episodes === null) {
     const episodeCount = countRows(
       'SELECT COUNT(*) AS total FROM episodes WHERE drama_id = ?',
@@ -1574,7 +1590,8 @@ function buildCoverageHint(drama: DramaRow, coverage: CoverageDTO): CoverageHint
       return {
         code: 'no_episode_records',
         message:
-          '未设置总集数，且目前还没有任何集数记录，无法判断缺哪几集；请先填写总集数（如 24）后再重算',
+          '未设置总集数，且目前还没有任何集数记录，无法判断缺哪几集；请先填写总集数（如 24）后再重算' +
+          crossSuffix,
         suggestion: SET_TOTAL_EPISODES_SUGGESTION,
         ...boundaryFields,
       };
@@ -1585,7 +1602,7 @@ function buildCoverageHint(drama: DramaRow, coverage: CoverageDTO): CoverageHint
         : '尚未观察到已播出集数';
     return {
       code: 'total_episodes_unknown',
-      message: `未设置总集数，按现有规则不会推断未播集数（${airedSuffix}，已入库 ${coverage.have} 集）；请先填写总集数（如 24）后再重算`,
+      message: `未设置总集数，按现有规则不会推断未播集数（${airedSuffix}，已入库 ${coverage.have} 集）；请先填写总集数（如 24）后再重算${crossSuffix}`,
       suggestion: SET_TOTAL_EPISODES_SUGGESTION,
       ...boundaryFields,
     };
@@ -1594,7 +1611,7 @@ function buildCoverageHint(drama: DramaRow, coverage: CoverageDTO): CoverageHint
     code: 'ok',
     message:
       `缺集计算完成：总集数 ${coverage.total}，已播到第 ${coverage.knownAiredEpisode} 集，` +
-      `已入库 ${coverage.have} 集，缺 ${coverage.missingTotal} 集${upcomingHintSuffix(coverage)}`,
+      `已入库 ${coverage.have} 集，缺 ${coverage.missingTotal} 集${upcomingHintSuffix(coverage)}${crossSuffix}`,
     ...(coverage.upcomingCount > 0
       ? { suggestion: `自动补集只处理已播出的集；未播出的 ${coverage.upcomingCount} 集会等更新后再补` }
       : {}),
@@ -1620,6 +1637,8 @@ export function recomputeCoverage(dramaId: number, season?: number | null): Cove
     downloadableEpisodes: queryDownloadableEpisodes(dramaId, season ?? null),
     airedBoundary: sync.boundary.boundary,
     airedBoundarySource: sync.boundary.source,
+    observedMaxEpisode: sync.observedMaxEpisode,
+    crossObservedMaxEpisode: sync.crossObservedMaxEpisode,
   });
   replaceSubscriptionMissing(subscription.id, coverage.missingEpisodes);
   const hint = buildCoverageHint(drama, coverage);
@@ -1667,6 +1686,8 @@ export function getDramaDetail(dramaId: number): DramaDetail {
       downloadableEpisodes: queryDownloadableEpisodes(dramaId),
       airedBoundary: boundary.boundary.boundary,
       airedBoundarySource: boundary.boundary.source,
+      observedMaxEpisode: boundary.observedMaxEpisode,
+      crossObservedMaxEpisode: boundary.crossObservedMaxEpisode,
     }),
   };
 }
