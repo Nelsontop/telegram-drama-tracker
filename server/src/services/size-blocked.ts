@@ -1,0 +1,360 @@
+/**
+ * Size-floor rescue list: candidates a scan skipped only because the attachment
+ * is below the configured download floor (`minDownloadSizeMb`).
+ *
+ * The drama detail page no longer lists raw candidates; instead the manual scan
+ * response carries these resources so the user can force one download. This
+ * module is deliberately independent of `scheduler.ts` (no import) to avoid a
+ * cycle: it only reads candidates plus the small download/task-queue/settings
+ * helpers.
+ *
+ * Contract: docs/implementation/api-contract.md §4 ("手动扫描与手动任务").
+ */
+
+import { all, get } from '../db/index.ts';
+import { minDownloadSizeBytes } from './settings.ts';
+import type { CandidateRow } from './download.ts';
+
+/** Matcher reason fragment for "below the size floor" exclusions. */
+const SIZE_FLOOR_REASON = '最小下载限制';
+
+export interface SizeBlockedResource {
+  candidateId: number;
+  mediaType: 'tv' | 'movie';
+  season: number | null;
+  episode: number | null;
+  sizeBytes: number;
+  minSizeBytes: number;
+  quality: string | null;
+  fileName: string | null;
+  messageLink: string | null;
+}
+
+interface SubscriptionFloorRow {
+  id: number;
+  allow_small_files: number;
+  start_episode: number | null;
+}
+
+interface DramaSizeRow {
+  id: number;
+  media_type: string | null;
+  total_episodes: number | null;
+}
+
+function readSubscription(subscriptionId: number): SubscriptionFloorRow | undefined {
+  return get<SubscriptionFloorRow>(
+    'SELECT id, allow_small_files, start_episode FROM subscriptions WHERE id = ?',
+    subscriptionId,
+  );
+}
+
+/**
+ * Effective floor for one subscription: `0` when the global check is disabled or
+ * the subscription temporarily bypasses it (`allow_small_files=1`).
+ */
+export function sizeFloorBytesForSubscription(subscriptionId: number): number {
+  const subscription = readSubscription(subscriptionId);
+  if (!subscription) return 0;
+  if (Number(subscription.allow_small_files ?? 0) === 1) return 0;
+  return minDownloadSizeBytes();
+}
+
+/** `verdict='matched' OR review_state='confirmed'` — the normal download gate. */
+function isDownloadable(candidate: CandidateRow): boolean {
+  return candidate.verdict === 'matched' || candidate.review_state === 'confirmed';
+}
+
+/** Matcher-excluded only because the file is below the floor. */
+function isSizeExcluded(candidate: CandidateRow): boolean {
+  return candidate.verdict === 'excluded' && candidate.reason.includes(SIZE_FLOOR_REASON);
+}
+
+/** Multi-episode packs never surface as a single episode's rescue resource. */
+function isCollectionPack(candidate: CandidateRow): boolean {
+  return candidate.parsed_range_from !== null || Number(candidate.parsed_collection ?? 0) === 1;
+}
+
+function isBlockedBelowFloor(candidate: CandidateRow, floorBytes: number): boolean {
+  if (floorBytes <= 0) return false;
+  if (isCollectionPack(candidate)) return false;
+  if (!isDownloadable(candidate) && !isSizeExcluded(candidate)) return false;
+  const size = candidate.size_bytes;
+  return typeof size === 'number' && size > 0 && size < floorBytes;
+}
+
+/**
+ * True when this candidate belongs to the subscription and is currently held
+ * back only by the size floor. Callers use it to validate an explicit
+ * `candidateId` sent with `ignoreSizeFloor`.
+ */
+export function isSizeBlockedCandidate(
+  candidate: CandidateRow,
+  subscriptionId: number,
+): boolean {
+  if (candidate.subscription_id !== subscriptionId) return false;
+  return isBlockedBelowFloor(candidate, sizeFloorBytesForSubscription(subscriptionId));
+}
+
+function seasonOf(candidate: CandidateRow): number {
+  return candidate.season_number ?? 1;
+}
+
+function episodeKey(season: number, episode: number): string {
+  return `${season}:${episode}`;
+}
+
+/** Archived episode keys of a drama (movie=false path). */
+function archivedEpisodeKeys(dramaId: number): Set<string> {
+  const rows = all<{ season_number: number; episode_number: number }>(
+    `SELECT e.season_number, e.episode_number
+       FROM media_files m
+       JOIN episodes e ON e.id = m.episode_id
+      WHERE m.drama_id = ?`,
+    dramaId,
+  );
+  return new Set(rows.map((row) => episodeKey(Number(row.season_number), Number(row.episode_number))));
+}
+
+/** Episode keys that already have a live (non failed/cancelled) task. */
+function liveTaskEpisodeKeys(dramaId: number): Set<string> {
+  const rows = all<{ season_number: number; episode_number: number }>(
+    `SELECT e.season_number, e.episode_number
+       FROM download_tasks t
+       JOIN episodes e ON e.id = t.episode_id
+      WHERE t.drama_id = ? AND t.state NOT IN ('failed', 'cancelled')`,
+    dramaId,
+  );
+  return new Set(rows.map((row) => episodeKey(Number(row.season_number), Number(row.episode_number))));
+}
+
+function hasMovieMedia(dramaId: number): boolean {
+  const row = get<{ n: number }>(
+    'SELECT COUNT(*) AS n FROM media_files WHERE drama_id = ?',
+    dramaId,
+  );
+  return Number(row?.n ?? 0) > 0;
+}
+
+function hasLiveMovieTask(dramaId: number): boolean {
+  const row = get<{ id: number }>(
+    `SELECT id FROM download_tasks
+      WHERE drama_id = ? AND state NOT IN ('failed', 'cancelled')
+      LIMIT 1`,
+    dramaId,
+  );
+  return row !== undefined;
+}
+
+/** Largest first, then newest row (ISO timestamps compare lexicographically). */
+function bySizeThenRecency(left: CandidateRow, right: CandidateRow): number {
+  const sizeDiff = Number(right.size_bytes ?? 0) - Number(left.size_bytes ?? 0);
+  if (sizeDiff !== 0) return sizeDiff;
+  if (left.updated_at !== right.updated_at) {
+    return left.updated_at < right.updated_at ? 1 : -1;
+  }
+  return right.id - left.id;
+}
+
+function toResource(
+  candidate: CandidateRow,
+  mediaType: 'tv' | 'movie',
+  floorBytes: number,
+  season: number | null,
+  episode: number | null,
+): SizeBlockedResource {
+  return {
+    candidateId: candidate.id,
+    mediaType,
+    season,
+    episode,
+    sizeBytes: Number(candidate.size_bytes),
+    minSizeBytes: floorBytes,
+    quality: candidate.quality,
+    fileName: candidate.attachment_name,
+    messageLink: candidate.message_link,
+  };
+}
+
+function candidatesOfSubscription(
+  dramaId: number,
+  subscriptionId: number,
+): CandidateRow[] {
+  return all<CandidateRow>(
+    'SELECT * FROM candidates WHERE subscription_id = ? AND drama_id = ?',
+    subscriptionId,
+    dramaId,
+  );
+}
+
+/**
+ * Aired boundary used for the rescue list.
+ *
+ * `sync/deriveAiredBoundary()` only counts matched/confirmed candidates, so a
+ * drama whose only resources are below the floor reports boundary `0`, and a
+ * mixed drama stops at the last matched episode. That is exactly the "matched
+ * but too small" case this feature exists for: when the boundary is merely
+ * *observed* (or its source is unknown), use the max of the incoming boundary
+ * and the highest parsed episode across all candidates of the subscription
+ * (collection packs excluded). Manual/completed/auto-completed boundaries are
+ * authoritative and never fall back.
+ */
+function effectiveAiredBoundary(input: {
+  airedBoundary: number;
+  boundarySource?: string;
+  rows: CandidateRow[];
+}): number {
+  const source = input.boundarySource;
+  // Manual/completed/auto-completed boundaries are authoritative: no fallback.
+  if (source !== undefined && source !== 'observed') return input.airedBoundary;
+  let maxEpisode = 0;
+  for (const row of input.rows) {
+    if (row.episode_number === null) continue;
+    if (isCollectionPack(row)) continue;
+    if (row.episode_number > maxEpisode) maxEpisode = row.episode_number;
+  }
+  // Mixed case: earlier episodes matched (boundary > 0) but a later episode was
+  // excluded only by size, so the observed boundary must cover that episode too.
+  return Math.max(input.airedBoundary, maxEpisode);
+}
+
+/** Same episode already has a downloadable candidate at/above the floor. */
+function hasQualifyingCandidate(
+  rows: CandidateRow[],
+  season: number,
+  episode: number,
+  floorBytes: number,
+): boolean {
+  return rows.some((row) => {
+    if (row.episode_number === null) return false;
+    if (row.episode_number !== episode) return false;
+    if (seasonOf(row) !== season) return false;
+    if (!isDownloadable(row)) return false;
+    return row.size_bytes === null || row.size_bytes >= floorBytes;
+  });
+}
+
+/**
+ * All size-blocked resources still worth offering on the detail page.
+ *
+ * TV: one row per episode (largest, then newest), limited to the subscription
+ * window / aired boundary and skipping episodes already archived or downloading.
+ * Movie: at most the single best blocked movie candidate, and nothing once the
+ * movie has media or a live task.
+ */
+export function listSizeBlockedResources(input: {
+  dramaId: number;
+  subscriptionId: number;
+  airedBoundary: number;
+  /** `AiredBoundarySource`; unknown is treated as `observed` for the fallback. */
+  boundarySource?: string;
+}): SizeBlockedResource[] {
+  const floorBytes = sizeFloorBytesForSubscription(input.subscriptionId);
+  if (floorBytes <= 0) return [];
+  const drama = get<DramaSizeRow>(
+    'SELECT id, media_type, total_episodes FROM dramas WHERE id = ?',
+    input.dramaId,
+  );
+  if (!drama) return [];
+  const rows = candidatesOfSubscription(input.dramaId, input.subscriptionId);
+
+  if (drama.media_type === 'movie') {
+    if (hasMovieMedia(input.dramaId) || hasLiveMovieTask(input.dramaId)) return [];
+    const blocked = rows
+      .filter((row) => row.episode_number === null && isBlockedBelowFloor(row, floorBytes))
+      .sort(bySizeThenRecency);
+    const best = blocked[0];
+    return best ? [toResource(best, 'movie', floorBytes, null, null)] : [];
+  }
+
+  const subscription = readSubscription(input.subscriptionId);
+  const startEpisode = subscription?.start_episode ?? 1;
+  const totalEpisodes = drama.total_episodes;
+  const archived = archivedEpisodeKeys(input.dramaId);
+  const live = liveTaskEpisodeKeys(input.dramaId);
+  const boundary = effectiveAiredBoundary({
+    airedBoundary: input.airedBoundary,
+    boundarySource: input.boundarySource,
+    rows,
+  });
+  const byEpisode = new Map<string, CandidateRow>();
+
+  for (const row of rows) {
+    if (row.episode_number === null) continue;
+    if (!isBlockedBelowFloor(row, floorBytes)) continue;
+    const episode = row.episode_number;
+    if (episode < startEpisode) continue;
+    if (totalEpisodes !== null && episode > totalEpisodes) continue;
+    if (episode > boundary) continue;
+    const season = seasonOf(row);
+    const key = episodeKey(season, episode);
+    if (archived.has(key) || live.has(key)) continue;
+    if (hasQualifyingCandidate(rows, season, episode, floorBytes)) continue;
+    const current = byEpisode.get(key);
+    if (!current || bySizeThenRecency(row, current) < 0) byEpisode.set(key, row);
+  }
+
+  return [...byEpisode.entries()]
+    .sort(([leftKey], [rightKey]) => {
+      const [leftSeason, leftEpisode] = leftKey.split(':').map(Number);
+      const [rightSeason, rightEpisode] = rightKey.split(':').map(Number);
+      return (leftSeason as number) - (rightSeason as number) ||
+        (leftEpisode as number) - (rightEpisode as number);
+    })
+    .map(([, row]) => toResource(row, 'tv', floorBytes, seasonOf(row), row.episode_number));
+}
+
+/**
+ * Single lookup used by the download endpoints: with `season`/`episode` it
+ * narrows the TV list; without them it returns the (single) movie resource.
+ */
+export function findSizeBlockedResource(input: {
+  dramaId: number;
+  subscriptionId: number;
+  airedBoundary: number;
+  boundarySource?: string;
+  season?: number;
+  episode?: number;
+}): SizeBlockedResource | null {
+  const resources = listSizeBlockedResources(input);
+  if (input.season === undefined || input.episode === undefined) {
+    return resources[0] ?? null;
+  }
+  const season = input.season;
+  const episode = input.episode;
+  return (
+    resources.find(
+      (resource) => (resource.season ?? 1) === season && resource.episode === episode,
+    ) ?? null
+  );
+}
+
+/** Best blocked candidate for one episode (`ignoreSizeFloor` fallback). */
+export function pickSizeBlockedCandidateForEpisode(
+  subscriptionId: number,
+  season: number,
+  episode: number,
+): CandidateRow | null {
+  const floorBytes = sizeFloorBytesForSubscription(subscriptionId);
+  if (floorBytes <= 0) return null;
+  const rows = all<CandidateRow>(
+    `SELECT * FROM candidates
+      WHERE subscription_id = ? AND episode_number = ?
+        AND (season_number = ? OR season_number IS NULL)`,
+    subscriptionId,
+    episode,
+    season,
+  ).filter((row) => isBlockedBelowFloor(row, floorBytes) && seasonOf(row) === season);
+  return rows.sort(bySizeThenRecency)[0] ?? null;
+}
+
+/** Best blocked movie candidate (`ignoreSizeFloor` fallback). */
+export function pickSizeBlockedMovieCandidate(subscriptionId: number): CandidateRow | null {
+  const floorBytes = sizeFloorBytesForSubscription(subscriptionId);
+  if (floorBytes <= 0) return null;
+  const rows = all<CandidateRow>(
+    'SELECT * FROM candidates WHERE subscription_id = ? AND episode_number IS NULL',
+    subscriptionId,
+  ).filter((row) => isBlockedBelowFloor(row, floorBytes));
+  return rows.sort(bySizeThenRecency)[0] ?? null;
+}

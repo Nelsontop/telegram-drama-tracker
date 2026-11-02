@@ -1,9 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { api, dramaPosterSrc, isNotFound, toApiError } from '../api.ts';
 import {
-  candidateEpisode,
-  candidateQuality,
-  candidateSeason,
   coverageTotal,
   episodeHasMedia,
   flattenEpisodes,
@@ -27,18 +24,17 @@ import {
   initialOf,
   qualityLabel,
   qualityOptionLabel,
-  truncate,
 } from '../format.ts';
 import { useAsyncData, useFlash } from '../hooks.ts';
-import { dramaStatusMeta, reviewStateMeta, verdictMeta, verifyStateMeta } from '../labels.ts';
+import { dramaStatusMeta, verifyStateMeta } from '../labels.ts';
 import { Link, useRouter } from '../router.tsx';
 import type {
-  CandidateDTO,
   CoverageHint,
   DramaDTO,
   DramaPatchPayload,
   EpisodeDTO,
   ScanHint,
+  SizeBlockedResource,
   SubscriptionDTO,
 } from '../types.ts';
 import {
@@ -56,7 +52,6 @@ import {
   Pill,
   Row,
   RowIcon,
-  SegmentedControl,
   Select,
   Sheet,
   Spinner,
@@ -99,24 +94,6 @@ interface EditFormState {
   notes: string;
 }
 
-type CandidateFilter = 'needs_review' | 'matched' | 'excluded';
-
-type CandidateAction = { mode: 'confirm' | 'download' | 'reject'; candidate: CandidateDTO };
-
-/** Server-side filter for a tab: the excluded tab queries by verdict, others by review state. */
-function candidateQuery(filter: CandidateFilter): { reviewState?: string; verdict?: string } {
-  if (filter === 'excluded') return { verdict: 'excluded' };
-  return { reviewState: filter === 'needs_review' ? 'needs_review' : 'confirmed' };
-}
-
-function matchesCandidateFilter(candidate: CandidateDTO, filter: CandidateFilter): boolean {
-  if (filter === 'excluded') return candidate.verdict === 'excluded';
-  // Old backends may ignore reviewState; excluded/rejected candidates never show in either tab.
-  if (candidate.verdict === 'excluded' || candidate.reviewState === 'rejected') return false;
-  if (filter === 'needs_review') return candidate.verdict === 'needs_review';
-  return candidate.reviewState === 'confirmed' || candidate.verdict === 'matched';
-}
-
 function splitList(text: string): string[] {
   return text
     .split(/[,，\n]/)
@@ -129,6 +106,29 @@ function intOrNull(text: string): number | null {
   if (!trimmed) return null;
   const value = Number.parseInt(trimmed, 10);
   return Number.isFinite(value) ? value : null;
+}
+
+/** Rebuild the blocked-resource row from a 409 `size_floor` error payload. */
+function sizeBlockedFromError(
+  details: unknown,
+  mediaType: 'tv' | 'movie',
+): SizeBlockedResource | null {
+  if (typeof details !== 'object' || details === null) return null;
+  const record = details as Record<string, unknown>;
+  if (record.reason !== 'size_floor') return null;
+  const candidateId = typeof record.candidateId === 'number' ? record.candidateId : null;
+  if (candidateId === null) return null;
+  return {
+    candidateId,
+    mediaType,
+    season: typeof record.season === 'number' ? record.season : null,
+    episode: typeof record.episode === 'number' ? record.episode : null,
+    sizeBytes: typeof record.sizeBytes === 'number' ? record.sizeBytes : 0,
+    minSizeBytes: typeof record.minSizeBytes === 'number' ? record.minSizeBytes : 0,
+    quality: typeof record.quality === 'string' ? record.quality : null,
+    fileName: typeof record.fileName === 'string' ? record.fileName : null,
+    messageLink: typeof record.messageLink === 'string' ? record.messageLink : null,
+  };
 }
 
 function ruleFormFrom(subscription: SubscriptionDTO | null): RuleFormState {
@@ -214,7 +214,6 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
   const drama = detail.data;
   const [ruleForm, setRuleForm] = useState<RuleFormState | null>(null);
   const [ruleSaving, setRuleSaving] = useState(false);
-  const [previewing, setPreviewing] = useState(false);
   const [recomputing, setRecomputing] = useState(false);
   const [scanningNow, setScanningNow] = useState(false);
   const [coverageHint, setCoverageHint] = useState<CoverageHint | null>(null);
@@ -230,15 +229,10 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
     text: string;
   } | null>(null);
   const [queueingEpisode, setQueueingEpisode] = useState<string | null>(null);
-  const [candidateFilter, setCandidateFilter] = useState<CandidateFilter>('needs_review');
-  const [candidatePageSize, setCandidatePageSize] = useState(50);
-  const [candidateAction, setCandidateAction] = useState<CandidateAction | null>(null);
-  const [actionSeason, setActionSeason] = useState('1');
-  const [actionEpisode, setActionEpisode] = useState('');
-  const [actionQuality, setActionQuality] = useState('');
-  const [actionReason, setActionReason] = useState('');
-  const [actionError, setActionError] = useState<string | null>(null);
-  const [actionSubmitting, setActionSubmitting] = useState(false);
+  const [sizeBlockedPrompt, setSizeBlockedPrompt] = useState<SizeBlockedResource[] | null>(null);
+  const [sizeBlockedNotice, setSizeBlockedNotice] = useState<SizeBlockedResource[] | null>(null);
+  const [sizeBlockedError, setSizeBlockedError] = useState<string | null>(null);
+  const [sizeBlockedBusy, setSizeBlockedBusy] = useState<string | null>(null);
   const [editOpen, setEditOpen] = useState(false);
   const [editForm, setEditForm] = useState<EditFormState | null>(null);
   const [editError, setEditError] = useState<string | null>(null);
@@ -246,16 +240,6 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
-
-  // Candidates are fetched per-filter: the default is needs_review only, so a huge
-  // rejected list never lands in the first paint.
-  const candidateList = useAsyncData(
-    () => {
-      const query = candidateQuery(candidateFilter);
-      return api.listCandidates(dramaId, query.reviewState, query.verdict);
-    },
-    [dramaId, candidateFilter],
-  );
 
   useEffect(() => {
     if (!drama) return;
@@ -313,30 +297,6 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
   }, [episodes, drama]);
   const missingKeys = useMemo(() => missingEpisodeKeys(drama?.coverage), [drama]);
   const upcomingKeys = useMemo(() => upcomingEpisodeKeys(drama?.coverage), [drama]);
-  const allCandidates = useMemo(() => drama?.candidates ?? [], [drama]);
-  const candidateCounts = useMemo(() => {
-    const source = allCandidates.length > 0 ? allCandidates : (candidateList.data ?? []);
-    return {
-      needs_review: source.filter((item) => matchesCandidateFilter(item, 'needs_review')).length,
-      matched: source.filter((item) => matchesCandidateFilter(item, 'matched')).length,
-      excluded: source.filter((item) => matchesCandidateFilter(item, 'excluded')).length,
-    };
-  }, [allCandidates, candidateList.data]);
-  const candidates = useMemo(() => {
-    const loaded = candidateList.data ?? [];
-    // The excluded tab is served by the verdict query; fall back to the drama payload
-    // so backends that ignore `verdict` still show something.
-    const source =
-      candidateFilter === 'excluded'
-        ? loaded.length > 0
-          ? loaded
-          : allCandidates
-        : loaded.length > 0 || candidateList.error
-          ? allCandidates
-          : loaded;
-    return source.filter((item) => matchesCandidateFilter(item, candidateFilter));
-  }, [allCandidates, candidateFilter, candidateList.data, candidateList.error]);
-  const visibleCandidates = candidates.slice(0, candidatePageSize);
   const fileRefs = useMemo(() => libraryFileRefs(library.data), [library.data]);
 
   const handleSaveRule = async (patch?: Partial<RuleFormState>) => {
@@ -368,31 +328,6 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
     }
   };
 
-  const handlePreview = async () => {
-    if (previewing) return;
-    setPreviewing(true);
-    try {
-      const result = await api.previewDrama(dramaId);
-      const scanned = result.scanned;
-      const parts: string[] = [];
-      if (typeof scanned?.messages === 'number') parts.push(`${scanned.messages} 条消息`);
-      if (typeof scanned?.pages === 'number') parts.push(`${scanned.pages} 页`);
-      const created = result.candidates?.length;
-      showFlash(
-        'success',
-        `预览完成：扫描 ${parts.length > 0 ? parts.join(' / ') : '来源'}${
-          typeof created === 'number' ? `，${created} 个候选` : ''
-        }。预览不会创建下载任务。`,
-      );
-      detail.reload();
-      candidateList.reload();
-    } catch (reason) {
-      showFlash('error', toApiError(reason).message);
-    } finally {
-      setPreviewing(false);
-    }
-  };
-
   const handleRecompute = async () => {
     if (recomputing) return;
     setRecomputing(true);
@@ -415,7 +350,7 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
     }
   };
 
-  /** Manual scan: fetch new candidates and (optionally) queue missing episodes now. */
+  /** Manual scan: fetch new resources and (optionally) queue missing episodes now. */
   const handleScanNow = async () => {
     if (scanningNow) return;
     setScanningNow(true);
@@ -435,7 +370,7 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
         });
       } else {
         const parts = [`扫描 ${result.scan.scanned} 条消息`];
-        if (result.scan.ingested > 0) parts.push(`新增候选 ${result.scan.ingested}`);
+        if (result.scan.ingested > 0) parts.push(`新增资源 ${result.scan.ingested}`);
         parts.push(
           result.scan.tasksCreated > 0
             ? `已创建手动任务 ${result.scan.tasksCreated} 个`
@@ -443,8 +378,15 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
         );
         showFlash('success', parts.join('，'));
       }
+      if (result.sizeBlocked && result.sizeBlocked.length > 0) {
+        setSizeBlockedError(null);
+        setSizeBlockedPrompt(result.sizeBlocked);
+      } else {
+        setSizeBlockedPrompt(null);
+        setSizeBlockedNotice(null);
+        setSizeBlockedError(null);
+      }
       detail.reload();
-      candidateList.reload();
     } catch (reason) {
       showFlash('error', toApiError(reason).message);
     } finally {
@@ -467,69 +409,75 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
       );
       detail.reload();
     } catch (reason) {
-      showFlash('error', toApiError(reason).message);
+      const error = toApiError(reason);
+      const blocked = sizeBlockedFromError(error.details, 'tv');
+      if (blocked) {
+        setSizeBlockedError(null);
+        setSizeBlockedPrompt([blocked]);
+      } else {
+        showFlash('error', error.message);
+      }
     } finally {
       setQueueingEpisode(null);
     }
   };
 
-  const openCandidateAction = (mode: CandidateAction['mode'], candidate: CandidateDTO) => {
-    setCandidateAction({ mode, candidate });
-    setActionSeason(String(candidateSeason(candidate) ?? 1));
-    setActionEpisode(candidateEpisode(candidate) != null ? String(candidateEpisode(candidate)) : '');
-    setActionQuality(candidateQuality(candidate) ?? '');
-    setActionReason('');
-    setActionError(null);
+  /** Close the size-floor sheet without queueing: keep the rows as a re-openable notice. */
+  const closeSizeBlocked = () => {
+    if (sizeBlockedBusy) return;
+    const items = sizeBlockedPrompt;
+    setSizeBlockedPrompt(null);
+    setSizeBlockedError(null);
+    if (items && items.length > 0) setSizeBlockedNotice(items);
   };
 
-  const closeCandidateAction = () => {
-    if (actionSubmitting) return;
-    setCandidateAction(null);
+  const reopenSizeBlocked = () => {
+    if (!sizeBlockedNotice || sizeBlockedNotice.length === 0) return;
+    setSizeBlockedError(null);
+    setSizeBlockedPrompt(sizeBlockedNotice);
   };
 
-  const submitCandidateAction = async () => {
-    if (!candidateAction || actionSubmitting) return;
-    const { mode, candidate } = candidateAction;
-    setActionSubmitting(true);
-    setActionError(null);
-    try {
-      if (mode === 'reject') {
-        await api.rejectCandidate(candidate.id, actionReason.trim() || undefined);
-        showFlash('success', '候选已排除');
-      } else if (mode === 'confirm') {
-        const episode = intOrNull(actionEpisode);
-        if (episode === null || episode < 1) {
-          setActionError('请填写有效的集数');
-          setActionSubmitting(false);
-          return;
+  /** Download size-floor resources sequentially; one failure must not stop the rest. */
+  const handleDownloadSizeBlocked = async (items: SizeBlockedResource[], bulk = false) => {
+    if (sizeBlockedBusy || items.length === 0) return;
+    setSizeBlockedError(null);
+    let remaining = sizeBlockedPrompt ?? items;
+    let lastError: string | null = null;
+    for (const item of items) {
+      setSizeBlockedBusy(bulk ? 'all' : String(item.candidateId));
+      try {
+        if (item.mediaType === 'movie') {
+          await api.downloadMovieResource(dramaId, {
+            candidateId: item.candidateId,
+            ignoreSizeFloor: true,
+          });
+          setSizeBlockedPrompt(null);
+          setSizeBlockedNotice(null);
+        } else {
+          await api.downloadEpisode(dramaId, item.season ?? 1, item.episode ?? 0, {
+            candidateId: item.candidateId,
+            ignoreSizeFloor: true,
+            scan: false,
+          });
+          remaining = remaining.filter((entry) => entry.candidateId !== item.candidateId);
+          setSizeBlockedPrompt(remaining.length > 0 ? remaining : null);
+          setSizeBlockedNotice((prev) =>
+            prev ? prev.filter((entry) => entry.candidateId !== item.candidateId) : prev,
+          );
         }
-        await api.confirmCandidate(candidate.id, {
-          season: intOrNull(actionSeason) ?? 1,
-          episode,
-        });
-        showFlash('success', `已确认 ${episodeLabel(intOrNull(actionSeason) ?? 1, episode)}`);
-      } else {
-        const result = await api.downloadCandidate(candidate.id, {
-          season: intOrNull(actionSeason) ?? undefined,
-          episode: intOrNull(actionEpisode) ?? undefined,
-          quality: actionQuality || null,
-        });
-        showFlash(
-          'success',
-          result.task
-            ? result.duplicate
-              ? `相同下载任务已存在（#${result.task.id}）`
-              : `已创建下载任务 #${result.task.id}`
-            : '下载任务已提交',
-        );
+        detail.reload();
+        library.reload();
+      } catch (reason) {
+        lastError = toApiError(reason).message;
       }
-      setCandidateAction(null);
-      detail.reload();
-      candidateList.reload();
-    } catch (reason) {
-      setActionError(toApiError(reason).message);
-    } finally {
-      setActionSubmitting(false);
+    }
+    setSizeBlockedBusy(null);
+    if (lastError) {
+      setSizeBlockedError(lastError);
+    } else {
+      setSizeBlockedPrompt(null);
+      setSizeBlockedNotice(null);
+      showFlash('success', items.length > 1 ? `已创建 ${items.length} 个下载任务` : '已创建下载任务');
     }
   };
 
@@ -661,14 +609,20 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
       library.reload();
     } catch (reason) {
       const error = toApiError(reason);
-      const notReady =
-        error.status === 404 || error.status === 501 || error.code === 'not_implemented';
-      setMovieDownloadHint({
-        tone: 'error',
-        text: notReady
-          ? '电影资源下载接口尚未就绪（后端媒体类型任务完成后可用），请稍后重试或到任务页查看。'
-          : error.message,
-      });
+      const blocked = sizeBlockedFromError(error.details, 'movie');
+      if (blocked) {
+        setSizeBlockedError(null);
+        setSizeBlockedPrompt([blocked]);
+      } else {
+        const notReady =
+          error.status === 404 || error.status === 501 || error.code === 'not_implemented';
+        setMovieDownloadHint({
+          tone: 'error',
+          text: notReady
+            ? '电影资源下载接口尚未就绪（后端媒体类型任务完成后可用），请稍后重试或到任务页查看。'
+            : error.message,
+        });
+      }
     } finally {
       setDownloadingMovie(false);
     }
@@ -746,7 +700,7 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
     ? scanHint.code === 'no_messages_scanned'
       ? '本次未读到消息'
       : scanHint.code === 'no_candidates_matched'
-        ? '没有匹配到候选'
+        ? '没有匹配到资源'
         : scanHint.code === 'no_missing_to_queue'
           ? '没有需要补的缺集'
           : '扫描提示'
@@ -755,7 +709,7 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
     ? scanHint.code === 'no_messages_scanned'
       ? '来源可能未授权、频道暂无内容或扫描游标已到末尾，建议到来源页执行诊断。'
       : scanHint.code === 'no_candidates_matched'
-        ? '请检查剧名/别名、包含词/排除词与画质偏好，或点击「预览候选」查看来源消息。'
+        ? '请检查剧名/别名、包含词/排除词与画质偏好，或检查来源消息后重新扫描。'
         : scanHint.code === 'no_missing_to_queue'
           ? '相关单集可能已入库或在订阅范围之外，可核对起始集/总集数，或点击缺集格子手动下载。'
           : null
@@ -770,12 +724,6 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
           : null
     : null;
 
-  const candidateFilterOptions = [
-    { value: 'needs_review' as const, label: `待核对 ${candidateCounts.needs_review}` },
-    { value: 'matched' as const, label: `已匹配 ${candidateCounts.matched}` },
-    { value: 'excluded' as const, label: `被拦 ${candidateCounts.excluded}` },
-  ];
-
   return (
     <>
       <PageHeader
@@ -784,9 +732,6 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
         backLabel="追剧库"
         actions={
           <>
-            <Button variant="secondary" icon="refresh" loading={previewing} onClick={() => void handlePreview()}>
-              预览候选
-            </Button>
             <IconButton label="编辑剧集" icon="edit" onClick={openEdit} disabled={!drama} />
             <IconButton label="删除剧集" icon="trash" variant="destructive" onClick={() => setDeleteOpen(true)} disabled={!drama} />
           </>
@@ -972,7 +917,7 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                       hint={
                         <InfoTip
                           label="排除词说明"
-                          tip="排除优先于包含：命中排除词的候选会被跳过。"
+                          tip="排除优先于包含：命中排除词的资源会被跳过。"
                         />
                       }
                     >
@@ -1032,152 +977,7 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
             </Card>
 
             {!isMovie ? (
-              <Group header="候选资源">
-              <div className="candidates-toolbar">
-                <SegmentedControl
-                  options={candidateFilterOptions}
-                  value={candidateFilter}
-                  onChange={(value) => {
-                    setCandidateFilter(value);
-                    setCandidatePageSize(50);
-                  }}
-                />
-              </div>
-              {visibleCandidates.length > 0 ? (
-                visibleCandidates.map((candidate) => {
-                  const verdict = verdictMeta(candidate.verdict);
-                  const review = reviewStateMeta(candidate.reviewState);
-                  const season = candidateSeason(candidate);
-                  const episode = candidateEpisode(candidate);
-                  const quality = candidateQuality(candidate);
-                  return (
-                    <article className="candidate" key={candidate.id}>
-                      <div className="candidate-head">
-                        <div className="candidate-pills">
-                          <Pill meta={verdict} />
-                          {candidate.reviewState && candidate.reviewState !== 'auto' ? <Pill meta={review} dot={false} /> : null}
-                          {quality ? <span className="pill pill-gray">{qualityLabel(quality)}</span> : null}
-                          {episode != null ? (
-                            <span className="pill pill-blue">{episodeLabel(season ?? 1, episode)}</span>
-                          ) : null}
-                        </div>
-                        <span className="row-time">{formatDate(candidate.updatedAt ?? candidate.firstSeenAt)}</span>
-                      </div>
-                      <p className="candidate-text">{truncate(candidate.rawText ?? candidate.attachmentName ?? '（无消息文本）', 260)}</p>
-                      {candidate.reason ? <p className="candidate-reason">{candidate.reason}</p> : null}
-                      <div className="candidate-meta">
-                        {candidate.attachmentName ? <span>{candidate.attachmentName}</span> : null}
-                        {typeof candidate.sizeBytes === 'number' ? <span>{formatBytes(candidate.sizeBytes)}</span> : null}
-                        {candidate.messageLink ? (
-                          <a href={candidate.messageLink} target="_blank" rel="noreferrer noopener" className="inline-link">
-                            查看原消息
-                          </a>
-                        ) : null}
-                      </div>
-                      <div className="candidate-actions">
-                        {candidate.verdict === 'excluded' ? null : (
-                          <>
-                            {candidate.reviewState !== 'rejected' && candidate.reviewState !== 'confirmed' ? (
-                              <Button
-                                size="sm"
-                                variant={candidate.verdict === 'needs_review' ? 'secondary' : 'primary'}
-                                icon="check"
-                                onClick={() => openCandidateAction('confirm', candidate)}
-                              >
-                                确认集数
-                              </Button>
-                            ) : null}
-                            {candidate.reviewState !== 'rejected' ? (
-                              <Button
-                                size="sm"
-                                variant="secondary"
-                                icon="download"
-                                onClick={() => openCandidateAction('download', candidate)}
-                              >
-                                下载
-                              </Button>
-                            ) : null}
-                            {candidate.reviewState !== 'rejected' && candidate.reviewState !== 'confirmed' ? (
-                              <Button
-                                size="sm"
-                                variant="plain"
-                                icon="close"
-                                onClick={() => openCandidateAction('reject', candidate)}
-                              >
-                                排除
-                              </Button>
-                            ) : null}
-                          </>
-                        )}
-                      </div>
-                    </article>
-                  );
-                })
-              ) : (
-                <EmptyState
-                  icon="film"
-                  title={
-                    candidateFilter === 'needs_review'
-                      ? '没有待核对的候选'
-                      : candidateFilter === 'matched'
-                        ? '没有已匹配的候选'
-                        : '没有被拦下的候选'
-                  }
-                  description={
-                    candidateFilter === 'needs_review'
-                      ? candidateCounts.matched > 0
-                        ? '可切换到「已匹配」查看已确认的候选。'
-                        : '保存订阅规则后点击「预览候选」执行一次扫描，预览不会创建下载任务。'
-                      : candidateFilter === 'matched'
-                        ? candidateCounts.needs_review > 0
-                          ? '可切换到「待核对」处理新候选。'
-                          : '还没有已匹配的候选，先到「待核对」确认资源。'
-                        : undefined
-                  }
-                  action={
-                    candidateFilter === 'needs_review' && candidateCounts.matched > 0 ? (
-                      <Button
-                        variant="secondary"
-                        onClick={() => {
-                          setCandidateFilter('matched');
-                          setCandidatePageSize(50);
-                        }}
-                      >
-                        查看已匹配候选
-                      </Button>
-                    ) : candidateFilter === 'matched' && candidateCounts.needs_review > 0 ? (
-                      <Button
-                        variant="secondary"
-                        onClick={() => {
-                          setCandidateFilter('needs_review');
-                          setCandidatePageSize(50);
-                        }}
-                      >
-                        查看待核对候选
-                      </Button>
-                    ) : candidateCounts.needs_review + candidateCounts.matched === 0 ? (
-                      <Button variant="primary" loading={previewing} onClick={() => void handlePreview()}>
-                        预览候选
-                      </Button>
-                    ) : undefined
-                  }
-                />
-              )}
-              {candidates.length > visibleCandidates.length ? (
-                <div className="candidates-more">
-                  <Button
-                    variant="secondary"
-                    onClick={() => setCandidatePageSize((size) => size + 50)}
-                  >
-                    加载更多（剩余 {candidates.length - visibleCandidates.length} 条）
-                  </Button>
-                </div>
-              ) : null}
-            </Group>
-            ) : null}
-
-            {!isMovie ? (
-            <Card>
+              <Card>
               <div className="card-head">
                 <div>
                   <h2 className="card-title">
@@ -1250,6 +1050,18 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                       </Button>
                     </div>
                   ) : null}
+                </Notice>
+              ) : null}
+
+              {sizeBlockedNotice && sizeBlockedNotice.length > 0 ? (
+                <Notice
+                  tone="warning"
+                  title={`${sizeBlockedNotice.length} 集仅有小体积资源`}
+                  onDismiss={() => setSizeBlockedNotice(null)}
+                >
+                  <Button size="sm" variant="secondary" onClick={reopenSizeBlocked}>
+                    查看
+                  </Button>
                 </Notice>
               ) : null}
 
@@ -1368,7 +1180,7 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                 <EmptyState
                   icon="film"
                   title="还没有集数记录"
-                  description="确认候选或「重算缺集」后会生成集数记录。"
+                  description="重新扫描或「重算缺集」后会生成集数记录。"
                 />
               )}
             </Card>
@@ -1424,6 +1236,18 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                         {scanHint.suggestion ?? scanHintGuidance}
                       </p>
                     ) : null}
+                  </Notice>
+                ) : null}
+
+                {sizeBlockedNotice && sizeBlockedNotice.length > 0 ? (
+                  <Notice
+                    tone="warning"
+                    title="电影资源体积偏小"
+                    onDismiss={() => setSizeBlockedNotice(null)}
+                  >
+                    <Button size="sm" variant="secondary" onClick={reopenSizeBlocked}>
+                      查看
+                    </Button>
                   </Notice>
                 ) : null}
 
@@ -1501,60 +1325,60 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
       </AsyncSection>
 
       <Sheet
-        open={candidateAction !== null}
-        onClose={closeCandidateAction}
-        title={
-          candidateAction?.mode === 'confirm'
-            ? '确认候选集数'
-            : candidateAction?.mode === 'download'
-              ? '创建下载任务'
-              : '排除候选'
-        }
+        open={sizeBlockedPrompt !== null}
+        onClose={closeSizeBlocked}
+        title="发现小体积资源"
         footer={
           <>
-            <Button variant="plain" onClick={closeCandidateAction} disabled={actionSubmitting}>
-              取消
+            <Button variant="plain" onClick={closeSizeBlocked} disabled={sizeBlockedBusy !== null}>
+              跳过
             </Button>
-            <Button
-              variant={candidateAction?.mode === 'reject' ? 'destructive' : 'primary'}
-              loading={actionSubmitting}
-              onClick={() => void submitCandidateAction()}
-            >
-              {candidateAction?.mode === 'confirm' ? '确认' : candidateAction?.mode === 'download' ? '开始下载' : '排除'}
-            </Button>
+            {!isMovie && ((sizeBlockedPrompt?.length ?? 0) > 1 || sizeBlockedBusy === 'all') ? (
+              <Button
+                variant="primary"
+                loading={sizeBlockedBusy === 'all'}
+                onClick={() => void handleDownloadSizeBlocked(sizeBlockedPrompt ?? [], true)}
+              >
+                全部下载
+              </Button>
+            ) : null}
           </>
         }
       >
-        {actionError ? <Notice tone="error">{actionError}</Notice> : null}
-        {candidateAction?.mode === 'reject' ? (
-          <Field label="排除原因">
-            <TextArea value={actionReason} onChange={(event) => setActionReason(event.target.value)} placeholder="例如：版本不符 / 已有更优资源" />
-          </Field>
-        ) : (
-          <div className="form-grid two">
-            <Field label="季">
-              <TextInput inputMode="numeric" value={actionSeason} onChange={(event) => setActionSeason(event.target.value)} />
-            </Field>
-            <Field label="集" hint={candidateAction?.mode === 'confirm' ? '必填' : undefined}>
-              <TextInput inputMode="numeric" value={actionEpisode} onChange={(event) => setActionEpisode(event.target.value)} />
-            </Field>
-            {candidateAction?.mode === 'download' ? (
-              <Field label="画质">
-                <Select value={actionQuality} onChange={(event) => setActionQuality(event.target.value)}>
-                  <option value="">跟随候选</option>
-                  {QUALITY_OPTIONS.map((quality) => (
-                    <option key={quality} value={quality}>
-                      {qualityOptionLabel(quality)}
-                    </option>
-                  ))}
-                </Select>
-              </Field>
-            ) : null}
-          </div>
-        )}
-        {candidateAction?.candidate.rawText ? (
-          <p className="muted clamp-2">{truncate(candidateAction.candidate.rawText, 200)}</p>
-        ) : null}
+        {sizeBlockedError ? <Notice tone="error">{sizeBlockedError}</Notice> : null}
+        {(sizeBlockedPrompt ?? []).map((item) => (
+          <Row
+            key={`${item.mediaType}-${item.candidateId}`}
+            leading={<RowIcon name="download" tone="blue" />}
+            title={item.mediaType === 'movie' ? '电影资源' : `第 ${item.episode ?? 0} 集`}
+            subtitle={
+              <>
+                {`${formatBytes(item.sizeBytes)} / 下限 ${formatBytes(item.minSizeBytes)}`}
+                {item.quality ? ` · ${qualityLabel(item.quality)}` : ''}
+                {item.messageLink ? (
+                  <>
+                    {' · '}
+                    <a href={item.messageLink} target="_blank" rel="noreferrer noopener" className="inline-link">
+                      查看原消息
+                    </a>
+                  </>
+                ) : null}
+              </>
+            }
+            trailing={
+              <Button
+                size="sm"
+                variant="secondary"
+                icon="download"
+                loading={sizeBlockedBusy === String(item.candidateId)}
+                disabled={sizeBlockedBusy !== null && sizeBlockedBusy !== String(item.candidateId)}
+                onClick={() => void handleDownloadSizeBlocked([item])}
+              >
+                下载
+              </Button>
+            }
+          />
+        ))}
       </Sheet>
 
       <Sheet

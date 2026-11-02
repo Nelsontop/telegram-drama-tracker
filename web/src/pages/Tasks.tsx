@@ -581,7 +581,7 @@ export function TasksPage() {
           <EmptyState
             icon="tasks"
             title={tasks.length === 0 ? '暂无任务' : '当前筛选下没有任务'}
-            description={tasks.length === 0 ? '在剧集详情页确认候选后，任务会显示在这里。' : undefined}
+            description={tasks.length === 0 ? '在剧集详情页点击缺集格或扫描补集后，任务会显示在这里。' : undefined}
             action={
               tasks.length === 0 ? undefined : (
                 <Button

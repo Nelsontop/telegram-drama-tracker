@@ -585,10 +585,25 @@ export interface ManualScanResult {
   taskIds: number[];
 }
 
+/** Resource rejected by the minimum-size floor; downloading it needs an explicit override. */
+export interface SizeBlockedResource {
+  candidateId: number;
+  mediaType: 'tv' | 'movie';
+  season: number | null;
+  episode: number | null;
+  sizeBytes: number;
+  minSizeBytes: number;
+  quality?: string | null;
+  fileName?: string | null;
+  messageLink?: string | null;
+}
+
 export interface ManualScanResponse {
   scan: ManualScanResult;
   subscription: { id: number; enabled: boolean };
   hint?: ScanHint | null;
+  sizeBlocked?: SizeBlockedResource[];
+  sizeFloorBytes?: number;
 }
 
 /** Result of "download this episode now" from the drama detail page. */

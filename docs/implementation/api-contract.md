@@ -132,7 +132,13 @@
 ### 手动扫描与手动任务（不等定时调度）
 
 - `POST /api/dramas/:id/scan` body `{queueMissing?: boolean}`（默认 true）→ 立即按订阅规则扫描来源（推进游标、写入候选、重算覆盖率），`queueMissing=true` 时同时为「有 matched/confirmed 候选的缺集」创建任务（`automated=0`，手动来源）。返回 `{scan:{scanned,ingested,matchedCandidates,tasksCreated,taskIds},subscription:{id,enabled}}`；无订阅规则 409；Telegram 未授权 409；维护态 409。`ingested` 只计本次新增/变化的候选行，`matchedCandidates` 是订阅已有 `verdict='matched'` 候选总数（只读、加法字段），用于区分「频道无命中」与「重复扫描无新行」。
-- `POST /api/dramas/:id/episodes/:season/:episode/download` body `{candidateId?: number, scan?: boolean}` → 为单集手动创建任务：优先使用已有 matched/confirmed 候选；没有时可自动刷新一次来源再查（`scan=false` 可关闭）；创建幂等键 `subscription:{subId}:episode:{season}x{episode}`，`automated=0`。已入库 409、无候选 409、候选待核对 409。返回 `{task, duplicate, candidate, scan}`（新建 201 / 重复 200）。
+  - **加法字段（详情页小体积资源）**：`sizeBlocked: SizeBlockedResource[]` 与 `sizeFloorBytes: number`。`SizeBlockedResource = {candidateId, mediaType:'tv'|'movie', season:number|null, episode:number|null, sizeBytes, minSizeBytes, quality:string|null, fileName:string|null, messageLink:string|null}`；只列「仅因低于下限被跳过」且仍可用的资源（排除合集包、已入库、已有进行中任务；同集已有合格候选则不列；剧集按每集一条取体积最大/最新，电影至多一条且 `season/episode` 为 `null`）。`sizeFloorBytes` 为该订阅的有效下限（`allowSmallFiles=1` 或全局下限为 0 时为 0）。旧客户端可忽略这两个字段。当 `scan.airedBoundary` 的来源仅为 `observed`（没有任何 matched/confirmed 候选，或后面还有仅因体积被排除的集）时，服务端用 `max(airedBoundary, 该订阅全部候选（含 excluded、排除合集包）的最大集号)` 兜底，保证「全部或部分资源太小」时仍能返回救援项；`manual`/`completed`/`auto_completed` 边界不回退。
+- `POST /api/dramas/:id/episodes/:season/:episode/download` body `{candidateId?: number, scan?: boolean, ignoreSizeFloor?: boolean}` → 为单集手动创建任务：优先使用已有 matched/confirmed 候选；没有时可自动刷新一次来源再查（`scan=false` 可关闭）；创建幂等键 `subscription:{subId}:episode:{season}x{episode}`，`automated=0`。已入库 409、无候选 409、候选待核对 409。返回 `{task, duplicate, candidate, scan}`（新建 201 / 重复 200）。
+  - **仅因体积下限被拦截**：未传 `ignoreSizeFloor` 且没有合格候选、但存在 `sizeBlocked` 资源时，返回 `409`，`error.details = {reason:'size_floor', candidateId, season, episode, sizeBytes, minSizeBytes, quality, messageLink}`（加法字段；此前是通用「未找到候选」文案）。
+  - **强制下载**：`ignoreSizeFloor=true` 允许使用被体积挡住的候选（即使 `verdict='excluded'`），跳过体积检查；未传 `candidateId` 时自动挑选该集被挡候选；显式 `candidateId` 必须属于该订阅且确为小体积候选，否则 409；其他 `needs_review` 候选仍不可下载。幂等键改为 `candidate:{candidateId}:{targetPath}`，避免复用旧的失败订阅任务。返回结构不变。
+- `POST /api/dramas/:id/movie/download` body `{candidateId?: number, ignoreSizeFloor?: boolean}` → 电影单资源下载。默认路径行为不变（返回 `{taskId, message, created, targetPath, task}`，新建 201 / 重复 200）。
+  - `startMovieDownload` 返回 `no_candidate` 且存在被体积挡住的电影资源时，返回 `409`，`error.details` 与单集下载相同的 `reason:'size_floor'` 结构（电影 `season/episode` 为 `null`）。
+  - `ignoreSizeFloor=true` 时不走候选过滤：校验电影/订阅/未入库后，取 `candidateId` 或自动选择被挡电影候选（必须属于该订阅且确为小体积候选），以幂等键 `movie:{dramaId}:{candidateId}`、`automated=false` 创建任务（重复请求返回同一任务 200 / `created:false`），返回与默认路径相同的形状。
 - 手动任务与定时任务共用同一队列、租约与归档链路；暂停订阅后仍可手动扫描/补集（仅不产生自动任务）。
 
 ### 测试（`03-catalog.test.ts`）

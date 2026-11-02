@@ -49,6 +49,7 @@ import type {
   SetupPayload,
   SetupResult,
   SetupStatus,
+  SizeBlockedResource,
   SourceDTO,
   SourceScanResult,
   SourcesResponse,
@@ -599,6 +600,23 @@ async function recomputeCoverage(id: number): Promise<CoverageRecomputeResponse>
   };
 }
 
+function normaliseSizeBlocked(value: unknown): SizeBlockedResource | null {
+  const record = asRecord(value);
+  const candidateId = asNumber(record.candidateId);
+  if (candidateId === undefined) return null;
+  return {
+    candidateId,
+    mediaType: record.mediaType === 'movie' ? 'movie' : 'tv',
+    season: asNumber(record.season) ?? null,
+    episode: asNumber(record.episode) ?? null,
+    sizeBytes: asNumber(record.sizeBytes) ?? 0,
+    minSizeBytes: asNumber(record.minSizeBytes) ?? 0,
+    quality: asNullableString(record.quality),
+    fileName: asNullableString(record.fileName),
+    messageLink: asNullableString(record.messageLink),
+  };
+}
+
 /** Manual scan now (instead of waiting for the scheduler tick). */
 async function scanDrama(id: number, queueMissing = true): Promise<ManualScanResponse> {
   const data = await request<unknown>('POST', `/api/dramas/${id}/scan`, { queueMissing });
@@ -617,6 +635,10 @@ async function scanDrama(id: number, queueMissing = true): Promise<ManualScanRes
       enabled: Boolean(subscription.enabled),
     },
     hint: normaliseHint(record.hint),
+    sizeBlocked: asArray(record.sizeBlocked)
+      .map(normaliseSizeBlocked)
+      .filter((item): item is SizeBlockedResource => item !== null),
+    sizeFloorBytes: asNumber(record.sizeFloorBytes) ?? 0,
   };
 }
 
@@ -625,7 +647,7 @@ async function downloadEpisode(
   dramaId: number,
   season: number,
   episode: number,
-  options: { candidateId?: number; scan?: boolean } = {},
+  options: { candidateId?: number; scan?: boolean; ignoreSizeFloor?: boolean } = {},
 ): Promise<ManualTaskResponse> {
   const data = await request<unknown>(
     'POST',
@@ -645,8 +667,11 @@ async function downloadEpisode(
  * Queue the single-resource download for a movie. The endpoint is provided by the
  * media-type backend work; if it is not available yet the caller shows a readable error.
  */
-async function downloadMovieResource(dramaId: number): Promise<ManualTaskResponse> {
-  const data = await request<unknown>('POST', `/api/dramas/${dramaId}/movie/download`, {});
+async function downloadMovieResource(
+  dramaId: number,
+  options: { candidateId?: number; ignoreSizeFloor?: boolean } = {},
+): Promise<ManualTaskResponse> {
+  const data = await request<unknown>('POST', `/api/dramas/${dramaId}/movie/download`, options);
   const record = asRecord(data);
   return {
     task: record.task as TaskDTO,

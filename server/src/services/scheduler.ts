@@ -1738,7 +1738,7 @@ export function startMovieDownload(
     return {
       ok: false,
       code: 'no_candidate',
-      message: '未找到可下载的电影资源：请先在详情页「扫描电影资源」或确认候选',
+      message: '未找到可下载的电影资源：请先在详情页「扫描电影资源」或稍后重试',
     };
   }
   const anchor = ensureEpisode(drama.id, 1, 1);

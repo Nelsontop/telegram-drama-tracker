@@ -43,7 +43,16 @@ import {
   startMovieDownload,
   type ManualScanResult,
 } from '../services/scheduler.ts';
-import { syncAiredCompletion } from '../services/coverage.ts';
+import { deriveAiredBoundary, syncAiredCompletion } from '../services/coverage.ts';
+import {
+  findSizeBlockedResource,
+  isSizeBlockedCandidate,
+  listSizeBlockedResources,
+  pickSizeBlockedCandidateForEpisode,
+  pickSizeBlockedMovieCandidate,
+  sizeFloorBytesForSubscription,
+  type SizeBlockedResource,
+} from '../services/size-blocked.ts';
 import { all, get, run } from '../db/index.ts';
 import { nowIso } from '../lib/util.ts';
 import {
@@ -54,7 +63,7 @@ import {
   type ManualMetadataInput,
 } from '../services/metadata/index.ts';
 import { enqueueDramaMetadata, runMetadataSerial } from '../services/metadata/queue.ts';
-import { createTask } from '../services/task-queue.ts';
+import { createTask, getTaskByIdempotencyKey, taskToDto } from '../services/task-queue.ts';
 import { AppError, errors } from '../lib/errors.ts';
 import { readFile } from 'node:fs/promises';
 import {
@@ -184,7 +193,7 @@ function buildScanHint(scan: ManualScanResult): ScanHint | null {
     return {
       code: 'no_candidates_matched',
       message: `本次读取到 ${scan.scanned} 条消息，但没有匹配到新候选：请检查剧名/别名、包含/排除词与画质偏好`,
-      suggestion: '在剧集详情页确认规则（别名、关键词、画质偏好）后重新预览候选',
+      suggestion: '在剧集详情页确认规则（别名、关键词、画质偏好）后重新扫描',
     };
   }
   if (scan.tasksCreated === 0) {
@@ -198,7 +207,7 @@ function buildScanHint(scan: ManualScanResult): ScanHint | null {
       suggestion:
         scan.upcomingCount > 0
           ? '未播出的集会等来源更新（或手动设置已播集数）后再补；可在「编辑剧集」填写已播集数'
-          : '检查订阅起始集/总集数，或在候选列表确认季集映射后手动下载',
+          : '检查订阅起始集/总集数，点击缺集格重试或检查订阅规则',
       upcomingCount: scan.upcomingCount,
       airedBoundary: scan.airedBoundary,
     };
@@ -233,6 +242,26 @@ function telegramScanError(error: unknown): AppError {
     return errors.conflict(message);
   }
   return errors.serviceUnavailable(`手动扫描失败：${message}`);
+}
+
+/**
+ * Additive 409 payload for "blocked only by the size floor": the UI uses it to
+ * offer the explicit force download instead of a dead end.
+ */
+function sizeFloorDetails(
+  resource: SizeBlockedResource,
+  overrides: { season?: number; episode?: number } = {},
+): Record<string, unknown> {
+  return {
+    reason: 'size_floor',
+    candidateId: resource.candidateId,
+    season: resource.season ?? overrides.season ?? null,
+    episode: resource.episode ?? overrides.episode ?? null,
+    sizeBytes: resource.sizeBytes,
+    minSizeBytes: resource.minSizeBytes,
+    quality: resource.quality,
+    messageLink: resource.messageLink,
+  };
 }
 
 function parseDramaInput(body: Record<string, unknown>): DramaInput {
@@ -585,9 +614,22 @@ export function register(app: FastifyInstance): void {
     try {
       const scan = await scanSubscriptionNow(subscription.id, { queueMissing });
       const hint = buildScanHint(scan);
+      // Detail-page rescue list: resources the scan skipped only because they are
+      // below the size floor (the raw candidate section is gone). Additive fields.
+      // `deriveAiredBoundary` is read-only and supplies the boundary *source* so
+      // the rescue list can recover from an observed-only `0` boundary.
+      const boundary = deriveAiredBoundary(dramaId);
+      const sizeBlocked = listSizeBlockedResources({
+        dramaId,
+        subscriptionId: subscription.id,
+        airedBoundary: scan.airedBoundary,
+        boundarySource: boundary.boundary.source,
+      });
       return {
         scan,
         subscription: { id: subscription.id, enabled: subscription.enabled === 1 },
+        sizeBlocked,
+        sizeFloorBytes: sizeFloorBytesForSubscription(subscription.id),
         ...(hint ? { hint } : {}),
       };
     } catch (error) {
@@ -598,12 +640,112 @@ export function register(app: FastifyInstance): void {
   /**
    * task-36: one-click movie download (frontend contract, no body). Creates or
    * reuses the single movie resource task; returns `{taskId, message, ...}`.
+   *
+   * Size-floor extension: when the only candidate is below the floor the route
+   * answers 409 `{reason:'size_floor', ...}`; the client can retry with
+   * `ignoreSizeFloor=true` (+ optional `candidateId`) to force that candidate.
    */
   app.post('/api/dramas/:id/movie/download', async (request, reply) => {
     const dramaId = pathId(request.params);
+    const body = optionalBody(request.body);
+    const candidateId = optionalInt(body, 'candidateId', { min: 1, label: '候选 ID' }) ?? null;
+    const ignoreSizeFloor = optionalBool(body, 'ignoreSizeFloor', '忽略体积下限') ?? false;
+
+    if (ignoreSizeFloor) {
+      const drama = findDrama(dramaId);
+      if (!drama) throw errors.badRequest('剧集不存在');
+      if (drama.media_type !== 'movie') {
+        throw errors.badRequest('该剧不是电影类型（mediaType=movie），请使用剧集下载接口');
+      }
+      const subscription = findSubscriptionByDrama(dramaId);
+      if (!subscription) {
+        throw errors.conflict('请先保存该剧的订阅规则（来源与匹配规则）');
+      }
+      const archived = get<{ n: number }>(
+        'SELECT COUNT(*) AS n FROM media_files WHERE drama_id = ?',
+        dramaId,
+      );
+      if (Number(archived?.n ?? 0) > 0) {
+        throw errors.conflict('该电影已入库，无需重复下载');
+      }
+
+      const candidate =
+        candidateId !== null
+          ? findCandidate(candidateId)
+          : pickSizeBlockedMovieCandidate(subscription.id);
+      if (!candidate) {
+        throw errors.conflict('未找到被体积下限挡住的小体积电影资源');
+      }
+      if (candidate.drama_id !== dramaId || candidate.subscription_id !== subscription.id) {
+        throw errors.conflict('该候选不属于这部电影的订阅');
+      }
+      if (!isSizeBlockedCandidate(candidate, subscription.id)) {
+        throw errors.conflict('该候选不是被体积下限挡住的小体积资源，无法强制下载');
+      }
+
+      // Idempotency first: a repeated force request must return the same task
+      // (200) instead of colliding with the "active task" guard below.
+      const idempotencyKey = `movie:${dramaId}:${candidate.id}`;
+      const existing = getTaskByIdempotencyKey(idempotencyKey);
+      if (existing) {
+        void reply.code(200);
+        return {
+          taskId: existing.id,
+          message: '该电影已有下载任务',
+          created: false,
+          targetPath: existing.target_path,
+          task: taskToDto(existing),
+        };
+      }
+
+      const liveTask = get<{ id: number }>(
+        `SELECT id FROM download_tasks
+          WHERE drama_id = ? AND state NOT IN ('failed', 'cancelled')
+          ORDER BY id ASC LIMIT 1`,
+        dramaId,
+      );
+      if (liveTask) throw errors.conflict('该电影已有进行中的下载任务');
+
+      const anchor = ensureEpisode(dramaId, 1, 1);
+      const targetPath = candidateRelativeTargetPath(candidate, drama, 1, 1);
+      const result = createTask({
+        idempotencyKey,
+        candidateId: candidate.id,
+        episodeId: anchor.id,
+        dramaId,
+        targetPath,
+        targetQuality: candidate.quality,
+        automated: false,
+      });
+      void reply.code(result.duplicate ? 200 : 201);
+      return {
+        taskId: result.task.id,
+        message: result.duplicate ? '该电影已有下载任务' : '已创建电影下载任务，开始下载',
+        created: !result.duplicate,
+        targetPath,
+        task: result.task,
+      };
+    }
+
     const result = startMovieDownload(dramaId, { automated: false });
     if (!result.ok) {
       if (result.code === 'not_movie') throw errors.badRequest(result.message);
+      if (result.code === 'no_candidate') {
+        const subscription = findSubscriptionByDrama(dramaId);
+        const blocked = subscription
+          ? findSizeBlockedResource({
+              dramaId,
+              subscriptionId: subscription.id,
+              airedBoundary: 0,
+            })
+          : null;
+        if (blocked) {
+          throw errors.conflict(
+            `文件仅 ${formatBytes(blocked.sizeBytes)}，小于最小下载限制 ${formatBytes(blocked.minSizeBytes)}；可强制下载该小体积资源`,
+            sizeFloorDetails(blocked),
+          );
+        }
+      }
       throw errors.conflict(result.message);
     }
     void reply.code(result.created ? 201 : 200);
@@ -631,6 +773,7 @@ export function register(app: FastifyInstance): void {
       const body = optionalBody(request.body);
       const candidateId = optionalInt(body, 'candidateId', { min: 1, label: '候选 ID' }) ?? null;
       const allowScan = optionalBool(body, 'scan', '自动刷新来源') ?? true;
+      const ignoreSizeFloor = optionalBool(body, 'ignoreSizeFloor', '忽略体积下限') ?? false;
 
       const drama = findDrama(dramaId);
       if (!drama) throw errors.notFound('剧集不存在');
@@ -669,9 +812,43 @@ export function register(app: FastifyInstance): void {
       // `syncAiredCompletion()` is a write path (may persist the auto-completed
       // status); read-only endpoints use the derived boundary instead.
       const aired = syncAiredCompletion(dramaId);
-      if (episode > aired.boundary.boundary) {
+      const airedBoundary = aired.boundary.boundary;
+
+      if (!candidate) {
+        if (ignoreSizeFloor) {
+          // Force path: fall back to the best below-floor candidate for this episode.
+          candidate = pickSizeBlockedCandidateForEpisode(subscription.id, season, episode);
+        } else {
+          // Only a size-floor skip is actionable; tell the client which resource
+          // could be force-downloaded instead of a generic "no candidate". This
+          // lookup runs before the aired-boundary guard so an observed-only `0`
+          // boundary (all resources below the floor) still yields size_floor.
+          const blocked = findSizeBlockedResource({
+            dramaId,
+            subscriptionId: subscription.id,
+            airedBoundary,
+            boundarySource: aired.boundary.source,
+            season,
+            episode,
+          });
+          if (blocked) {
+            throw errors.conflict(
+              `文件仅 ${formatBytes(blocked.sizeBytes)}，小于最小下载限制 ${formatBytes(blocked.minSizeBytes)}；可强制下载该小体积资源`,
+              sizeFloorDetails(blocked, { season, episode }),
+            );
+          }
+        }
+      }
+
+      // An explicit force for a below-floor candidate is an intentional override:
+      // it must not be blocked by a boundary that only counted downloadable rows.
+      const forcedBlocked =
+        candidate !== null &&
+        ignoreSizeFloor &&
+        isSizeBlockedCandidate(candidate, subscription.id);
+      if (episode > airedBoundary && !forcedBlocked) {
         throw errors.conflict(
-          `第 ${episode} 集尚未在来源中出现（可能尚未播出），已跳过（已播边界=${aired.boundary.boundary}）；未找到第 ${episode} 集可下载候选`,
+          `第 ${episode} 集尚未在来源中出现（可能尚未播出），已跳过（已播边界=${airedBoundary}）；未找到第 ${episode} 集可下载候选`,
         );
       }
 
@@ -679,30 +856,47 @@ export function register(app: FastifyInstance): void {
         throw errors.conflict(
           scanError
             ? `未找到第 ${episode} 集可下载候选，且刷新来源失败：${scanError}`
-            : `未找到第 ${episode} 集可下载候选：请先在详情页预览/确认候选，或确认频道中存在该集`,
+            : `未找到第 ${episode} 集可下载候选：请确认频道中存在该集，或稍后重试`,
         );
       }
-      if (candidate.verdict !== 'matched' && candidate.review_state !== 'confirmed') {
-        throw errors.conflict('该候选处于待核对状态，请先在详情页确认后再下载');
-      }
-      // Uniform floor (settings: minDownloadSizeMb) applies to manual downloads too.
-      const minBytes = minDownloadSizeBytes();
-      if (
-        minBytes > 0 &&
-        typeof candidate.size_bytes === 'number' &&
-        candidate.size_bytes > 0 &&
-        candidate.size_bytes < minBytes
-      ) {
-        throw errors.conflict(
-          `文件仅 ${formatBytes(candidate.size_bytes)}，小于最小下载限制 ${formatBytes(minBytes)}，已跳过`,
-          { sizeBytes: candidate.size_bytes, minSizeBytes: minBytes },
-        );
+      if (ignoreSizeFloor) {
+        // Explicit candidate ids must be a real size-blocked candidate; implicit
+        // picks may also be a normal downloadable candidate.
+        if (candidateId !== null && !isSizeBlockedCandidate(candidate, subscription.id)) {
+          throw errors.conflict('该候选不是被体积下限挡住的小体积资源，无法强制下载');
+        }
+        const downloadable =
+          candidate.verdict === 'matched' || candidate.review_state === 'confirmed';
+        if (!downloadable && !isSizeBlockedCandidate(candidate, subscription.id)) {
+          throw errors.conflict('该候选处于待核对状态，请先在详情页确认后再下载');
+        }
+      } else {
+        if (candidate.verdict !== 'matched' && candidate.review_state !== 'confirmed') {
+          throw errors.conflict('该候选处于待核对状态，请先在详情页确认后再下载');
+        }
+        // Uniform floor (settings: minDownloadSizeMb) applies to manual downloads too.
+        const minBytes = minDownloadSizeBytes();
+        if (
+          minBytes > 0 &&
+          typeof candidate.size_bytes === 'number' &&
+          candidate.size_bytes > 0 &&
+          candidate.size_bytes < minBytes
+        ) {
+          throw errors.conflict(
+            `文件仅 ${formatBytes(candidate.size_bytes)}，小于最小下载限制 ${formatBytes(minBytes)}，已跳过`,
+            { sizeBytes: candidate.size_bytes, minSizeBytes: minBytes },
+          );
+        }
       }
 
       const episodeRow = ensureEpisode(dramaId, season, episode);
       const targetPath = candidateRelativeTargetPath(candidate, drama, season, episode);
       const result = createTask({
-        idempotencyKey: `subscription:${subscription.id}:episode:${season}x${episode}`,
+        // The force path keys on the candidate so a previous failed subscription
+        // task is not reused for a different (below-floor) resource.
+        idempotencyKey: ignoreSizeFloor
+          ? `candidate:${candidate.id}:${targetPath}`
+          : `subscription:${subscription.id}:episode:${season}x${episode}`,
         candidateId: candidate.id,
         episodeId: episodeRow.id,
         dramaId,
