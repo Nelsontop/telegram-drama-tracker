@@ -813,10 +813,12 @@ SQLite 备份快照读取（未写生产库、未改用户配置、未重启 878
 
 ### 20.7 小城良方第 11 集“找不到资源”诊断（未闭环）
 
-- 结论：**被最小下载体积门槛挡掉 + 换源未重置游标**。剧 8 共 29 集只缺第 11 集；来源 1 的唯一 4K 附件 `11-4k-0001.mp4` = 565 MiB，低于当时 600 MiB / 现 800 MiB 门槛，matcher 在体积步骤返回 `excluded(blockedBy='size')`，从未产生可下载候选；来源 3 虽有 1281 MiB 版本，但换源（14:12）后游标未重置，且该订阅已于 14:29 又被切回来源 1，常规扫描只读最新页 + 1 页回补，永远补不到。
+- 结论：**被最小下载体积门槛挡掉 + 换源未重置游标**。剧 8 共 29 集只缺第 11 集；来源 1 的唯一 4K 附件 `11-4k-0001.mp4` = 565 MiB，低于当时 600 MiB / 现 800 MiB 门槛，matcher 在体积步骤返回 `excluded(blockedBy='size')`，从未产生可下载候选；来源 3 那个 1281 MiB 文件属于别的剧（被“恋爱博士”包含词拦下），不是本剧的替代版本。
 - 受控补偿尝试：重置订阅 7 游标后扫描 2 次，第 11 集真实帖子确实落库，但只能落成 `excluded`（565 MiB）；`matched` 候选 0，未建任务。扫描随即停止（第 11 集已比最新页更老，继续扫不会再有该集）。
-- 未闭环项：需要用户在「切回来源 3 下载 1281 MiB 版本」与「放行 565 MiB 小文件」之间决策；订阅 7 游标当前为 `backfill_done=0`（调度器会每小时回补 1 页来源 1 历史），原值已记录在 `03-cursor-reset.log`，可一键恢复。
-- 证据：`artifacts/diagnosis/xiaocheng-ep11/20261101T142122Z/`、`artifacts/ops/xiaocheng-ep11/20261101T145502Z/`。
+- **已闭环（2026-11-02）**：用户确认接受 565 MiB 版本。做法：确认候选 #54445 为人工选定 → 全局 `minDownloadSizeMb` 800→500（14 秒窗口）→ 用指定候选的手动下载接口建任务 #61 → 立即恢复 800 → 下载完成。
+  - 结果：`media_files.id=58`（`verify_state=verified`，591,948,529 B，sha256 与 DB 一致）、`episodes.id=64`、`subscription_missing` 已空，文件落在 `Season 01/小城良方 - S01E11 - 2160p.mp4`，暂存已清理。
+  - 收尾：订阅 7 游标恢复原值（`backfill_done=1`、`backfill_pages=69`），停止每小时回补噪音；临时会话已删；`quick_check=ok`、`foreign_key_check` 空。
+  - 证据：`artifacts/diagnosis/xiaocheng-ep11/20261101T142122Z/`、`artifacts/ops/xiaocheng-ep11/20261101T145502Z/`、`artifacts/ops/xiaocheng-ep11-download/20261102T024341Z/`。
 
 ### 20.8 上线记录（2026-11-01）
 
@@ -835,3 +837,4 @@ SQLite 备份快照读取（未写生产库、未改用户配置、未重启 878
 2. 「被拦」页签只有受控浏览器检查（mock 适配器）+ 构建产物核验，未做真实登录态人工视觉验收。
 3. 真实 Telegram/QQ 端到端、自动换源的真实触发、备份恢复演练仍未验证。
 4. 测试策略改为分级（AGENTS.md §7）：S/M 只跑受影响集合，全量仅在 L 级改动时执行；本批除自动换源与裸集号外均未跑全量。
+5. 手动下载接口（`POST /api/dramas/:id/episodes/:season/:episode/download`、`POST /api/candidates/:id/download`）只认**全局** `minDownloadSizeMb`，不认订阅级 `allow_small_files`；本次靠 14 秒全局降门槛窗口完成第 11 集下载。建议后续让手动下载沿用订阅级临时放行（S/M 级切片），避免运维手工改全局设置。
