@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { api, dramaPosterSrc, isNotFound, toApiError } from '../api.ts';
+import { api, dramaPosterSrc, toApiError } from '../api.ts';
 import {
   coverageTotal,
   episodeHasMedia,
@@ -44,7 +44,6 @@ import {
   EmptyState,
   Field,
   FlashBar,
-  Group,
   IconButton,
   InfoTip,
   Notice,
@@ -208,7 +207,12 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
   const { navigate } = useRouter();
   const detail = useAsyncData(() => api.getDrama(dramaId), [dramaId]);
   const sources = useAsyncData(() => api.listSources(), []);
-  const library = useAsyncData(() => api.getLibraryDrama(dramaId), [dramaId]);
+  // Library files are only rendered on the movie card; skip the request for TV.
+  const wantsLibrary = detail.data?.mediaType === 'movie';
+  const library = useAsyncData(
+    () => (wantsLibrary ? api.getLibraryDrama(dramaId) : Promise.resolve(null)),
+    [dramaId, wantsLibrary],
+  );
   const { flash, showFlash, clearFlash } = useFlash();
 
   const drama = detail.data;
@@ -1276,50 +1280,6 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                 )}
               </Card>
             ) : null}
-
-            <Group header={isMovie ? '电影文件' : '入库文件'}>
-              {library.error && isNotFound(library.error) ? (
-                <EmptyState
-                  icon="folder"
-                  title={isMovie ? '还没有电影文件' : '还没有入库文件'}
-                  description="归档完成后会显示在这里。"
-                />
-              ) : (
-                <AsyncSection loading={library.loading} error={library.error} onRetry={library.reload}>
-                  {fileRefs.length > 0 ? (
-                    fileRefs.map((ref, index) => (
-                      <Row
-                        key={`${ref.file.path}-${index}`}
-                        leading={<RowIcon name="film" tone="green" />}
-                        title={
-                          isMovie
-                            ? basename(ref.file.path) || '电影文件'
-                            : `${episodeLabel(ref.season, ref.episode)}${ref.file.quality ? ` · ${qualityLabel(ref.file.quality)}` : ''}`
-                        }
-                        subtitle={<span className="mono wrap-anywhere">{ref.file.path}</span>}
-                        trailing={
-                          <span className="trailing-stack">
-                            <span>{formatBytes(ref.file.sizeBytes)}</span>
-                            <Pill meta={verifyStateMeta(ref.file.verifyState)} dot={false} />
-                          </span>
-                        }
-                      />
-                    ))
-                  ) : (
-                    <EmptyState
-                      icon="folder"
-                      title={isMovie ? '还没有电影文件' : '还没有入库文件'}
-                      description="归档完成后会显示在这里。"
-                      action={
-                        <Link className="btn btn-secondary" to="/tasks">
-                          前往任务
-                        </Link>
-                      }
-                    />
-                  )}
-                </AsyncSection>
-              )}
-            </Group>
           </>
         ) : null}
       </AsyncSection>
