@@ -4,9 +4,9 @@
  *
  * Usage:
  *   node tools/frontend-parity.mjs \
- *     --baseline artifacts/baseline/public-<ts> \
- *     --current  artifacts/build-<ts> \
- *     --out      artifacts/static-parity/<ts>
+ *     --baseline artifacts/<run>/baseline/public-<ts> \
+ *     --current  artifacts/<run>/build-<ts> \
+ *     --out      artifacts/<run>/parity/<ts>
  *
  * Node built-ins only (no dependencies). Writes parity.json + parity.md into --out
  * and exits non-zero when any check fails.
