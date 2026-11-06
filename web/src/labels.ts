@@ -146,6 +146,7 @@ const EVENT_CATEGORIES: Record<string, string> = {
   worker: 'Worker',
   instance: '实例',
   catalog: '目录',
+  incident: '异常',
   maintenance: '维护',
 };
 

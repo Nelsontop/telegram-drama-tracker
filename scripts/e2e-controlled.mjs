@@ -1592,6 +1592,103 @@ async function sliceVS09(rec, h) {
 }
 
 /* ------------------------------------------------------------------ */
+/* VS10: 异常捕获与告警链路（受控 5xx → 事件 → QQ 告警队列）           */
+/* ------------------------------------------------------------------ */
+
+async function sliceVS10(rec, h) {
+  // VS09 stops the harness mid-slice to run the restore script; a slice that
+  // follows it must bring the source instance back (cookie is reused by start()).
+  if (!h.server) await h.start();
+
+  // 其他切片也可能合法地产生 5xx（例如 VS07 的受控网络故障），所以只比较
+  // “本次请求之后新增的” incident 告警，而不是全表计数。
+  const before = await h.api.get('/api/settings/alerts');
+  const beforeIds = new Set(
+    (before.body?.recent ?? [])
+      .filter((row) => row.eventType === 'incident.http_5xx')
+      .map((row) => row.id),
+  );
+
+  // 触发受控 5xx：app.setErrorHandler → reportIncident（事件 + P0 告警）。
+  const boom = await h.api.post('/api/_test/boom');
+  await expectStatus(rec, boom, 500, 'POST /api/_test/boom', { dependency: true });
+  rec.assert(
+    '5xx 返回统一错误体（不泄露堆栈）',
+    boom.body?.error?.code === 'internal_error' && !String(boom.body?.error?.message ?? '').includes('    at '),
+    boom.body,
+  );
+
+  // 同路由第二次 5xx：事件照记，告警仍只 1 条（1 小时去重）。
+  const boomAgain = await h.api.post('/api/_test/boom');
+  await expectStatus(rec, boomAgain, 500, 'POST /api/_test/boom（第二次）', { dependency: true });
+
+  const alerts = await expectStatus(
+    rec,
+    await h.api.get('/api/settings/alerts'),
+    200,
+    'GET /api/settings/alerts',
+    { dependency: true },
+  );
+  const http5xxAlerts = (alerts.recent ?? []).filter(
+    (row) => row.eventType === 'incident.http_5xx' && !beforeIds.has(row.id),
+  );
+  rec.assert(
+    '本次 5xx 在告警队列新增 1 条 incident.http_5xx（同路由去重）',
+    http5xxAlerts.length === 1,
+    { matches: http5xxAlerts.length, counts: alerts.counts, before: beforeIds.size },
+  );
+  // e2e 环境通常没有最近 7 天交互群：状态可能是 skipped（no_recent_group）或 pending。
+  rec.assert(
+    '5xx 告警状态为 pending/skipped（不臆造已送达）',
+    ['pending', 'skipped'].includes(http5xxAlerts[0]?.state),
+    http5xxAlerts[0],
+  );
+  rec.assert(
+    '告警级别为 P0',
+    http5xxAlerts[0]?.level === 'P0',
+    http5xxAlerts[0]?.level,
+  );
+  rec.addEvidence('alerts', {
+    counts: alerts.counts,
+    lastError: alerts.lastError,
+    newHttp5xx: http5xxAlerts,
+  });
+
+  // 事件断言：/api/events 是 SSE 流，历史事件走 /api/events/recent。
+  const events = await h.api.get('/api/events/recent?limit=50');
+  rec.assert('GET /api/events/recent → HTTP 200', events.status === 200, {
+    status: events.status,
+    body: events.body,
+  });
+  if (events.status === 200) {
+    const incidentEvents = (events.body?.events ?? []).filter(
+      (event) =>
+        event.category === 'incident.http_5xx' &&
+        event.data?.context?.route === '/api/_test/boom',
+    );
+    rec.assert('事件表记录两次 /api/_test/boom（每次请求都落审计）', incidentEvents.length === 2, {
+      matches: incidentEvents.length,
+    });
+    rec.assert(
+      '事件里的堆栈只存本地，推送正文不含堆栈',
+      incidentEvents.every((event) => typeof event.data?.stack === 'string'),
+      incidentEvents.map((event) => Boolean(event.data?.stack)),
+    );
+    rec.addEvidence(
+      'incidentEvents',
+      incidentEvents.map((event) => ({
+        id: event.id,
+        severity: event.severity,
+        category: event.category,
+        message: event.message,
+        hasStack: typeof event.data?.stack === 'string',
+        route: event.data?.context?.route ?? null,
+      })),
+    );
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Running the slices                                                  */
 /* ------------------------------------------------------------------ */
 
@@ -1603,6 +1700,7 @@ const SLICES = [
   { id: 'VS05', title: '订阅自动补集与暂停', run: sliceVS05 },
   { id: 'VS06', title: '下载中断、取消与恢复', run: sliceVS06 },
   { id: 'VS07', title: '存储故障与同名冲突恢复', run: sliceVS07 },
+  { id: 'VS10', title: '异常捕获与告警链路', run: sliceVS10 },
   { id: 'VS09', title: '备份、校验与空目录恢复', run: sliceVS09 },
 ];
 

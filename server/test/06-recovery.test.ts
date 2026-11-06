@@ -410,6 +410,16 @@ test('VS06/task14: 附件不可用按硬失败预算重试，耗尽后 failed；
     assert.equal(task.error_code, 'attempts_exhausted');
     assert.equal(task.hard_failures, 3);
     assert.match(String(task.error_message), /硬失败 3\/3/);
+    // incident-alerts C: 硬失败用尽必须落显式 category，事件桥据此发 P0。
+    const permanentEvent = getDb()
+      .prepare(
+        `SELECT ref_id FROM events
+          WHERE category = 'task.failed_permanently' AND ref_id = ?
+          ORDER BY id DESC LIMIT 1`,
+      )
+      .get(String(taskId)) as { ref_id: string } | undefined;
+    assert.ok(permanentEvent, '硬失败用尽应写 task.failed_permanently 事件');
+    assert.equal(permanentEvent.ref_id, String(taskId));
 
     await scene.setFaults({});
     const retry = await scene.api.post(`/api/tasks/${taskId}/retry`);

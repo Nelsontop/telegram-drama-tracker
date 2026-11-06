@@ -4,6 +4,7 @@ import { recordEvent } from './events.ts';
 import { startWorkerLoop, stopWorkerLoop } from './workers/registry.ts';
 import { restoreTelegramSessionOnStartup } from './services/telegram-restore.ts';
 import { startQqRuntime, stopQqRuntime } from './services/qq/runtime.ts';
+import { installProcessGuards } from './services/incident.ts';
 import {
   acquireInstanceLock,
   installAlertEventBridge,
@@ -14,9 +15,28 @@ import {
   stopAlertScheduler,
 } from './services/alerts.ts';
 
+/** Set once graceful shutdown begins; process guards stop alerting afterwards. */
+let shuttingDown = false;
+/** Instance lock owner; module-level so the crash guard can release it. */
+let ownerId: string | null = null;
+
 async function main(): Promise<void> {
   const config = loadConfig();
   const { app } = await buildApp({ config });
+
+  // Installed right after the database is open so a fatal crash can persist its
+  // event and P0 alert before exiting. Normal signal handling stays below.
+  installProcessGuards({
+    isShuttingDown: () => shuttingDown,
+    onFatal: (code) => {
+      try {
+        if (ownerId) releaseInstanceLock(ownerId);
+      } catch {
+        /* database may already be closed during shutdown */
+      }
+      process.exit(code);
+    },
+  });
 
   // Package 2: database-backed single-instance lock. Acquire it before any
   // worker starts, so a second process on another port or in another container
@@ -46,20 +66,21 @@ async function main(): Promise<void> {
     await app.close();
     process.exit(1);
   }
-  const ownerId = lock.ownerId as string;
+  ownerId = lock.ownerId as string;
+  const lockOwnerId = ownerId;
   // Best-effort release on every process exit. Windows SIGTERM/SIGKILL may not
   // run the graceful shutdown handler, so the PID-death check in
   // acquireInstanceLock is the primary takeover path; this handler covers
   // normal exits where the database is still open.
   process.on('exit', () => {
     try {
-      releaseInstanceLock(ownerId);
+      if (ownerId) releaseInstanceLock(ownerId);
     } catch {
       /* database may already be closed during shutdown */
     }
   });
   installAlertEventBridge();
-  startAlertScheduler({ ownerId });
+  startAlertScheduler({ ownerId: lockOwnerId });
   if (lock.tookOver) {
     app.log.warn('instance lock heartbeat was stale; this process took over');
   }
@@ -101,7 +122,6 @@ async function main(): Promise<void> {
       app.log.error({ err: error }, 'qq runtime failed to start');
     });
 
-  let shuttingDown = false;
   const shutdown = (signal: string): void => {
     if (shuttingDown) return;
     shuttingDown = true;
@@ -118,7 +138,7 @@ async function main(): Promise<void> {
       }
       try {
         // Release before app.close(): onClose closes the database handle.
-        releaseInstanceLock(ownerId);
+        releaseInstanceLock(lockOwnerId);
         await app.close();
         process.exit(0);
       } catch (error) {

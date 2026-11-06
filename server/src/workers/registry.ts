@@ -1,7 +1,7 @@
 import { readdirSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { recordEvent } from '../events.ts';
+import { reportIncident } from '../services/incident.ts';
 
 export type TickHandler = () => Promise<void>;
 
@@ -16,6 +16,8 @@ const workersDir = path.join(import.meta.dirname);
 let timer: ReturnType<typeof setInterval> | null = null;
 let pumping = false;
 let loaded = false;
+/** Last time a tick pass finished (health heartbeat for the dev finalizer). */
+let lastTickAt: string | null = null;
 
 /** Worker modules call this at import time (see server/src/workers/*.ts). */
 export function registerTickHandler(name: string, run: TickHandler): void {
@@ -35,18 +37,36 @@ export async function autoloadWorkers(): Promise<void> {
 }
 
 export async function runTickOnce(): Promise<void> {
-  if (handlers.length === 0) return;
+  if (handlers.length === 0) {
+    lastTickAt = new Date().toISOString();
+    return;
+  }
   for (const handler of handlers) {
     try {
       await handler.run();
     } catch (error) {
-      recordEvent({
-        severity: 'error',
-        category: 'worker',
-        message: `后台任务 ${handler.name} 执行失败: ${(error as Error).message}`,
+      reportIncident({
+        kind: 'incident.worker_tick_failed',
+        title: '后台任务异常',
+        error,
+        context: { worker: handler.name, location: handler.name },
       });
     }
   }
+  lastTickAt = new Date().toISOString();
+}
+
+export interface WorkerHeartbeat {
+  lastTickAt: string | null;
+}
+
+export function getWorkerHeartbeat(): WorkerHeartbeat {
+  return { lastTickAt };
+}
+
+/** Test hook: forget the in-memory heartbeat. */
+export function resetWorkerHeartbeatForTests(): void {
+  lastTickAt = null;
 }
 
 export async function startWorkerLoop(intervalMs: number): Promise<void> {
@@ -55,9 +75,18 @@ export async function startWorkerLoop(intervalMs: number): Promise<void> {
   timer = setInterval(() => {
     if (pumping) return;
     pumping = true;
-    void runTickOnce().finally(() => {
-      pumping = false;
-    });
+    void runTickOnce()
+      .catch((error) =>
+        reportIncident({
+          kind: 'incident.worker_tick_failed',
+          title: '后台任务异常',
+          error,
+          context: { worker: 'loop' },
+        }),
+      )
+      .finally(() => {
+        pumping = false;
+      });
   }, Math.max(50, intervalMs));
 }
 

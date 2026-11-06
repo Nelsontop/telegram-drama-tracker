@@ -915,7 +915,7 @@ async function finalizeFailure(
       });
       if (row) {
         recordEvent({
-          category: 'task',
+          category: 'task.failed_permanently',
           severity: 'error',
           refType: 'task',
           refId: task.id,
@@ -997,7 +997,7 @@ async function scheduleRetryOrFail(
     });
     if (row) {
       recordEvent({
-        category: 'task',
+        category: 'task.failed_permanently',
         severity: 'error',
         refType: 'task',
         refId: task.id,

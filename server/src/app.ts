@@ -12,6 +12,7 @@ import { isMutationAllowed, readSessionToken } from './auth/http.ts';
 import { AppError, errors, toAppError } from './lib/errors.ts';
 import { getAdapter } from './runtime.ts';
 import { migrateLegacyPosterIndex } from './services/metadata/poster.ts';
+import { reportIncident } from './services/incident.ts';
 
 export interface BuildAppOptions {
   config?: AppConfig;
@@ -140,7 +141,23 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
         : (error as { statusCode?: number; code?: string }).statusCode === 400
           ? errors.badRequest('请求格式不合法')
           : toAppError(error);
-    if (appError.statusCode >= 500) request.log.error({ err: error }, 'request failed');
+    if (appError.statusCode >= 500) {
+      request.log.error({ err: error }, 'request failed');
+      // Every 5xx becomes one event + one P0 alert, keyed by the route template
+      // (not the concrete url) so `GET /api/tasks/12` and `/13` fold together.
+      reportIncident({
+        kind: 'incident.http_5xx',
+        title: '接口请求异常',
+        error,
+        context: {
+          location: `${request.method} ${request.routeOptions?.url ?? request.url}`,
+          status: appError.statusCode,
+          method: request.method,
+          route: request.routeOptions?.url ?? request.url,
+        },
+        dedupeExtra: `${request.method} ${request.routeOptions?.url ?? request.url} ${appError.statusCode}`,
+      });
+    }
     void reply.code(appError.statusCode).send({
       error: {
         code: appError.code,

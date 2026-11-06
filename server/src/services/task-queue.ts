@@ -831,7 +831,7 @@ export async function requeueExpiredLeases(now: Date = new Date()): Promise<numb
       if (row) {
         requeued += 1;
         recordEvent({
-          category: 'recovery',
+          category: 'recovery.failed_permanently',
           severity: 'error',
           refType: 'task',
           refId: current.id,

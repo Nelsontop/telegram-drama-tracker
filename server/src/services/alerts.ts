@@ -166,7 +166,7 @@ function recentTargetGroups(now: Date): string[] {
   ).map((row) => row.group_openid);
 }
 
-function sanitizeAlertText(value: string | null | undefined, maxLength: number): string {
+export function sanitizeAlertText(value: string | null | undefined, maxLength: number): string {
   const redacted = String(value ?? '')
     .replace(/\b(sk-[A-Za-z0-9_-]{6,})\b/g, '[密钥已省略]')
     .replace(
@@ -376,14 +376,29 @@ async function deliverAlert(
 }
 
 /**
- * Enqueue one alert. P0 is delivered immediately; P1 waits for the daily
- * window. Dedupe suppresses the same key within one hour.
+ * Hourly cap for event alerts. Daily summaries are exempt: they are scheduled
+ * once per day and must never be dropped by incident noise.
  */
-export async function enqueueAlert(
-  input: AlertInput,
-  options: AlertSendOptions = {},
-): Promise<AlertEnqueueResult> {
-  const now = options.now?.() ?? new Date();
+export const ALERT_MAX_PER_HOUR = 6;
+
+/** Alerts suppressed by the hourly cap since the last successful non-daily insert. */
+let suppressedSinceLastAlert = 0;
+
+/** Ids created by `enqueueAlertOnly` in this process; `flushAlerts` owns them. */
+const pendingFlushIds = new Set<number>();
+
+/**
+ * Shared dedupe + hourly-limit + INSERT path. Never delivers.
+ *
+ * Dedupe:
+ *  - daily summaries are date-scoped and match pending/sent rows for the whole day;
+ *  - everything else is suppressed for one hour by `dedupe_key`.
+ *
+ * Hourly limit: when `ALERT_MAX_PER_HOUR` non-daily alerts already exist inside
+ * the last hour the new one is not inserted. The suppression count is folded
+ * into the next alert that does get queued.
+ */
+function insertPendingAlert(input: AlertInput, now: Date): AlertEnqueueResult {
   const dedupeKey = input.dedupeKey ?? `${input.level}:${input.eventType}`;
   const since = new Date(now.getTime() - ALERT_DEDUPE_WINDOW_MS).toISOString();
   // The daily summary key is date-scoped (`P1:daily:YYYY-MM-DD`), so the generic
@@ -407,9 +422,38 @@ export async function enqueueAlert(
       );
   if (existing) return { queued: false, deduped: true, id: existing.id };
 
+  if (!isDailySummary) {
+    const used = get<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM alert_messages
+        WHERE created_at >= ? AND event_type NOT LIKE 'daily.summary%'`,
+      since,
+    );
+    if (Number(used?.n ?? 0) >= ALERT_MAX_PER_HOUR) {
+      suppressedSinceLastAlert += 1;
+      try {
+        recordEvent({
+          severity: 'warning',
+          category: 'alert.suppressed',
+          message: `告警已抑制（${input.level}）：最近 1 小时事件告警已达 ${ALERT_MAX_PER_HOUR} 条`,
+          data: { eventType: input.eventType, level: input.level },
+        });
+      } catch {
+        /* alerting must never throw */
+      }
+      return { queued: false, deduped: false };
+    }
+  }
+
   const createdAt = now.toISOString();
   const title = sanitizeAlertText(input.title, 120) || '系统告警';
-  const content = sanitizeAlertText(input.content, 900);
+  let content = sanitizeAlertText(input.content, 900);
+  const suppressed = !isDailySummary && suppressedSinceLastAlert;
+  if (suppressed) {
+    content = sanitizeAlertText(
+      `${content}\n\n最近 1 小时另有 ${suppressedSinceLastAlert} 条异常被合并。`,
+      900,
+    );
+  }
   const result = run(
     `INSERT INTO alert_messages
        (level, event_type, dedupe_key, title, content, state, attempts,
@@ -424,9 +468,86 @@ export async function enqueueAlert(
     createdAt,
     createdAt,
   );
-  const id = result.lastInsertRowid;
-  if (input.level === 'P0') await deliverAlert(id, options);
-  return { queued: true, id };
+  if (suppressed) suppressedSinceLastAlert = 0;
+  return { queued: true, id: result.lastInsertRowid };
+}
+
+/**
+ * Enqueue one alert. P0 is delivered immediately; P1 waits for the daily
+ * window. Dedupe suppresses the same key within one hour.
+ */
+export async function enqueueAlert(
+  input: AlertInput,
+  options: AlertSendOptions = {},
+): Promise<AlertEnqueueResult> {
+  const now = options.now?.() ?? new Date();
+  const result = insertPendingAlert(input, now);
+  if (result.queued && result.id !== undefined && input.level === 'P0') {
+    await deliverAlert(result.id, options);
+  }
+  return result;
+}
+
+/**
+ * Enqueue one alert without delivering it. Used by crash handling, where the
+ * caller must first persist the row and then flush it under a hard timeout.
+ */
+export async function enqueueAlertOnly(
+  input: AlertInput,
+  options: AlertSendOptions = {},
+): Promise<AlertEnqueueResult> {
+  const now = options.now?.() ?? new Date();
+  const result = insertPendingAlert(input, now);
+  if (result.queued && result.id !== undefined) pendingFlushIds.add(result.id);
+  return result;
+}
+
+function raceWithTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    let settled = false;
+    const finish = (value: T): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish(fallback), Math.max(1, timeoutMs));
+    timer.unref?.();
+    promise.then(finish, () => finish(fallback));
+  });
+}
+
+/**
+ * Best-effort flush of alerts enqueued through `enqueueAlertOnly` in this
+ * process. Each delivery is hard-capped at `timeoutMs` so a dead QQ gateway can
+ * never block a crashing process. Failures/timeouts stay `pending` for the next
+ * `runAlertMaintenance` pass. Never throws.
+ */
+export async function flushAlerts(
+  timeoutMs = 5000,
+  options: AlertSendOptions = {},
+): Promise<{ sent: number; pending: number }> {
+  let sent = 0;
+  for (const id of [...pendingFlushIds]) {
+    try {
+      const result = await raceWithTimeout(deliverAlert(id, options), timeoutMs, { ok: false });
+      if (result.ok) {
+        pendingFlushIds.delete(id);
+        sent += 1;
+        continue;
+      }
+      // Rows maintenance already moved out of `pending` need no retry here.
+      try {
+        const row = get<{ state: string }>('SELECT state FROM alert_messages WHERE id = ?', id);
+        if (!row || row.state !== 'pending') pendingFlushIds.delete(id);
+      } catch {
+        /* keep it for the next maintenance pass */
+      }
+    } catch {
+      /* never throw from the crash path */
+    }
+  }
+  return { sent, pending: pendingFlushIds.size };
 }
 
 /** Retry pending P0 alerts (and P1 only when the daily window is open). */
@@ -448,10 +569,44 @@ export async function runAlertMaintenance(
     `SELECT * FROM alert_messages WHERE ${clauses.join(' AND ')} ORDER BY id ASC`,
     now.toISOString(),
   );
+  // Backlog coalescing: after a QQ outage, dozens of P0 rows may be pending.
+  // Deliver only the newest three and mark the older ones coalesced. Daily (P1)
+  // summaries are never dropped this way.
+  let deliveryRows = rows;
+  const coalescable = rows.filter(
+    (row) => row.level === 'P0' && !row.event_type.startsWith('daily.summary'),
+  );
+  if (coalescable.length > 3) {
+    const keep = new Set(coalescable.slice(-3).map((row) => row.id));
+    const dropped = coalescable.filter((row) => !keep.has(row.id));
+    const nowIso = now.toISOString();
+    for (const row of dropped) {
+      run(
+        `UPDATE alert_messages
+            SET state = 'skipped', last_error = 'coalesced',
+                next_attempt_at = NULL, updated_at = ?
+          WHERE id = ?`,
+        nowIso,
+        row.id,
+      );
+    }
+    try {
+      recordEvent({
+        severity: 'warning',
+        category: 'alert.coalesced',
+        message: `告警积压已合并：跳过 ${dropped.length} 条旧告警，只发送最近 3 条`,
+        data: { count: dropped.length },
+      });
+    } catch {
+      /* best effort */
+    }
+    const droppedIds = new Set(dropped.map((row) => row.id));
+    deliveryRows = rows.filter((row) => !droppedIds.has(row.id));
+  }
   let sent = 0;
   let failed = 0;
-  let skipped = 0;
-  for (const row of rows) {
+  let skipped = rows.length - deliveryRows.length;
+  for (const row of deliveryRows) {
     const result = await deliverAlert(row.id, { ...options, now: () => now });
     if (result.ok) sent += 1;
     else if (result.skipped) skipped += 1;
@@ -1068,6 +1223,14 @@ const ALERT_EVENT_MAP: Record<string, { level: AlertLevel; title: string }> = {
   'task.awaiting_manual': { level: 'P0', title: '任务转人工' },
   'qq.gateway_disconnected': { level: 'P0', title: 'QQ 网关断开' },
   'instance.lock_conflict': { level: 'P0', title: '实例锁冲突' },
+  // incident-alerts: process-level failures and permanently failed business work.
+  'incident.uncaught_exception': { level: 'P0', title: '进程未捕获异常' },
+  'incident.unhandled_rejection': { level: 'P0', title: '未处理的 Promise 异常' },
+  'incident.http_5xx': { level: 'P0', title: '接口请求异常' },
+  'incident.worker_tick_failed': { level: 'P0', title: '后台任务异常' },
+  'incident.alert_maintenance_failed': { level: 'P0', title: '告警维护异常' },
+  'task.failed_permanently': { level: 'P0', title: '任务永久失败' },
+  'recovery.failed_permanently': { level: 'P0', title: '中断恢复失败' },
 };
 
 /** Plain-text card emoji per alert category (task-26). */
@@ -1076,6 +1239,13 @@ const ALERT_EVENT_EMOJI: Record<string, string> = {
   'task.awaiting_manual': '⚠️',
   'qq.gateway_disconnected': '🔌',
   'instance.lock_conflict': '🔒',
+  'incident.uncaught_exception': '💥',
+  'incident.unhandled_rejection': '💥',
+  'incident.http_5xx': '🌐',
+  'incident.worker_tick_failed': '⚙️',
+  'incident.alert_maintenance_failed': '🔔',
+  'task.failed_permanently': '❌',
+  'recovery.failed_permanently': '♻️',
 };
 
 function alertEventEmoji(category: string): string {
@@ -1103,9 +1273,16 @@ export function installAlertEventBridge(): void {
   eventBridgeUnsubscribe = subscribeEvents((event) => {
     const mapping = ALERT_EVENT_MAP[event.category];
     if (!mapping) return;
+    const data = event.data as { alerted?: unknown; signature?: unknown } | null | undefined;
+    // `reportIncident` records the event and queues its own P0: never alert twice.
+    if (data?.alerted === true) return;
+    const signature = typeof data?.signature === 'string' ? data.signature : null;
     void enqueueAlert({
       level: mapping.level,
       eventType: event.category,
+      // Same category + same normalized error folds into one alert within the
+      // 1-hour window instead of one alert per event row.
+      dedupeKey: signature ? `${mapping.level}:${event.category}:${signature}` : undefined,
       title: mapping.title,
       content: formatAlertEvent(event, mapping.title),
     }).catch(() => undefined);
