@@ -467,6 +467,120 @@ export async function diffText(
   return result.stdout.length <= maxBytes ? result.stdout : result.stdout.slice(0, maxBytes);
 }
 
+/* -------------------------------------------------------- Slice 3B1 merge */
+
+/**
+ * Raw `git status --porcelain` output (empty string = clean). Returns null when
+ * the command itself failed, so callers can distinguish "dirty" from "unknown"
+ * instead of treating an error as clean.
+ */
+export async function statusPorcelain(
+  cwd: string,
+  exec: GitExec = defaultGitExec,
+): Promise<string | null> {
+  const result = await run(exec, ['status', '--porcelain=v1', '--untracked-files=normal'], { cwd });
+  return result.ok ? result.stdout : null;
+}
+
+/** Full sha for an existing ref, or null when it cannot be resolved. */
+export async function revParse(
+  cwd: string,
+  ref: string,
+  exec: GitExec = defaultGitExec,
+): Promise<string | null> {
+  const result = await run(exec, ['rev-parse', '--verify', '--quiet', ref], { cwd });
+  if (!result.ok) return null;
+  const sha = result.stdout.trim();
+  return sha === '' ? null : sha;
+}
+
+/** Sha of `refs/heads/<branch>` on a remote (`git ls-remote --heads`). */
+export async function remoteHead(
+  cwd: string,
+  remote = 'origin',
+  branch = 'main',
+  exec: GitExec = defaultGitExec,
+): Promise<string | null> {
+  const result = await run(exec, ['ls-remote', '--heads', remote, `refs/heads/${branch}`], {
+    cwd,
+    timeoutMs: 60_000,
+    env: { GIT_TERMINAL_PROMPT: '0' },
+  });
+  if (!result.ok) return null;
+  const first = result.stdout.trim().split('\n')[0] ?? '';
+  const sha = first.split(/\s+/)[0] ?? '';
+  return /^[0-9a-f]{40}$/i.test(sha) ? sha : null;
+}
+
+/** Paths under `dir` in `ref`; null when the tree cannot be listed. */
+export async function lsTreeFiles(
+  cwd: string,
+  ref: string,
+  dir: string,
+  exec: GitExec = defaultGitExec,
+): Promise<string[] | null> {
+  const result = await run(exec, ['ls-tree', '--name-only', '-z', ref, '--', dir], { cwd });
+  if (!result.ok) return null;
+  return result.stdout
+    .split('\0')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry !== '');
+}
+
+export interface GitOperationResult {
+  ok: boolean;
+  error: DevGitError | null;
+}
+
+/** `git merge --ff-only <ref>`: never creates a merge commit or resolves conflicts. */
+export async function mergeFfOnly(
+  cwd: string,
+  ref: string,
+  exec: GitExec = defaultGitExec,
+): Promise<GitOperationResult> {
+  // A ref starting with '-' would be parsed as an option; reject it explicitly.
+  if (ref === '' || ref.startsWith('-')) {
+    return {
+      ok: false,
+      error: {
+        code: 'invalid_output',
+        message: '合并引用不合法',
+        stderrTail: '',
+        exitCode: null,
+      },
+    };
+  }
+  const result = await run(exec, ['merge', '--ff-only', ref], { cwd, timeoutMs: 120_000 });
+  return {
+    ok: result.ok,
+    error: result.ok ? null : toGitError(result, '快进合并失败'),
+  };
+}
+
+/** `git reset --hard <sha>` used only to undo a not-yet-started live merge. */
+export async function resetHard(
+  cwd: string,
+  sha: string,
+  exec: GitExec = defaultGitExec,
+): Promise<GitOperationResult> {
+  if (!/^[0-9a-f]{7,40}$/i.test(sha)) {
+    return {
+      ok: false,
+      error: {
+        code: 'invalid_output',
+        message: '回滚目标 sha 不合法',
+        stderrTail: '',
+        exitCode: null,
+      },
+    };
+  }
+  const result = await run(exec, ['reset', '--hard', sha], { cwd, timeoutMs: 60_000 });
+  return {
+    ok: result.ok,
+    error: result.ok ? null : toGitError(result, '回滚 live HEAD 失败'),
+  };
+}
+
 export async function commitCount(
   cwd: string,
   baseRef: string,

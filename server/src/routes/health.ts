@@ -4,7 +4,9 @@ import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { schemaVersion } from '../db/index.ts';
 import { getRuntime } from '../runtime.ts';
+import { getBuildCommit } from '../services/build-info.ts';
 import { getSettings } from '../services/settings.ts';
+import { getWorkerHeartbeat } from '../workers/registry.ts';
 
 export function register(app: FastifyInstance): void {
   /** Liveness. Cheap: no filesystem probe beyond a stat. */
@@ -17,6 +19,11 @@ export function register(app: FastifyInstance): void {
       uptimeSeconds: Math.round(process.uptime()),
       adapter: { mode: runtime.adapter.mode },
       startedAt: runtime.startedAt,
+      build: {
+        commit: getBuildCommit(),
+        startedAt: runtime.startedAt,
+      },
+      worker: getWorkerHeartbeat(),
     };
   });
 

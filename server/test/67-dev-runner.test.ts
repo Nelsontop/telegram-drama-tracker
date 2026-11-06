@@ -273,19 +273,24 @@ test('runner：queued → provisioning → running → testing → branch_ready�
   }
 });
 
-test('runner：autoMerge 打开也只到 branch_ready（Slice 2A 固定 false）', async () => {
+test('runner：autoMerge 打开但 Phase C 未开启，L 级改动只到 branch_ready 并记录 phase_c_required', async () => {
   const scene = await createScene();
   try {
-    updateSettings({ qqDevAutoMergeEnabled: true });
+    updateSettings({ qqDevAutoMergeEnabled: true, qqDevPhaseCEnabled: false });
     const jobId = queueJob(seedCommand());
-    const result = await runDevJob(jobId, scene.deps());
+    const git = createFakeGit({
+      files: [{ path: 'server/src/app.ts', status: 'modified' }],
+      diff: 'diff --git a/server/src/app.ts b/server/src/app.ts\n+const x = 1;\n',
+    });
+    const result = await runDevJob(jobId, scene.deps({ git }));
     assert.equal(result.status, 'branch_ready');
+    assert.equal(result.merged, false);
     assert.equal(getJob(jobId)?.status, 'branch_ready');
     const kinds = listEvents(jobId).map((event) => event.kind);
-    assert.ok(kinds.includes('auto_merge_disabled'));
+    assert.ok(kinds.includes('phase_c_required'));
     assert.equal(kinds.includes('merging'), false);
   } finally {
-    updateSettings({ qqDevAutoMergeEnabled: false });
+    updateSettings({ qqDevAutoMergeEnabled: false, qqDevPhaseCEnabled: false });
     await scene.close();
   }
 });

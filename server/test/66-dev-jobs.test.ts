@@ -45,6 +45,7 @@ import {
 import {
   createJob,
   findActiveJob,
+  findBlockingDevJob,
   getJob,
   listEvents,
   listJobs,
@@ -551,6 +552,36 @@ test('全局单活跃：别的群有活跃任务时新群也被拒绝', async ()
     });
     assert.match(other.replies.join('\n'), /已有开发任务在进行/);
     assert.equal(jobCount(), 1);
+  } finally {
+    await scene.close();
+  }
+});
+
+test('G1 阻断：push_failed/rollback_failed/deploy_interrupted 时新 brief 被拒绝', async () => {
+  const scene = await createScene();
+  try {
+    const statuses = ['push_failed', 'rollback_failed', 'deploy_interrupted'] as const;
+    for (const status of statuses) {
+      const before = jobCount();
+      const id = createJob({
+        groupOpenId: DEV_GROUP,
+        requesterOpenid: OWNER,
+        requesterRole: 'owner',
+        sourceMessageId: `blocking-${status}`,
+        title: '上次部署未收尾',
+        requestText: '上次部署未收尾',
+        status,
+      }).job.id;
+      assert.equal(findBlockingDevJob()?.id, id);
+
+      const result = await scene.dispatch(`/dev 新需求 ${status}`);
+      assert.match(
+        result.replies.join('\n'),
+        new RegExp(`上一次自动上线未收尾，请先处理任务 #${id}`),
+      );
+      assert.equal(result.replies.length > 0, true);
+      assert.equal(jobCount(), before + 1, '被阻断的 brief 不得新建任务');
+    }
   } finally {
     await scene.close();
   }

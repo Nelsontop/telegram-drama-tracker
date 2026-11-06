@@ -1021,4 +1021,697 @@ dev 不进入每群队列且不写 final reply。
 - 澄清回答按“每条 `/dev` 回答一个问题”；每日限流按滚动 24h，不是自然日。
 - 无真实 QQ 平台 / 真实 LLM 外网证据；未做前端页面（Slice 4）。
 
+---
+
+## 25. QQ 群主自动开发 Slice 2A：执行器 / Git / 策略 / 验收（2026-11-06）
+
+状态：**待验收**（实现完成，独立验收待 Lead 指定 agent 执行）。
+
+### 25.1 交付范围
+
+- 状态机：新增 `branch_ready`（Phase A 终态），`testing -> branch_ready`；所有终态不可迁移。
+- 设置修复：`updateSettings` 写入后清空并重建 cache，`qqDevGroupAllowlist` / `qqDevOwnerOpenIds`
+  从独立表重新读取，PUT/GET 不再回显重复/空项。
+- `services/dev/git.ts`：仓库上溯/remote、独立 clone + `auto/<id>` 分支、`headSha`/`isClean`
+  （含 untracked）/`diffFiles`/`diffText`/`commitCount`/`pushBranch`/`fetchOrigin`；`spawn`
+  参数数组、结构化错误与 stderr 尾部。
+- `services/dev/policy.ts`：`evaluateDiff` 返回 `{ok,branchOnly,violations,reasons}`；禁止
+  `.env*`/`data`/`logs`/依赖/改删迁移/删表删列/`DELETE FROM`/密钥；protected paths branch-only；
+  40 文件 / 3000 行上限。
+- `services/dev/verify.ts`：按 `AGENTS.md §7.2` 选 S/M/L；在全新 branch-tip clone 上执行
+  `node --test --test-concurrency=1`、`tsc`、按需 `build:web`，L 用全量 `npm test`；日志落盘；
+  runner 可注入。
+- `services/dev/runner.ts`：claim → clone/base → brief → 可注入 agentRunner → commit/clean →
+  policy → verify → push `auto/<id>` → `branch_ready`；取消/超时检查点；默认 agentRunner 明确失败；
+  `autoMerge` 固定 false；记录 branch/base/head/worktree/verify/log/error。
+- `services/dev/notify.ts`：`branch_ready/failed/paused/timed_out` 写 `qq_commands` 的
+  `final_reply_text` + `final_reply_state='pending'`，复用现有 flusher。
+- `workers/dev-worker.ts`：自动注册 `dev` tick；关闭即返回；过期澄清 → paused；过期 lease 回收
+  （最多 2 次）；领取一个 queued 后 `void runDevJob()` 立即返回。
+- 文档：`api-contract.md` §10.7、`qq-dev-agent-plan.md` §2。
+
+### 25.2 验证证据（受控应用单元/集成，fake git/agent/verify runner）
+
+- runId：`artifacts/implementation/dev-agent-slice2a/20261106T092029Z/`
+- `npm test`（全量，L 级：settings/worker/共享状态机）：**671 pass / 0 fail，EXIT 0**（261.2s）。
+- `node --test --test-concurrency=1 server/test/66-dev-jobs.test.ts server/test/67-dev-runner.test.ts server/test/68-dev-git.test.ts server/test/69-dev-policy.test.ts`：
+  **50 pass / 0 fail，EXIT 0**。
+- `npx tsc -p tsconfig.json --noEmit`：**EXIT 0**。
+- 前端未改动，未执行 `build:web`。
+- 覆盖：runner 成功链路、autoMerge=false、agent 失败/无 commit/脏工作区/policy/verify 失败、
+  取消、超时、默认 agent 不伪造成功、通知 pending；git clone/branch/base/clean/diff/push、
+  push/clone 失败结构化错误；policy 全部规则与上限；settings 缓存重建、每小时/每日限额、
+  全局单活跃、`limit=0`、终态取消 409；worker 关闭/非阻塞/lease 回收/澄清超时。
+
+### 25.3 已知边界 / 未覆盖风险
+
+- 默认 `agentRunner` 只返回“真实执行器未启用（Slice 2B）”；无真实 OpenCode、bwrap、模型凭据代理、
+  沙箱越权/外联检测证据。
+- git 证据使用临时 bare repo + 本地 clone，无真实 GitHub 网络/凭据/force-push 拒绝证据。
+- 通知只断言 `qq_commands` 进入 pending，未连真实 QQ 平台发送。
+- 单测中的验收使用 fake command runner；真实 `runVerification` 默认 spawn 路径未在测试里执行完整套件。
+- 多进程真并发未演练：只验证了原子 claim 与过期 lease 回收；`inFlight` 是本进程内集合。
+
+
+
+---
+
+## 26. QQ 群主自动开发 Slice 2B1：真沙箱 / 模型代理 / OpenCode 骨架（2026-11-06）
+
+状态：**2B1 已完成；真实驱动/冒烟/默认接线见 §26.5（2B2）**。
+
+### 26.1 交付范围
+
+- `services/dev/sandbox.ts`（新）：`buildBwrapArgs()` / `runInSandbox()` / `detectBwrapSupport()`。
+  bwrap 命名空间 `--die-with-parent --unshare-pid --unshare-uts --unshare-ipc`，**不隔离网络**
+  （模型 API 需要；真实 key 只由本地代理持有）。只绑定系统只读目录、必要 `/etc`、node/opencode、
+  jobRepo(rw)、`node_modules`(ro)、jobHome(rw)；`--clearenv` + 白名单；`HOME/XDG_*/TMPDIR`
+  指向 jobHome；超时/取消 SIGKILL 整个进程组；日志落盘且 argv 中 env 值脱敏。
+- `services/dev/llm-proxy.ts`（新）：每 job loopback 代理 + 随机 bearer token；bearer 校验、
+  `POST /v1/chat/completions` JSON/SSE 透传、`GET /v1/models`、其它 404；注入真实 key/UA；
+  opencode.ai 上游补 `x-opencode-session`；2MiB 体积上限、60s 首字节超时、20min 硬上限；
+  错误脱敏、不记录 key/body；`close()` 可关闭。
+- `services/dev/agent-config.ts`（新）：生成 per-job `opencode.json`（mode 0600）与 `brief.md`；
+  provider `devproxy`、`default_agent=dev-autopilot`、edit allow + `git push`/`systemctl`/`gh`/
+  `sudo`/webfetch/websearch deny；文件内不写真实 key 或 job token 值。
+- `services/dev/agent.ts`（新）：`buildOpencodeInvocation()`（`run --standalone --auto --format json
+  --agent dev-autopilot --title dev-<id> "/goal <objective>"`，objective ≤4000 字符）；
+  `createDevAgentRunner()` 起代理 → 写配置/brief → bwrap → 超时/取消 → 结构化结果；
+  `sanitizeAgentError()` 去 key/token/URL。**未设为生产默认**。
+- `services/dev/policy.ts` 加固：新迁移只允许 `CREATE TABLE/INDEX`、`ALTER TABLE ... ADD COLUMN`；
+  `DROP/RENAME/DELETE/TRUNCATE/PRAGMA/ATTACH/DETACH/VACUUM/REINDEX/UPDATE/INSERT/REPLACE/
+  CREATE TRIGGER|VIEW` → `migration_unsafe`；`package.json` 任何改动 → `package_json_changed`；
+  `data`/`logs`/`artifacts`（含根路径）→ `forbidden_path`。
+- `services/dev/git.ts` 加固：`diffFiles`/`diffText` 失败抛错（fail-closed）；`redactCredentials()`
+  清理 URL userinfo 与 `ghp_/gho_/github_pat_` token；`toGitError` 输出全部脱敏。
+- `services/dev/runner.ts`：diff 读取/空列表 fail-closed；agent 超时同时 abort（供沙箱杀进程组）；
+  clone 事件里的 remote URL 脱敏。默认 agent 仍为 `disabledAgentRunner`。
+- `services/dev/verify.ts`：dev 模块映射补 `70`/`71`。
+- `workers/dev-worker.ts`：新增 `agentRunner` 注入接缝（不改变默认 disabled 行为）。
+- 文档：`qq-dev-agent-plan.md` §6（2B1/2B2 拆分）、`api-contract.md` §10.8。
+
+### 26.2 验证证据（受控应用 + 真实 bwrap；fake opencode/代理上游）
+
+- runId：`artifacts/implementation/dev-agent-slice2b1/20261106T100246Z/`
+- 影响面：dev 沙箱/代理/配置/驱动（新模块）、Git/策略/验收选择、runner/worker 共享接缝 →
+  按 `AGENTS.md §7.3` **L 级**（任务亦明确要求全量）。
+- `npm test`（全量）：**719 pass / 0 fail / 0 skipped，EXIT 0**（283.7s）。
+  日志：`npm-test.log`、`npm-test.exit`。
+- 切片测试 `67 + 69 + 70 + 71`：**54 pass / 0 fail / 0 skipped，EXIT 0**。
+  日志：`dev-slice-tests.log`、`dev-slice-tests.exit`。
+- `npx tsc -p tsconfig.json --noEmit`：**EXIT 0**。日志：`tsc.log`、`tsc.exit`。
+- 环境：`bwrap 0.8.0`（真实执行，未 skip），Node v25.8.2；见 `bwrap-version.txt`。
+- 前端未改动，未执行 `build:web`。
+
+### 26.3 覆盖点
+
+- 沙箱（真实 bwrap）：live `data/`、`logs/`、`~/.ssh`、`~/.config/gh`、`~/.local/share/opencode`、
+  `~/.config/opencode` 均不可读；jobRepo/jobHome 可写；`node_modules` 只读；`--clearenv`
+  下 host env 不泄漏；本地代理端口可达（网络未隔离）；argv 不含受保护路径、不含 `--unshare-net`。
+- 代理：无 token/错误 token 401；未知路径 404；`/v1/models`；真实 key + UA 注入且 job token
+  不外发；JSON 与 SSE 透传；超限 413 不转发；`close()` 后连接失败；opencode.ai 才加 session header。
+- 配置/驱动：配置 JSON 合法、含代理/模型/权限、无真实 key/token 值；brief 含 AGENTS/commit/
+  不 push；fake opencode 收到 `--standalone/--auto/--format json/--agent/--title/"/goal "`、
+  `DEV_AGENT_LLM_KEY` 与 `HOME=jobHome`；超时/AbortSignal 真正杀进程组；非零退出结构化失败；
+  错误/日志不含真实 key；未配置凭据时不启动代理/沙箱。
+- 策略：迁移 RENAME/DROP/PRAGMA/TRIGGER/UPDATE/INSERT/VIEW 拒绝；`package.json` 任意改动拒绝；
+  `data`/`logs`/`artifacts` 根路径拒绝；git diff 失败抛错；URL 凭据脱敏；S/M/L 映射。
+- Runner/worker：运行中取消会轮询 job 状态并通过 `AbortSignal` 中止 agent；worker 显式
+  `agentRunner` 注入可走完整链路（默认仍 disabled）。
+
+### 26.4 已知边界 / 未覆盖风险
+
+- ~~**未执行真实 `opencode /goal`**~~（2B2 已完成，见 §26.5）；2B1 的 fake 脚本只验证命令、
+  隔离、超时/取消与代理。
+- 未实现 judge loop、`security_violation` 检测（沙箱日志里 push/systemctl 成功与否的判定）、
+  阶段心跳上报；`DEV_AGENT_LLM_KEY` 通过 bwrap `--setenv` 传参，同主机用户可见 argv（值是
+  每 job 随机 token，不是真实 key）。
+- 沙箱仅隔离文件系统/进程/IPC/UTS，未隔离网络（有意保留）；出站访问范围取决于宿主网络与代理。
+- 未验证真实 GitHub 网络/push；clone 仍是本地 bare repo 证据。
+- 真实模型代理的 SSE 长连接、上游断流重试未做真机压测。
+
+### 26.5 Slice 2B2：真实 OpenCode 驱动、真机冒烟与生产接线（2026-11-06）
+
+状态：**待验收**（实现与真机冒烟完成，等待 Lead/独立验收）。
+
+#### 交付
+
+- `services/dev/sandbox.ts`
+  - `assertSafeBindSource()` 显式拒绝 live 仓库（含其 `data/`、`logs/`、`artifacts/`、
+    父目录链）、`~/.ssh`、`~/.config/gh`、`~/.config/opencode`、`~/.local/share/opencode`、
+    `~/.local/state/opencode`（symlink 先 realpath）；唯一例外是 live `node_modules`（ro）。
+  - `detectBwrapSupport()` → `{available, code:'sandbox_unavailable'|null, reason}`。
+  - `runInSandbox()` 新增 `sandboxUnavailable`：bwrap 自身失败（`bwrap:`/namespace/uid-map/
+    ENOENT）不再伪装成 `opencode_exit_N`。
+- `services/dev/agent.ts`
+  - 首轮 `/goal` → `judgeAgentProgress()`（`base..HEAD` commit 数 + `git status --porcelain`）→
+    未完成则 judge loop：普通 prompt 首轮 + `--session <id>` 续跑，最多 5 轮；任一轮失败/
+    超时/取消立即终止；返回 `mode: goal|prompt|fallback`、`rounds`、`goalRecognized`、
+    `sessionId`、`exitCode`、`goalExitCode`，无 session id 记 `null` 不阻塞。
+  - 失败语义：`sandbox_unavailable` / `agent_timeout` / `agent_cancelled` /
+    `opencode_exit_N` / `goal_incomplete`；全部错误脱敏。
+  - 配置实际写入 `<jobHome>/.config/opencode/opencode.json`，env
+    `OPENCODE_CONFIG` + `XDG_CONFIG_HOME` 均位于已挂载 jobHome。
+- `services/dev/runner.ts`
+  - workspace 默认 `os.tmpdir()/drama-tracker-dev/<jobId>`（不再落 live `data/`）；
+  - agent 请求带 `baseSha`；`timedOut` → `timed_out`，`sandboxUnavailable` → 明确失败；
+  - 验收 clone 先 symlink 共享 `node_modules`（S/M/L 才跑得起来）。
+- `workers/dev-worker.ts`：默认 `realDevAgentRunner`（真实 bwrap + OpenCode，ro 挂
+  `node_modules`）；`qqDevEnabled=false` 仍立即返回；测试仍可注入。
+- `agent-config.ts`：过时 Slice 2B1 注释已修正；“config/opencode.json 未挂载”问题已修复。
+
+#### 真实冒烟（真机，非 live repo / 非 live data）
+
+- 环境：bwrap 0.8.0、OpenCode v2.2.5、Node v25.8.2；模型
+  `https://opencode.ai/zen/go/v1` `deepseek-v4.1-flash`（凭据来自 temp DB 快照，
+  live `data/` 未读写）；mktemp clone + `git init` + base commit。
+- 主冒烟 run：`artifacts/implementation/dev-agent-slice2b2/2026-11-06T11-12-32Z-goalprobe/smoke/`
+  - `/goal 在 README.md 追加一行 dev smoke，git commit 后结束`
+  - 结果：`ok=true`，`mode=prompt`，`rounds=1`，`exitCode=0`，`sessionId` 已解析，
+    commit 1 个、`git status` 干净，耗时 28.1s；README 实际多出 `dev smoke`。
+  - **`/goal` 未激活**：jobHome 内 `opencode.db` 无 goal 表/状态，user message 是字面
+    `"/goal 任务 #9901…"`；judge 仍以 git 证据通过。
+- 强制 fallback run：`artifacts/implementation/dev-agent-slice2b2/2026-11-06T11-13-53Z-fallback/smoke/`
+  - 首轮后由测试注入 judge“未完成”，真实 `--session <id>` 续跑第 2 轮；
+  - 结果：`ok=true`，`mode=fallback`，`rounds=2`，`exitCode=0`，commit 1、clean，
+    耗时 31.8s；日志中实际出现 `--session <id>`。
+  - 触发是测试注入（首轮其实已提交），因此它证明的是真实续跑通道，不是“模型自愈”能力。
+- 两次日志均脱敏并通过 `secrets.safe=true`（扫描真实 key/token 无命中）；
+  证据含 `agent.log`、`opencode-opencode.log`、`git-log/status/diff`、`README.md`、
+  `opencode-state.json`、`result.json`、`summary.md`。
+
+#### 测试与命令
+
+- runId（主）：`artifacts/implementation/dev-agent-slice2b2/2026-11-06T11-12-32Z-goalprobe/`
+- 影响面：sandbox/agent/runner/worker 共享接缝 + 真实进程/网络/凭据 →
+  `AGENTS.md §7.3` **L 级**。
+- `npm test`（全量）：**735 pass / 0 fail / 0 skipped，EXIT 0**（284.2s）。
+  日志：`verification/npm-test.log`、`npm-test.tail.txt`。
+- dev 切片测试 `65 66 67 68 69 70 71 72`：**99 pass / 0 fail / 0 skipped，EXIT 0**（13.8s）。
+  日志：`verification/dev-tests.log`、`dev-tests.exit`。
+- `npx tsc -p tsconfig.json --noEmit`：**EXIT 0**。日志：`verification/tsc.log`、`tsc.exit`。
+- `72-dev-opencode.test.ts` 新增：fake `/goal` 成功、未激活 `prompt`、fallback 续跑、
+  5 轮不通过 `goal_incomplete`、judge 纯函数、沙箱不可用、超时/取消、session 解析、
+  goal 激活检测、生产默认接线、真实冒烟证据结构断言。
+
+#### 已知边界 / 风险
+
+- **OpenCode v2.2.5 的 `run` 不执行 `/goal` 命令**（TUI-only 命令）；当前实现因此通常走
+  `mode=prompt`。若未来版本激活 GoalPlugin，代码会在输出出现 goal 事件时记 `mode=goal`。
+- 主冒烟一轮完成，未自然触发 judge loop；真实 fallback 用注入 judge 触发（已记录）。
+- 沙箱未隔离网络（有意）；模型凭据只由代理持有；`DEV_AGENT_LLM_KEY` 通过 `--setenv`
+  传入，同主机用户理论上可见进程 argv，但值只是每 job 随机 token。
+- 验收 clone 通过 symlink 使用 live `node_modules`；测试命令若写 `node_modules/.cache` 会落到
+  live 依赖树（仅缓存，不影响源码）。
+- 未做 `security_violation` 检测、自动合并/finalizer；Phase A 不自动上线。
+
+
+## 27. 全局异常捕获与 QQ 告警（2026-11-06）
+
+### 27.1 交付范围
+
+- `server/src/services/incident.ts`（新）：`describeError`（首行归一化 `#id`/ISO 时间戳/`0x`/UUID →
+  16 位 sha1 签名，堆栈截断 2000 字）、`reportIncident`（事件 + P0 入队，正文脱敏）、
+  `reportIncidentAndFlush`（`enqueueAlertOnly` + 硬超时 flush，供崩溃路径）、
+  `createProcessGuardHandlers`/`installProcessGuards`（幂等注册；`uncaughtException` 最多等
+  `timeoutMs`（默认 5000）后 `onFatal(1)`，`unhandledRejection` 上报后继续；关机中跳过；`fatal` 标志防递归）。
+  正文脱敏分两条路径：`sanitizeMessageText`（凭据 + 绝对路径，用于标题/类型）与
+  `sanitizeLocationText`（仅凭据；`METHOD /route` 去掉前导斜杠后输出 `METHOD route`，不套文件系统路径正则，
+  保证端点可辨识）。
+- `server/src/services/alerts.ts`：`ALERT_EVENT_MAP` 由 4 项扩到 11 项（新增 7 个 `incident.*` /
+  `task.failed_permanently` / `recovery.failed_permanently` 等）；`enqueueAlertOnly`（只落 pending，
+  不发）；`flushAlerts`（只发本进程 `enqueueAlertOnly` 产生的 pending，逐条硬超时，失败保持 pending）；
+  `ALERT_MAX_PER_HOUR = 6`（`event_type` 排除 `daily.summary%`），超限写 `alert.suppressed` 并把合并计数
+  追加到下一条正文；积压合并（单次 pending P0 > 3 → 只发最近 3 条，其余 `skipped`/`last_error='coalesced'`
+  + `alert.coalesced` 事件）；事件桥在 `data.alerted === true` 时跳过（`reportIncident` 不会二次告警）。
+- `server/src/app.ts`：`setErrorHandler` 中 ≥500 → `reportIncident({kind:'incident.http_5xx'})`，
+  `context.location/route` 用 `request.routeOptions.url` 路由模板，`dedupeExtra` 为
+  `METHOD route status`（同路由 1h 去重、不同路由互不抑制）。
+- `server/src/workers/registry.ts`：`runTickOnce` 单个 handler 抛错 → `incident.worker_tick_failed`
+  （带 worker 名）；`startWorkerLoop` 的 `void runTickOnce()` 补 `.catch`。
+- `server/src/index.ts`：`buildApp` 后 `installProcessGuards`；`onFatal` 先 `releaseInstanceLock` 再
+  `process.exit(code)`；`shuttingDown` 模块级开关。
+- `server/src/services/download.ts`（2 处）、`task-queue.ts`（1 处）：硬失败用尽/恢复超限改显式
+  `task.failed_permanently` / `recovery.failed_permanently`。
+- `server/src/routes/_test.ts`：新增 `POST /api/_test/boom`（仅 `allowTestRoutes` 下注册）。
+- `web/src/labels.ts`：`EVENT_CATEGORIES.incident = '异常'`。
+- 测试：`server/test/70-incident-alerts.test.ts`（13）、`71-process-guards.test.ts`（5，含真实子进程崩溃）、
+  `72-incident-pipeline.test.ts`（6）、`06-recovery.test.ts` 新增 1 条 `task.failed_permanently` 断言。
+- `scripts/e2e-controlled.mjs`：新增 VS10「异常捕获与告警链路」；执行顺序改为 VS07 → **VS10** → VS09，
+  `sliceVS10` 开头 `if (!h.server) await h.start()`；告警按「请求前快照 + 新增 id」断言，事件按
+  `data.context.route === '/api/_test/boom'` 过滤。
+
+### 27.2 独立验收（全量 + 受控应用 E2E）
+
+影响面：`app.ts` / `index.ts` / 共享 `alerts.ts` 接缝 + worker + 业务 category → 按 `AGENTS.md §7.3` 判 **L 级**，跑全量。
+
+第二轮（修复后复验）：首轮发现「VS10 编排缺陷」与「location 过度脱敏」，实现方修复后按同口径重跑全量。
+
+| # | 命令 | exit | 结果 | 日志 |
+| --- | --- | --- | --- | --- |
+| 1 | `npm test`（全量，命令见 `package.json`） | 0 | **720 pass / 0 fail / 0 skipped / 0 todo**（296.02s，Node v25.8.2） | `npm-test.log`、`npm-test.exit` |
+| 2 | `npx tsc -p tsconfig.json --noEmit` | 0 | 无输出 | `tsc.log`、`tsc.exit` |
+| 3 | `npm run build:web` | 0 | vite + precompress 成功，13 个 assets / 26 个 `.br`+`.gz` 重写 / 0 stale | `build-web.log`、`build-web.exit` |
+| 4 | `node scripts/e2e-controlled.mjs`（runId `2026-11-06T11-00-29-736Z`） | **1** | passed=4 failed=5 blocked=0；**VS10 `passed`，10/10 断言** | `e2e.log`、`e2e.exit` |
+| 5 | `node --test 70 71 72`（针对性） | 0 | 24 pass / 0 fail（7.5s；70=13、71=5、72=6） | `targeted-70-71-72.log`、`.exit` |
+
+受控 e2e 各片状态（runId `2026-11-06T11-00-29-736Z`）：VS01 32/32 PASS、VS02 26/26 PASS、VS03 20/20 PASS、
+VS04 1/2 FAIL、VS05 1/1 FAIL（30s 超时）、VS06 4/5 FAIL、VS07 1/2 FAIL、**VS10 10/10 PASS**、VS09 33/34 FAIL。
+
+VS10 的 10 条断言全部通过：两次 `POST /api/_test/boom` → 500、错误体不含堆栈、告警队列「本次新增 1 条
+`incident.http_5xx`」、状态 pending/skipped（本环境 `no_recent_group`）、级别 P0、事件 2 条且堆栈只在本地；
+告警正文实测为 `位置：POST api/_test/boom`（端点可读，凭据/文件路径仍脱敏）。
+
+归因（以下失败不是本切片引入，且与首轮状态逐条一致、无新增回归）：
+
+- **VS04/VS06 409 `最小下载限制 500 MiB`**：mock 媒体只有 ~2.5KiB，`minDownloadSizeMb` 默认 500；
+  同一断言与 `sizeBytes: 2560` 在 `artifacts/e2e/VS04/2026-11-02T11-42-57-365Z`、
+  `artifacts/e2e/VS04/2026-11-05T15-24-49-296Z` 已同样失败 → 基线既有问题。
+- **VS05 30s 超时**：自动补集依赖下载成功，VS04 失败后级联。
+- **VS07 503 `读取 Telegram 消息失败：网络不可用`**：VS06 注入的断网故障未复位就中断，级联。
+- **VS09 `恢复实例库存包含剧集与文件`**：`artifacts/e2e/VS09/2026-11-02T11-42-57-365Z`、
+  `2026-11-05T15-24-49-296Z` 同一断言失败 → 基线既有问题。
+- e2e 整体 exit 1 由上述 5 个基线既有分片导致；VS10 已不再依赖 VS09 的进程状态（新增 `h.start()` 兜底）。
+
+### 27.3 证据
+
+- 第二轮独立验收（最终）：`artifacts/lead-acceptance/incident-alerts/20261106T105329Z/`
+  （`npm-test.log` `tsc.log` `build-web.log` `e2e.log` `targeted-70-71-72.log` 及同名 `.exit`）。
+- 第二轮受控 e2e：`artifacts/e2e/incident-alerts/D-2026-11-06T11-00-29-736Z/`
+  （`e2e.log` `e2e.exit` `VS10-report.json` `VS10-summary.md` `slices-status.txt`）；
+  原始分片：`artifacts/e2e/VS01..VS10/2026-11-06T11-00-29-736Z/`。
+- 首轮（历史）：`artifacts/lead-acceptance/incident-alerts/20261106T102706Z/`
+  （含 `probe-hourly-limit.*` 小时限额排除日报探针、`vs10-standalone.*` 独立进程复刻；
+  e2e `artifacts/e2e/incident-alerts/D-2026-11-06T10-33-33-563Z/`）。首轮记录的 VS10 编排缺陷与
+  location 过度脱敏均在第二轮修复并复验。
+- 切片 A/B/C 既有证据：`artifacts/e2e/incident-alerts/A-20261106T095248Z/`（70 13/13、32 21/21、tsc 0）、
+  `B-20261106T180602Z/`（71 5/5、70 13/13）、`C-20261106T101848Z/`（72 5/5、06+04 25/25、70+71 18/18、
+  00+01+47 22/22、tsc 0、build:web 0）。均与本次全量结果一致。
+
+人工核验（代码审阅 + 上述探针）：
+
+- 推送正文不含堆栈（首行归一化 + 截断）、不含绝对路径（`sanitizeMessageText` 2 段规则 +
+  `sanitizeReplyText` 3 段/Windows 路径/URL）；`位置：` 只做凭据脱敏并去掉路由前导斜杠
+  （`sanitizeLocationText`），因此端点可读、不会把文件系统路径规则套到路由上；不含 `sk-*` 与
+  `token=|secret=|password=|authorization=`（`[已省略]`）；堆栈仅写 `events.data_json`。
+- `reportIncident` 落事件时写 `alerted:true`，事件桥 `data.alerted === true` 直接 return → 无重复告警
+  （测试 72 与 70 均覆盖）。
+- `uncaughtException` 有 `setTimeout(exitOnce, max(1, timeoutMs))` 兜底 + `exitOnce` 幂等，
+  `unhandledRejection` 不调 `onFatal`。
+- 5xx 去重键含 `METHOD route status`，不同路由不互相抑制（72 用例 2）。
+- 小时限额计数的 SQL 为 `event_type NOT LIKE 'daily.summary%'`，且 `isDailySummary` 不参与限额/合并计数。
+
+### 27.4 已知边界 / 未覆盖风险
+
+- **基线既有 e2e 失败仍存在（与本切片无关）**：VS04/VS06（mock 媒体 2.5KiB < 默认 500MiB）、
+  VS05（依赖 VS04，30s 超时级联）、VS07（VS06 断网未复位，503 级联）、VS09（恢复实例库存为空，
+  2026-11-02/11-05 同断言失败）。因此 `node scripts/e2e-controlled.mjs` 整体仍 exit 1，
+  但 **VS10 已 10/10 通过**，且五个失败片与首轮逐条一致、无新增回归。
+- 告警正文 `位置：POST api/_test/boom` 去掉了路由前导斜杠（避免被 3 段路径正则再次吞掉）；
+  这是有意的展示形式，事件详情仍保留原始 `context.route`。
+- `uncaughtException` 的 **5s 默认上限只有代码审阅 + 30ms 缩短参数单测**，未做真实默认值计时；
+  「最多 5s 后 exit(1)」按实现成立，但没有秒级实测数据。
+- 现有测试没有直接断言「`daily.summary` 不占小时额度」，首轮用临时 DB 探针补证
+  （`20261106T102706Z/probe-hourly-limit.log`：8 条日报不占额度 + 第 7 条普通告警被抑制，2/2 pass），
+  建议后续固化为用例。
+- **QQ 真实发送未验证**：e2e/探针环境无最近 7 天交互群，告警落 `skipped`/`no_recent_group`
+  （VS10 证据 `counts.skipped=5`）；「崩溃/5xx 告警真的到达 QQ 群」仍属未覆盖。
+- 仓库内同时存在未提交的 dev-agent 改动（`services/dev/**`、`settings.ts`、`test/66` 等），本轮全量
+  720 pass 已包含它们；未对其做归属判定。
+- `flushAlerts` 的待发集合是进程级内存 Set，跨 DB 复用进程时 id 可能指向其它库的行；生产单库无影响，
+  仅测试/多库场景需注意。
+
+### 27.5 最终结论
+
+**PASS**。第二轮全量 `npm test` 720 pass / 0 fail、`tsc` exit 0、`build:web` exit 0、针对性 70/71/72
+24 pass / 0 fail、受控 e2e **VS10 10/10 passed**；首轮两个缺口（VS10 编排、location 过度脱敏）均已修复
+并有测试/证据覆盖。`e2e` 整体 exit 1 仅由五个基线既有分片造成，与本切片文件无关。
+
+## 28. QQ 群主自动开发 Slice 3A：健康身份 / 独立 finalizer / systemd-run 启动器（2026-11-06）
+
+状态：**待验收**（实现与本地验证完成，真实 systemd/重启/push 冒烟留待 Slice 3B）。
+
+### 28.1 实现
+
+- 健康身份：`server/src/services/build-info.ts`（`APP_BUILD_COMMIT` → git HEAD，按 repo 缓存，
+  失败 `null`，测试可 reset）；`routes/health.ts` 增加 `build:{commit,startedAt}` 与
+  `worker:{lastTickAt}`，旧字段与 `/api/health/ready` 不变；`workers/registry.ts` 每次 tick
+  完成记录 `lastTickAt`。
+- 状态：`services/dev/types.ts` 增加 `push_failed`/`deploy_failed`（终态）与
+  `deploy_interrupted`（可恢复、阻止新任务），并补齐转换表。
+- 启动器：`services/dev/deploy.ts` 的 `launchFinalizer()` 生成
+  `systemd-run --user --collect --no-block --unit=dev-finalize-<id>` argv（数组/无 shell），
+  显式 `--setenv` 传 `XDG_RUNTIME_DIR`/`DBUS_SESSION_BUS_ADDRESS`（存在时）、`HOME`、`PATH`；
+  runner 可注入，返回 `{ok,unit,argv,error}`。
+- 独立 finalizer：`scripts/dev-finalizer.mjs`（纯 ESM，不 import `server/src`）。
+  `runFinalizer(deps)` 覆盖：幂等 marker/DB 终态、`stop → reset-failed → start`、
+  90s/2s health+ready 轮询（新代码 `build.commit===merge_sha`；旧代码无 commit 时用
+  `startedAt` + `schemaVersion`）、`push origin HEAD:main` + `ls-remote` 校验、`push_failed`
+  保留 live、回滚到 `prev_sha`、`rollback_failed` 自动关 `qqDevEnabled`、`deploy_interrupted`、
+  `qq_commands.final_reply_*` pending、`logs/` + `artifacts/` 双日志与脱敏。
+- 未接自动合并：`runner.ts` 的 `autoMerge=false` 行为未改。
+
+### 28.2 测试与命令
+
+- `server/test/73-dev-health.test.ts`：health 的 commit/startedAt/worker 心跳、env 覆盖、
+  按 repo 缓存与重置、无 git/非仓库返回 null、ready 兼容。
+- `server/test/74-dev-finalizer.test.ts`：成功、健康失败回滚（旧代码无 `build.commit`）、
+  回滚失败禁 dev、push 失败保留 live、幂等（marker + DB）、`deploy_interrupted`、
+  命令序列（无 shell、重试 3 次）、敏感信息不落日志、SQLite 通知 pending / `qqDevEnabled='0'`、
+  `deploy.ts` argv/unit/env/绝对路径与启动失败。
+- 命令（runId `20261106T120234Z`）：
+  - `node --check scripts/dev-finalizer.mjs` exit 0
+  - `node --test --test-concurrency=1 server/test/73-dev-health.test.ts server/test/74-dev-finalizer.test.ts server/test/66-dev-jobs.test.ts server/test/00-smoke.test.ts server/test/33-json-compression.test.ts`
+    → **38 pass / 0 fail**
+  - `npx tsc -p tsconfig.json --noEmit` → exit 0
+  - `npm test` → **748 pass / 0 fail**（约 276s）
+  - 前端未改，未跑 `npm run build:web`。
+- 证据：`artifacts/implementation/dev-agent-slice3a/20261106T120234Z/`
+  （`summary.md`、`node-check.log`、`targeted.log`、`tsc.log`、`npm-test.log`）。
+- 文档：`docs/implementation/qq-dev-agent-plan.md` §2/§4/§6、`docs/implementation/api-contract.md`
+  §1/§10、`deploy/systemd/README.md`。
+
+### 28.3 已知边界 / 未覆盖风险
+
+- **未做真实 systemd/重启/push 冒烟**：本切片只验证 argv 与注入式流程；transient unit 权限、
+  `MainPID` 变化、真实 90s 健康窗口、真实 `git push`/`ls-remote` 留 Slice 3B。
+- **未接自动合并**：`runner.ts` 不会调用 `launchFinalizer`；`deploy_failed` 已加入状态机，
+  但当前 finalizer 的明确分支只产生 `rolled_back`/`rollback_failed`，`deploy_failed` 留给
+  不可恢复部署失败的后续接线。
+- **`APP_BUILD_COMMIT` 未写入生产 unit**：当前依赖 git HEAD 回退；如果未来部署目录不是 git
+  工作区，需要在 unit 环境显式设置该变量（本次白名单未改部署配置）。
+- `deploy_interrupted` 的“下一次 finalizer 恢复”只实现了状态与门禁语义；自动重跑/恢复流程
+  未实现，当前同一 marker（`state=running`）会阻止重复执行，需要人工清理或后续切片。
+- **worker 心跳只暴露未参与 finalizer 门禁**：`/api/health.worker.lastTickAt` 已返回，
+  但 finalizer 当前只校验 `build.commit`/旧代码 `startedAt`/ready/`schemaVersion`；
+  `MainPID`、`NRestarts <= 2`、心跳新鲜度留 Slice 3B。
+- **G1 的 `push_failed` 阻塞未接线**：`push_failed` 是终态，但 `intake.ts` 的活跃任务检查
+  仍只看 `DEV_ACTIVE_STATUSES`（本次白名单未改 `jobs.ts`/`intake.ts`），需要后续在
+  Lead 指定的切片里补“存在 push_failed/rollback_failed 时拒绝新任务”。
+- 测试使用注入命令与最小 SQLite schema，未在真实应用 DB 上执行部署；未覆盖 `systemctl`
+  真实失败文案差异与 journald/DBus 环境差异。
+
+## 29. QQ 群主自动开发 Slice 3B1：Phase B/C 自动合并 / G1 阻断 / 部署恢复（2026-11-06）
+
+状态：**待验收**（实现与本地验证完成；真实 systemd/重启/push 冒烟留 Slice 3B2）。
+
+### 29.1 实现范围
+
+- `services/dev/runner.ts`：`decideAutoMerge()`（Phase A/B/C 门槛，导出便于单测）、
+  合并预检（live 干净、`live HEAD = origin/main = base_sha`、分支 tip、迁移编号）、
+  全局 merge 锁 claim/release、`merge --ff-only`、`testing → merging → restarting`、
+  `launchFinalizer()`，启动失败 `reset --hard prev_main_sha` → `deploy_failed`。
+  成功只返回 `{merged:true,status:'restarting'}`；不 push main、不重启。
+- `services/dev/git.ts`：`statusPorcelain`/`revParse`/`remoteHead`/`lsTreeFiles`/
+  `mergeFfOnly`/`resetHard`，argv 数组、`redactCredentials` 脱敏。
+- `services/dev/jobs.ts`：`findBlockingDevJob()`、`claimMergeLock()`/`releaseMergeLock()`
+  （`app_settings.devMergeLock` 原子 UPSERT）、`findStaleDeployJobs()`、
+  `updateExecutionFields` 支持 `prev_main_sha`/`merge_sha`。
+- `services/dev/intake.ts`：阻塞状态存在时新 brief 固定回复
+  `上一次自动上线未收尾，请先处理任务 #<id>`。
+- `workers/dev-worker.ts`：先于 lease 回收扫描 10 分钟以上的
+  `restarting/verifying/pushing`，按 `artifacts/dev-jobs/<id>/finalizer.json` 判定；
+  marker 缺失/pid 消失 → `deploy_interrupted` + 通知；`done` 但 DB 未终态 → 只记事件；
+  不自动重跑 finalizer。
+- `scripts/dev-finalizer.mjs`：`merge_sha` 与 `dev_jobs.merge_sha/head_sha` 交叉校验、
+  worker 心跳 60s 新鲜度、`MainPID` 变化 + `NRestarts` 增量 ≤2、回滚失败禁 dev 后
+  `restart` 重载设置（失败则 `stop`）、running marker 按 pid 存活判断、stale marker 可接管。
+
+### 29.2 测试与命令（runId `20261106T125235Z`）
+
+- `server/test/75-dev-automerge.test.ts`（新增）：autoMerge=false；Phase B 拒绝 L/迁移/
+  前端/受保护路径；Phase C 放行 M/L + additive migration；Phase C 受保护路径仍 branch_only；
+  live 脏 → blocked；origin/main 前进 → superseded；分支 tip 不一致/迁移冲突/非 ff → blocked；
+  merge 成功 → 仅启动 finalizer；启动失败 → reset + deploy_failed；全局锁忙 → blocked；
+  终态不可再合并；恢复扫描（marker 缺失/pid 消失/pid 存活/done/未超时）。
+- `server/test/74-dev-finalizer.test.ts`：新增 worker 心跳陈旧、MainPID 未变化、
+  NRestarts 超预算、心跳新鲜 + MainPID 变化成功、kill switch restart/stop、
+  入参 merge_sha 不一致 → `deploy_interrupted`、stale running marker 接管/存活 skip。
+- `server/test/66-dev-jobs.test.ts`：`push_failed`/`rollback_failed`/
+  `deploy_interrupted` 阻断新 brief。
+- 实际命令：
+  - `node --check scripts/dev-finalizer.mjs` → exit 0
+  - `node --test --test-concurrency=1 server/test/66-dev-jobs.test.ts server/test/67-dev-runner.test.ts server/test/74-dev-finalizer.test.ts server/test/75-dev-automerge.test.ts`
+    → **69 pass / 0 fail**
+  - `npm test` → **775 pass / 0 fail**（约 286s）
+  - `npx tsc -p tsconfig.json --noEmit` → exit 0
+  - 前端未改，未跑 `npm run build:web`。
+- 证据：`artifacts/implementation/dev-agent-slice3b1/20261106T125235Z/`
+  （`node-check.log`、`targeted.log`、`npm-test.log`、`tsc.log`、`summary.md`）。
+
+### 29.3 已知边界 / 未覆盖风险
+
+- **真实 systemd/重启/push 未验证**：transient unit、`MainPID` 真实变化、90s 健康窗口、
+  real `git push`/`ls-remote` 均留 Slice 3B2。本切片只在注入式 deps 下验证。
+- `decideAutoMerge` 对 “Phase C 允许 additive migration” 依赖 policy 的 branch-only reason
+  文案（`触及受保护路径（数据库迁移）`）；policy.ts 不在本切片写入范围，若文案变化会
+   fail-closed（退回 branch_ready），不会误合并。
+- runner 用 `FETCH_HEAD` 做 ff 合并（先 `fetch origin auto/<id>` 并校验 tip），没有直接
+  依赖 live 本地分支名；边界与 `merge --ff-only auto/<id>` 等价，需在 3B2 真机确认。
+- 部署目标（service/port/db/expectedSchema）默认取运行时配置；生产 service 名依赖
+  `APP_SERVICE_NAME` 或默认 `drama-tracker.service`，需 3B2 核对实际 unit 名。
+- `deploy_interrupted` 恢复只把任务置为阻断态并通知，不自动完成健康复验/回滚；
+  人工处理路径仍需 3B2 演练。
+- 全量测试通过但未在真实应用 DB 上执行部署；未覆盖 systemctl/DBus/journald 环境差异。
+
+## 30. QQ 群主自动开发 Slice 3B1-fix：部署租约回收范围 / 新构建心跳门禁（2026-11-06）
+
+状态：**待验收**（实现与本地回归完成；真实 systemd/最终交付仍留 Slice 3B2）。
+
+### 30.1 修复范围
+
+- `services/dev/runner.ts`：finalizer 成功启动后（`status=restarting`）立即 `clearJobLease(jobId)`，
+  所有权交给进程外 finalizer；finalizer 启动失败走 `reset --hard prev_main_sha` 的
+  `deploy_failed` 路径同样显式清租约。此前 `restarting` 仍持有执行租约，约 5 分钟后会被
+  worker 当作丢失进程回收，导致重复执行。
+- `services/dev/jobs.ts`：lease 回收集合收窄为 `provisioning/running/testing/merging`
+  （进程内执行器）；`restarting/verifying/pushing/rolling_back` 仍属于
+  `findExecutingJob()` 的执行槽（阻止并发 claim），但**不参与**
+  `findExpiredLeaseJobs()`。部署状态只由 `dev-worker.ts` 的 10 分钟 marker 扫描处理。
+- `workers/dev-worker.ts`：恢复扫描逻辑未改行为（仍按 `artifacts/dev-jobs/<id>/finalizer.json`
+  的 state/pid 判定 `restarting/verifying/pushing`），补充注释说明这些状态不在 lease
+  回收集合内，因此 marker 扫描是唯一恢复路径。
+- `scripts/dev-finalizer.mjs`：健康门禁改为——`build.commit === merge_sha` 的新构建必须提供
+  可解析且在 60 秒内的 `worker.lastTickAt`（兼容 `build.worker.lastTickAt`）；null/缺失/
+  不可解析/陈旧均记 `worker_stale`、不 push main、走回滚。仅无 `build.commit` 的旧构建
+  （回滚路径）保留 `startedAt`/schema 回退。
+
+### 30.2 回归测试
+
+- `server/test/75-dev-automerge.test.ts`（+2）：
+  - `restarting` + lease 过期 + marker `state=running` + pid 存活 → 保持 `restarting`，
+    attempt/lease 不变，无 `lease_expired`/`requeued`/`claim`/`deploy_interrupted`；
+  - `provisioning/running/testing/merging` 过期仍回收为 `interrupted → queued`，并断言回收后不
+    在占用执行槽时 claim；
+  - Phase C 成功与 finalizer 启动失败两条路径新增 `lease_owner/lease_expires_at = null` 断言。
+- `server/test/74-dev-finalizer.test.ts`（+4，调整默认心跳为 fresh）：
+  - 新构建 commit 匹配 + 心跳 `null` / 缺失 / 不可解析 / 陈旧 → `rolled_back` 且 0 次 push；
+  - 新构建 + 新鲜心跳 → `succeeded`（既有 MainPID/NRestarts 用例）；
+  - 旧构建无 `build.commit` → 回退 `startedAt`，不出现 `worker_stale`。
+- `server/test/66-dev-jobs.test.ts`：未改，作为状态机/阻断回归。
+
+### 30.3 命令与实际结果（runId `20261106T132508Z`）
+
+- `node --check scripts/dev-finalizer.mjs` → exit 0
+- `node --test --test-concurrency=1 server/test/74-dev-finalizer.test.ts server/test/75-dev-automerge.test.ts server/test/66-dev-jobs.test.ts`
+  → **57 pass / 0 fail**
+- `npm test` → **781 pass / 0 fail**（约 293s）
+- `npx tsc -p tsconfig.json --noEmit` → exit 0
+- 前端未改，未跑 `npm run build:web`。
+
+### 30.4 临时探针（复现原场景）
+
+- `artifacts/implementation/dev-agent-slice3b1-fix/probe-lease-reclaim.mjs`：
+  旧回收 SQL 会选中 `restarting` 行（复现 bug 条件）；修复后 `findExpiredLeaseJobs()` 不再
+  选中；`devTick()` 后状态仍为 `restarting`、attempt 不变、无 requeue/claim；
+  对照的 `provisioning` 仍回收为 `queued`。verdict `true`。
+- `artifacts/implementation/dev-agent-slice3b1-fix/probe-heartbeat-gate.mjs`：
+  新构建心跳 null/缺失/陈旧 → `rolled_back`、push 0 次、日志含 `worker_stale`；
+  新鲜心跳 → `succeeded`、push 1 次；旧构建无 commit 回退路径 → `rolled_back` 且无
+  `worker_stale`。verdict `true`。
+- 日志：`artifacts/implementation/dev-agent-slice3b1-fix/20261106T132508Z/`
+  （`node-check.log`、`targeted.log`、`npm-test.log`、`tsc.log`、
+  `probe-lease-reclaim.log`、`probe-heartbeat-gate.log`、`summary.md`）。
+
+### 30.5 已知边界 / 未覆盖风险
+
+- 仍未在真实 systemd/transient unit 上演练重启、`MainPID`、健康窗口与 push main；
+  本轮只验证代码路径与注入式 deps。
+- 探针用旧 SQL 复现“会被回收”的条件，而不是回滚代码到修复前运行；修复前行为来自
+  独立验收复现记录，本轮未再次执行旧二进制。
+- 心跳门禁依赖服务端 `/api/health.worker.lastTickAt` 的写入时机；若真实 worker 首轮 tick
+  本身耗时超过 60 秒，健康检查会在 90 秒窗口内反复重试后回滚，属预期 fail-closed。
+
+## 31. QQ 群主自动开发 Slice 3B2：inFlight 豁免 / verify 映射 / 真机 finalizer 冒烟（2026-11-06）
+
+状态：**待验收**（代码修复与真机一次性 systemd user unit 冒烟通过；未提交、未 push）。
+
+### 31.1 代码修复
+
+- `workers/dev-worker.ts`：`devTick()` 的 lease 回收循环跳过 `inFlight.has(job.id)`。
+  同一进程仍在执行的长任务（agent/verify/merge 超过 5 分钟 lease）不再被本进程 tick
+  误判为丢失并重新排队；跨进程仍由 lease + marker 恢复路径负责。
+- `services/dev/verify.ts`：`server/src/services/dev/**` 的 M 映射补 `70`–`75`
+  （sandbox/agent/opencode/health/finalizer/automerge）；新增规则
+  `scripts/dev-finalizer.mjs` → `L`（全量 `npm test`）。
+- `services/dev/runner.ts`：修正 `workspaceRoot` 过期注释——实际默认
+  `<os.tmpdir()>/drama-tracker-dev`，不是 `<dataDir>/dev`。
+- `scripts/dev-finalizer.mjs`：本轮未改；真机冒烟未发现必须修正项。未放宽任何健康门槛
+  （90s 新构建窗口、60s 心跳、`MainPID` 变化、`NRestarts` 增量 ≤2）。
+
+### 31.2 新增/更新测试
+
+- `server/test/76-dev-inflight.test.ts`（新增，3 项）：
+  - 长任务已进入 `inFlight`、状态 `running`，人为把 `lease_expires_at` 改到过去后再次
+    `devTick()`：状态/attempt/lease owner 不变，无 `lease_expired`/`requeued`；
+    释放 agent 后正常到 `branch_ready`，不重复 claim。
+  - `services/dev/runner.ts` → M，且包含 `70`–`75` 六个测试文件。
+  - `scripts/dev-finalizer.mjs` → L，命令包含 `npm test`，理由标注 finalizer。
+- `75-dev-automerge.test.ts`、`74-dev-finalizer.test.ts`、`66/67` 作为回归集合未改。
+
+### 31.3 真机冒烟（runId `20261106T135248Z`）
+
+环境：真实 `systemd 252` 用户实例（`Linger=yes`），一次性 unit `devtest-app.service` +
+`systemd-run --user --collect --no-block` transient unit。临时 git repo + 临时 bare
+remote + 临时 SQLite；健康服务器读取 repo `health.json` 与 `git rev-parse HEAD`。
+**未使用 live `drama-tracker.service`、live `data/app.db` 或媒体。** 结束时删除 unit、
+`daemon-reload`、清理临时目录；live 服务全程保持 `active`。
+
+- 成功路径：commit B 健康 → 停止/启动后 `MainPID` 变化、`NRestarts` 增量 0；
+  `build.commit = merge`、worker 心跳新鲜；push 到 bare remote `main`，`ls-remote`
+  与 repo HEAD 均为 B；`dev_jobs.status=succeeded`；`qq_commands` 通知 `pending`。
+- 回滚路径：commit C `{healthy:false}` → 新构建 ready 500 → `reset --hard` 回 B、
+  重启旧构建健康通过，`status=rolled_back`，remote main 仍为 B。
+- kill switch：commit D 也不健康 → 回滚失败 → `qqDevEnabled='0'`、finalizer
+  `systemctl restart` 重载设置（marker `killSwitchReloaded=true`）、`status=rollback_failed`。
+- transient unit 存活：成功与回滚路径中执行 `systemctl --user restart devtest-app`
+  前后 finalizer unit 均 `active`，最终自行退出（`--collect` 后消失）。
+
+原始证据：`artifacts/implementation/dev-agent-slice3b2/20261106T135248Z/`
+（`results.txt`、`smoke-run.log`、各场景 `*-finalizer.log`/`*-db.json`/`*-unit-*.txt`/
+`*-remote-main.txt`、`smoke/` 脚本）。首次尝试 `20261106T134255Z` 因冒烟脚本
+`commit_health` 把 `git commit` 输出混入 SHA 而失败，保留为现场记录，不参与结论。
+
+### 31.4 命令与实际结果
+
+- `node --check scripts/dev-finalizer.mjs` → exit 0
+- `node --test --test-concurrency=1 server/test/66-dev-jobs.test.ts server/test/67-dev-runner.test.ts server/test/74-dev-finalizer.test.ts server/test/75-dev-automerge.test.ts server/test/76-dev-inflight.test.ts`
+  → **78 pass / 0 fail**
+- `npx tsc -p tsconfig.json --noEmit` → exit 0（首次因 76 测试的 `let releaseAgent` 收窄
+  报 TS2349，修正后通过）
+- `npm test` → **784 pass / 0 fail**（约 290s）
+- 真机冒烟：全部断言 PASS（`results.txt`：success 8/8、rollback 6/6、kill switch 5/5、
+  live 安全 1/1）。
+
+### 31.5 已知边界 / 未覆盖风险
+
+- 冒烟直接以 finalizer 脚本 + `systemd-run` argv 形态启动，未经过 tracker 进程内的
+  `launchFinalizer()`（该路径由 `74-dev-finalizer.test.ts` 的 argv 注入测试覆盖）；
+  真实服务内触发仍需一次 canary。
+- 健康服务器是冒烟替身，只实现 finalizer 依赖的 `/api/health`、`/api/health/ready` 字段；
+  未验证真实 app 的 `build.commit` 生成时机与 worker 首轮 tick 延迟。
+- `NRestarts` 只验证增量 ≤2；未制造 crash-loop 场景。
+- 临时 unit 名称/端口均为一次性；未验证多个并发 finalizer 的 systemd 命名冲突
+  （生产由 job id 生成 unit 名，逻辑未变）。
+
+## 32. QQ 群主自动开发 Slice 4：设置页「自动开发」面板（2026-11-06）
+
+状态：**待验收**（前端源码完成，tsc/build 通过；未提交、未 push）。
+
+### 32.1 实现范围
+
+- `web/src/types.ts`：`AppSettings`/`SettingsPatch` 增加 10 个 `qqDev*` 字段（可缺省）；
+  新增 `DevJobStatus`、`DevBriefDTO`、`DevJobQuestionDTO`、`DevJobEventDTO`、
+  `DevJobDTO`、`DevJobListResponse`、`DevJobDetailResponse`，与
+  `server/src/services/dev/types.ts` 的 camelCase wire 形状对齐。
+- `web/src/api.ts`：新增 `listDevJobs({status,limit,offset})`、`getDevJob(id)`、
+  `cancelDevJob(id)` 并导出到默认 `api` 对象；对 dev 响应做容错归一化
+  （缺字段回空串/null，未知状态回落 `failed`）。
+- `web/src/pages/Settings.tsx`：`SETTINGS_TABS` 在「QQ 机器人」与「系统与诊断」之间
+  新增 `dev` /「自动开发」；`DevAgentCard` 提供总开关、双白名单多行输入、自动合并 /
+  Phase C 开关（Phase C 仅在自动合并开启后可用，保存时也强制跟随）、5 个数字限额、
+  独立保存按钮（只提交 dev 字段）；最近 10 个任务列表、活跃任务取消、`Sheet` 详情
+  （brief/questions/events）。危险开关后果放在 `InfoTip`（warning），无说明段落。
+- 文档：`api-contract.md` §10.11 记录前端接线；本节记录验证证据。
+
+### 32.2 命令与实际结果（runId `20261106T141900Z`）
+
+- `npx tsc -p tsconfig.json --noEmit` → **exit 0**（`tsc.log`）。
+- `npm run build:web` → **exit 0**，Vite 50 modules，`Settings-*.js` 50.70 kB
+  （gzip 14.33 kB），预压缩脚本 13 文件 / 26 重写 / 0 stale（`build.log`）。
+- 影响面：仅 `web/src/**` + 文档，无服务端/schema 变更 → 按 `AGENTS.md §7.3` 判 **S**；
+  未跑 node 测试。
+
+证据：`artifacts/implementation/dev-agent-slice4/20261106T141900Z/`
+（`tsc.log`、`build.log`）。
+
+### 32.3 E2E 覆盖与未覆盖风险
+
+- `scripts/e2e-controlled.mjs` 只有 `GET/PUT /api/settings` 的 API 冒烟段，没有设置页
+  UI 段，也没有断言 `qqDev*` 字段；本切片未运行该脚本（不可按段选择，且服务端无改动）。
+- 未覆盖：浏览器内实际点击/键盘操作、Sheet 焦点陷阱与读屏名称、旧后端缺 dev 路由时
+  的真实 404 表现；Phase C 开关与自动合并的联动仅由代码路径保证，无 UI 自动化。
+- `npm run build:web` 按既有流程重写了 `public/` 构建产物（未提交，未手动修改源码）。
+
+## 33. QQ 群主自动开发 Slice 4b：设置页 UI 收尾（2026-11-06）
+
+状态：**待验收**（前端源码完成，tsc/build 通过，受控 UI 冒烟 24/24；未提交、未 push）。
+
+### 33.1 修复范围
+
+针对 Slice 4 独立验收提出的 3 个非阻断 UI 问题：
+
+- `web/src/pages/Settings.tsx`
+  - `activeTab === 'dev'` 时不再渲染页头全局「保存设置」，避免与 dev 卡片内
+    「保存开发设置」形成双主操作；其它 tab 的按钮保持不变。
+  - 新增 `tabListRef` 与 `useEffect([tab])`：挂载 / 切换 / hash 变化后对
+    `[data-active="true"]` 执行 `scrollIntoView({block:'nearest', inline:'nearest'})`。
+  - 保留 tab 的 `role`、`aria-selected`、`aria-controls` 与键盘左右切换行为。
+- `web/src/styles.css`
+  - `.settings-tabs` 显式 `flex-wrap: nowrap` + `overflow-x: auto`，按钮
+    `flex: 0 0 auto`（桌面布局不变）。
+  - 390px 档取消设置 tab 的 `scroll-snap-type`（`proximity` 会让 Chrome 在
+    `scrollIntoView` 后重新吸附回第一个 tab，导致激活 tab 仍被裁切）；
+    `scroll-padding-inline: 24px` 让激活 tab 避开右缘渐隐遮罩。
+  - `.qq-command-meta` 显式 `white-space: normal`，子项 `min-width: 0;
+    max-width: 100%`，dev 长 branch 在卡片内换行，不再撑破布局；同一规则
+    也覆盖该 class 内的长 openid 文本。
+
+### 33.2 命令与实际结果（runId `20261106T143846Z`）
+
+- `npx tsc -p tsconfig.json --noEmit` → **exit 0**（`tsc.log`）。
+- `npm run build:web` → **exit 0**，Vite 50 modules，`Settings-*.js` 50.91 kB
+  （gzip 14.43 kB），预压缩 13 文件 / 26 重写 / 0 stale（`build.log`）。
+- 受控 UI 冒烟（临时 `APP_DATA_DIR/media/downloads` + mock adapter + Chromium，
+  未触碰 live DB/媒体）→ **24/24 断言通过**（`ui-smoke.log`、`report.json`）：
+  - 桌面 1440：account tab 显示页头保存；dev tab 页头保存为 0、卡片内
+    「保存开发设置」存在；切回「系统与诊断」页头保存恢复。
+  - 390×844：tab 条 `scrollWidth 489 > clientWidth 358` 可横向滚动；
+    冷启动 `#settings-dev` 后 `scrollLeft=44`，激活「自动开发」完整落在
+    tab 可视区内；点击切换后同样回到可视区。
+  - 390×844：153 字符长 branch 换行为 4 行（高 69.56px / 行高 17.4px），
+    `card.scrollWidth === card.clientWidth`，无横向溢出；计算样式
+    `white-space: normal`。
+  - 0 pageerror / 0 console error。
+- 复跑 Slice 4 原验收脚本（仅改输出目录，代码/断言不变）→ **43/43 通过**
+  （`full-smoke.log`、`full-smoke/report.json`）：tab 结构、可访问名称、
+  Phase C 联动、保存读回、任务列表/取消、详情 Sheet/Escape、旧后端缺字段与
+  404 回落均未回归。
+- 影响面：仅 `web/src/pages/Settings.tsx` + `web/src/styles.css` + 本文档，
+  无服务端/schema/路由变更 → 按 `AGENTS.md §7.3` 判 **S**；未跑 node 测试。
+- 截图：`settings-dev-mobile-390.png`（390 顶部 tab + dev 面板）、
+  `settings-dev-long-branch-390.png`（长 branch 换行）。
+
+证据：`artifacts/implementation/dev-agent-slice4b/20261106T143846Z/`
+（`tsc.log`、`build.log`、`ui-smoke.log`、`report.json`、截图、`smoke-script.mjs`、
+`full-smoke.log`、`full-smoke/report.json`、`full-smoke-script.mjs`、
+`source-diff.patch`）。
+
+### 33.3 未覆盖风险
+
+- 移动端仍为 390×844 Chromium，无真实设备 / 读屏软件；可访问性依据 aria 角色与
+  可访问名称断言，未做视觉回归基线。
+- 未跑 `npm test` / 全量 e2e：前端样式与条件渲染改动，且 `scripts/e2e-controlled.mjs`
+  无设置页 UI 段（依据 §7 判 S）。
+- `npm run build:web` 重写了 `public/` 构建产物（未提交、未手改）。
 

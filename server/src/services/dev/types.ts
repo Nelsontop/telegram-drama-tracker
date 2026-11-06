@@ -20,6 +20,10 @@ export const DEV_JOB_STATUSES = [
   'verifying',
   'pushing',
   'succeeded',
+  /** Slice 3A: live deploy ok but `push origin main` failed (manual retry). */
+  'push_failed',
+  /** Slice 3A: deploy failed and there is no restorable rollback. */
+  'deploy_failed',
   'branch_ready',
   'blocked',
   'superseded',
@@ -31,6 +35,8 @@ export const DEV_JOB_STATUSES = [
   'rolled_back',
   'rollback_failed',
   'interrupted',
+  // Slice 3A: finalizer died mid-deploy; live state must be re-verified.
+  'deploy_interrupted',
 ] as const;
 
 export type DevJobStatus = (typeof DEV_JOB_STATUSES)[number];
@@ -42,6 +48,8 @@ export function isDevJobStatus(value: unknown): value is DevJobStatus {
 /** Terminal states never transition again (a new job is required instead). */
 export const DEV_TERMINAL_STATUSES: readonly DevJobStatus[] = [
   'succeeded',
+  'push_failed',
+  'deploy_failed',
   'branch_ready',
   'blocked',
   'superseded',
@@ -51,6 +59,17 @@ export const DEV_TERMINAL_STATUSES: readonly DevJobStatus[] = [
   'paused',
   'rolled_back',
   'rollback_failed',
+];
+
+/**
+ * Slice 3B1 G1: an unfinished auto-deploy blocks every new dev brief. These
+ * states mean the previous run left the live service or `main` in a state a
+ * human must resolve before another job may start.
+ */
+export const DEV_BLOCKING_STATUSES: readonly DevJobStatus[] = [
+  'push_failed',
+  'rollback_failed',
+  'deploy_interrupted',
 ];
 
 /** Active states block a second job in the same group (plan §4 G1). */
@@ -67,6 +86,7 @@ export const DEV_ACTIVE_STATUSES: readonly DevJobStatus[] = [
   'pushing',
   'rolling_back',
   'interrupted',
+  'deploy_interrupted',
 ];
 
 const ABORTS: readonly DevJobStatus[] = [
@@ -94,12 +114,29 @@ export const DEV_JOB_TRANSITIONS: Record<DevJobStatus, readonly DevJobStatus[]> 
   provisioning: withAborts(['running', 'interrupted']),
   running: withAborts(['testing', 'interrupted']),
   testing: withAborts(['branch_ready', 'merging', 'interrupted']),
-  merging: withAborts(['restarting', 'rolling_back', 'interrupted']),
-  restarting: withAborts(['verifying', 'rolling_back', 'interrupted']),
-  verifying: withAborts(['pushing', 'rolling_back', 'interrupted']),
-  pushing: withAborts(['succeeded', 'interrupted']),
-  rolling_back: ['rolled_back', 'rollback_failed'],
+  merging: withAborts(['restarting', 'rolling_back', 'interrupted', 'deploy_interrupted']),
+  restarting: withAborts([
+    'verifying',
+    'rolling_back',
+    'interrupted',
+    'deploy_interrupted',
+    'deploy_failed',
+  ]),
+  verifying: withAborts([
+    'pushing',
+    'rolling_back',
+    'interrupted',
+    'deploy_interrupted',
+    'deploy_failed',
+  ]),
+  pushing: withAborts(['succeeded', 'push_failed', 'interrupted', 'deploy_interrupted']),
+  rolling_back: ['rolled_back', 'rollback_failed', 'deploy_failed', 'deploy_interrupted'],
   interrupted: ['queued', 'failed'],
+  // A finalizer killed mid-flight leaves this recoverable state: the next run
+  // re-verifies health and either continues or rolls back. It is not terminal.
+  deploy_interrupted: withAborts(['verifying', 'rolling_back']),
+  push_failed: [],
+  deploy_failed: [],
   succeeded: [],
   branch_ready: [],
   blocked: [],

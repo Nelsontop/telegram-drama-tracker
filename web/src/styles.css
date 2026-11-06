@@ -3421,6 +3421,12 @@ button.episode-cell:disabled {
   font-size: 12px;
   color: var(--text-2);
   overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.qq-command-meta > * {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .qq-command-result {
@@ -3755,6 +3761,13 @@ button.episode-cell:disabled {
 .settings-tabs {
   width: 100%;
   justify-content: flex-start;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scroll-padding-inline: 8px;
+}
+
+.settings-tabs button {
+  flex: 0 0 auto;
 }
 
 .settings-panel[hidden] {
@@ -3771,6 +3784,13 @@ button.episode-cell:disabled {
 }
 
 @media (max-width: 520px) {
+  .settings-tabs.segmented {
+    /* Snap fights programmatic scrollIntoView on the tab strip: Chrome
+       re-snaps back to the first tab, leaving the active tab clipped. */
+    scroll-snap-type: none;
+    scroll-padding-inline: 24px;
+  }
+
   .settings-tabs button {
     padding: 0 11px;
     font-size: 13px;

@@ -30,6 +30,7 @@ import {
   createJob,
   findActiveJob,
   findAnyActiveJob,
+  findBlockingDevJob,
   findClarifyingJob,
   latestJobForGroup,
   listQuestions,
@@ -343,6 +344,23 @@ async function startBrief(
   // A timed-out clarification must stop blocking the group before the new brief
   // is considered; the owner is told about it in the reply below.
   const paused = pauseExpiredClarification(message.groupOpenId);
+  // G1: never stack a new job on top of an unfinished auto-deploy. The previous
+  // job's branch is preserved and the owner must resolve it first.
+  const blocking = findBlockingDevJob();
+  if (blocking) {
+    auditReject(
+      message,
+      commandId,
+      'deploy_unfinished',
+      `未收尾的上一次部署（${blocking.status} #${blocking.id}）`,
+    );
+    return {
+      action: 'brief',
+      jobId: blocking.id,
+      queued: false,
+      reply: `上一次自动上线未收尾，请先处理任务 #${blocking.id}。`,
+    };
+  }
   const active = findActiveJob(message.groupOpenId) ?? findAnyActiveJob();
   if (active) {
     if (active.groupOpenId !== message.groupOpenId) {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type KeyboardEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { api, toApiError } from '../api.ts';
 import { formatBytes, formatInterval, formatRelative, formatUptime, qualityOptionLabel } from '../format.ts';
 import { useAsyncData, useFlash } from '../hooks.ts';
@@ -6,6 +6,9 @@ import { useSession } from '../session.ts';
 import type { Tone } from '../labels.ts';
 import type {
   AppSettings,
+  DevBriefDTO,
+  DevJobDTO,
+  DevJobDetailResponse,
   QqLlmTestResponse,
   QqReplyDTO,
   QqStatusResponse,
@@ -31,6 +34,7 @@ import {
   Row,
   RowIcon,
   Select,
+  Sheet,
   TextArea,
   TextInput,
   Toggle,
@@ -66,6 +70,7 @@ const SETTINGS_TABS = [
   { id: 'downloads', label: '下载与存储' },
   { id: 'alerts', label: '告警' },
   { id: 'qq', label: 'QQ 机器人' },
+  { id: 'dev', label: '自动开发' },
   { id: 'system', label: '系统与诊断' },
 ] as const;
 
@@ -1233,6 +1238,556 @@ function SystemAlertsCard() {
   );
 }
 
+/* ------------------------------------------------------------------ */
+/* Dev agent card (QQ owner auto-development)                          */
+/* ------------------------------------------------------------------ */
+
+const DEV_JOB_STATUS_META: Record<string, { label: string; tone: Tone }> = {
+  received: { label: '已收到', tone: 'blue' },
+  clarifying: { label: '澄清中', tone: 'orange' },
+  queued: { label: '排队中', tone: 'blue' },
+  provisioning: { label: '准备中', tone: 'blue' },
+  running: { label: '执行中', tone: 'blue' },
+  testing: { label: '验收中', tone: 'blue' },
+  merging: { label: '合并中', tone: 'orange' },
+  restarting: { label: '重启中', tone: 'orange' },
+  verifying: { label: '校验中', tone: 'orange' },
+  pushing: { label: '推送中', tone: 'orange' },
+  succeeded: { label: '已上线', tone: 'green' },
+  branch_ready: { label: '分支就绪', tone: 'green' },
+  push_failed: { label: '推送失败', tone: 'red' },
+  deploy_failed: { label: '部署失败', tone: 'red' },
+  blocked: { label: '已阻塞', tone: 'orange' },
+  superseded: { label: '已过期', tone: 'gray' },
+  cancelled: { label: '已取消', tone: 'gray' },
+  timed_out: { label: '已超时', tone: 'orange' },
+  failed: { label: '失败', tone: 'red' },
+  paused: { label: '已暂停', tone: 'orange' },
+  rolling_back: { label: '回滚中', tone: 'orange' },
+  rolled_back: { label: '已回滚', tone: 'orange' },
+  rollback_failed: { label: '回滚失败', tone: 'red' },
+  interrupted: { label: '已中断', tone: 'orange' },
+  deploy_interrupted: { label: '部署中断', tone: 'red' },
+};
+
+/** Mirrors DEV_ACTIVE_STATUSES in server/src/services/dev/types.ts. */
+const DEV_ACTIVE_STATUSES = new Set<string>([
+  'received',
+  'clarifying',
+  'queued',
+  'provisioning',
+  'running',
+  'testing',
+  'merging',
+  'restarting',
+  'verifying',
+  'pushing',
+  'rolling_back',
+  'interrupted',
+  'deploy_interrupted',
+]);
+
+function devStatusMeta(status?: string | null): { label: string; tone: Tone } {
+  return DEV_JOB_STATUS_META[status ?? ''] ?? { label: status ?? '未知', tone: 'gray' };
+}
+
+const DEV_BRIEF_FIELDS: ReadonlyArray<{ key: keyof DevBriefDTO; label: string }> = [
+  { key: 'goal', label: '目标' },
+  { key: 'current', label: '现状' },
+  { key: 'expected', label: '期望' },
+  { key: 'acceptance', label: '验收标准' },
+  { key: 'outOfScope', label: '范围外' },
+  { key: 'risk', label: '风险' },
+];
+
+interface DevFormState {
+  enabled: boolean;
+  groupAllowlistText: string;
+  ownerAllowlistText: string;
+  autoMergeEnabled: boolean;
+  phaseCEnabled: boolean;
+  maxRuntimeMinutes: string;
+  dailyLimit: string;
+  hourlyPerGroup: string;
+  clarifyTimeoutMinutes: string;
+  maxClarifyRounds: string;
+}
+
+function devFormFrom(settings: AppSettings): DevFormState {
+  return {
+    enabled: Boolean(settings.qqDevEnabled),
+    groupAllowlistText: Array.isArray(settings.qqDevGroupAllowlist)
+      ? settings.qqDevGroupAllowlist.join('\n')
+      : '',
+    ownerAllowlistText: Array.isArray(settings.qqDevOwnerOpenIds)
+      ? settings.qqDevOwnerOpenIds.join('\n')
+      : '',
+    autoMergeEnabled: Boolean(settings.qqDevAutoMergeEnabled),
+    phaseCEnabled: Boolean(settings.qqDevPhaseCEnabled),
+    maxRuntimeMinutes: String(settings.qqDevMaxRuntimeMinutes ?? 60),
+    dailyLimit: String(settings.qqDevDailyLimit ?? 3),
+    hourlyPerGroup: String(settings.qqDevHourlyPerGroup ?? 1),
+    clarifyTimeoutMinutes: String(settings.qqDevClarifyTimeoutMinutes ?? 30),
+    maxClarifyRounds: String(settings.qqDevMaxClarifyRounds ?? 2),
+  };
+}
+
+function DevAgentCard() {
+  const settings = useAsyncData(() => api.getSettings(), []);
+  const jobs = useAsyncData(() => api.listDevJobs({ limit: 10 }), []);
+  const [form, setForm] = useState<DevFormState | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [notice, setNotice] = useState<{ tone: 'success' | 'error' | 'info'; text: string } | null>(
+    null,
+  );
+  const [cancelling, setCancelling] = useState<number | null>(null);
+  const [detailId, setDetailId] = useState<number | null>(null);
+  const [detail, setDetail] = useState<DevJobDetailResponse | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setForm(settings.data ? devFormFrom(settings.data) : null);
+  }, [settings.data]);
+
+  const openDetail = async (id: number) => {
+    setDetailId(id);
+    setDetail(null);
+    setDetailError(null);
+    setDetailLoading(true);
+    try {
+      setDetail(await api.getDevJob(id));
+    } catch (reason) {
+      setDetailError(toApiError(reason).message);
+    } finally {
+      setDetailLoading(false);
+    }
+  };
+
+  const closeDetail = () => {
+    setDetailId(null);
+    setDetail(null);
+    setDetailError(null);
+    setDetailLoading(false);
+  };
+
+  const handleCancel = async (job: DevJobDTO) => {
+    if (cancelling !== null) return;
+    setCancelling(job.id);
+    setNotice(null);
+    try {
+      await api.cancelDevJob(job.id);
+      setNotice({ tone: 'success', text: `已取消开发任务 #${job.id}` });
+      jobs.reload();
+      if (detailId === job.id) void openDetail(job.id);
+    } catch (reason) {
+      setNotice({ tone: 'error', text: toApiError(reason).message });
+    } finally {
+      setCancelling(null);
+    }
+  };
+
+  const handleSave = async () => {
+    if (!form || saving) return;
+    const maxRuntimeMinutes = parseIntInRange(form.maxRuntimeMinutes, 1, 1440);
+    if (maxRuntimeMinutes === null) {
+      setNotice({ tone: 'error', text: '单任务最长运行时间需为 1–1440 分钟' });
+      return;
+    }
+    const dailyLimit = parseIntInRange(form.dailyLimit, 1, 100);
+    if (dailyLimit === null) {
+      setNotice({ tone: 'error', text: '每日上限需为 1–100' });
+      return;
+    }
+    const hourlyPerGroup = parseIntInRange(form.hourlyPerGroup, 1, 100);
+    if (hourlyPerGroup === null) {
+      setNotice({ tone: 'error', text: '每群每小时上限需为 1–100' });
+      return;
+    }
+    const clarifyTimeoutMinutes = parseIntInRange(form.clarifyTimeoutMinutes, 1, 1440);
+    if (clarifyTimeoutMinutes === null) {
+      setNotice({ tone: 'error', text: '澄清超时需为 1–1440 分钟' });
+      return;
+    }
+    const maxClarifyRounds = parseIntInRange(form.maxClarifyRounds, 1, 10);
+    if (maxClarifyRounds === null) {
+      setNotice({ tone: 'error', text: '最大澄清轮次需为 1–10' });
+      return;
+    }
+    const patch: SettingsPatch = {
+      qqDevEnabled: form.enabled,
+      qqDevGroupAllowlist: splitAllowlist(form.groupAllowlistText),
+      qqDevOwnerOpenIds: splitAllowlist(form.ownerAllowlistText),
+      qqDevAutoMergeEnabled: form.autoMergeEnabled,
+      // Phase C is meaningless without auto merge; never persist it standalone.
+      qqDevPhaseCEnabled: form.autoMergeEnabled && form.phaseCEnabled,
+      qqDevMaxRuntimeMinutes: maxRuntimeMinutes,
+      qqDevDailyLimit: dailyLimit,
+      qqDevHourlyPerGroup: hourlyPerGroup,
+      qqDevClarifyTimeoutMinutes: clarifyTimeoutMinutes,
+      qqDevMaxClarifyRounds: maxClarifyRounds,
+    };
+    setSaving(true);
+    setNotice(null);
+    try {
+      await api.updateSettings(patch);
+      setNotice({ tone: 'success', text: '开发设置已保存' });
+      settings.reload();
+    } catch (reason) {
+      setNotice({ tone: 'error', text: toApiError(reason).message });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (settings.loading && !form) {
+    return (
+      <Card>
+        <div className="card-head">
+          <div>
+            <h2 className="card-title">自动开发</h2>
+          </div>
+        </div>
+        <ListSkeleton rows={4} />
+      </Card>
+    );
+  }
+
+  if (settings.error) {
+    return (
+      <Card>
+        <div className="card-head">
+          <div>
+            <h2 className="card-title">自动开发</h2>
+          </div>
+          <Pill meta={{ label: '不可用', tone: 'gray' }} />
+        </div>
+        <Notice tone="warning" title="开发设置暂不可用">
+          {settings.error.message}
+        </Notice>
+        <div className="card-foot">
+          <span className="muted mono">GET /api/settings</span>
+          <Button variant="secondary" icon="refresh" onClick={settings.reload}>
+            重新检查
+          </Button>
+        </div>
+      </Card>
+    );
+  }
+
+  const recentJobs = jobs.data?.jobs ?? [];
+
+  return (
+    <Card>
+      <div className="card-head">
+        <div>
+          <h2 className="card-title">自动开发</h2>
+        </div>
+        <div className="card-head-actions">
+          <Button
+            variant="secondary"
+            icon="refresh"
+            onClick={() => {
+              settings.reload();
+              jobs.reload();
+            }}
+          >
+            刷新
+          </Button>
+          <Button variant="primary" icon="check" loading={saving} disabled={!form} onClick={() => void handleSave()}>
+            保存开发设置
+          </Button>
+        </div>
+      </div>
+
+      {notice ? (
+        <Notice tone={notice.tone} onDismiss={() => setNotice(null)}>
+          {notice.text}
+        </Notice>
+      ) : null}
+
+      {form ? (
+        <div className="form-grid">
+          <div className="row row-static">
+            <span className="row-main">
+              <span className="row-title">启用自动开发</span>
+            </span>
+            <Toggle
+              checked={form.enabled}
+              onChange={(enabled) => setForm({ ...form, enabled })}
+              label="启用自动开发"
+            />
+          </div>
+
+          <Field
+            label="允许群 group_openid"
+            hint={
+              <InfoTip
+                label="允许群说明"
+                tip="每行一个 group_openid；留空表示拒绝所有群。开发功能与群白名单相互独立。"
+              />
+            }
+          >
+            <TextArea
+              value={form.groupAllowlistText}
+              rows={3}
+              placeholder={'group_openid（每行一个）'}
+              onChange={(event) => setForm({ ...form, groupAllowlistText: event.target.value })}
+            />
+          </Field>
+
+          <Field
+            label="允许群主 member_openid"
+            hint={
+              <InfoTip
+                label="允许群主说明"
+                tip="每行一个 member_openid；留空表示拒绝所有群主。只有群主（owner）可发起开发。"
+              />
+            }
+          >
+            <TextArea
+              value={form.ownerAllowlistText}
+              rows={3}
+              placeholder={'member_openid（每行一个）'}
+              onChange={(event) => setForm({ ...form, ownerAllowlistText: event.target.value })}
+            />
+          </Field>
+
+          <div className="row row-static">
+            <span className="row-main">
+              <span className="row-title">
+                自动合并
+                <InfoTip
+                  label="自动合并后果"
+                  tone="warning"
+                  tip="开启后通过的改动会 ff 合并到 main、重启服务并 push main；失败时自动回滚。"
+                />
+              </span>
+            </span>
+            <Toggle
+              checked={form.autoMergeEnabled}
+              onChange={(autoMergeEnabled) =>
+                setForm({
+                  ...form,
+                  autoMergeEnabled,
+                  phaseCEnabled: autoMergeEnabled ? form.phaseCEnabled : false,
+                })
+              }
+              label="自动合并"
+            />
+          </div>
+
+          <div className="row row-static">
+            <span className="row-main">
+              <span className="row-title">
+                Phase C
+                <InfoTip
+                  label="Phase C 后果"
+                  tone="warning"
+                  tip="允许 M/L、additive 迁移与前端构建产物自动上线；受保护路径仍只出分支。"
+                />
+              </span>
+            </span>
+            <Toggle
+              checked={form.phaseCEnabled}
+              disabled={!form.autoMergeEnabled}
+              onChange={(phaseCEnabled) => setForm({ ...form, phaseCEnabled })}
+              label="Phase C"
+            />
+          </div>
+
+          <div className="form-grid two">
+            <Field label="单任务最长（分钟）" hint="1–1440">
+              <TextInput
+                inputMode="numeric"
+                value={form.maxRuntimeMinutes}
+                onChange={(event) => setForm({ ...form, maxRuntimeMinutes: event.target.value })}
+              />
+            </Field>
+            <Field label="每日上限" hint="1–100">
+              <TextInput
+                inputMode="numeric"
+                value={form.dailyLimit}
+                onChange={(event) => setForm({ ...form, dailyLimit: event.target.value })}
+              />
+            </Field>
+          </div>
+
+          <div className="form-grid two">
+            <Field label="每群每小时" hint="1–100">
+              <TextInput
+                inputMode="numeric"
+                value={form.hourlyPerGroup}
+                onChange={(event) => setForm({ ...form, hourlyPerGroup: event.target.value })}
+              />
+            </Field>
+            <Field label="澄清超时（分钟）" hint="1–1440">
+              <TextInput
+                inputMode="numeric"
+                value={form.clarifyTimeoutMinutes}
+                onChange={(event) =>
+                  setForm({ ...form, clarifyTimeoutMinutes: event.target.value })
+                }
+              />
+            </Field>
+          </div>
+
+          <div className="form-grid two">
+            <Field label="最大澄清轮次" hint="1–10">
+              <TextInput
+                inputMode="numeric"
+                value={form.maxClarifyRounds}
+                onChange={(event) => setForm({ ...form, maxClarifyRounds: event.target.value })}
+              />
+            </Field>
+          </div>
+        </div>
+      ) : null}
+
+      <div className="qq-section">
+        <p className="qq-section-title">最近任务</p>
+        {jobs.loading ? (
+          <ListSkeleton rows={2} />
+        ) : jobs.error ? (
+          <div className="qq-log-error">
+            <Notice tone="warning" title="开发任务暂不可用">
+              {jobs.error.message}
+            </Notice>
+            <Button size="sm" variant="secondary" icon="refresh" onClick={jobs.reload}>
+              重试
+            </Button>
+          </div>
+        ) : recentJobs.length === 0 ? (
+          <EmptyState icon="sparkle" title="还没有开发任务" />
+        ) : (
+          <div className="qq-command-list">
+            {recentJobs.map((job) => (
+              <div className="qq-command" key={job.id}>
+                <div className="qq-command-head">
+                  <span className="qq-command-time">#{job.id}</span>
+                  <span className="qq-command-badges">
+                    <Pill meta={devStatusMeta(job.status)} dot={false} />
+                    {job.risk ? (
+                      <Pill
+                        meta={{ label: job.risk, tone: job.risk === 'high' ? 'red' : 'gray' }}
+                        dot={false}
+                      />
+                    ) : null}
+                  </span>
+                </div>
+                <p className="qq-command-text">
+                  {job.title || job.requestText || `任务 #${job.id}`}
+                </p>
+                <div className="qq-command-meta">
+                  {job.branch ? <span className="mono">{job.branch}</span> : null}
+                  <span>更新 {formatRelative(job.updatedAt || job.createdAt)}</span>
+                </div>
+                <div className="qq-test-actions">
+                  <Button size="sm" variant="secondary" onClick={() => void openDetail(job.id)}>
+                    查看
+                  </Button>
+                  {DEV_ACTIVE_STATUSES.has(job.status) ? (
+                    <Button
+                      size="sm"
+                      variant="destructive"
+                      loading={cancelling === job.id}
+                      disabled={cancelling !== null}
+                      onClick={() => void handleCancel(job)}
+                    >
+                      取消
+                    </Button>
+                  ) : null}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <Sheet
+        open={detailId !== null}
+        onClose={closeDetail}
+        title={`开发任务 #${detailId ?? ''}`}
+        wide
+      >
+        {detailLoading ? (
+          <ListSkeleton rows={4} />
+        ) : detailError ? (
+          <Notice tone="error" title="任务详情加载失败">
+            {detailError}
+          </Notice>
+        ) : detail ? (
+          <div className="form-grid">
+            <div className="qq-status-line">
+              <Pill meta={devStatusMeta(detail.job.status)} dot={false} />
+              <span className="mono">{detail.job.branch || '未创建分支'}</span>
+              <span>更新 {formatRelative(detail.job.updatedAt || detail.job.createdAt)}</span>
+              {detail.job.verifyLevel ? <span>验收 {detail.job.verifyLevel}</span> : null}
+            </div>
+
+            {detail.job.error ? (
+              <Notice tone="warning" title="错误">
+                {detail.job.error}
+              </Notice>
+            ) : null}
+
+            {detail.job.brief ? (
+              <div className="form-grid">
+                {DEV_BRIEF_FIELDS.map(({ key, label }) =>
+                  detail.job.brief && detail.job.brief[key] ? (
+                    <div key={key}>
+                      <p className="field-label">{label}</p>
+                      <p className="qq-command-text">{detail.job.brief[key]}</p>
+                    </div>
+                  ) : null,
+                )}
+              </div>
+            ) : (
+              <p className="muted">尚未生成 brief</p>
+            )}
+
+            <div>
+              <p className="qq-section-title">澄清问题（{detail.questions.length}）</p>
+              {detail.questions.length === 0 ? (
+                <p className="muted">无</p>
+              ) : (
+                detail.questions.map((question) => (
+                  <div className="qq-reply" key={question.sortOrder}>
+                    <p className="qq-reply-text">{question.question}</p>
+                    <div className="qq-reply-meta">
+                      <span>{question.answer ? `答：${question.answer}` : '待回答'}</span>
+                      {question.answeredAt ? (
+                        <span>{formatRelative(question.answeredAt)}</span>
+                      ) : null}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div>
+              <p className="qq-section-title">事件</p>
+              {detail.events.length === 0 ? (
+                <p className="muted">无</p>
+              ) : (
+                detail.events.slice(-20).map((event) => (
+                  <div className="qq-reply" key={event.id}>
+                    <div className="qq-reply-meta">
+                      <span>{event.kind}</span>
+                      <span>{formatRelative(event.createdAt)}</span>
+                    </div>
+                    <p className="qq-reply-text">{event.message || '—'}</p>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        ) : null}
+      </Sheet>
+    </Card>
+  );
+}
+
 export function SettingsPage() {
   const { admin, logout } = useSession();
   const settings = useAsyncData(() => api.getSettings(), []);
@@ -1248,6 +1803,7 @@ export function SettingsPage() {
   const [loggingOut, setLoggingOut] = useState(false);
   const { flash, showFlash } = useFlash();
   const [tab, setTab] = useState<SettingsTabId>(() => settingsTabFromHash());
+  const tabListRef = useRef<HTMLElement | null>(null);
 
   // Keep the tab in sync with browser back/forward + manual hash edits.
   useEffect(() => {
@@ -1255,6 +1811,13 @@ export function SettingsPage() {
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
+
+  // On narrow screens the tab bar scrolls horizontally; keep the active tab in
+  // view after mount and on every switch (desktop layout is unaffected).
+  useEffect(() => {
+    const active = tabListRef.current?.querySelector<HTMLElement>('[data-active="true"]');
+    active?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [tab]);
 
   const selectTab = (next: SettingsTabId) => {
     setTab(next);
@@ -1399,9 +1962,11 @@ export function SettingsPage() {
         title="设置"
         className="settings-sticky-header"
         actions={
-          <Button variant="primary" icon="check" loading={saving} disabled={!form} onClick={() => void handleSave()}>
-            保存设置
-          </Button>
+          tab === 'dev' ? undefined : (
+            <Button variant="primary" icon="check" loading={saving} disabled={!form} onClick={() => void handleSave()}>
+              保存设置
+            </Button>
+          )
         }
       />
 
@@ -1413,7 +1978,7 @@ export function SettingsPage() {
         </Notice>
       ) : null}
 
-      <nav className="segmented settings-tabs" role="tablist" aria-label="设置分类">
+      <nav className="segmented settings-tabs" role="tablist" aria-label="设置分类" ref={tabListRef}>
         {SETTINGS_TABS.map((item, index) => (
           <button
             key={item.id}
@@ -1715,6 +2280,16 @@ export function SettingsPage() {
         hidden={tab !== 'qq'}
       >
         <QqBotCard />
+      </div>
+
+      <div
+        role="tabpanel"
+        id="settings-panel-dev"
+        aria-labelledby="settings-tab-dev"
+        className="settings-panel"
+        hidden={tab !== 'dev'}
+      >
+        <DevAgentCard />
       </div>
 
       <Group header="管理" className="mobile-only">

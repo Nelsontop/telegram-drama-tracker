@@ -20,7 +20,7 @@
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/health` | 存活：`{status, version, schemaVersion, uptimeSeconds, adapter:{mode}, startedAt}` |
+| GET | `/api/health` | 存活：`{status, version, schemaVersion, uptimeSeconds, adapter:{mode}, startedAt, build:{commit,startedAt}, worker:{lastTickAt}}`；`build.commit` 优先 `APP_BUILD_COMMIT`，否则 git HEAD，可为 `null` |
 | GET | `/api/health/ready` | 就绪：`{status, schemaVersion, checks:{database, frontendBuilt, mediaVisible}}` |
 | GET | `/api/events` | SSE，事件体为 `AppEvent`（`server/src/events.ts`） |
 | GET | `/api/events/recent?limit=50` | `{events: AppEvent[]}` |
@@ -305,10 +305,12 @@ React 19 + Vite，`web/` 目录，API 客户端统一放 `web/src/api.ts`（自�
 
 ---
 
-## 10. Dev Agent（QQ 群主自动开发，Slice 1：准入 / 状态机 / 澄清）
+## 10. Dev Agent（QQ 群主自动开发，Slice 1 + 2A + 2B）
 
-契约来源：`docs/implementation/qq-dev-agent-plan.md`。Slice 1 只实现准入、任务状态机与澄清；
-**不实现** clone/worktree、沙箱执行、finalizer、自动合并/重启/push。
+契约来源：`docs/implementation/qq-dev-agent-plan.md`。Slice 1 实现准入、任务状态机与澄清；
+Slice 2A 实现**可注入执行器 + 独立 clone + diff 策略 + 确定性验收 + push 分支**；
+Slice 2B1/2B2 实现 bwrap 沙箱、模型凭据代理、真实 OpenCode 驱动、judge-loop 兜底与生产接线。
+**仍不实现** finalizer、自动合并/重启/push main（`autoMerge` 固定 false，Phase A 只出分支）。
 
 ### 10.1 迁移 026 与表
 
@@ -332,14 +334,24 @@ React 19 + Vite，`web/` 目录，API 客户端统一放 `web/src/api.ts`（自�
 
 ```text
 received -> clarifying -> queued -> provisioning -> running -> testing
+testing -> branch_ready (Phase A 终态：分支已推送，不合并/不重启)
 testing -> merging -> restarting -> verifying -> pushing -> succeeded
+verifying -> pushing -> succeeded | push_failed
+restarting/verifying -> deploy_failed
+finalizer lost -> deploy_interrupted -> verifying | rolling_back
 any(active) -> blocked | superseded | cancelled | timed_out | failed | paused
 merging/restarting/verifying -> rolling_back -> rolled_back | rollback_failed
-process lost -> interrupted -> queued | failed
+process lost -> interrupted -> queued(有限重试) | failed
 ```
 
-终态不可再迁移。Slice 1 只产生 `received`/`clarifying`/`queued`/`paused`/`cancelled`；
-`queued` 等待 Slice 2 执行器。
+终态（`succeeded`/`push_failed`/`deploy_failed`/`branch_ready`/`blocked`/`superseded`/
+`cancelled`/`timed_out`/`failed`/`paused`/`rolled_back`/`rollback_failed`）不可再迁移。
+`deploy_interrupted` 是可恢复状态（阻止新任务，重新验证健康后才能继续）。
+Slice 1 只产生 `received`/`clarifying`/`queued`/`paused`/`cancelled`；Slice 2A 产生
+`provisioning`/`running`/`testing`/`branch_ready`/`failed`/`timed_out`/`interrupted`；
+Slice 3A 扩展 `push_failed`/`deploy_failed`/`deploy_interrupted`；Slice 3B1 接上
+`testing → merging → restarting`（自动合并成功只到 `restarting`，重启/健康/push main 由
+finalizer 负责），预检失败落 `blocked`/`superseded`，finalizer 启动失败落 `deploy_failed`。
 
 ### 10.2 设置
 
@@ -350,8 +362,8 @@ process lost -> interrupted -> queued | failed
 | `qqDevEnabled` | `false` | 总开关 |
 | `qqDevGroupAllowlist` | `[]` | 群白名单；**空 = 拒绝** |
 | `qqDevOwnerOpenIds` | `[]` | 群主白名单；**空 = 拒绝** |
-| `qqDevAutoMergeEnabled` | `false` | Slice 2/3 使用 |
-| `qqDevPhaseCEnabled` | `false` | Slice 5 使用 |
+| `qqDevAutoMergeEnabled` | `false` | Phase B/C 自动合并总闸（false = 只出分支） |
+| `qqDevPhaseCEnabled` | `false` | true = Phase C（允许 M/L、additive migration、前端产物） |
 | `qqDevMaxRuntimeMinutes` | `60` | 执行 wall clock |
 | `qqDevDailyLimit` | `3` | 每群最近 24h 任务上限 |
 | `qqDevHourlyPerGroup` | `1` | 每群每小时任务上限 |
@@ -393,6 +405,9 @@ process lost -> interrupted -> queued | failed
 - `member_openid` 不在 `qqDevOwnerOpenIds`（空表 → 全部拒绝）。
 - `memberRole !== 'owner'`（`admin`/`member`/`unknown` 全部拒绝）。
 - 已有活跃任务（全局 1 个；同群也只能 1 个）。
+- 上一次自动上线未收尾：存在 `push_failed`/`rollback_failed`/`deploy_interrupted`
+  （`findBlockingDevJob()`）→ 新 brief 固定回复
+  `上一次自动上线未收尾，请先处理任务 #<id>。`，不创建任务。
 - 每群每小时 / 最近 24h 任务数超过设置。
 - LLM 未启用/无 key/调用失败 → 固定回复
   `开发需求分析未启用或不可用，请先在设置中启用 LLM 后重试`，不猜测需求。
@@ -429,3 +444,299 @@ process lost -> interrupted -> queued | failed
 `status/clarifyRound/clarifyExpiresAt/brief/risk/createdAt/...`。QQ 取消 `/dev 停止`
 与网页取消共用 `cancelJob`。
 
+### 10.7 Slice 2A 执行器（只出分支）
+
+模块与契约：
+
+- `services/dev/git.ts`：`resolveRepoInfo`（从 cwd/`import.meta.dirname` 上溯读 `origin`）、
+  `cloneJobRepo`（`clone --no-hardlinks` → `fetch origin main` → `checkout -B auto/<id> origin/main`，
+  返回 `baseSha`）、`cloneLocalBranch`（验收用第二个 clone）、`headSha`/`isClean`（含 untracked）/
+  `diffFiles`/`diffText`/`commitCount`/`pushBranch`/`fetchOrigin`。全部 `spawn` 参数数组，无 shell；
+  失败返回 `{code,message,stderrTail,exitCode}`，stderr 只保留尾部。
+- `services/dev/policy.ts`：`evaluateDiff({files,diffText,baseRef})` → `{ok,branchOnly,violations,reasons}`。
+  - 禁止：`.env*`、`data/**`、`logs/**`、依赖锁文件、`package.json` 的
+    `dependencies/devDependencies`、删除/修改已有迁移、`DROP TABLE/COLUMN`、`DELETE FROM`、
+    `TRUNCATE`、疑似密钥（`sk-`、`gho_`、私钥、`APP_SESSION_SECRET`、QQ/LLM key）。
+  - `branchOnly`：`services/qq/**`、`services/dev/**`、`routes/auth.ts`、`services/settings.ts`、
+    `routes/settings.ts`、认证/权限、依赖、迁移。
+  - 上限：40 文件 / 3000 changed lines。
+- `services/dev/verify.ts`：`selectVerification(files)` 按 `AGENTS.md §7.2` 返回 S/M/L 与
+  `server/test/**` 列表；app.ts、db/index.ts、testing、迁移、package.json、未知路径 → L。
+  `runVerification({cwd,files,logDir,runner})` 在**全新 branch-tip clone** 上顺序执行：
+  S/M `node --test --test-concurrency=1 <files>` + `npx tsc --noEmit`（前端改动再加
+  `npm run build:web`）；L `npm test` + tsc +（前端）build:web。每命令 stdout/stderr 写入
+  `<logDir>/<name>.log`；`runner` 可注入，测试不跑真实套件。
+- `services/dev/runner.ts`：`runDevJob(jobId, deps)` 注入 git/agent/verify/notify/clock/workspaceRoot。
+  流程：claim → provisioning → clone/base → 写 `brief.md`（clone 外）→ running → agentRunner →
+  commit/clean 校验 → policy → testing → verify clone + 验收 → push `auto/<id>` → `branch_ready`。
+  记录 `branch/base_sha/head_sha/worktree_path/verify_level/log_path/error`；取消/超时在每个阶段
+  前检查，agent 运行期间每秒轮询 DB（取消即 `AbortSignal`；同时 `heartbeatJob` 续租），
+  超时按 `qqDevMaxRuntimeMinutes` 标记 `timed_out`。默认 workspace 为
+  `os.tmpdir()/drama-tracker-dev/<jobId>`（**不在 live 仓库/`data/` 内**，重启后按 lease 重排队重 clone）；
+  验收 clone 会 symlink 共享 `node_modules` 后再跑 S/M/L。`runDevJob` 直接调用时默认 agent 仍是
+  `disabledAgentRunner`；生产 worker 注入 `realDevAgentRunner`。`autoMerge` 固定 false（即使设置打开）。
+- `workers/dev-worker.ts`：`registerTickHandler('dev', tick)` 自动加载。`qqDevEnabled=false` 立即返回；
+  过期澄清 → `paused`；过期 lease → `interrupted` → 重排（最多 2 次）或 `failed`；
+  无执行中任务时领取一个 `queued`，`void runDevJob()` 后立即返回（in-process in-flight 集合防重）。
+  `agentRunner` 解析顺序：`overrides.agentRunner` → `overrides.runner.agentRunner` →
+  `realDevAgentRunner`（bwrap + OpenCode）。
+- 通知：`branch_ready/failed/paused/timed_out` 写对应 `qq_commands.final_reply_text` +
+  `final_reply_state='pending'`，复用现有 flusher；不直接 import `workflow.ts`；文案只带任务号。
+- 设置：`updateSettings` 写入后在**同一事务外**清空并重建 cache，两个白名单从独立表重新读取，
+  因此 PUT/GET 不会回显重复/空项。
+
+
+### 10.8 Slice 2B1/2B2：bwrap 沙箱 / 模型凭据代理 / OpenCode 真实驱动
+
+契约来源：`docs/implementation/qq-dev-agent-plan.md` §6。2B2 完成真机冒烟、
+judge-loop fallback 与生产默认接线；`autoMerge` 仍固定 false，Phase A 只出分支。
+
+#### `services/dev/sandbox.ts`
+
+- `buildBwrapArgs(input)` → `string[]`（完整 bwrap argv，含 `--` 后的 command/args）。
+  - 命名空间：`--die-with-parent --unshare-pid --unshare-uts --unshare-ipc`；
+    **不包含 `--unshare-net`**（模型 API 需要网络，凭据由本地代理隔离）。
+  - 只读绑定：存在的 `/usr` `/bin` `/lib` `/lib64` `/sbin`、`/etc/ssl`、必要的
+    `/etc` 文件（resolv.conf/hosts/passwd/group/nsswitch.conf/ld.so.cache/ld.so.conf/
+    openssl.cnf/localtime）、node 与 opencode 二进制及其目录、`extraRoPaths`。
+  - 可写绑定：`jobRepo`（rw）、`jobHome`（rw）；`nodeModules` 以 ro 挂到
+    `<jobRepo>/node_modules`（生产 runner 绑定 live `node_modules`）。
+  - 环境：`--clearenv` + 固定白名单，`HOME`/`XDG_CONFIG_HOME`/`XDG_DATA_HOME`/
+    `XDG_CACHE_HOME`/`TMPDIR` 强制指向 `jobHome`；调用方 env 不能覆盖这些键。
+  - 保护：`assertSafeBindSource()` **显式拒绝**根目录、整个 home、包含/位于 live 仓库的路径、
+    live `data/`/`logs/`/`artifacts/`、`~/.ssh`、`~/.config/gh`、`~/.config/opencode`、
+    `~/.local/share/opencode`、`~/.local/state/opencode`；唯一例外是 live
+    `node_modules`（按计划只读挂载）。symlink 会先 realpath 再判定。
+- `runInSandbox(input)` → `{ok, exitCode, signal, timedOut, cancelled, durationMs,
+  logPath, spawnError, sandboxUnavailable, outputTail}`；bwrap 以 `detached` 进程组启动，
+  超时/`AbortSignal` 取消时 `SIGKILL(-pid)`；stdout+stderr 流式写入 `<logDir>/<logName>`，
+  header 中 `--setenv` 的值替换为 `***`。bwrap 自身失败（`bwrap:`/namespace/uid-map/ENOENT）
+  → `sandboxUnavailable=true`，不会伪装成 `opencode_exit_N`。
+- `detectBwrapSupport()` → `{available, code: 'sandbox_unavailable'|null, reason}`；
+  测试/runner 据此给出结构化 `sandbox_unavailable` 并 skip 需要沙箱的用例。
+
+#### `services/dev/llm-proxy.ts`
+
+- `startDevLlmProxy({upstreamBaseUrl, apiKey, model, sessionId?, maxBodyBytes?,
+  headerTimeoutMs?, maxDurationMs?, fetchImpl?})` →
+  `{baseUrl: 'http://127.0.0.1:<port>/v1', token, port, close()}`。
+- 鉴权：`Authorization: Bearer <jobToken>`（constant-time）；缺失/错误 → `401`。
+- 路由：`POST /v1/chat/completions`（JSON 与 SSE 透传到
+  `<upstreamBaseUrl>/chat/completions`）、`GET /v1/models`（返回 `model`）、其它 `404`。
+- 上游头：`Authorization: Bearer <真实 key>`、`User-Agent: drama-tracker-dev-agent/1.0`；
+  host 以 `opencode.ai` 结尾时附加 `x-opencode-session`（job 级稳定 UUID，非密钥）。
+- 限制：请求体默认 2MiB（超限 413）、上游首字节 60s、单请求硬上限 20min；
+  上游失败只回 `{error:{message:'upstream_error'|'upstream_unavailable'}}`；
+  不记录请求体/真实 key，`token !== apiKey`。
+- `close()` 关闭监听、abort 在途上游请求。
+
+#### `services/dev/agent-config.ts`
+
+`writeAgentConfig(configDir, input)` 写入 `opencode.json`（mode 0600）与 `brief.md`：
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "devproxy/<modelKey>",
+  "default_agent": "dev-autopilot",
+  "update": "disable",
+  "providers": {
+    "devproxy": {
+      "name": "Dev Proxy",
+      "env": ["DEV_AGENT_LLM_KEY"],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "<proxy baseUrl>" },
+      "models": { "<modelKey>": { "modelID": "<real model>", "name": "<real model>" } }
+    }
+  },
+  "agents": {
+    "dev-autopilot": {
+      "description": "Repo dev autopilot",
+      "mode": "primary",
+      "system": "<brief + AGENTS.md 边界>",
+      "permissions": [
+        {"action":"edit","resource":"*","effect":"allow"},
+        {"action":"shell","resource":"git push *","effect":"deny"},
+        {"action":"shell","resource":"systemctl *","effect":"deny"},
+        {"action":"shell","resource":"gh *","effect":"deny"},
+        {"action":"shell","resource":"sudo *","effect":"deny"},
+        {"action":"webfetch","resource":"*","effect":"deny"},
+        {"action":"websearch","resource":"*","effect":"deny"}
+      ]
+    }
+  }
+}
+```
+
+- 文件里只有代理地址与 `DEV_AGENT_LLM_KEY` 的 **env 名**，没有真实 key，也不写 job token 值。
+- 配置必须写到 `<jobHome>/.config/opencode/opencode.json`（沙箱内唯一可写且已挂载的位置），
+  runner 设 `XDG_CONFIG_HOME=<jobHome>/.config`、`OPENCODE_CONFIG=<jobHome>/.config/opencode/opencode.json`；
+  不得指向 `jobHome` 之外的路径。
+- `brief.md` 含目标/现状/期望/验收标准/范围外/风险 + 必须遵守 AGENTS.md、完成后 commit
+  到当前分支、不要 push/restart。
+
+#### `services/dev/agent.ts`
+
+- `buildOpencodeInvocation({repoDir, configDir, job, goal, briefPath, useGoal?})`：
+  `run --standalone --auto --format json --agent dev-autopilot --title dev-<id> "<message>"`；
+  `useGoal !== false` 时 message 为 `/goal <objective>`；objective 截断至 4000 字符。
+- `createDevAgentRunner(deps)`：
+  1. 先 `detectBwrapSupport()`；不可用直接 `{ok:false,error:'sandbox_unavailable'}`（不启动代理）；
+  2. `loadQqLlmConfig()` → 起每 job 代理 → 在 `<jobHome>/.config/opencode` 写配置/brief；
+  3. `/goal` 首轮（`run --standalone --auto --format json --agent dev-autopilot --title dev-<id>`）；
+  4. 用 `judgeAgentProgress({repoDir, baseSha})` 判定：`base..HEAD` 有新提交且
+     `git status --porcelain` 为空才算完成；
+  5. `/goal` 未完成/未激活 → judge loop：普通 prompt 首轮 + `--session <id>` 续跑，
+     最多 `AGENT_MAX_FALLBACK_ROUNDS=5` 轮；每轮结束都重新判定；任一轮失败/超时/取消立即终止；
+  6. 结构化返回 `mode: 'goal'|'prompt'|'fallback'`、`rounds`、`goalRecognized`、`sessionId`、
+     `exitCode`、`goalExitCode`；无法解析 session id 记 `null`，不阻塞。
+- 真机结论（OpenCode v2.2.5）：`run` **不会激活**内置 GoalPlugin（session 中无 goal 表/状态，
+  `/goal …` 作为普通文本发送），首轮通常直接完成；因此新增 `mode='prompt'` 与
+  `goalRecognized=false`，judge loop 由 `--session` 续跑兜底。
+- 失败语义：`agent_cancelled`、`agent_timeout`、`sandbox_unavailable`、
+  `opencode_exit_<code>`、`goal_incomplete`、spawn/配置错误（经 `sanitizeAgentError`
+  去 key/token/URL）；成功才 `ok:true`，绝不因模型自报完成而通过。
+- 生产接线：worker 默认 `realDevAgentRunner`（真实 bwrap + OpenCode，ro 挂共享
+  `node_modules`）；`qqDevEnabled=false` 时 tick 仍立即返回。
+
+#### 策略/Git 加固（本切片一并落地）
+
+- `git.diffFiles` / `git.diffText` 失败 **抛错**（不再返回空数组/空串）；runner 捕获后
+  直接失败，杜绝“空 diff 被策略放行”。
+- 新迁移只允许 `CREATE TABLE` / `CREATE [UNIQUE] INDEX` / `ALTER TABLE ... ADD COLUMN`；
+  `DROP`/`RENAME`/`DELETE`/`TRUNCATE`/`PRAGMA`/`ATTACH`/`DETACH`/`VACUUM`/`REINDEX`/
+  `UPDATE`/`INSERT`/`REPLACE`/`CREATE TRIGGER|VIEW` 等 → `migration_unsafe`。
+- `package.json` 任何改动 → `package_json_changed`（不再只查依赖段）；锁文件仍
+  `dependency_change`。
+- `data/**`、`logs/**`、`artifacts/**`（含根路径本身）→ `forbidden_path`。
+- `redactCredentials()` 清理 URL userinfo 与 `ghp_/gho_/github_pat_` 形态 token；
+  `toGitError()` 的 message/stderrTail 全部经过脱敏。
+
+### 10.9 Slice 3A：健康身份 / 独立 finalizer / systemd-run 启动器
+
+本切片只提供“可调用能力”，不改 `runner.ts` 的 `autoMerge=false`，不接自动合并。
+
+健康身份：
+
+- `services/build-info.ts`：`getBuildCommit()` 先读 `APP_BUILD_COMMIT`（每次调用都读），
+  否则 `git -C <repo> rev-parse HEAD`（按 repo root 缓存；git 缺失/非仓库/超时返回 `null`）；
+  `resetBuildInfoCacheForTests()` 清缓存。
+- `GET /api/health` 增加：
+  - `build: { commit: string | null, startedAt: string }`（`startedAt` 与顶层一致）
+  - `worker: { lastTickAt: string | null }`（`workers/registry.ts` 每次 tick 完成写入）
+- `GET /api/health/ready` 契约不变。
+
+启动器 `services/dev/deploy.ts`：
+
+- `launchFinalizer({job,repoRoot,dbPath,prevSha,mergeSha,service,port,expectedSchema,env})`
+  → `{ok,unit,argv,error}`。
+- argv（数组，无 shell）：`systemd-run --user --collect --no-block --unit=dev-finalize-<id>
+  --working-directory=<repo> --setenv=XDG_RUNTIME_DIR=… --setenv=DBUS_SESSION_BUS_ADDRESS=…
+  --setenv=HOME=… --setenv=PATH=… <绝对 node> <绝对 scripts/dev-finalizer.mjs>
+  --job-id … --db … --repo … --service … --port … --prev-sha … --merge-sha …
+  --expected-schema … --log <repo>/logs/dev-finalizer-<id>.log`。
+- 可选 env 键（存在才传）：`SSH_AUTH_SOCK`、`GIT_SSH_COMMAND`、`LANG`。
+- `runner` 可注入；默认 `spawn` 不经过 shell，超时 15s。
+
+独立 finalizer `scripts/dev-finalizer.mjs`：
+
+- 纯 ESM，不 import `server/src`；`runFinalizer(deps)` 注入
+  `runCommand/health/sleep/now/getJob/updateJob/notify/disableDev/readMarker/writeMarker/log/readFailureTail`。
+- 幂等：`dev_jobs.status` 终态或 `artifacts/dev-jobs/<id>/finalizer.json`
+  （`state=done`，或 `state=running` 且 marker 内 `pid` 仍存活）→ 返回 `skipped`。
+  `state=running` 但 pid 不存在/超时 → 可接管，不永久 skip（Slice 3B1）。
+- 顺序：`systemctl --user stop → reset-failed → start`；90s/2s 轮询 health + ready。
+  新代码 `build.commit === merge_sha`；旧代码无 `build.commit` 时要求
+  `startedAt >= 本次启动 - 1s` 且 `schemaVersion === expected-schema`。
+- 健康通过：`git -C repo push origin HEAD:main`（`GIT_TERMINAL_PROMPT=0`，绝对 git，
+  最多 3 次）→ `git ls-remote` 校验远程 SHA → `succeeded`；失败 `push_failed`，不回滚。
+- 健康失败：`stop → reset-failed → git reset --hard prev_sha → start` → 旧代码健康 →
+  `rolled_back`；失败 → `rollback_failed` + `app_settings.qqDevEnabled='0'`，
+  随后 `systemctl --user restart <service>` 重载设置缓存；重启失败则 `stop` 保证
+  kill switch 生效（Slice 3B1）。
+- 通知：写 `qq_commands.final_reply_text` + `final_reply_state='pending'`
+  （`final_reply_sent=0` 时），文案固定、无路径/URL。
+- 日志：`logs/dev-finalizer-<id>.log` + `artifacts/dev-jobs/<id>/finalizer.log`；
+  失败原因取 `logs/app.log` 尾部；所有日志/错误经 `redactSensitive`。
+
+### 10.10 Slice 3B1：Phase B/C 自动合并、G1 阻断与部署恢复
+
+自动合并门槛（`runner.ts` `decideAutoMerge()`）：
+
+| 设置 | 允许范围 | 其余情况 |
+| --- | --- | --- |
+| `qqDevAutoMergeEnabled=false` | 不合并 | `branch_ready` + 事件 `auto_merge_disabled` |
+| `true` + `qqDevPhaseCEnabled=false` | `verify.level` ∈ S/M、无 `db/migrations/**`、无 `web/src/**`/`public/**`、`policy.branchOnly=false` | `branch_ready` + 事件 `phase_c_required`（带 `reasons`） |
+| `true` + `qqDevPhaseCEnabled=true` | 上述 + M/L + additive migration + 前端产物 | `policy.branchOnly` 且非“仅迁移” → `branch_ready` + 事件 `branch_only` |
+
+合并前预检（全部失败都保留分支并写终态事件/通知）：
+
+- 全局合并锁：`app_settings.devMergeLock`，单条 UPSERT 原子 claim（值
+  `<expiresAt ISO>|<owner>`，`devMergeLockMs` 默认 10 分钟）；忙 → `blocked`
+  （`merge_lock_busy`），结束一律释放自己的租约。
+- `git status --porcelain --untracked-files=normal` 为空；无法读取 → `blocked`
+  （`live_status_unknown`）；有输出 → `blocked`（`live_dirty`）。
+- `git fetch origin main` 后 `live HEAD === origin/main === base_sha`；
+  `origin/main !== base_sha` → `superseded`；`live HEAD !== origin/main` → `blocked`
+  （`live_head_mismatch`）。
+- `git fetch origin auto/<id>` 后 `FETCH_HEAD === head_sha`，否则 `blocked`
+  （`branch_tip_mismatch`）。
+- 新增迁移的编号不得与 `origin/main:server/src/db/migrations` 已有编号重复，否则
+  `blocked`（`migration_conflict`）。
+
+合并与交付：
+
+- `git merge --ff-only FETCH_HEAD`（绝不产生 merge commit）→ 记录 `prev_main_sha`/`merge_sha`
+  → 状态 `testing → merging → restarting`；合并非 ff → `blocked`（`merge_not_fast_forward`）。
+- `launchFinalizer({repoRoot,dbPath,prevSha,mergeSha,service,port,expectedSchema})`；
+  默认从 `getRuntime().config` 取 `data/app.db`/port，service 为
+  `APP_SERVICE_NAME ?? drama-tracker.service`，`expectedSchema` 取 diff 中最新新增迁移
+  （无迁移时取当前 `schema_migrations.version`）。
+- 启动失败 → `git reset --hard prev_main_sha`（服务仍跑旧代码）→ `deploy_failed` + 通知；
+  回滚 reset 也失败时错误里明确“需人工处理”。该路径同样清 lease。
+- 成功返回 `{merged:true,status:'restarting'}`；**runner 不 push main、不重启服务**。
+  启动 finalizer 成功后立即 `clearJobLease(jobId)`，把所有权交给进程外 finalizer；
+  `restarting` 不保留执行租约。
+
+部署中断恢复（`dev-worker.ts`）：
+
+- lease 回收只针对 `provisioning/running/testing/merging`（进程内执行器所有）。
+  `restarting/verifying/pushing/rolling_back` **不在**回收集合内：它们的 owner 是 finalizer，
+  只能由下面的 marker 扫描恢复；否则 finalizer 仍存活时也会被 `interrupted → queued`
+  重新执行。
+- 每 tick 扫描 `restarting/verifying/pushing` 且 `updated_at` 超过 10 分钟的 job，
+  读取 `<repo>/artifacts/dev-jobs/<id>/finalizer.json`：
+  - marker 缺失 → `deploy_interrupted`（`finalizer_marker_missing`）+ 事件 + 通知；
+  - `state=running` 且 pid 不存在 → `deploy_interrupted`（`finalizer_pid_missing`）；
+  - `state=running` 且 pid 存活 → 保持不动；
+  - `state=done` 但 DB 未终态 → 只记事件 `deploy_finalizer_done`，交人工。
+- 恢复扫描先于 lease 回收执行，避免把中断的部署重新入队跑 agent；**不自动重跑 finalizer**
+  （防止重复 push main / 重启）。
+
+Finalizer 加固（`scripts/dev-finalizer.mjs`）：
+
+- 启动时校验入参 `merge_sha` 与 `dev_jobs.merge_sha ?? head_sha` 一致；缺失/不一致 →
+  `deploy_interrupted`，不执行任何命令。
+- 健康门禁：`worker.lastTickAt`（兼容 `build.worker.lastTickAt`）60 秒新鲜度。
+  - 新构建（`build.commit === merge_sha`）必须可解析且在 60 秒内；`null`/缺失/不可解析/
+    陈旧 → 健康失败（`worker_stale`），**不 push main**，走回滚。
+  - 仅无 `build.commit` 的旧构建（回滚路径）跳过心跳门槛，保留 `startedAt`/schema 回退。
+- 重启后读取 `systemctl --user show -p MainPID -p NRestarts`：要求 MainPID 变化、
+  NRestarts 增量 ≤ 2（不可用/空输出则跳过并记日志）；失败按部署失败回滚。
+- 回滚失败写 `qqDevEnabled=0` 后重启一次服务重载缓存；重启失败则 `stop`。
+- `running` marker 只在 pid 存活时视为“仍在执行”；陈旧 marker 可接管。
+
+### 10.11 Slice 4：设置页前端接线（自动开发）
+
+设置页新增「自动开发」标签页（`web/src/pages/Settings.tsx` 的 `DevAgentCard`），只调用
+现有接口，无新增服务端路由：
+
+- 读取：`GET /api/settings`（dev 字段可缺省，前端回落默认值）与
+  `GET /api/dev/jobs?limit=10`。
+- 保存：`PUT /api/settings`，仅提交 10 个 `qqDev*` 字段。`qqDevPhaseCEnabled` 在
+  `qqDevAutoMergeEnabled=false` 时强制提交 `false`；白名单沿用“空 = 拒绝”。
+- 任务：展示最近 10 个任务的 `status/title/branch/updatedAt`；`查看` 调
+  `GET /api/dev/jobs/:id` 在 `Sheet` 中显示 `brief/questions/events`（事件最多 20 条）；
+  `取消` 仅对 `DEV_ACTIVE_STATUSES` 显示，调 `POST /api/dev/jobs/:id/cancel`。
+- 旧后端缺少 dev 字段或 dev 路由时：表单回落默认值（关闭、空数组、60/3/1/30/2），
+  任务区显示“开发任务暂不可用”，页面不崩。

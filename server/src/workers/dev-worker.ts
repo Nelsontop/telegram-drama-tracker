@@ -18,6 +18,8 @@
  * ends at `branch_ready`.
  */
 
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
 import { realDevAgentRunner } from '../services/dev/agent.ts';
 import { getSettings } from '../services/settings.ts';
 import {
@@ -25,11 +27,13 @@ import {
   findExecutingJob,
   findExpiredClarifyingJobs,
   findExpiredLeaseJobs,
+  findStaleDeployJobs,
   getJob,
   nextQueuedJob,
   recordEvent,
   transition,
 } from '../services/dev/jobs.ts';
+import { resolveRepoInfo } from '../services/dev/git.ts';
 import { notifyDevJob, type DevNotifier } from '../services/dev/notify.ts';
 import {
   DEV_MAX_ATTEMPTS,
@@ -48,7 +52,17 @@ export interface DevWorkerDeps {
   clock?: () => Date;
   /** Test hook: overrides the in-process in-flight set. */
   onStarted?: (jobId: number) => void;
+  /** Slice 3B1: live repo root for `artifacts/dev-jobs/<id>/finalizer.json`. */
+  repoRoot?: () => string;
+  /** Slice 3B1: marker reader seam (defaults to the artifact file). */
+  readFinalizerMarker?: (jobId: number) => Promise<Record<string, unknown> | null>;
+  /** Slice 3B1: pid liveness seam. */
+  isPidAlive?: (pid: number) => boolean;
+  /** A deploy row older than this is considered abandoned. */
+  deployStaleMs?: number;
 }
+
+const DEFAULT_DEPLOY_STALE_MS = 10 * 60 * 1000;
 
 let overrides: DevWorkerDeps = {};
 const inFlight = new Set<number>();
@@ -80,6 +94,99 @@ export function devWorkerInFlight(): number[] {
 function notifyPaused(job: DevJob, notify: DevNotifier): void {
   const fresh = getJob(job.id) ?? job;
   notify(fresh, 'paused', null);
+}
+
+/* ------------------------------------------- Slice 3B1 deploy recovery */
+
+function defaultPidAlive(pid: number): boolean {
+  if (!Number.isFinite(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM means the process exists but belongs to another user.
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+async function liveRepoRoot(deps: DevWorkerDeps): Promise<string> {
+  if (deps.repoRoot) return deps.repoRoot();
+  const info = await resolveRepoInfo();
+  return info.ok ? info.info.root : process.cwd();
+}
+
+async function readMarkerFile(
+  repoRoot: string,
+  jobId: number,
+): Promise<Record<string, unknown> | null> {
+  const file = path.join(repoRoot, 'artifacts', 'dev-jobs', String(jobId), 'finalizer.json');
+  try {
+    const parsed: unknown = JSON.parse(await readFile(file, 'utf8'));
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Slice 3B1 recovery: a job parked in `restarting`/`verifying`/`pushing` for
+ * longer than the cutoff means the finalizer process is gone.
+ *
+ * These statuses are **not** in the lease-reclaim set (`jobs.ts` only reclaims
+ * `provisioning`/`running`/`testing`): the row's owner is the out-of-process
+ * finalizer, so this marker scan is the only recovery path. That is why it must
+ * run before lease reclaim and must never requeue the job itself.
+ *
+ * The marker decides the outcome; the finalizer is *never* re-run here because
+ * that could duplicate `push main`/restart side effects:
+ *  - marker missing, or `running` with a dead pid → `deploy_interrupted` and
+ *    every new dev brief is blocked until a human resolves it;
+ *  - marker `done` while the row is not terminal → record an event only (the
+ *    finalizer may have finished the deploy but failed to persist the status).
+ */
+async function recoverStaleDeploys(
+  now: Date,
+  notify: DevNotifier,
+  deps: DevWorkerDeps,
+): Promise<void> {
+  const staleMs = Math.max(60_000, deps.deployStaleMs ?? DEFAULT_DEPLOY_STALE_MS);
+  const jobs = findStaleDeployJobs(new Date(now.getTime() - staleMs).toISOString());
+  if (jobs.length === 0) return;
+  const repoRoot = await liveRepoRoot(deps);
+  for (const job of jobs) {
+    const marker = deps.readFinalizerMarker
+      ? await deps.readFinalizerMarker(job.id)
+      : await readMarkerFile(repoRoot, job.id);
+    const markerState = String(marker?.state ?? '');
+    if (marker && markerState === 'done') {
+      recordEvent(job.id, 'deploy_finalizer_done', 'finalizer 已结束但任务状态未更新，交由人工核对', {
+        finalizerStatus: marker.status ?? null,
+      });
+      continue;
+    }
+    const pid = Number(marker?.pid ?? Number.NaN);
+    const alive =
+      Number.isFinite(pid) && pid > 0 ? (deps.isPidAlive ?? defaultPidAlive)(pid) : false;
+    if (marker && markerState === 'running' && alive) continue;
+
+    const reason = !marker
+      ? 'finalizer_marker_missing'
+      : markerState === 'running'
+        ? 'finalizer_pid_missing'
+        : 'finalizer_marker_state_unknown';
+    try {
+      transition(job.id, 'deploy_interrupted', { error: reason });
+    } catch {
+      // A concurrent finalizer may have just written a terminal state.
+      continue;
+    }
+    recordEvent(job.id, 'deploy_interrupted', 'finalizer 进程已消失，live 状态未知，需人工处理', {
+      reason,
+      markerState: marker ? markerState || null : null,
+      previousStatus: job.status,
+    });
+    notify(getJob(job.id) ?? job, 'failed', '上一次自动上线未收尾，请先处理该任务');
+  }
 }
 
 function reclaimExpired(job: DevJob, notify: DevNotifier): void {
@@ -131,7 +238,18 @@ export async function devTick(): Promise<void> {
     }
   }
 
+  // Must run before lease reclaim: otherwise an abandoned deploy job would be
+  // requeued as `interrupted` and the agent would run again on stale code.
+  await recoverStaleDeploys(now, notify, overrides);
+
   for (const job of findExpiredLeaseJobs(stamp)) {
+    // A job executing inside this same process keeps its row fresh via the
+    // runner's heartbeat, but a long verification/merge step can outlive the
+    // lease on a stalled tick. Reclaiming it here would requeue work that is
+    // still running and let a second executor start on the same branch. The
+    // in-memory set is authoritative for this process; expiry only means the
+    // owner is gone for jobs we are *not* running.
+    if (inFlight.has(job.id)) continue;
     reclaimExpired(job, notify);
   }
 

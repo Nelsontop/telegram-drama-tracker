@@ -101,6 +101,17 @@ export interface AppSettings {
   networkProxyHost?: string;
   networkProxyPort?: number | null;
   networkProxyProtocol?: 'socks5' | 'http' | string;
+  /** Dev agent settings (additive; older backends omit them, UI defaults apply). */
+  qqDevEnabled?: boolean;
+  qqDevGroupAllowlist?: string[];
+  qqDevOwnerOpenIds?: string[];
+  qqDevAutoMergeEnabled?: boolean;
+  qqDevPhaseCEnabled?: boolean;
+  qqDevMaxRuntimeMinutes?: number;
+  qqDevDailyLimit?: number;
+  qqDevHourlyPerGroup?: number;
+  qqDevClarifyTimeoutMinutes?: number;
+  qqDevMaxClarifyRounds?: number;
   storage?: {
     downloads?: StorageDiagnosis;
     media?: StorageDiagnosis;
@@ -121,6 +132,17 @@ export interface SettingsPatch {
   networkProxyHost?: string;
   networkProxyPort?: number | null;
   networkProxyProtocol?: 'socks5' | 'http';
+  /** Dev agent settings; ignored by older backends without the dev feature. */
+  qqDevEnabled?: boolean;
+  qqDevGroupAllowlist?: string[];
+  qqDevOwnerOpenIds?: string[];
+  qqDevAutoMergeEnabled?: boolean;
+  qqDevPhaseCEnabled?: boolean;
+  qqDevMaxRuntimeMinutes?: number;
+  qqDevDailyLimit?: number;
+  qqDevHourlyPerGroup?: number;
+  qqDevClarifyTimeoutMinutes?: number;
+  qqDevMaxClarifyRounds?: number;
 }
 
 export interface SystemAlertDTO {
@@ -874,6 +896,110 @@ export interface QqMessagesResponse {
 
 export interface QqGroupsResponse {
   groups: QqGroupDTO[];
+}
+
+/* ------------------------------------------------------------------ */
+/* §10 dev agent (QQ owner auto-development)                          */
+/* ------------------------------------------------------------------ */
+
+/** Mirrors `server/src/services/dev/types.ts` (camelCase wire shape). */
+export type DevJobStatus =
+  | 'received'
+  | 'clarifying'
+  | 'queued'
+  | 'provisioning'
+  | 'running'
+  | 'testing'
+  | 'merging'
+  | 'restarting'
+  | 'verifying'
+  | 'pushing'
+  | 'succeeded'
+  | 'push_failed'
+  | 'deploy_failed'
+  | 'branch_ready'
+  | 'blocked'
+  | 'superseded'
+  | 'cancelled'
+  | 'timed_out'
+  | 'failed'
+  | 'paused'
+  | 'rolling_back'
+  | 'rolled_back'
+  | 'rollback_failed'
+  | 'interrupted'
+  | 'deploy_interrupted';
+
+export interface DevBriefDTO {
+  goal: string;
+  current: string;
+  expected: string;
+  acceptance: string;
+  outOfScope: string;
+  risk: string;
+}
+
+export interface DevJobQuestionDTO {
+  sortOrder: number;
+  question: string;
+  answer: string | null;
+  answeredAt: string | null;
+}
+
+export interface DevJobEventDTO {
+  id: number;
+  jobId: number;
+  kind: string;
+  message: string;
+  data: unknown;
+  createdAt: string;
+}
+
+export interface DevJobDTO {
+  id: number;
+  groupOpenId: string;
+  requesterOpenId: string;
+  requesterRole: string;
+  sourceMessageId: string;
+  commandId: number | null;
+  title: string;
+  requestText: string;
+  brief: DevBriefDTO | null;
+  risk: string | null;
+  status: DevJobStatus;
+  clarifyRound: number;
+  clarifyExpiresAt: string | null;
+  branch: string | null;
+  worktreePath: string | null;
+  baseSha: string | null;
+  headSha: string | null;
+  prevMainSha: string | null;
+  mergeSha: string | null;
+  opencodeSessionId: string | null;
+  opencodePid: number | null;
+  attempt: number;
+  leaseOwner: string | null;
+  leaseExpiresAt: string | null;
+  heartbeatAt: string | null;
+  deadlineAt: string | null;
+  verifyLevel: string | null;
+  logPath: string | null;
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
+}
+
+export interface DevJobListResponse {
+  jobs: DevJobDTO[];
+  total: number;
+}
+
+/** `GET /api/dev/jobs/:id` payload. */
+export interface DevJobDetailResponse {
+  job: DevJobDTO;
+  questions: DevJobQuestionDTO[];
+  events: DevJobEventDTO[];
 }
 
 /* ------------------------------------------------------------------ */

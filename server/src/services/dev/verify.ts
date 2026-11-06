@@ -90,6 +90,10 @@ const TEST_FILES: Record<string, string> = {
   '69': '69-dev-policy.test.ts',
   '70': '70-dev-sandbox.test.ts',
   '71': '71-dev-agent.test.ts',
+  '72': '72-dev-opencode.test.ts',
+  '73': '73-dev-health.test.ts',
+  '74': '74-dev-finalizer.test.ts',
+  '75': '75-dev-automerge.test.ts',
 };
 
 interface ModuleRule {
@@ -183,8 +187,18 @@ const MODULE_RULES: readonly ModuleRule[] = [
     id: 'dev',
     pattern: /^server\/src\/services\/dev\//,
     level: 'M',
-    tests: ['66', '67', '68', '69', '70', '71'],
+    tests: ['66', '67', '68', '69', '70', '71', '72', '73', '74', '75'],
     reason: 'Dev 执行器',
+  },
+  {
+    // The finalizer runs outside the application process and owns restart,
+    // health, rollback and `push main`. Any change here must be exercised by
+    // the full suite instead of a narrowed module set.
+    id: 'dev-finalizer-script',
+    pattern: /^scripts\/dev-finalizer\.mjs$/,
+    level: 'L',
+    tests: ['74', '75'],
+    reason: 'Dev finalizer 脚本（进程外部署）',
   },
   {
     id: 'events',

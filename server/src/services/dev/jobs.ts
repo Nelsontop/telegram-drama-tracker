@@ -13,6 +13,7 @@ import {
   isDevJobStatus,
   isDevJobTerminal,
   DEV_ACTIVE_STATUSES,
+  DEV_BLOCKING_STATUSES,
   type DevBrief,
   type DevJob,
   type DevJobEvent,
@@ -213,6 +214,20 @@ export function findAnyActiveJob(): DevJob | null {
   const row = get<DevJobRow>(
     `SELECT * FROM dev_jobs WHERE status IN (${placeholders}) ORDER BY id DESC LIMIT 1`,
     ...DEV_ACTIVE_STATUSES,
+  );
+  return row ? mapRow(row) : null;
+}
+
+/**
+ * Slice 3B1 G1: the newest job whose auto-deploy never finished. While one
+ * exists, a new dev brief is refused instead of stacking a second deploy on top
+ * of an unknown live state.
+ */
+export function findBlockingDevJob(): DevJob | null {
+  const placeholders = DEV_BLOCKING_STATUSES.map(() => '?').join(', ');
+  const row = get<DevJobRow>(
+    `SELECT * FROM dev_jobs WHERE status IN (${placeholders}) ORDER BY id DESC LIMIT 1`,
+    ...DEV_BLOCKING_STATUSES,
   );
   return row ? mapRow(row) : null;
 }
@@ -471,6 +486,8 @@ export interface DevExecutionPatch {
   worktreePath?: string | null;
   baseSha?: string | null;
   headSha?: string | null;
+  prevMainSha?: string | null;
+  mergeSha?: string | null;
   verifyLevel?: string | null;
   logPath?: string | null;
   error?: string | null;
@@ -485,6 +502,8 @@ export function updateExecutionFields(jobId: number, patch: DevExecutionPatch): 
     ['worktreePath', 'worktree_path'],
     ['baseSha', 'base_sha'],
     ['headSha', 'head_sha'],
+    ['prevMainSha', 'prev_main_sha'],
+    ['mergeSha', 'merge_sha'],
     ['verifyLevel', 'verify_level'],
     ['logPath', 'log_path'],
     ['error', 'error'],
@@ -571,11 +590,28 @@ export function nextQueuedJob(): DevJob | null {
   return row ? mapRow(row) : null;
 }
 
-const EXECUTING_STATUSES: readonly DevJobStatus[] = [
+/**
+ * Statuses owned by the in-process executor. An expired lease here means the
+ * worker died, so the job can be reclaimed (bounded retry). `merging` belongs
+ * here too: the runner performs the fast-forward merge itself, so a dead worker
+ * must not leave the row (and the global execution slot) stuck forever.
+ *
+ * Deploy hand-off states (`restarting`/`verifying`/`pushing`/`rolling_back`) are
+ * deliberately **excluded**: their owner is the out-of-process finalizer, which
+ * is recovered by the marker-based scan in `dev-worker.ts`. Reclaiming them via
+ * the lease would requeue a job whose finalizer is still alive and re-run the
+ * whole agent/deploy path.
+ */
+const LEASE_RECLAIM_STATUSES: readonly DevJobStatus[] = [
   'provisioning',
   'running',
   'testing',
   'merging',
+];
+
+/** Every status where a job occupies the single global execution slot. */
+const EXECUTING_STATUSES: readonly DevJobStatus[] = [
+  ...LEASE_RECLAIM_STATUSES,
   'restarting',
   'verifying',
   'pushing',
@@ -592,15 +628,100 @@ export function findExecutingJob(): DevJob | null {
   return row ? mapRow(row) : null;
 }
 
-/** Active jobs whose lease expired (process crash / lost worker). */
+/* ------------------------------------------------------ Slice 3B1 merge lock */
+
+/** `app_settings` key holding the single global merge lease. */
+export const DEV_MERGE_LOCK_KEY = 'devMergeLock';
+
+export interface DevMergeLock {
+  owner: string;
+  expiresAt: string;
+}
+
+const MERGE_LOCK_SEPARATOR = '|';
+const ISO_LENGTH = '2026-11-06T12:00:00.000Z'.length;
+
+function lockValue(lock: DevMergeLock): string {
+  return `${lock.expiresAt}${MERGE_LOCK_SEPARATOR}${lock.owner}`;
+}
+
+/**
+ * Atomically take the global merge lease (plan §4 E4: only one job may merge at
+ * a time, across processes). Expired or empty values are replaceable inside a
+ * single SQL upsert, so two workers cannot both win.
+ *
+ * The lease value starts with a fixed-width ISO timestamp; SQLite compares the
+ * string prefix lexicographically, which is chronological for UTC ISO 8601.
+ */
+export function claimMergeLock(
+  owner: string,
+  leaseMs: number,
+  now: Date = new Date(),
+): DevMergeLock | null {
+  if (String(owner ?? '').trim() === '') return null;
+  const stamp = now.toISOString();
+  const lock: DevMergeLock = {
+    owner,
+    expiresAt: new Date(now.getTime() + Math.max(1_000, leaseMs)).toISOString(),
+  };
+  const value = lockValue(lock);
+  const result = run(
+    `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+     WHERE app_settings.value = '' OR substr(app_settings.value, 1, ?) <= ?`,
+    DEV_MERGE_LOCK_KEY,
+    value,
+    stamp,
+    ISO_LENGTH,
+    stamp,
+  );
+  if (result.changes !== 1) return null;
+  const row = get<{ value: string }>(
+    'SELECT value FROM app_settings WHERE key = ?',
+    DEV_MERGE_LOCK_KEY,
+  );
+  return row?.value === value ? lock : null;
+}
+
+/** Release only our own lease; another owner's lock is never overwritten. */
+export function releaseMergeLock(owner: string): void {
+  if (String(owner ?? '').trim() === '') return;
+  run(
+    `UPDATE app_settings SET value = '', updated_at = ?
+      WHERE key = ? AND value LIKE ?`,
+    nowIso(),
+    DEV_MERGE_LOCK_KEY,
+    `%${MERGE_LOCK_SEPARATOR}${owner}`,
+  );
+}
+
+/**
+ * Jobs stuck in a deploy state past the cutoff. The finalizer updates the row on
+ * every outcome, so an old `updated_at` means the finalizer process is gone.
+ */
+export function findStaleDeployJobs(cutoffIso: string): DevJob[] {
+  return all<DevJobRow>(
+    `SELECT * FROM dev_jobs
+      WHERE status IN ('restarting', 'verifying', 'pushing')
+        AND updated_at <= ?
+      ORDER BY id ASC`,
+    cutoffIso,
+  ).map(mapRow);
+}
+
+/**
+ * Active jobs whose lease expired (process crash / lost worker). Only
+ * executor-owned statuses are eligible; deploy states are handled by the
+ * marker scan so a live finalizer is never requeued.
+ */
 export function findExpiredLeaseJobs(nowIsoValue: string): DevJob[] {
-  const placeholders = EXECUTING_STATUSES.map(() => '?').join(', ');
+  const placeholders = LEASE_RECLAIM_STATUSES.map(() => '?').join(', ');
   return all<DevJobRow>(
     `SELECT * FROM dev_jobs
       WHERE status IN (${placeholders})
         AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?
       ORDER BY id ASC`,
-    ...EXECUTING_STATUSES,
+    ...LEASE_RECLAIM_STATUSES,
     nowIsoValue,
   ).map(mapRow);
 }

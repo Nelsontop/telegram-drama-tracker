@@ -14,15 +14,24 @@
 import { mkdir, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { schemaVersion } from '../../db/index.ts';
+import { getConfig } from '../../runtime.ts';
 import { getSettings, type AppSettings } from '../settings.ts';
+import {
+  launchFinalizer,
+  type LaunchFinalizerOptions,
+  type LaunchFinalizerResult,
+} from './deploy.ts';
 import * as git from './git.ts';
 import {
+  claimMergeLock,
   claimQueuedJob,
   clearJobLease,
   finishJob,
   getJob,
   heartbeatJob,
   recordEvent,
+  releaseMergeLock,
   transition,
   updateExecutionFields,
 } from './jobs.ts';
@@ -34,6 +43,7 @@ import {
   type RunVerificationResult,
   type VerifyCommandRunner,
   type VerificationPlan,
+  type VerifyLevel,
 } from './verify.ts';
 import type { DevJob, DevJobStatus } from './types.ts';
 import { isDevJobTerminal } from './types.ts';
@@ -96,6 +106,13 @@ export interface DevGit {
     cwd: string,
     baseBranch?: string,
   ): Promise<{ ok: boolean; error: git.DevGitError | null }>;
+  /** Slice 3B1 merge preflight: null means "cannot tell", never "clean". */
+  statusPorcelain?(cwd: string): Promise<string | null>;
+  revParse?(cwd: string, ref: string): Promise<string | null>;
+  remoteHead?(cwd: string, remote: string, branch: string): Promise<string | null>;
+  lsTreeFiles?(cwd: string, ref: string, dir: string): Promise<string[] | null>;
+  mergeFfOnly?(cwd: string, ref: string): Promise<git.GitOperationResult>;
+  resetHard?(cwd: string, sha: string): Promise<git.GitOperationResult>;
 }
 
 export const realDevGit: DevGit = {
@@ -109,7 +126,113 @@ export const realDevGit: DevGit = {
   commitCount: (cwd, baseRef) => git.commitCount(cwd, baseRef),
   pushBranch: (cwd, branch) => git.pushBranch(cwd, branch),
   fetchOrigin: (cwd, baseBranch) => git.fetchOrigin(cwd, baseBranch),
+  statusPorcelain: (cwd) => git.statusPorcelain(cwd),
+  revParse: (cwd, ref) => git.revParse(cwd, ref),
+  remoteHead: (cwd, remote, branch) => git.remoteHead(cwd, remote, branch),
+  lsTreeFiles: (cwd, ref, dir) => git.lsTreeFiles(cwd, ref, dir),
+  mergeFfOnly: (cwd, ref) => git.mergeFfOnly(cwd, ref),
+  resetHard: (cwd, sha) => git.resetHard(cwd, sha),
 };
+
+/* --------------------------------------------------- Slice 3B1 auto-merge */
+
+export interface DevDeployTarget {
+  /** Live checkout root (the repository the service runs from). */
+  repoRoot: string;
+  dbPath: string;
+  service: string;
+  port: number;
+  /** `schema_migrations.version` the restarted service must report. */
+  expectedSchema: string;
+}
+
+export interface AutoMergeDecision {
+  merge: boolean;
+  phase: 'A' | 'B' | 'C';
+  /** Why the merge was skipped; null when the merge is allowed. */
+  code: 'auto_merge_disabled' | 'phase_c_required' | 'branch_only' | null;
+  reasons: string[];
+}
+
+const MIGRATION_PATH = /^server\/src\/db\/migrations\/([^/]+)\.sql$/;
+const FRONTEND_PATH = /^(?:web\/src\/|public\/)/;
+
+function migrationPrefix(filePath: string): string | null {
+  const name = path.basename(String(filePath ?? ''));
+  const match = /^(\d+)/.exec(name);
+  return match?.[1] ?? null;
+}
+
+/**
+ * Phase B/C gate (plan §5). Phase A never merges. Phase B allows only small or
+ * medium changes with no migrations and no frontend output. Phase C also allows
+ * M/L, additive migrations and built frontend assets, but never a protected
+ * path (the diff policy marks those `branchOnly`).
+ *
+ * `policy.ts` is not in this slice's write scope, so protected-path detection
+ * reads the policy's own branch-only reasons and only treats *migration* paths
+ * as mergeable in Phase C. Any unrecognized branch-only reason fails closed.
+ */
+export function decideAutoMerge(input: {
+  settings: Pick<AppSettings, 'qqDevAutoMergeEnabled' | 'qqDevPhaseCEnabled'>;
+  level: VerifyLevel;
+  branchOnly: boolean;
+  files: string[];
+  reasons: string[];
+}): AutoMergeDecision {
+  if (input.settings.qqDevAutoMergeEnabled !== true) {
+    return { merge: false, phase: 'A', code: 'auto_merge_disabled', reasons: [] };
+  }
+  const phaseC = input.settings.qqDevPhaseCEnabled === true;
+  if (!phaseC) {
+    const reasons: string[] = [];
+    if (input.level === 'L') reasons.push('verify_level_l');
+    if (input.files.some((file) => MIGRATION_PATH.test(file))) reasons.push('migration');
+    if (input.files.some((file) => FRONTEND_PATH.test(file))) reasons.push('frontend');
+    if (input.branchOnly) reasons.push('branch_only');
+    return reasons.length === 0
+      ? { merge: true, phase: 'B', code: null, reasons: [] }
+      : { merge: false, phase: 'B', code: 'phase_c_required', reasons };
+  }
+
+  const migrationPaths = new Set(input.files.filter((file) => MIGRATION_PATH.test(file)));
+  const blockedByBranchOnly =
+    input.branchOnly &&
+    (input.reasons.filter((reason) => reason.startsWith('触及受保护路径')).length === 0 ||
+      input.reasons.some((reason) => {
+        if (!reason.startsWith('触及受保护路径')) return false;
+        const filePath = /：(.+)$/.exec(reason)?.[1] ?? '';
+        return !migrationPaths.has(filePath);
+      }));
+  return blockedByBranchOnly
+    ? { merge: false, phase: 'C', code: 'branch_only', reasons: ['branch_only'] }
+    : { merge: true, phase: 'C', code: null, reasons: [] };
+}
+
+/** The schema the restarted service must report: newest added migration wins. */
+export function expectedSchemaAfter(files: string[]): string | null {
+  const added = files
+    .filter((file) => MIGRATION_PATH.test(file))
+    .map((file) => ({ file, prefix: migrationPrefix(file) }))
+    .filter((entry): entry is { file: string; prefix: string } => entry.prefix !== null)
+    .sort((left, right) => Number(left.prefix) - Number(right.prefix));
+  if (added.length > 0) return path.basename(added[added.length - 1]!.file);
+  return schemaVersion();
+}
+
+/** Production deploy target read from the running app's runtime config. */
+export function defaultDeployTarget(files: string[]): DevDeployTarget | null {
+  const expectedSchema = expectedSchemaAfter(files);
+  if (!expectedSchema) return null;
+  const config = getConfig();
+  return {
+    repoRoot: path.resolve(import.meta.dirname, '..', '..', '..', '..'),
+    dbPath: path.join(config.dataDir, 'app.db'),
+    service: process.env.APP_SERVICE_NAME ?? 'drama-tracker.service',
+    port: config.port,
+    expectedSchema,
+  };
+}
 
 /* ------------------------------------------------------------------- deps */
 
@@ -121,7 +244,7 @@ export interface DevRunnerDeps {
   notify?: DevNotifier;
   settings?: () => AppSettings;
   clock?: () => Date;
-  /** Root for per-job directories. Defaults to `<dataDir>/dev`. */
+  /** Root for per-job directories. Defaults to `<os.tmpdir()>/drama-tracker-dev`. */
   workspaceRoot?: () => string;
   leaseMs?: number;
   /** Test hook for the verification plan (defaults to selectVerification). */
@@ -135,6 +258,12 @@ export interface DevRunnerDeps {
     plan: VerificationPlan;
     timeoutMs: number;
   }) => Promise<RunVerificationResult>;
+  /** Slice 3B1: merge deploy target (tests inject; production derives from runtime). */
+  deployTarget?: () => DevDeployTarget | null;
+  /** Slice 3B1: finalizer launcher seam (defaults to systemd-run). */
+  launchFinalizer?: (options: LaunchFinalizerOptions) => Promise<LaunchFinalizerResult>;
+  /** Global merge lease duration. */
+  mergeLockMs?: number;
 }
 
 export interface RunDevJobResult {
@@ -143,10 +272,11 @@ export interface RunDevJobResult {
   status: DevJobStatus | null;
   error: string | null;
   pushed: boolean;
-  merged: false;
+  merged: boolean;
 }
 
 const DEFAULT_LEASE_MS = 5 * 60 * 1000;
+const DEFAULT_MERGE_LOCK_MS = 10 * 60 * 1000;
 const MAX_COMMIT_ATTEMPTS = 2;
 
 /** Shared dependency tree used by the verification clone (host-side tests). */
@@ -296,9 +426,10 @@ export async function runDevJob(
     notice: DevTerminalNotice | null,
     detail: string | null,
     pushed = false,
+    merged = false,
   ): RunDevJobResult => {
-    const ok = status === 'branch_ready';
-    return { ok, jobId, status, error: ok ? null : detail, pushed, merged: false };
+    const ok = status === 'branch_ready' || status === 'restarting';
+    return { ok, jobId, status, error: ok ? null : detail, pushed, merged };
   };
 
   const fail = (detail: string, stage: string): RunDevJobResult => {
@@ -582,21 +713,244 @@ export async function runDevJob(
     headSha: head,
   });
 
-  // Phase A: autoMerge is fixed false even if the setting was flipped on.
-  if (settings.qqDevAutoMergeEnabled) {
-    recordEvent(jobId, 'auto_merge_disabled', 'Slice 2A 固定不自动合并，仅保留分支');
+  /* ------------------------------------------------------- auto-merge gate */
+  const branchReady = (): RunDevJobResult => {
+    try {
+      finishJob(jobId, 'branch_ready');
+    } catch (error) {
+      return fail(`无法标记分支就绪：${(error as Error).message}`, 'branch_ready');
+    }
+    const finalJob = getJob(jobId);
+    if (finalJob) notify(finalJob, 'branch_ready', null);
+    recordEvent(jobId, 'branch_ready', '分支已推送，未自动合并');
+    return finish('branch_ready', 'branch_ready', null, true, false);
+  };
+
+  const blockMerge = (code: string, detail: string): RunDevJobResult => {
+    recordEvent(jobId, code, detail);
+    const fresh = getJob(jobId);
+    if (fresh && !isDevJobTerminal(fresh.status)) {
+      try {
+        finishJob(jobId, 'blocked', { error: detail });
+      } catch {
+        clearJobLease(jobId);
+      }
+    }
+    const finalJob = getJob(jobId);
+    // Branch is preserved; the owner must retry or merge by hand.
+    if (finalJob) notify(finalJob, 'failed', `自动合并未执行：${detail}`);
+    return finish('blocked', null, detail, true, false);
+  };
+
+  const supersede = (detail: string): RunDevJobResult => {
+    recordEvent(jobId, 'superseded', detail);
+    try {
+      finishJob(jobId, 'superseded', { error: detail });
+    } catch {
+      clearJobLease(jobId);
+    }
+    const finalJob = getJob(jobId);
+    if (finalJob) notify(finalJob, 'failed', `开发任务 #${jobId} 已过期：${detail}`);
+    return finish('superseded', null, detail, true, false);
+  };
+
+  const failDeploy = (detail: string): RunDevJobResult => {
+    recordEvent(jobId, 'deploy_failed', detail);
+    const fresh = getJob(jobId);
+    if (fresh && !isDevJobTerminal(fresh.status)) {
+      try {
+        finishJob(jobId, 'deploy_failed', { error: detail });
+      } catch {
+        clearJobLease(jobId);
+      }
+    }
+    const finalJob = getJob(jobId);
+    if (finalJob) notify(finalJob, 'failed', detail);
+    return finish('deploy_failed', null, detail, true, false);
+  };
+
+  const decision = decideAutoMerge({
+    settings,
+    level: verification.level,
+    branchOnly: policy.branchOnly,
+    files: files.map((file) => file.path),
+    reasons: policy.reasons,
+  });
+  if (!decision.merge) {
+    if (decision.code === 'phase_c_required') {
+      recordEvent(jobId, 'phase_c_required', '自动合并需要 Phase C，保留分支', {
+        phase: decision.phase,
+        reasons: decision.reasons,
+      });
+    } else if (decision.code === 'branch_only') {
+      recordEvent(jobId, 'branch_only', '受保护路径，自动合并只到 Phase C 仍禁止', {
+        reasons: decision.reasons,
+      });
+    } else {
+      recordEvent(jobId, 'auto_merge_disabled', '自动合并未开启，仅保留分支');
+    }
+    return branchReady();
+  }
+
+  /* ------------------------------------------------------------ merge flow */
+  const liveRoot = repo.info.root;
+  const mergeLockOwner = `merge-${process.pid}-${jobId}`;
+  const mergeLock = claimMergeLock(
+    mergeLockOwner,
+    deps.mergeLockMs ?? DEFAULT_MERGE_LOCK_MS,
+    clock(),
+  );
+  if (!mergeLock) {
+    return blockMerge('merge_lock_busy', '全局合并锁被占用，保留分支待重试');
   }
 
   try {
-    finishJob(jobId, 'branch_ready');
-  } catch (error) {
-    return fail(`无法标记分支就绪：${(error as Error).message}`, 'branch_ready');
-  }
-  const finalJob = getJob(jobId);
-  if (finalJob) notify(finalJob, 'branch_ready', null);
-  recordEvent(jobId, 'branch_ready', '分支已推送，等待人工/后续切片合并');
+    // Older test fakes predate the merge seam; production `realDevGit` always
+    // provides these. Falling back to real git keeps behaviour fail-closed.
+    const mg = {
+      statusPorcelain: g.statusPorcelain ?? ((cwd: string) => git.statusPorcelain(cwd)),
+      revParse: g.revParse ?? ((cwd: string, ref: string) => git.revParse(cwd, ref)),
+      remoteHead:
+        g.remoteHead ??
+        ((cwd: string, remote: string, branch: string) =>
+          git.remoteHead(cwd, remote, branch)),
+      lsTreeFiles:
+        g.lsTreeFiles ??
+        ((cwd: string, ref: string, dir: string) => git.lsTreeFiles(cwd, ref, dir)),
+      mergeFfOnly: g.mergeFfOnly ?? ((cwd: string, ref: string) => git.mergeFfOnly(cwd, ref)),
+      resetHard: g.resetHard ?? ((cwd: string, sha: string) => git.resetHard(cwd, sha)),
+    };
+    const target = (
+      deps.deployTarget ?? (() => defaultDeployTarget(files.map((file) => file.path)))
+    )();
+    if (!target) {
+      return blockMerge('deploy_target_missing', '无法确定部署目标或期望 schema');
+    }
 
-  return finish('branch_ready', 'branch_ready', null, true);
+    /* -------------------------------------------------------- preflight */
+    const dirty = await mg.statusPorcelain(liveRoot);
+    if (dirty === null) {
+      return blockMerge('live_status_unknown', '无法读取 live 工作区状态');
+    }
+    if (dirty.trim() !== '') {
+      return blockMerge('live_dirty', 'live 工作区不干净，保留分支待人工处理');
+    }
+
+    const fetchedMain = await g.fetchOrigin(liveRoot, 'main');
+    if (!fetchedMain.ok) {
+      return blockMerge('fetch_failed', '拉取 origin/main 失败，无法确认合并基线');
+    }
+    const liveHead = await mg.revParse(liveRoot, 'HEAD');
+    const remoteMain = await mg.remoteHead(liveRoot, 'origin', 'main');
+    if (!liveHead || !remoteMain) {
+      return blockMerge('live_state_unknown', '无法读取 live/origin main sha');
+    }
+    if (remoteMain !== clone.baseSha) {
+      return supersede(
+        `origin/main 已前进（${remoteMain.slice(0, 12)}），任务基线 ${clone.baseSha.slice(0, 12)}`,
+      );
+    }
+    if (liveHead !== remoteMain) {
+      return blockMerge('live_head_mismatch', 'live HEAD 与 origin/main 不一致');
+    }
+
+    const branchFetch = await g.fetchOrigin(liveRoot, branch);
+    if (!branchFetch.ok) {
+      return blockMerge('branch_fetch_failed', '拉取开发分支失败');
+    }
+    const branchTip = await mg.revParse(liveRoot, 'FETCH_HEAD');
+    if (branchTip !== head) {
+      return blockMerge('branch_tip_mismatch', '开发分支 tip 与验收 sha 不一致');
+    }
+
+    const migrations = files.map((file) => file.path).filter((file) => MIGRATION_PATH.test(file));
+    if (migrations.length > 0) {
+      const known = await mg.lsTreeFiles(liveRoot, 'origin/main', 'server/src/db/migrations');
+      if (known === null) {
+        return blockMerge('migration_inspect_failed', '无法读取 origin/main 迁移列表');
+      }
+      const knownPrefixes = new Set(
+        known
+          .map((file) => migrationPrefix(file))
+          .filter((prefix): prefix is string => prefix !== null),
+      );
+      const conflict = migrations.find((file) => {
+        const prefix = migrationPrefix(file);
+        return prefix !== null && knownPrefixes.has(prefix);
+      });
+      if (conflict) {
+        return blockMerge('migration_conflict', `迁移编号冲突：${path.basename(conflict)}`);
+      }
+    }
+
+    updateExecutionFields(jobId, { prevMainSha: clone.baseSha, mergeSha: head });
+    try {
+      transition(jobId, 'merging');
+    } catch (error) {
+      return fail(`无法进入合并状态：${(error as Error).message}`, 'merging');
+    }
+    recordEvent(jobId, 'merging', `开始快进合并 ${branch}`, {
+      prevMainSha: clone.baseSha,
+      mergeSha: head,
+    });
+
+    const merged = await mg.mergeFfOnly(liveRoot, 'FETCH_HEAD');
+    if (!merged.ok) {
+      return blockMerge(
+        'merge_not_fast_forward',
+        `快进合并失败：${merged.error?.message ?? '未知错误'}`,
+      );
+    }
+
+    try {
+      transition(jobId, 'restarting');
+    } catch (error) {
+      return fail(`无法进入重启状态：${(error as Error).message}`, 'restarting');
+    }
+
+    // The finalizer owns restart/health/rollback/push-main. This process never
+    // restarts the live service nor pushes `main` itself.
+    const launcher = deps.launchFinalizer ?? launchFinalizer;
+    const launched = await launcher({
+      job: { id: jobId },
+      repoRoot: target.repoRoot,
+      dbPath: target.dbPath,
+      prevSha: clone.baseSha,
+      mergeSha: head,
+      service: target.service,
+      port: target.port,
+      expectedSchema: target.expectedSchema,
+    });
+    if (!launched.ok) {
+      const reset = await mg.resetHard(liveRoot, clone.baseSha);
+      const detail = [
+        `finalizer 启动失败：${launched.error ?? 'unknown'}`,
+        reset.ok ? '已回滚 live HEAD，服务仍运行旧代码' : '回滚 live HEAD 失败，需人工处理',
+      ].join('；');
+      recordEvent(jobId, 'finalizer_launch_failed', detail, {
+        unit: launched.unit,
+        resetOk: reset.ok,
+      });
+      // No finalizer owns the row: release the executor lease explicitly so a
+      // stale lease can never be reclaimed after the terminal transition.
+      clearJobLease(jobId);
+      return failDeploy(detail);
+    }
+
+    recordEvent(jobId, 'restarting', `已启动 finalizer（${launched.unit || 'unknown'}）`, {
+      unit: launched.unit,
+      mergeSha: head,
+      prevMainSha: clone.baseSha,
+    });
+    // Ownership hands over to the out-of-process finalizer here. Clearing the
+    // executor lease is mandatory: otherwise the worker's lease reclaim would
+    // requeue the job after the lease expires, even though the finalizer (and
+    // its marker) is still running. Deploy recovery is the marker-based scan.
+    clearJobLease(jobId);
+    return finish('restarting', null, null, true, true);
+  } finally {
+    releaseMergeLock(mergeLockOwner);
+  }
 }
 
 /** Exposed for the worker's bounded retry policy. */

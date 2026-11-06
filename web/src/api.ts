@@ -18,6 +18,13 @@ import type {
   ChannelInfoDTO,
   CoverageHint,
   CoverageRecomputeResponse,
+  DevBriefDTO,
+  DevJobDetailResponse,
+  DevJobDTO,
+  DevJobEventDTO,
+  DevJobListResponse,
+  DevJobQuestionDTO,
+  DevJobStatus,
   DiagnosticsDTO,
   DramaCreatePayload,
   DramaDTO,
@@ -1107,6 +1114,165 @@ async function testQqLlmIntent(payload: QqLlmTestPayload): Promise<QqLlmTestResp
 }
 
 /* ------------------------------------------------------------------ */
+/* §10 dev agent                                                      */
+/* ------------------------------------------------------------------ */
+
+const DEV_JOB_STATUS_SET = new Set<string>([
+  'received',
+  'clarifying',
+  'queued',
+  'provisioning',
+  'running',
+  'testing',
+  'merging',
+  'restarting',
+  'verifying',
+  'pushing',
+  'succeeded',
+  'push_failed',
+  'deploy_failed',
+  'branch_ready',
+  'blocked',
+  'superseded',
+  'cancelled',
+  'timed_out',
+  'failed',
+  'paused',
+  'rolling_back',
+  'rolled_back',
+  'rollback_failed',
+  'interrupted',
+  'deploy_interrupted',
+]);
+
+function normaliseDevStatus(value: unknown): DevJobStatus {
+  return typeof value === 'string' && DEV_JOB_STATUS_SET.has(value)
+    ? (value as DevJobStatus)
+    : 'failed';
+}
+
+function normaliseDevBrief(value: unknown): DevBriefDTO | null {
+  const record = asRecord(value);
+  if (Object.keys(record).length === 0) return null;
+  const pick = (key: string): string => asString(record[key]) ?? '';
+  return {
+    goal: pick('goal'),
+    current: pick('current'),
+    expected: pick('expected'),
+    acceptance: pick('acceptance'),
+    outOfScope: pick('outOfScope'),
+    risk: pick('risk'),
+  };
+}
+
+function normaliseDevQuestion(value: unknown): DevJobQuestionDTO | null {
+  const record = asRecord(value);
+  if (Object.keys(record).length === 0) return null;
+  return {
+    sortOrder: asNumber(record.sortOrder) ?? asNumber(record.sort_order) ?? 0,
+    question: asString(record.question) ?? '',
+    answer: asNullableString(record.answer),
+    answeredAt:
+      asNullableString(record.answeredAt) ?? asNullableString(record.answered_at),
+  };
+}
+
+function normaliseDevEvent(value: unknown): DevJobEventDTO | null {
+  const record = asRecord(value);
+  if (Object.keys(record).length === 0) return null;
+  return {
+    id: asNumber(record.id) ?? 0,
+    jobId: asNumber(record.jobId) ?? asNumber(record.job_id) ?? 0,
+    kind: asString(record.kind) ?? 'note',
+    message: asString(record.message) ?? '',
+    data: record.data ?? null,
+    createdAt:
+      asString(record.createdAt) ?? asString(record.created_at) ?? '',
+  };
+}
+
+function normaliseDevJob(value: unknown): DevJobDTO | null {
+  const record = asRecord(value);
+  const id = asNumber(record.id);
+  if (id === undefined) return null;
+  return {
+    id,
+    groupOpenId: asString(record.groupOpenId) ?? '',
+    requesterOpenId: asString(record.requesterOpenId) ?? '',
+    requesterRole: asString(record.requesterRole) ?? '',
+    sourceMessageId: asString(record.sourceMessageId) ?? '',
+    commandId: asNumber(record.commandId) ?? null,
+    title: asString(record.title) ?? '',
+    requestText: asString(record.requestText) ?? '',
+    brief: normaliseDevBrief(record.brief),
+    risk: asNullableString(record.risk),
+    status: normaliseDevStatus(record.status),
+    clarifyRound: asNumber(record.clarifyRound) ?? 0,
+    clarifyExpiresAt: asNullableString(record.clarifyExpiresAt),
+    branch: asNullableString(record.branch),
+    worktreePath: asNullableString(record.worktreePath),
+    baseSha: asNullableString(record.baseSha),
+    headSha: asNullableString(record.headSha),
+    prevMainSha: asNullableString(record.prevMainSha),
+    mergeSha: asNullableString(record.mergeSha),
+    opencodeSessionId: asNullableString(record.opencodeSessionId),
+    opencodePid: asNumber(record.opencodePid) ?? null,
+    attempt: asNumber(record.attempt) ?? 0,
+    leaseOwner: asNullableString(record.leaseOwner),
+    leaseExpiresAt: asNullableString(record.leaseExpiresAt),
+    heartbeatAt: asNullableString(record.heartbeatAt),
+    deadlineAt: asNullableString(record.deadlineAt),
+    verifyLevel: asNullableString(record.verifyLevel),
+    logPath: asNullableString(record.logPath),
+    error: asNullableString(record.error),
+    createdAt: asString(record.createdAt) ?? '',
+    updatedAt: asString(record.updatedAt) ?? '',
+    finishedAt: asNullableString(record.finishedAt),
+  };
+}
+
+interface ListDevJobsQuery {
+  status?: string;
+  limit?: number;
+  offset?: number;
+}
+
+async function listDevJobs(query: ListDevJobsQuery = {}): Promise<DevJobListResponse> {
+  const data = await request<unknown>(
+    'GET',
+    `/api/dev/jobs${buildQuery({ status: query.status, limit: query.limit, offset: query.offset })}`,
+  );
+  const record = asRecord(data);
+  const jobs = asArray(record.jobs)
+    .map(normaliseDevJob)
+    .filter((job): job is DevJobDTO => job !== null);
+  return { jobs, total: asNumber(record.total) ?? jobs.length };
+}
+
+async function getDevJob(id: number): Promise<DevJobDetailResponse> {
+  const data = await request<unknown>('GET', `/api/dev/jobs/${id}`);
+  const record = asRecord(data);
+  const job = normaliseDevJob(record.job ?? data);
+  if (!job) throw new ApiError(0, 'bad_response', '开发任务响应格式异常');
+  return {
+    job,
+    questions: asArray(record.questions)
+      .map(normaliseDevQuestion)
+      .filter((item): item is DevJobQuestionDTO => item !== null),
+    events: asArray(record.events)
+      .map(normaliseDevEvent)
+      .filter((item): item is DevJobEventDTO => item !== null),
+  };
+}
+
+async function cancelDevJob(id: number): Promise<DevJobDTO> {
+  const data = await request<unknown>('POST', `/api/dev/jobs/${id}/cancel`);
+  const job = normaliseDevJob(asRecord(data).job ?? data);
+  if (!job) throw new ApiError(0, 'bad_response', '取消开发任务的响应格式异常');
+  return job;
+}
+
+/* ------------------------------------------------------------------ */
 /* SSE                                                                */
 /* ------------------------------------------------------------------ */
 
@@ -1214,6 +1380,10 @@ export const api = {
   testQqLlmIntent,
   getQqMessages,
   getQqGroups,
+  // dev agent
+  listDevJobs,
+  getDevJob,
+  cancelDevJob,
 } as const;
 
 export type { MediaFileDTO };
