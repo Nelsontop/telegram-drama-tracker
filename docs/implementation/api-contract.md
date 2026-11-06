@@ -99,14 +99,28 @@
 ### 路由补充
 
 - `GET /api/dramas?status=&q=` → `{dramas:[...]}`；列表项额外带 `progress:{have,total,latestArchivedAt,missing}`（`have` 为有媒体文件的不同集数，`total` 为 `totalEpisodes` 或电影的 `1`，`missing` 为启用主订阅 `subscription_missing` 的条目数之和，无媒体为 `{have:0,total,latestArchivedAt:null,missing:0}`）；`GET /api/dramas/:id` → 详情含 `seasons/episodes/subscription/candidates/coverage:{have,missing,total}`；`subscription` 另带 `backfillDone:boolean`、`backfillPages:number`、`initialCatchupRemaining:number`（读 `subscription_cursors`；旧客户端可忽略）；
-- `PATCH /api/dramas/:id`、`DELETE /api/dramas/:id`（有媒体文件或任务时 `409`）；
+- `PATCH /api/dramas/:id`、`DELETE /api/dramas/:id`（仍有媒体文件真实存在于磁盘上、或仍有下载任务时 `409`；磁盘上已不存在的残留 `media_files` 行不阻止删除，随剧集删除级联清理）；
 - `GET /api/dramas/:id/episodes` → `{episodes:[{season,episode,title,hasMedia,mediaFileId}]}`（`hasMedia` 用 `media_files` 关联）
 - `GET /api/dramas/:id/candidates?reviewState=` → `{candidates}`。
 - `POST /api/dramas/:id/coverage/recompute` → 写 `subscription_missing`（已入库集之外、`startEpisode` 之内、≤ totalEpisodes 的缺集）。响应 `{coverage, hint, crossIngested}`；`crossIngested` 为本次重算前从其它剧已入库消息复用为本订阅候选的条数（加法字段，旧客户端可忽略），重算发生在复用之后，因此新候选会立即抬高已播边界/可下载缺集。
 
 ### 剧集类型与完结语义（迁移 022）
 
-- `dramas.mediaType` 仍为 `tv | movie | unknown`；`unknown` 不猜类型，只在「全部」视图出现。
+- `dramas.mediaType` 为 `tv | variety | movie | unknown`（`variety` = 综艺节目，2026-11-05 新增）；`unknown` 不猜类型，只在「全部」视图出现。
+- `variety` 是分集类型：调度、缺集、覆盖率、归档、下载命名与 `tv` 同构；唯一差异是匹配规则额外接受「期」标记（`第12期` / `第十二期` / `第3期（上）` / `12期` / `第6-12期` / `全12期`）。`tv` 规则不认「期」。
+- `unknown` 剧集绑定来源时按 **tv → variety → movie** 顺序试规则，首个有命中的规则集决定类型并 CAS 回填（`WHERE media_type='unknown'`），审计事件「根据来源资源自动识别媒体类型：电视剧/综艺节目/电影」。显式类型的剧集只跑对应规则集。
+- 日期命名的综艺（`dramas.variety_format='date'`，迁移 025）：
+  - `candidates`/`episodes` 增加 `air_date`（`YYYY-MM-DD`）与 `part`（1=上，2=下，null=整期）；
+    内部 `episode_number = YYYYMMDD*10 + (part??0)`，仅作稳定键，不是展示集号。
+  - 日期身份优先：资源带日期时即使同时有「第N期」也按日期+part 识别；无日期才按期号。
+    同一日期的上/下是两个独立单元；任务幂等键 `subscription:{id}:date:{date}:{partKey}`。
+  - 目标路径：`剧名 (年份)/Season 01/剧名 - YYYY-MM-DD 上|下 - 2160p.ext`（整期不加后缀）。
+  - `CoverageDTO` 增加 `mode:'episode'|'date'`、`missingDates/downloadableMissingDates/observedDates/archivedDates: string[]`
+    （标签 `YYYY-MM-DD` / `YYYY-MM-DD 上` / `YYYY-MM-DD 下`）；日期模式 `have/total/missingTotal` 按日期单元计数，
+    `missing` 等旧字段填合成 refs 以兼容 `subscription_missing` 与列表进度。
+  - `EpisodeDTO`/`CandidateDTO`/`SizeBlockedResource` 增加 `airDate`/`part`；`POST /api/candidates/:id/confirm` 接受 `airDate`/`part`。
+  - 日期模式不自动完结、不参与自动换源/按集 fallback。
+- `variety` 仍按「第 N 集」文案展示（无日期的期号模式）；带 `airDate` 的单元在 UI 优先显示日期。
 - **电影（`movie`）是单资源**：只要存在**可用**归档媒体（`media_files.verify_state <> 'missing'`，与覆盖率/QQ/对账同一口径），`status` 即为 `completed`（已完结）。
   - 写路径：`archiveTask` 成功归档电影后立即 `syncAiredCompletion`（best-effort，不影响归档结果）；调度扫描/手动重算同样幂等落库，只写 1 条「已自动识别完结：电影已入库」事件。
   - 读路径：`GET /api/dramas/:id` 由 `deriveAiredBoundary` 派生（`auto_completed` + `watching` → `completed`），不写库、不写事件。
@@ -114,7 +128,7 @@
   - 存量回填：`022_movie_completion.sql` 只把「movie + watching + 有可用媒体」改为 completed，不改 `updated_at`、不写事件。
 - 电视剧完结仍按「已观测集数 ≥ `total_episodes`」判定，语义不变。
 - 前端状态文案：`completed` 统一显示「已完结」（追剧库卡片、筛选、详情一致）。
-- 追剧库的「全部 / 电视剧 / 电影」是客户端筛选（`?type=all|tv|movie`），与状态、搜索、缺集、排序组合；`GET /api/dramas` 契约不变，仍返回全量列表。
+- 追剧库的「全部 / 电视剧 / 综艺节目 / 电影」是客户端筛选（`?type=all|tv|variety|movie`），与状态、搜索、缺集、排序组合；`GET /api/dramas` 契约不变，仍返回全量列表。「全部」分区顺序为 电视剧 → 综艺节目 → 电影 → 未分类。
 - 已知缺口：`reconcile`/`import` 直接写 `media_files` 的恢复路径不触发完结同步，这类电影要等下一次扫描或重算才落库（详情读路径已即时派生）。
 
 ### coverage 可补 / 未定位口径（Task B）
@@ -144,7 +158,7 @@
 ### 手动扫描与手动任务（不等定时调度）
 
 - `POST /api/dramas/:id/scan` body `{queueMissing?: boolean}`（默认 true）→ 立即按订阅规则扫描来源（推进游标、写入候选、重算覆盖率），`queueMissing=true` 时同时为「有 matched/confirmed 候选的缺集」创建任务（`automated=0`，手动来源）。返回 `{scan:{scanned,ingested,matchedCandidates,tasksCreated,taskIds},subscription:{id,enabled}}`；无订阅规则 409；Telegram 未授权 409；维护态 409。`ingested` 只计本次新增/变化的候选行，`matchedCandidates` 是订阅已有 `verdict='matched'` 候选总数（只读、加法字段），用于区分「频道无命中」与「重复扫描无新行」。加法字段 `crossIngested: number`：本次扫描从其它剧已入库消息复用为本订阅候选的条数（0 表示无复用；旧客户端可忽略）。
-  - **加法字段（详情页小体积资源）**：`sizeBlocked: SizeBlockedResource[]` 与 `sizeFloorBytes: number`。`SizeBlockedResource = {candidateId, mediaType:'tv'|'movie', season:number|null, episode:number|null, sizeBytes, minSizeBytes, quality:string|null, fileName:string|null, messageLink:string|null}`；只列「仅因低于下限被跳过」且仍可用的资源（排除合集包、已入库、已有进行中任务；同集已有合格候选则不列；剧集按每集一条取体积最大/最新，电影至多一条且 `season/episode` 为 `null`）。`sizeFloorBytes` 为该订阅的有效下限（`allowSmallFiles=1` 或全局下限为 0 时为 0）。旧客户端可忽略这两个字段。当 `scan.airedBoundary` 的来源仅为 `observed`（没有任何 matched/confirmed 候选，或后面还有仅因体积被排除的集）时，服务端用 `max(airedBoundary, 该订阅全部候选（含 excluded、排除合集包）的最大集号)` 兜底，保证「全部或部分资源太小」时仍能返回救援项；`manual`/`completed`/`auto_completed` 边界不回退。
+  - **加法字段（详情页小体积资源）**：`sizeBlocked: SizeBlockedResource[]` 与 `sizeFloorBytes: number`。`SizeBlockedResource = {candidateId, mediaType:'tv'|'variety'|'movie', season:number|null, episode:number|null, sizeBytes, minSizeBytes, quality:string|null, fileName:string|null, messageLink:string|null}`；只列「仅因低于下限被跳过」且仍可用的资源（排除合集包、已入库、已有进行中任务；同集已有合格候选则不列；剧集按每集一条取体积最大/最新，电影至多一条且 `season/episode` 为 `null`）。`sizeFloorBytes` 为该订阅的有效下限（`allowSmallFiles=1` 或全局下限为 0 时为 0）。旧客户端可忽略这两个字段。当 `scan.airedBoundary` 的来源仅为 `observed`（没有任何 matched/confirmed 候选，或后面还有仅因体积被排除的集）时，服务端用 `max(airedBoundary, 该订阅全部候选（含 excluded、排除合集包）的最大集号)` 兜底，保证「全部或部分资源太小」时仍能返回救援项；`manual`/`completed`/`auto_completed` 边界不回退。
 - `POST /api/dramas/:id/episodes/:season/:episode/download` body `{candidateId?: number, scan?: boolean, ignoreSizeFloor?: boolean}` → 为单集手动创建任务：优先使用已有 matched/confirmed 候选；没有时可自动刷新一次来源再查（`scan=false` 可关闭）；创建幂等键 `subscription:{subId}:episode:{season}x{episode}`，`automated=0`。已入库 409、无候选 409、候选待核对 409。返回 `{task, duplicate, candidate, scan}`（新建 201 / 重复 200）。
   - **仅因体积下限被拦截**：未传 `ignoreSizeFloor` 且没有合格候选、但存在 `sizeBlocked` 资源时，返回 `409`，`error.details = {reason:'size_floor', candidateId, season, episode, sizeBytes, minSizeBytes, quality, messageLink}`（加法字段；此前是通用「未找到候选」文案）。
   - **强制下载**：`ignoreSizeFloor=true` 允许使用被体积挡住的候选（即使 `verdict='excluded'`），跳过体积检查；未传 `candidateId` 时自动挑选该集被挡候选；显式 `candidateId` 必须属于该订阅且确为小体积候选，否则 409；其他 `needs_review` 候选仍不可下载。幂等键改为 `candidate:{candidateId}:{targetPath}`，避免复用旧的失败订阅任务。返回结构不变。

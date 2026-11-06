@@ -610,7 +610,7 @@ function addition(
   mediaType: DailyAddition['mediaType'] = 'tv',
   dramaId = title.length,
 ): DailyAddition {
-  return { dramaId, title, mediaType, episodes };
+  return { dramaId, title, mediaType, episodes, dates: [] };
 }
 
 function summaryOf(overrides: Partial<DailySummary> = {}): DailySummary {

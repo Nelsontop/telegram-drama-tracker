@@ -606,9 +606,16 @@ function normaliseSizeBlocked(value: unknown): SizeBlockedResource | null {
   if (candidateId === undefined) return null;
   return {
     candidateId,
-    mediaType: record.mediaType === 'movie' ? 'movie' : 'tv',
+    mediaType:
+      record.mediaType === 'movie'
+        ? 'movie'
+        : record.mediaType === 'variety'
+          ? 'variety'
+          : 'tv',
     season: asNumber(record.season) ?? null,
     episode: asNumber(record.episode) ?? null,
+    airDate: asNullableString(record.airDate) ?? asNullableString(record.air_date),
+    part: asNumber(record.part) ?? null,
     sizeBytes: asNumber(record.sizeBytes) ?? 0,
     minSizeBytes: asNumber(record.minSizeBytes) ?? 0,
     quality: asNullableString(record.quality),

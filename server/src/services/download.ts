@@ -50,6 +50,10 @@ export interface CandidateRow {
   review_state: string;
   season_number: number | null;
   episode_number: number | null;
+  /** `YYYY-MM-DD` for date-named variety units (migration 025). */
+  air_date: string | null;
+  /** 上/下 part of a date unit (`1`/`2`); `null` = whole 期. */
+  part: number | null;
   first_seen_at: string;
   updated_at: string;
 }
@@ -84,6 +88,10 @@ export interface EpisodeRow {
   season_number: number;
   episode_number: number;
   title: string | null;
+  /** `YYYY-MM-DD` for date-named variety units (migration 025). */
+  air_date: string | null;
+  /** 上/下 part of a date unit (`1`/`2`); `null` = whole 期. */
+  part: number | null;
 }
 
 export interface ProcessOptions {
@@ -113,14 +121,21 @@ export function findEpisode(episodeId: number): EpisodeRow | null {
   return (get<EpisodeRow>('SELECT * FROM episodes WHERE id = ?', episodeId) ?? null);
 }
 
-/** Idempotently create season/episode rows; returns the episode row. */
+/**
+ * Idempotently create season/episode rows; returns the episode row.
+ *
+ * `airDate`/`part` (date-named variety) are written on insert and, when the row
+ * already exists with an empty date, backfilled without overwriting a set value.
+ */
 export function ensureEpisode(
   dramaId: number,
   seasonNumber: number,
   episodeNumber: number,
+  airDate: string | null = null,
+  part: number | null = null,
 ): EpisodeRow {
   runInsertSeason(dramaId, seasonNumber);
-  runInsertEpisode(dramaId, seasonNumber, episodeNumber);
+  runInsertEpisode(dramaId, seasonNumber, episodeNumber, airDate, part);
   const row = get<EpisodeRow>(
     'SELECT * FROM episodes WHERE drama_id = ? AND season_number = ? AND episode_number = ?',
     dramaId,
@@ -135,26 +150,53 @@ function runInsertSeason(dramaId: number, seasonNumber: number): void {
   run('INSERT OR IGNORE INTO seasons (drama_id, number) VALUES (?, ?)', dramaId, seasonNumber);
 }
 
-function runInsertEpisode(dramaId: number, seasonNumber: number, episodeNumber: number): void {
+function runInsertEpisode(
+  dramaId: number,
+  seasonNumber: number,
+  episodeNumber: number,
+  airDate: string | null,
+  part: number | null,
+): void {
   run(
-    'INSERT OR IGNORE INTO episodes (drama_id, season_number, episode_number) VALUES (?, ?, ?)',
+    `INSERT INTO episodes (drama_id, season_number, episode_number, air_date, part)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(drama_id, season_number, episode_number) DO UPDATE SET
+       air_date = COALESCE(episodes.air_date, excluded.air_date),
+       part = COALESCE(episodes.part, excluded.part)`,
     dramaId,
     seasonNumber,
     episodeNumber,
+    airDate,
+    part,
   );
 }
 
-/** Deterministic media target path (also embedded in the task idempotency key). */
+/**
+ * Deterministic media target path (also embedded in the task idempotency key).
+ * Date-named units use `剧名 (年份)/Season 01/剧名 - YYYY-MM-DD[ 上| 下] - 2160p.ext`.
+ * The date defaults to the candidate's own `air_date`/`part`, so every caller
+ * (scheduler, manual download, reconcile) names a date unit consistently.
+ */
 export function candidateRelativeTargetPath(
   candidate: CandidateRow,
   drama: DramaRow,
   seasonNumber: number,
   episodeNumber: number,
+  dateOverride: { airDate?: string | null; part?: number | null } = {},
 ): string {
   // task-36: movie mode uses a single-resource name without SxxEyy.
   if (drama.media_type === 'movie') {
     return movieRelativeTargetPath(drama, candidate.quality, candidate.attachment_name);
   }
+  // Date naming is variety-only (defence in depth against a stray `air_date` on a
+  // tv/movie candidate, e.g. rows written before the ingest guard).
+  const dateIdentity = drama.media_type === 'variety';
+  const airDate = dateIdentity ? (dateOverride.airDate ?? candidate.air_date ?? null) : null;
+  const part = dateIdentity
+    ? dateOverride.part !== undefined
+      ? dateOverride.part
+      : (candidate.part ?? null)
+    : null;
   return buildMediaRelativePath({
     title: drama.title,
     year: drama.year,
@@ -162,6 +204,8 @@ export function candidateRelativeTargetPath(
     episode: episodeNumber,
     quality: candidate.quality,
     fileName: candidate.attachment_name,
+    airDate,
+    part,
   });
 }
 

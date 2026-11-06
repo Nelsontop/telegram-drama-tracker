@@ -25,7 +25,7 @@ import {
 import { Icon } from '../components/Icons.tsx';
 
 type StatusFilter = 'all' | 'watching' | 'completed' | 'paused';
-type MediaTypeFilter = 'all' | 'tv' | 'movie';
+type MediaTypeFilter = 'all' | 'tv' | 'variety' | 'movie';
 type SortKey = 'updated' | 'progress' | 'title';
 
 const STATUS_OPTIONS: ReadonlyArray<{ value: StatusFilter; label: string }> = [
@@ -41,10 +41,11 @@ const STATUS_KEYS = ['all', 'watching', 'completed', 'paused'] as const;
 const MEDIA_TYPE_OPTIONS: ReadonlyArray<{ value: MediaTypeFilter; label: string }> = [
   { value: 'all', label: '全部' },
   { value: 'tv', label: '电视剧' },
+  { value: 'variety', label: '综艺节目' },
   { value: 'movie', label: '电影' },
 ];
 
-const MEDIA_TYPE_KEYS = ['all', 'tv', 'movie'] as const;
+const MEDIA_TYPE_KEYS = ['all', 'tv', 'variety', 'movie'] as const;
 
 const SORT_KEYS = ['updated', 'progress', 'title'] as const;
 
@@ -55,8 +56,8 @@ const SORT_OPTIONS: ReadonlyArray<{ value: SortKey; label: string }> = [
 ];
 
 /**
- * Fixed section order under 全部: 电视剧 → 电影 → 未分类 (only when non-empty).
- * `未分类` collects everything that is neither tv nor movie; nothing is guessed.
+ * Fixed section order under 全部: 电视剧 → 综艺节目 → 电影 → 未分类 (only when non-empty).
+ * `未分类` collects everything that is none of the three known types; nothing is guessed.
  */
 const LIBRARY_SECTIONS: ReadonlyArray<{
   key: string;
@@ -64,11 +65,13 @@ const LIBRARY_SECTIONS: ReadonlyArray<{
   match: (drama: DramaDTO) => boolean;
 }> = [
   { key: 'tv', title: '电视剧', match: (drama) => drama.mediaType === 'tv' },
+  { key: 'variety', title: '综艺节目', match: (drama) => drama.mediaType === 'variety' },
   { key: 'movie', title: '电影', match: (drama) => drama.mediaType === 'movie' },
   {
     key: 'unknown',
     title: '未分类',
-    match: (drama) => drama.mediaType !== 'tv' && drama.mediaType !== 'movie',
+    match: (drama) =>
+      drama.mediaType !== 'tv' && drama.mediaType !== 'variety' && drama.mediaType !== 'movie',
   },
 ];
 
@@ -103,8 +106,11 @@ const EMPTY_FORM: CreateFormState = {
   notes: '',
 };
 
-function mediaTypeMeta(mediaType?: string | null): { label: string; tone: 'blue' | 'purple' } | null {
+function mediaTypeMeta(
+  mediaType?: string | null,
+): { label: string; tone: 'blue' | 'green' | 'purple' } | null {
   if (mediaType === 'tv') return { label: '电视剧', tone: 'blue' };
+  if (mediaType === 'variety') return { label: '综艺节目', tone: 'green' };
   if (mediaType === 'movie') return { label: '电影', tone: 'purple' };
   return null;
 }
@@ -224,7 +230,11 @@ export function LibraryPage() {
       title: form.title.trim(),
       status: form.status,
     };
-    if (form.mediaType === 'tv' || form.mediaType === 'movie') {
+    if (
+      form.mediaType === 'tv' ||
+      form.mediaType === 'variety' ||
+      form.mediaType === 'movie'
+    ) {
       payload.mediaType = form.mediaType;
     }
     const year = optionalInt(form.year);
@@ -347,7 +357,9 @@ export function LibraryPage() {
                 mediaType !== 'all'
                   ? mediaType === 'movie'
                     ? '还没有电影'
-                    : '还没有电视剧'
+                    : mediaType === 'variety'
+                      ? '还没有综艺节目'
+                      : '还没有电视剧'
                   : missingOnly
                     ? '没有缺集'
                     : query
@@ -443,6 +455,7 @@ export function LibraryPage() {
             >
               <option value="unknown">自动识别</option>
               <option value="tv">电视剧</option>
+              <option value="variety">综艺节目</option>
               <option value="movie">电影</option>
             </Select>
           </Field>
@@ -530,6 +543,9 @@ function DramaProgress({ drama }: { drama: DramaDTO }) {
   const progress = drama.progress;
   if (!progress) return null;
   const { have, total, latestArchivedAt, missing } = progress;
+  // Date-named variety counts in 期; everything else keeps the 集 wording.
+  const dateMode = drama.varietyFormat === 'date';
+  const unit = dateMode ? '期' : '集';
 
   // A movie is a single file: no episode ratio, no missing badge, and an empty
   // archive is not worth a line of copy.
@@ -550,14 +566,16 @@ function DramaProgress({ drama }: { drama: DramaDTO }) {
   const counted = total !== null && total > 1;
   const ratio = counted ? percent(have, total) : null;
   let label: string;
-  if (counted) label = `已入库 ${have}/${total}`;
+  if (counted) label = dateMode ? `已入库 ${have}/${total} 期` : `已入库 ${have}/${total}`;
   else if (total !== null) label = have > 0 ? '已入库' : '未入库';
-  else label = have > 0 ? `已入库 ${have} 集` : '未入库';
+  else label = have > 0 ? `已入库 ${have} ${unit}` : '未入库';
   return (
     <>
       <span className="drama-progress">
         <span className="drama-progress-label">{label}</span>
-        {missing > 0 ? <span className="pill pill-orange drama-missing">缺 {missing} 集</span> : null}
+        {missing > 0 ? (
+          <span className="pill pill-orange drama-missing">{`缺 ${missing} ${unit}`}</span>
+        ) : null}
         {ratio !== null ? (
           <span className="progress" aria-hidden="true">
             <span className="progress-fill" style={{ width: `${ratio}%` }} />

@@ -15,10 +15,11 @@
  *  5. sources with a near-tie score keep the ordered candidate list and the
  *     status `ambiguous`; the QQ workflow auto-picks the first hit (coverage
  *     first, quality as the tie-break) instead of asking the user;
- *  6. task-11: the drama's media type is passed to the matcher. When it is still
- *     `unknown`, tv rules are tried first; only if they find nothing do we run a
- *     movie-rule pass and report `inferredMediaType` so the workflow can persist
- *     the detected kind. Explicit tv/movie dramas never run the other rule set.
+ *  6. task-11 + variety: the drama's media type is passed to the matcher. When it
+ *     is still `unknown`, tv rules are tried first, then variety rules (期号),
+ *     then movie rules; the rule set that matched is reported as
+ *     `inferredMediaType` so the workflow can persist it. Explicit
+ *     tv/variety/movie dramas never run the other rule sets.
  *
  * Search hits are also returned as seed messages/keywords so later slices can
  * skip the expensive history catch-up. Pure reuse of `matcher`/adapter — no
@@ -68,6 +69,14 @@ export interface MatchedEpisode {
   season: number;
   episode: number;
   quality: Quality | null;
+  /**
+   * `YYYY-MM-DD` for a date-named variety resource; `null` for a regular
+   * 期号/集号 match. Date-identity resources reuse `season=1` and
+   * `episode=YYYYMMDD * 10 + (part ?? 0)` as their internal key.
+   */
+  airDate: string | null;
+  /** 上/下 part of a date-named 期 (`1`/`2`); `null` for a whole 期. */
+  part: 1 | 2 | null;
 }
 
 /**
@@ -89,7 +98,10 @@ export interface MatchedMovieFile {
   quality: Quality | null;
 }
 
-export type BindMediaType = 'tv' | 'movie' | 'unknown';
+export type BindMediaType = 'tv' | 'variety' | 'movie' | 'unknown';
+
+/** Matcher rule set for one bind pass (`unknown` is resolved before scanning). */
+type RuleMediaType = 'tv' | 'variety' | 'movie';
 
 /** One executed search query (audit trail for diagnostics/tests). */
 export interface SearchAuditEntry {
@@ -172,10 +184,10 @@ export interface BindResult {
   candidates: BindCandidate[];
   /**
    * Set when the input media type was `unknown` and the auto-detection picked a
-   * kind (`tv` from the primary pass, `movie` from the fallback pass). The
-   * workflow may persist it with a CAS update; `null` means "nothing inferred".
+   * kind (`tv` → `variety` → `movie`, in that order). The workflow may persist
+   * it with a CAS update; `null` means "nothing inferred".
    */
-  inferredMediaType: 'tv' | 'movie' | null;
+  inferredMediaType: 'tv' | 'variety' | 'movie' | null;
   /** Movie files seen by the movie-rule scan (fallback explanation/audit). */
   movieHints: MovieResourceHint[];
   /** Seed messages for the matched source (slice 4 consumes these). */
@@ -210,6 +222,16 @@ function isUnknownInput(input: BindInput): boolean {
   return input.mediaType === undefined || input.mediaType === 'unknown';
 }
 
+/**
+ * Rule set for the primary pass. `unknown` is probed with tv rules first (the
+ * historical behaviour); explicit tv/variety/movie keep their own rule set.
+ */
+function primaryRuleMediaType(input: BindInput): RuleMediaType {
+  if (input.mediaType === 'movie') return 'movie';
+  if (input.mediaType === 'variety') return 'variety';
+  return 'tv';
+}
+
 /** title + aliases, trimmed/deduped, capped at 6 keywords. */
 function baseKeywords(input: BindInput): string[] {
   return [...new Set([input.dramaTitle, ...input.aliases])]
@@ -242,8 +264,9 @@ function buildContext(
     rules,
     knownSeasons: [],
     otherDramaTitles: input.otherDramaTitles ?? [],
-    // unknown keeps the historical tv semantics for the primary pass.
-    mediaType: isMovieInput(input) ? 'movie' : 'tv',
+    // unknown keeps the historical tv semantics for the primary pass; an
+    // explicit variety drama uses the 期-aware rule set.
+    mediaType: primaryRuleMediaType(input),
     // Same global floor as the scheduler: previews/samples never bind a source.
     minFileSizeBytes: minDownloadSizeBytes(),
   };
@@ -288,13 +311,29 @@ function targetMatchCount(input: BindInput): number {
  * they are ignored in movie mode (task-11 no-misbind guard).
  */
 function looksLikeTvEpisode(decision: {
-  parsed: { episode: number | null; episodeRange: unknown; season: number | null };
+  parsed: {
+    episode: number | null;
+    episodeRange: unknown;
+    season: number | null;
+    airDate?: string | null;
+  };
 }): boolean {
   return (
     decision.parsed.episode !== null ||
     decision.parsed.episodeRange !== null ||
-    decision.parsed.season !== null
+    decision.parsed.season !== null ||
+    // Date-named variety has no 期号; without this guard the movie fallback
+    // would count `2026.05.30-正片.mp4` as a single movie file.
+    decision.parsed.airDate != null
   );
+}
+
+/**
+ * `2026-10-24` + part → `20261024 * 10 + part`: the synthetic episode key for
+ * date-identity variety (整期 0 / 上 1 / 下 2).
+ */
+function airDateKey(airDate: string, part: 1 | 2 | null): number {
+  return Number.parseInt(airDate.replace(/-/g, ''), 10) * 10 + (part ?? 0);
 }
 
 interface MatchCollection {
@@ -376,17 +415,31 @@ function collectMatches(
         }
         continue;
       }
-      if (decision.seasonNumber === null || decision.episodeNumber === null) continue;
+      // Date identity has no 期号; synthesize the plan's internal key
+      // (season 1, episode YYYYMMDD * 10 + part) so 上/下 are distinct units.
+      const airDate = decision.airDate;
+      const dateIdentity = decision.episodeNumber === null && airDate !== null;
+      const seasonNumber = dateIdentity ? 1 : decision.seasonNumber;
+      const episodeNumber = dateIdentity
+        ? airDateKey(airDate, decision.part)
+        : decision.episodeNumber;
+      if (seasonNumber === null || episodeNumber === null) continue;
       sawMatch = true;
       matched += 1;
-      const key = `${decision.seasonNumber}x${decision.episodeNumber}`;
+      // 日期身份按 `date:YYYY-MM-DD:part` 去重（同一日期上/下各一条）；
+      // 期号身份保持 `sx e`。
+      const key = dateIdentity
+        ? `date:${airDate}:${decision.part ?? 0}`
+        : `${seasonNumber}x${episodeNumber}`;
       const current = collection.found.get(key);
       const quality = decision.quality;
       if (!current) {
         collection.found.set(key, {
-          season: decision.seasonNumber,
-          episode: decision.episodeNumber,
+          season: seasonNumber,
+          episode: episodeNumber,
           quality,
+          airDate,
+          part: decision.part,
         });
       } else if (qualityRank(quality) > qualityRank(current.quality)) {
         current.quality = quality;
@@ -713,7 +766,7 @@ function boundFrom(candidate: BindCandidate, usedDefaultSource: boolean, all: Bi
 function resultFromCandidates(
   candidates: BindCandidate[],
   usedDefaultSource: boolean,
-  inferredMediaType: 'tv' | 'movie' | null,
+  inferredMediaType: 'tv' | 'variety' | 'movie' | null,
   movieHints: MovieResourceHint[] = [],
 ): BindResult {
   const hits = candidates
@@ -790,7 +843,8 @@ function withTranslation(result: BindResult, translation: TitleTranslation): Bin
 
 /**
  * Bind one drama to one explicit source (used by `选 N` on a source choice).
- * Unknown media type runs the same tv-then-movie detection as the watch path.
+ * Unknown media type runs the same tv → variety → movie detection as the watch
+ * path.
  */
 export async function bindToSource(input: BindInput, sourceId: number): Promise<BindResult> {
   const { queries, translation } = await buildDiscoveryPlan(input);
@@ -804,28 +858,42 @@ async function bindToSourceWithPlan(
 ): Promise<BindResult> {
   const source = listSources().find((item) => item.id === sourceId);
   if (!source) return emptyResult('no_match');
-  const primaryInput: BindInput = {
-    ...input,
-    mediaType: isMovieInput(input) ? 'movie' : 'tv',
-  };
-  const primaryCandidate = await evaluateSource(source, primaryInput, queries);
+  const primaryCandidate = await evaluateSource(
+    source,
+    { ...input, mediaType: primaryRuleMediaType(input) },
+    queries,
+  );
   if (!isUnknownInput(input)) {
     return resultFromCandidates([primaryCandidate], false, null);
   }
   const primaryResult = resultFromCandidates([primaryCandidate], false, 'tv');
   if (primaryResult.status !== 'no_match') return primaryResult;
 
-  const movieInput: BindInput = { ...input, mediaType: 'movie' };
-  const movieCandidate = await evaluateSource(source, movieInput, queries);
+  // tv rules found nothing: the channel may be posting 期-numbered variety packs.
+  const varietyCandidate = await evaluateSource(
+    source,
+    { ...input, mediaType: 'variety' },
+    queries,
+  );
+  const varietyResult = resultFromCandidates([varietyCandidate], false, 'variety');
+  if (varietyResult.status !== 'no_match') return varietyResult;
+
+  const movieCandidate = await evaluateSource(source, { ...input, mediaType: 'movie' }, queries);
   const hints = hintsFromCandidates([movieCandidate]);
   const movieResult = resultFromCandidates([movieCandidate], false, 'movie', hints);
   if (movieResult.status !== 'no_match') return movieResult;
-  return { ...primaryResult, inferredMediaType: null, movieHints: hints };
+  // Nothing matched: keep the tv candidate list (scanned-source count), but
+  // surface variety below-floor hits when the tv pass had none (size prompt).
+  const fallback =
+    primaryResult.sizeBlocked.length === 0 && varietyResult.sizeBlocked.length > 0
+      ? varietyResult
+      : primaryResult;
+  return { ...fallback, inferredMediaType: null, movieHints: hints };
 }
 
 /**
  * Bind a drama to the best matching configured source. Unknown media type:
- * tv rules first (historical behavior), movie rules as a fallback only.
+ * tv rules first (historical behavior), then variety, then movie rules.
  */
 export async function bindSourceForDrama(input: BindInput): Promise<BindResult> {
   const { queries, translation } = await buildDiscoveryPlan(input);
@@ -841,23 +909,38 @@ async function bindSourceForDramaWithPlan(
 ): Promise<BindResult> {
   const { sources, usedDefaultSource } = selectSources(input);
   if (sources.length === 0) return emptyResult('no_sources');
-  const primaryInput: BindInput = {
-    ...input,
-    mediaType: isMovieInput(input) ? 'movie' : 'tv',
-  };
-  const primaryCandidates = await evaluateSources(sources, primaryInput, queries);
+  const primaryCandidates = await evaluateSources(
+    sources,
+    { ...input, mediaType: primaryRuleMediaType(input) },
+    queries,
+  );
   if (!isUnknownInput(input)) {
     return resultFromCandidates(primaryCandidates, usedDefaultSource, null);
   }
   const primaryResult = resultFromCandidates(primaryCandidates, usedDefaultSource, 'tv');
   if (primaryResult.status !== 'no_match') return primaryResult;
 
-  // tv rules found nothing: the channel may only carry a single movie file.
+  // tv rules found nothing: the channel may only carry 期-numbered variety posts.
+  const varietyCandidates = await evaluateSources(
+    sources,
+    { ...input, mediaType: 'variety' },
+    queries,
+  );
+  const varietyResult = resultFromCandidates(varietyCandidates, usedDefaultSource, 'variety');
+  if (varietyResult.status !== 'no_match') return varietyResult;
+
+  // Neither tv nor variety: the channel may only carry a single movie file.
   const movieCandidates = await evaluateSources(sources, { ...input, mediaType: 'movie' }, queries);
   const hints = hintsFromCandidates(movieCandidates);
   const movieResult = resultFromCandidates(movieCandidates, usedDefaultSource, 'movie', hints);
   if (movieResult.status !== 'no_match') return movieResult;
-  return { ...primaryResult, inferredMediaType: null, movieHints: hints };
+  // Nothing matched: keep the tv candidate list (scanned-source count), but
+  // surface variety below-floor hits when the tv pass had none (size prompt).
+  const fallback =
+    primaryResult.sizeBlocked.length === 0 && varietyResult.sizeBlocked.length > 0
+      ? varietyResult
+      : primaryResult;
+  return { ...fallback, inferredMediaType: null, movieHints: hints };
 }
 
 /**
@@ -891,6 +974,13 @@ export async function scanMovieResourceHints(input: BindInput): Promise<MovieRes
 /** Radio of the source choice reply, e.g. `来源A（命中 3 集）`. */
 export function describeBindCandidate(candidate: BindCandidate, index: number): string {
   const quality = candidate.bestQuality ? `，${candidate.bestQuality}` : '';
-  const unit = candidate.movieFiles.length > 0 ? '个电影文件' : '集';
+  // Date-identity episodes carry the synthetic YYYYMMDD*10 key (9 digits);
+  // 期号 never exceeds three digits, so the threshold is unambiguous.
+  const unit =
+    candidate.movieFiles.length > 0
+      ? '个电影文件'
+      : candidate.matched.some((match) => match.episode >= 100000000)
+        ? '期'
+        : '集';
   return `${index}) ${candidate.sourceTitle}（命中 ${candidate.matchedEpisodes} ${unit}${quality}）`;
 }

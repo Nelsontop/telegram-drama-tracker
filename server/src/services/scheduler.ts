@@ -6,7 +6,12 @@ import { nowIso } from '../lib/util.ts';
 import { getAdapter } from '../runtime.ts';
 import { isAdapterError, type WebAdapter, type WebMessage } from '../adapters/types.ts';
 import { createTask, isMaintenanceActive, transitionTask, type TaskDTO, type TaskRow } from './task-queue.ts';
-import { computeCoverage, syncAiredCompletion } from './coverage.ts';
+import {
+  computeCoverage,
+  dateEpisodeKey,
+  resolveDramaVarietyFormat,
+  syncAiredCompletion,
+} from './coverage.ts';
 import {
   dramaAliases,
   replaceSubscriptionFallbackEpisodes,
@@ -81,6 +86,10 @@ export interface SubscriptionRow {
 export interface MissingEpisode {
   season: number;
   episode: number;
+  /** `YYYY-MM-DD` for a date-named variety unit; `null` for a 期号/集号 gap. */
+  airDate?: string | null;
+  /** 上/下 part (`1`/`2`); `null` = whole 期 / not a date unit. */
+  part?: number | null;
 }
 
 /** Target episode of a fallback subscription. */
@@ -434,7 +443,14 @@ export function buildMatchContext(subscription: SubscriptionRow, drama: DramaRow
     knownSeasons,
     otherDramaTitles,
     // task-36: movie mode ignores episode/season semantics in the matcher.
-    mediaType: drama.media_type === 'movie' ? 'movie' : 'tv',
+    // task-variety: variety is episodic — pass the kind through so the matcher
+    // also accepts 「第N期」 (tv keeps the 集-only vocabulary).
+    mediaType:
+      drama.media_type === 'movie'
+        ? 'movie'
+        : drama.media_type === 'variety'
+          ? 'variety'
+          : 'tv',
     // Global size floor: tiny attachments are skipped for tv and movie alike.
     // A QQ size-floor acceptance bypasses it for this subscription until the
     // initial catch-up has queued its batch (migration 020).
@@ -466,6 +482,9 @@ export function ingestCandidateMessages(
   now: Date = new Date(),
 ): number {
   const matchContext = buildMatchContext(subscription, drama);
+  const isVariety = drama.media_type === 'variety';
+  // First matched candidate decides the drama's naming (CAS: only while NULL).
+  let varietyFormat = isVariety ? resolveDramaVarietyFormat(drama.id) : null;
   let ingested = 0;
   for (const message of messages) {
     for (const attachment of message.attachments) {
@@ -474,6 +493,14 @@ export function ingestCandidateMessages(
         fileName: attachment.fileName,
         sizeBytes: attachment.sizeBytes ?? null,
       });
+      // Date identity (variety only): the air date + 上/下 part is the episode
+      // identity even when a 期号 is present. The synthetic key keeps 上/下 as two
+      // independent units and leaves `parsed_episode` free for audit.
+      const dateIdentity = isVariety && decision.airDate !== null && decision.episodeNumber === null;
+      const seasonNumber = dateIdentity ? 1 : decision.seasonNumber;
+      const episodeNumber = dateIdentity
+        ? dateEpisodeKey(decision.airDate as string, decision.part)
+        : decision.episodeNumber;
       const reviewState = decision.verdict === 'needs_review' ? 'needs_review' : 'auto';
       const inserted = run(
         `INSERT INTO candidates
@@ -481,8 +508,8 @@ export function ingestCandidateMessages(
             parsed_season, parsed_episode, parsed_range_from, parsed_range_to,
             parsed_quality, parsed_collection,
             quality, size_bytes, attachment_key, attachment_name, verdict, reason, review_state,
-            season_number, episode_number, first_seen_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            season_number, episode_number, air_date, part, first_seen_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(subscription_id, message_key, attachment_key) DO UPDATE SET
            verdict = excluded.verdict,
            reason = excluded.reason,
@@ -495,12 +522,16 @@ export function ingestCandidateMessages(
            parsed_collection = excluded.parsed_collection,
            season_number = excluded.season_number,
            episode_number = excluded.episode_number,
+           air_date = excluded.air_date,
+           part = excluded.part,
            updated_at = excluded.updated_at
          WHERE candidates.review_state = 'auto'
            AND (candidates.verdict <> excluded.verdict
                 OR candidates.quality IS NOT excluded.quality
                 OR candidates.season_number IS NOT excluded.season_number
-                OR candidates.episode_number IS NOT excluded.episode_number)`,
+                OR candidates.episode_number IS NOT excluded.episode_number
+                OR candidates.air_date IS NOT excluded.air_date
+                OR candidates.part IS NOT excluded.part)`,
         subscription.id,
         source.id,
         drama.id,
@@ -508,7 +539,7 @@ export function ingestCandidateMessages(
         message.link ?? null,
         message.text,
         decision.parsed.season,
-        decision.parsed.episode,
+        dateIdentity ? null : decision.parsed.episode,
         decision.parsed.episodeRange?.from ?? null,
         decision.parsed.episodeRange?.to ?? null,
         decision.parsed.quality,
@@ -520,12 +551,27 @@ export function ingestCandidateMessages(
         decision.verdict,
         decision.reason,
         reviewState,
-        decision.seasonNumber,
-        decision.episodeNumber,
+        seasonNumber,
+        episodeNumber,
+        // Only variety has date identity. A tv/movie post may mention a date in
+        // its title/file name; persisting it here would turn episode 5/6 of the
+        // same day into one synthetic date unit.
+        isVariety ? decision.airDate : null,
+        isVariety ? decision.part : null,
         now.toISOString(),
         now.toISOString(),
       );
       if (inserted.changes > 0) ingested += 1;
+      if (isVariety && varietyFormat === null && decision.verdict === 'matched') {
+        varietyFormat = decision.airDate !== null ? 'date' : 'episode';
+        run(
+          `UPDATE dramas SET variety_format = ?, updated_at = ?
+            WHERE id = ? AND variety_format IS NULL`,
+          varietyFormat,
+          now.toISOString(),
+          drama.id,
+        );
+      }
     }
   }
   return ingested;
@@ -834,7 +880,7 @@ interface RunSubscriptionOutcome {
   upcomingCount: number;
   airedBoundary: number;
   cancelledUpcoming: number;
-  mediaType: 'tv' | 'movie';
+  mediaType: 'tv' | 'variety' | 'movie';
   /** Older pages the initial catch-up still has to read after this scan. */
   initialCatchupRemaining: number;
   /** This scan completed an active initial catch-up (tasks were queued). */
@@ -1027,7 +1073,15 @@ async function runSubscription(
   // task-21 v2: persist the automatic completion decision first (watching →
   // completed / auto revert), then only the aired range is eligible for missing
   // episodes and automatic tasks.
-  const mediaType: 'tv' | 'movie' = isMovieDrama ? 'movie' : 'tv';
+  // variety is episodic (same path as tv); only movie takes the single-resource.
+  const mediaType: 'tv' | 'variety' | 'movie' = isMovieDrama
+    ? 'movie'
+    : drama.media_type === 'variety'
+      ? 'variety'
+      : 'tv';
+  // Date-named variety: 期 counting, no aired boundary, no upcoming/total checks.
+  // Read after ingest so this scan's CAS (`variety_format`) is visible.
+  const dateMode = mediaType === 'variety' && resolveDramaVarietyFormat(drama.id) === 'date';
   const normalNextRunAt = new Date(
     now.getTime() + Math.max(60, subscription.schedule_interval_seconds) * 1000,
   ).toISOString();
@@ -1104,7 +1158,9 @@ async function runSubscription(
 
   const sync = syncAiredCompletion(drama.id);
   const airedBoundary = sync.boundary.boundary;
-  const cancelledUpcoming = cancelUpcomingAutomatedTasks(drama.id, airedBoundary);
+  // Date mode has no aired boundary (0); cancelling "upcoming" tasks would kill
+  // every date task, so it is skipped entirely.
+  const cancelledUpcoming = dateMode ? 0 : cancelUpcomingAutomatedTasks(drama.id, airedBoundary);
 
   // `subscription_missing` is the *coverage* view, not the task queue:
   // it is the single source of truth shared with VS03's coverage/recompute
@@ -1174,19 +1230,23 @@ async function runSubscription(
       ? `${scanPrefix} #${subscription.id} 初始回补完成：累计 ${catchUpPagesTotal} 页，匹配候选 ${matchedCandidates} 个，一次性创建 ${tasksCreated} 个任务${catchUpCapReached ? '（更早历史按小时继续回补）' : ''}`
       : `${scanPrefix} #${subscription.id} 初始回补中：本轮 ${pages} 页，累计 ${catchUpPagesTotal} 页，剩余 ${catchUpRemainingAfter} 页，暂不建任务`
     : null;
+  const scanMessage = dateMode
+    ? `${seedPrefix}${scanPrefix} #${subscription.id} 扫描完成：${pages} 页 / ${scanMessages.length} 条消息，匹配候选 ${matchedCandidates} 个，已知 ${coverage.total} 期，缺 ${coverage.missingTotal} 期，${options.manual ? `手动任务 ${tasksCreated} 个` : `可自动下载 ${tasksCreated} 期`}${fromLatestNote}`
+    : `${seedPrefix}${scanPrefix} #${subscription.id} 扫描完成：${pages} 页 / ${scanMessages.length} 条消息，匹配候选 ${matchedCandidates} 个，已播边界 ${airedBoundary}，覆盖率缺集 ${coverage.missingTotal} 个，未播出 ${coverage.upcomingCount} 个，${options.manual ? `手动任务 ${tasksCreated} 个` : `可自动下载 ${tasksCreated} 个`}${cancelledUpcoming > 0 ? `，取消越界自动任务 ${cancelledUpcoming} 个` : ''}${fromLatestNote}`;
   recordEvent({
     category: 'scheduler',
     refType: 'subscription',
     refId: subscription.id,
-    message:
-      catchUpMessage ??
-      `${seedPrefix}${scanPrefix} #${subscription.id} 扫描完成：${pages} 页 / ${scanMessages.length} 条消息，匹配候选 ${matchedCandidates} 个，已播边界 ${airedBoundary}，覆盖率缺集 ${coverage.missingTotal} 个，未播出 ${coverage.upcomingCount} 个，${options.manual ? `手动任务 ${tasksCreated} 个` : `可自动下载 ${tasksCreated} 个`}${cancelledUpcoming > 0 ? `，取消越界自动任务 ${cancelledUpcoming} 个` : ''}${fromLatestNote}`,
+    message: catchUpMessage ?? scanMessage,
     data: {
       ...seedEventData,
       ingested,
       crossIngested: cross.ingested,
       missing: coverage.missing,
       downloadable: missing,
+      ...(dateMode
+        ? { dateMode: true, observedDates: coverage.observedDates, missingDates: coverage.missingDates }
+        : {}),
       pages,
       backfillPagesScanned,
       manual: options.manual === true,
@@ -1211,7 +1271,7 @@ async function runSubscription(
     upcomingCount: coverage.upcomingCount,
     airedBoundary,
     cancelledUpcoming,
-    mediaType: 'tv',
+    mediaType,
     initialCatchupRemaining: catchUpRemainingAfter,
     initialCatchupFinished: catchUpFinished,
     seedMessages: seedMessages.length,
@@ -1355,6 +1415,9 @@ function ensureFallbackSubscriptions(
   const drama = findDrama(task.drama_id);
   // A movie is a single resource, not an episode gap.
   if (!drama || drama.media_type === 'movie') return;
+  // Date-named variety fallbacks are disabled (plan §4): a per-episode fallback
+  // target has no meaning for date units, so the task stays on the manual path.
+  if (drama.media_type === 'variety' && resolveDramaVarietyFormat(drama.id) === 'date') return;
   const primary = get<SubscriptionRow>(
     "SELECT * FROM subscriptions WHERE drama_id = ? AND kind = 'primary' ORDER BY id ASC LIMIT 1",
     drama.id,
@@ -1718,16 +1781,29 @@ export function computeMissingEpisodes(
   for (const candidate of rows) {
     const season = candidate.season_number ?? 1;
     const episode = candidate.episode_number as number;
+    // Date-named variety units (synthetic episode key) are counted by 期: they
+    // skip the 集-number window/boundary/total checks entirely (plan §4).
+    // Defence in depth: only a variety drama may use date identity, so legacy /
+    // externally written `air_date` rows on a tv/movie drama stay normal episodes.
+    const isDateUnit = drama.media_type === 'variety' && candidate.air_date !== null;
+    const airDate = isDateUnit ? candidate.air_date : null;
+    const part = isDateUnit ? (candidate.part ?? null) : null;
     const key = `${season}x${episode}`;
-    if (fallbackTargets && !fallbackTargets.has(key)) continue;
+    // A fallback subscription targets explicit episodes only; date units are not
+    // part of that per-episode flow.
+    if (fallbackTargets && (isDateUnit || !fallbackTargets.has(key))) continue;
     if (seen.has(key)) continue;
     seen.add(key);
-    if (subscription.start_episode !== null && episode < subscription.start_episode) continue;
-    // Unaired episodes must never be queued (task-21 v2).
-    if (episode > airedBoundary) continue;
-    if (drama.total_episodes !== null && episode > drama.total_episodes) continue;
+    if (!isDateUnit) {
+      if (subscription.start_episode !== null && episode < subscription.start_episode) continue;
+      // Unaired episodes must never be queued (task-21 v2).
+      if (episode > airedBoundary) continue;
+      if (drama.total_episodes !== null && episode > drama.total_episodes) continue;
+    }
     if (hasMedia(drama.id, season, episode)) continue;
-    const idempotencyKey = `subscription:${subscription.id}:episode:${season}x${episode}`;
+    const idempotencyKey = isDateUnit
+      ? `subscription:${subscription.id}:date:${airDate}:${part ?? 0}`
+      : `subscription:${subscription.id}:episode:${season}x${episode}`;
     const existingTask = get<TaskRow>(
       'SELECT * FROM download_tasks WHERE idempotency_key = ?',
       idempotencyKey,
@@ -1751,7 +1827,9 @@ export function computeMissingEpisodes(
       rebuildFailedTaskOrEscalate(existingTask, now);
       continue;
     }
-    missing.push({ season, episode });
+    // Keep the historical `{season, episode}` shape for 期号/集号 gaps; date
+    // units additionally carry their air date and 上/下 part.
+    missing.push(isDateUnit ? { season, episode, airDate, part } : { season, episode });
   }
   return missing;
 }
@@ -1793,10 +1871,20 @@ function enqueueMissingTasks(
   for (const item of missing) {
     const candidate = pickBestCandidate(subscription.id, item);
     if (!candidate) continue;
-    const episode = ensureEpisode(drama.id, item.season, item.episode);
-    const targetPath = candidateRelativeTargetPath(candidate, drama, item.season, item.episode);
+    const isDateUnit = item.airDate != null;
+    const airDate = item.airDate ?? null;
+    const part = item.part ?? null;
+    // Date units keep the synthetic season/episode as the task anchor; the date
+    // itself is written onto the episode row and drives the media name.
+    const episode = ensureEpisode(drama.id, item.season, item.episode, airDate, part);
+    const targetPath = candidateRelativeTargetPath(candidate, drama, item.season, item.episode, {
+      airDate,
+      part,
+    });
     const result = createTask({
-      idempotencyKey: `subscription:${subscription.id}:episode:${item.season}x${item.episode}`,
+      idempotencyKey: isDateUnit
+        ? `subscription:${subscription.id}:date:${airDate}:${part ?? 0}`
+        : `subscription:${subscription.id}:episode:${item.season}x${item.episode}`,
       candidateId: candidate.id,
       episodeId: episode.id,
       dramaId: drama.id,
@@ -2496,13 +2584,19 @@ async function checkAndSwitchLaggingSource(
   if (!subscription) return emptyAutoSwitchResult('not_eligible');
   const drama = findDrama(subscription.drama_id);
   if (!drama) return emptyAutoSwitchResult('not_eligible');
-  const mediaType = drama.media_type === 'movie' ? 'movie' : 'tv';
-  // Only a live TV tracking rule takes part: a movie is one resource, a paused
-  // (or dropped) drama needs no new episodes, and fallbacks are per-episode.
+  // Date-named variety has no comparable episode ladder → no automatic switch.
+  if (drama.media_type === 'variety' && resolveDramaVarietyFormat(drama.id) === 'date') {
+    return emptyAutoSwitchResult('not_eligible');
+  }
+  // variety is episodic like tv; only a movie is a single resource.
+  const isMovie = drama.media_type === 'movie';
+  // Only a live episodic tracking rule takes part: a movie is one resource, a
+  // paused (or dropped) drama needs no new episodes, and fallbacks are
+  // per-episode.
   if (
     subscription.kind !== 'primary' ||
     subscription.enabled !== 1 ||
-    mediaType !== 'tv' ||
+    isMovie ||
     drama.status !== 'watching'
   ) {
     return emptyAutoSwitchResult('not_eligible');
@@ -2765,8 +2859,8 @@ export interface ManualScanResult {
   airedBoundary: number;
   /** Automated tasks auto-cancelled because they were beyond the boundary. */
   cancelledUpcoming: number;
-  /** task-36: tv vs movie mode of this scan. */
-  mediaType: 'tv' | 'movie';
+  /** task-36: tv/variety vs movie mode of this scan. */
+  mediaType: 'tv' | 'variety' | 'movie';
   /** Older pages the initial catch-up still has to read (`0` = none pending). */
   initialCatchupRemaining: number;
   /** This scan finished an active initial catch-up and queued its tasks. */

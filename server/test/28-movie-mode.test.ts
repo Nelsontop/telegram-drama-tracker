@@ -251,6 +251,8 @@ test('电影命名：剧名 (年份)/剧名 (年份) - 2160p.ext，无 SxxEyy', 
     review_state: 'auto',
     season_number: null,
     episode_number: null,
+    air_date: null,
+    part: null,
     first_seen_at: '',
     updated_at: '',
   };

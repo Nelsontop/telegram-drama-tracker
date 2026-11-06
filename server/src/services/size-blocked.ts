@@ -20,9 +20,13 @@ const SIZE_FLOOR_REASON = '最小下载限制';
 
 export interface SizeBlockedResource {
   candidateId: number;
-  mediaType: 'tv' | 'movie';
+  mediaType: 'tv' | 'variety' | 'movie';
   season: number | null;
   episode: number | null;
+  /** `YYYY-MM-DD` for date-named variety resources (additive). */
+  airDate: string | null;
+  /** 上/下 part of a date unit (`1`/`2`); `null` = whole 期. */
+  part: number | null;
   sizeBytes: number;
   minSizeBytes: number;
   quality: string | null;
@@ -158,7 +162,7 @@ function bySizeThenRecency(left: CandidateRow, right: CandidateRow): number {
 
 function toResource(
   candidate: CandidateRow,
-  mediaType: 'tv' | 'movie',
+  mediaType: 'tv' | 'variety' | 'movie',
   floorBytes: number,
   season: number | null,
   episode: number | null,
@@ -168,6 +172,9 @@ function toResource(
     mediaType,
     season,
     episode,
+    // Date identity is variety-only; a tv/movie row never exposes a stray date.
+    airDate: mediaType === 'variety' ? (candidate.air_date ?? null) : null,
+    part: mediaType === 'variety' ? (candidate.part ?? null) : null,
     sizeBytes: Number(candidate.size_bytes),
     minSizeBytes: floorBytes,
     quality: candidate.quality,
@@ -203,12 +210,17 @@ function effectiveAiredBoundary(input: {
   airedBoundary: number;
   boundarySource?: string;
   rows: CandidateRow[];
+  /** Only a variety drama may have date-keyed candidates. */
+  variety: boolean;
 }): number {
   const source = input.boundarySource;
   // Manual/completed/auto-completed boundaries are authoritative: no fallback.
   if (source !== undefined && source !== 'observed') return input.airedBoundary;
   let maxEpisode = 0;
   for (const row of input.rows) {
+    // Date keys are synthetic (YYYYMMDD*10+part), not an episode ladder. A stray
+    // `air_date` on a tv/movie row must not be treated as a date unit.
+    if (input.variety && row.air_date !== null) continue;
     if (row.episode_number === null) continue;
     if (isCollectionPack(row)) continue;
     if (row.episode_number > maxEpisode) maxEpisode = row.episode_number;
@@ -272,10 +284,14 @@ export function listSizeBlockedResources(input: {
   const totalEpisodes = drama.total_episodes;
   const archived = archivedEpisodeKeys(input.dramaId);
   const live = liveTaskEpisodeKeys(input.dramaId);
+  // Only a variety drama can have date-keyed candidates; a tv/movie row that
+  // happens to carry `air_date` remains a normal episode.
+  const varietyDateMode = drama.media_type === 'variety';
   const boundary = effectiveAiredBoundary({
     airedBoundary: input.airedBoundary,
     boundarySource: input.boundarySource,
     rows,
+    variety: varietyDateMode,
   });
   const byEpisode = new Map<string, CandidateRow>();
 
@@ -283,9 +299,14 @@ export function listSizeBlockedResources(input: {
     if (row.episode_number === null) continue;
     if (!isBlockedBelowFloor(row, floorBytes)) continue;
     const episode = row.episode_number;
-    if (episode < startEpisode) continue;
-    if (totalEpisodes !== null && episode > totalEpisodes) continue;
-    if (episode > boundary) continue;
+    // Date units are not part of the [startEpisode..boundary..totalEpisodes]
+    // episode ladder; every observed date is offerable.
+    const isDateUnit = varietyDateMode && row.air_date !== null;
+    if (!isDateUnit) {
+      if (episode < startEpisode) continue;
+      if (totalEpisodes !== null && episode > totalEpisodes) continue;
+      if (episode > boundary) continue;
+    }
     const season = seasonOf(row);
     const key = episodeKey(season, episode);
     if (archived.has(key) || live.has(key)) continue;
@@ -294,6 +315,8 @@ export function listSizeBlockedResources(input: {
     if (!current || bySizeThenRecency(row, current) < 0) byEpisode.set(key, row);
   }
 
+  // variety reuses the episodic path; report its own kind (only movie is single).
+  const episodicMediaType = drama.media_type === 'variety' ? 'variety' : 'tv';
   return [...byEpisode.entries()]
     .sort(([leftKey], [rightKey]) => {
       const [leftSeason, leftEpisode] = leftKey.split(':').map(Number);
@@ -301,7 +324,9 @@ export function listSizeBlockedResources(input: {
       return (leftSeason as number) - (rightSeason as number) ||
         (leftEpisode as number) - (rightEpisode as number);
     })
-    .map(([, row]) => toResource(row, 'tv', floorBytes, seasonOf(row), row.episode_number));
+    .map(([, row]) =>
+      toResource(row, episodicMediaType, floorBytes, seasonOf(row), row.episode_number),
+    );
 }
 
 /**

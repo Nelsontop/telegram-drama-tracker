@@ -24,6 +24,7 @@ import {
   type DramaDTO,
   type SubscriptionDTO,
 } from '../catalog.ts';
+import { formatAirDateLabel, resolveDramaVarietyFormat } from '../coverage.ts';
 import {
   getBackfillPages,
   getInitialCatchupRemaining,
@@ -217,9 +218,17 @@ function buildDramaReplyFacts(
       ? Math.min(100, Math.round((latest.archive_progress_bytes / latest.archive_total_bytes) * 100))
       : null;
   const progressPercent = archiving ? archivePercent : downloadPercent;
+  // Date-named variety speaks in 期; the wording is driven by these facts.
+  const dateMode = coverage.mode === 'date';
   return {
     title: drama.title,
     mediaType: readDramaMediaType(dramaId),
+    ...(dateMode
+      ? {
+          dateMode: true,
+          dates: actionTaken === 'already_done' ? coverage.archivedDates : coverage.missingDates,
+        }
+      : {}),
     archivedCount: countArchivedMedia(dramaId),
     totalKnown: coverage.totalKnown,
     missingTotal: coverage.totalKnown ? coverage.missingTotal : null,
@@ -1483,7 +1492,7 @@ async function scanSafely(
 const DEFAULT_METADATA_BIND_WAIT_MS = 8_000;
 const MAX_METADATA_BIND_WAIT_MS = 60_000;
 
-type DramaMediaType = 'tv' | 'movie' | 'unknown';
+type DramaMediaType = 'tv' | 'variety' | 'movie' | 'unknown';
 
 /**
  * Metadata enrichment for a newly created drama, mirroring the web
@@ -1539,11 +1548,19 @@ function readDramaMediaType(dramaId: number): DramaMediaType {
     dramaId,
   );
   const value = row?.media_type;
-  return value === 'movie' ? 'movie' : value === 'tv' ? 'tv' : 'unknown';
+  return value === 'movie'
+    ? 'movie'
+    : value === 'variety'
+      ? 'variety'
+      : value === 'tv'
+        ? 'tv'
+        : 'unknown';
 }
 
-function mediaTypeLabel(mediaType: 'tv' | 'movie'): string {
-  return mediaType === 'movie' ? '电影' : '电视剧';
+function mediaTypeLabel(mediaType: 'tv' | 'variety' | 'movie'): string {
+  if (mediaType === 'movie') return '电影';
+  if (mediaType === 'variety') return '综艺节目';
+  return '电视剧';
 }
 
 /**
@@ -1553,7 +1570,7 @@ function mediaTypeLabel(mediaType: 'tv' | 'movie'): string {
  */
 function backfillInferredMediaType(
   dramaId: number,
-  inferred: 'tv' | 'movie',
+  inferred: 'tv' | 'variety' | 'movie',
   bind: BindResult,
 ): boolean {
   try {
@@ -2216,7 +2233,7 @@ async function startSubscriptionForSource(
   ctx: CommandContext,
   dramaId: number,
   bind: BindResult,
-  inferredMediaType: 'tv' | 'movie' | null = null,
+  inferredMediaType: 'tv' | 'variety' | 'movie' | null = null,
   autoPick: { consideredSources: number } | null = null,
 ): Promise<void> {
   let drama = getDramaById(dramaId);
@@ -2306,17 +2323,28 @@ async function startSubscriptionForSource(
   const tasksCreated = scan?.tasksCreated ?? 0;
   const catchUpRemaining = scan?.initialCatchupRemaining ?? 0;
   const effectiveQuality = fallback ? fallbackQuality : qualityPref;
+  // Date-named variety counts 期 and names the units by date.
+  const dateMode =
+    readDramaMediaType(drama.id) === 'variety' &&
+    resolveDramaVarietyFormat(drama.id) === 'date';
+  const dateLabels = dateMode ? computeDramaCoverage(drama.id).missingDates : [];
   const lines: string[] = [];
   if (error) {
     lines.push(`《${drama.title}》找到了，但刚才检查频道时出了点问题，稍后我再试。`);
   } else if (tasksCreated > 0) {
     lines.push(
-      `《${drama.title}》找到了，已经开始下载（${qualityLabel(effectiveQuality)} 画质）。`,
+      dateMode && dateLabels.length > 0
+        ? `《${drama.title}》找到了，已经开始下载 ${dateLabels.join('、')} 这 ${dateLabels.length} 期（${qualityLabel(effectiveQuality)} 画质）。`
+        : `《${drama.title}》找到了，已经开始下载（${qualityLabel(effectiveQuality)} 画质）。`,
     );
     if (fallback) lines.push('没找到 4K，先用现有最清楚的版本下载。');
   } else if (catchUpRemaining > 0) {
     // First-creation sweep is still running: no task until it finishes.
-    lines.push(`《${drama.title}》找到了，正在回补更早的集数，扫完会一次性开始下载。`);
+    lines.push(
+      dateMode
+        ? `《${drama.title}》找到了，正在回补更早的期数，扫完会一次性开始下载。`
+        : `《${drama.title}》找到了，正在回补更早的集数，扫完会一次性开始下载。`,
+    );
   } else {
     // task-19: an empty task count must reflect reality, not "maybe already done".
     const archivedCount = countArchivedMedia(drama.id);
@@ -2327,6 +2355,8 @@ async function startSubscriptionForSource(
     }
     if (fallback) lines.push('没找到 4K，先用现有最清楚的版本下载。');
   }
+  // The detected kind is user-visible in plain words (no jargon, contract §5.3).
+  if (inferredMediaType === 'variety') lines.push('已自动识别为综艺节目。');
   if (!error && stats.needsReview > 0) {
     lines.push(`还有 ${stats.needsReview} 条我不太确定，之后可以在网页端确认。`);
   }
@@ -2528,23 +2558,40 @@ async function handleStatus(ctx: CommandContext, parsed: ParsedQqCommand): Promi
   const active = LIVE_QUEUE_STATES.reduce((total, state) => total + (counts.get(state) ?? 0), 0);
   const failed = counts.get('failed') ?? 0;
   const review = counts.get('needs_review') ?? 0;
-  const latest = get<{ season_number: number; episode_number: number; archived_at: string }>(
-    `SELECT e.season_number, e.episode_number, m.archived_at
+  const latest = get<{
+    season_number: number;
+    episode_number: number;
+    air_date: string | null;
+    part: number | null;
+    archived_at: string;
+  }>(
+    `SELECT e.season_number, e.episode_number, e.air_date, e.part, m.archived_at
      FROM media_files m JOIN episodes e ON e.id = m.episode_id
      WHERE m.drama_id = ? AND m.verify_state != 'missing'
      ORDER BY m.archived_at DESC LIMIT 1`,
     dramaId,
   );
+  // Date-named variety counts 期 and names the latest unit by date.
+  const dateMode = coverage.mode === 'date';
+  const unit = dateMode ? '期' : '集';
   const lines = [`《${drama.title}》`];
-  lines.push(`已入库：${coverage.have} 集`);
+  lines.push(`已入库：${coverage.have} ${unit}`);
   if (coverage.totalKnown) {
-    lines.push(`缺集：${coverage.missingTotal} 集（可补 ${coverage.downloadableMissingCount} 集）`);
-  } else lines.push('总集数还没登记，暂时算不出缺集。');
+    lines.push(
+      `缺${unit}：${coverage.missingTotal} ${unit}（可补 ${coverage.downloadableMissingCount} ${unit}）`,
+    );
+  } else {
+    lines.push(
+      dateMode ? '总期数还没登记，暂时算不出缺期。' : '总集数还没登记，暂时算不出缺集。',
+    );
+  }
   lines.push(`正在下载：${active} 个`);
   if (failed > 0) lines.push(`失败：${failed} 个`);
   if (review > 0) lines.push(`还有 ${review} 条我不太确定，之后可以在网页端确认。`);
   const latestEpisode = latest
-    ? `S${String(latest.season_number).padStart(2, '0')}E${String(latest.episode_number).padStart(2, '0')}`
+    ? dateMode && latest.air_date
+      ? formatAirDateLabel(latest.air_date, latest.part)
+      : `S${String(latest.season_number).padStart(2, '0')}E${String(latest.episode_number).padStart(2, '0')}`
     : null;
   lines.push(`最近入库：${latestEpisode ?? '暂无'}`);
   // Wording only: the numbers come from these facts; the model may not invent any.

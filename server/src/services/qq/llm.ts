@@ -750,8 +750,8 @@ export type QqReplyActionTaken =
 /** Structured, already-executed facts for one「想看 X」reply. No secrets. */
 export interface QqReplyFacts {
   title: string;
-  mediaType: 'tv' | 'movie' | 'unknown';
-  /** Local media files that are not missing (movie: 0/1; tv: episode count). */
+  mediaType: 'tv' | 'variety' | 'movie' | 'unknown';
+  /** Local media files that are not missing (movie: 0/1; episodic: episode count). */
   archivedCount: number;
   totalKnown: boolean;
   missingTotal: number | null;
@@ -770,6 +770,10 @@ export interface QqReplyFacts {
     error: string | null;
   } | null;
   actionTaken: QqReplyActionTaken;
+  /** Date-named variety: replies speak in 期 and must never say 「第N集」. */
+  dateMode?: boolean;
+  /** Date-unit labels involved (`2026-11-05`, `2026-11-05 上`). */
+  dates?: string[];
 }
 
 export interface ComposeQqUserReplyInput {
@@ -832,7 +836,8 @@ export const QQ_REPLY_SYSTEM_PROMPT = [
   '4. 事实表明已完成就告诉用户不用再下；正在下载就说明正在下载（有进度可提进度）；刚重新开始就说已经重新开始；',
   '4a. 事实 actionTaken 为 catching_up 时，只能说正在回补更早的集数、扫完会一次性开始下载，不得说已经开始下载；',
   '5. 若事实 latestTask.state 为 archiving（正在归档），必须说「正在写入媒体库」或「正在归档」，并说明归档进度；绝对不能说「下载」；',
-  '6. 直接输出回复正文，不要加引号、前缀或解释。',
+  '6. 事实 dateMode 为 true 时按「期」称呼（如「已知 2 期」），可以使用 dates 里的日期；绝不能出现「第N集」这种集数说法；',
+  '7. 直接输出回复正文，不要加引号、前缀或解释。',
 ].join('\n');
 
 function replyQualityLabel(quality: string | null): string {
@@ -854,6 +859,10 @@ function replyQualityLabel(quality: string | null): string {
 export function buildQqUserReplyTemplate(facts: QqReplyFacts): string {
   const title = facts.title;
   const progress = facts.latestTask?.progressPercent ?? null;
+  // Date-named variety names units by date; the non-date template is unchanged.
+  const dateSuffix =
+    facts.dateMode === true && (facts.dates?.length ?? 0) > 0 ? ` ${facts.dates?.join('、')}` : '';
+  const catchupUnit = facts.dateMode === true ? '期数' : '集数';
   switch (facts.actionTaken) {
     case 'already_done':
       return facts.mediaType === 'movie'
@@ -879,9 +888,9 @@ export function buildQqUserReplyTemplate(facts: QqReplyFacts): string {
     case 'retry_failed':
       return `《${title}》上次没下成，我想重新开始但没成功，稍后再发一次「想看 ${title}」试试。`;
     case 'started':
-      return `《${title}》找到了，已经开始下载（${replyQualityLabel(facts.quality)} 画质）。`;
+      return `《${title}》找到了，已经开始下载${dateSuffix}（${replyQualityLabel(facts.quality)} 画质）。`;
     case 'catching_up':
-      return `《${title}》找到了，正在回补更早的集数，扫完会一次性开始下载。`;
+      return `《${title}》找到了，正在回补更早的${catchupUnit}，扫完会一次性开始下载。`;
     case 'no_candidate':
       return `《${title}》暂时还没有可下载的新内容，我会继续帮你留意。`;
     case 'scan_failed':
@@ -903,6 +912,8 @@ export function validateComposedReply(raw: string, facts: QqReplyFacts): string 
   if (/[A-Za-z]:\\/.test(text)) return null;
   if (/(^|\s)\/[\w.\-]+(\/|$)/.test(text)) return null;
   if (REPLY_FORBIDDEN.test(text)) return null;
+  // Date-named variety counts 期: a 「第N集」 reply contradicts the facts.
+  if (facts.dateMode === true && /第\s*\d+\s*集/.test(text)) return null;
   // Fact-contradiction guards (simple but effective for the real failure modes).
   if (
     facts.archivedCount === 0 &&

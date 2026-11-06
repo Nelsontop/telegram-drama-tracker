@@ -35,6 +35,48 @@ import { nowIso } from '../lib/util.ts';
 export interface CoverageEpisodeRef {
   season: number;
   episode: number;
+  /** `YYYY-MM-DD` for a date-named variety unit; `null`/absent otherwise. */
+  airDate?: string | null;
+  /** 上/下 part of a date unit (`1`/`2`); `null` = whole 期. */
+  part?: number | null;
+}
+
+/* ------------------------------------------------------- date identity */
+/*
+ * Date-named variety (docs/implementation/variety-date-mode-plan.md §2.2):
+ * `episodes.season_number = 1` and
+ * `episodes.episode_number = YYYYMMDD * 10 + (part ?? 0)` (整期 0 / 上 1 / 下 2),
+ * with `air_date = 'YYYY-MM-DD'` and `part = 1 | 2 | NULL`. Keeping the helpers
+ * here lets the scheduler, catalog, alerts and routes agree on one definition.
+ */
+
+/** Synthetic episode key of a date unit (`2026-11-05 上` → `202611051`). */
+export function dateEpisodeKey(airDate: string, part: number | null | undefined): number {
+  const compact = Number.parseInt(airDate.replace(/-/g, ''), 10);
+  const partKey = part === 1 || part === 2 ? part : 0;
+  return compact * 10 + partKey;
+}
+
+/** Date-unit label used by coverage/DTO/UI: `2026-11-05`, `2026-11-05 上`, `2026-11-05 下`. */
+export function formatAirDateLabel(airDate: string, part: number | null | undefined): string {
+  const base = airDate.trim();
+  if (part === 1) return `${base} 上`;
+  if (part === 2) return `${base} 下`;
+  return base;
+}
+
+/** `dramas.variety_format`: `'episode' | 'date'`; `null` = not decided / non-variety. */
+export function resolveDramaVarietyFormat(dramaId: number): 'episode' | 'date' | null {
+  try {
+    const row = get<{ variety_format: string | null }>(
+      'SELECT variety_format FROM dramas WHERE id = ?',
+      dramaId,
+    );
+    const value = row?.variety_format;
+    return value === 'date' || value === 'episode' ? value : null;
+  } catch {
+    return null;
+  }
 }
 
 export type AiredBoundarySource =
@@ -120,13 +162,27 @@ export interface CoverageDTO {
    */
   airedMissing: CoverageEpisodeRef[];
   airedMissingCount: number;
-  /** task-36: tv/movie/unknown (movie coverage has no episode semantics). */
-  mediaType: 'tv' | 'movie' | 'unknown';
+  /** task-36: tv/variety/movie/unknown (movie coverage has no episode semantics). */
+  mediaType: 'tv' | 'variety' | 'movie' | 'unknown';
   /**
    * task-36: `'movie'` marks the single-resource mode — `missing`/`upcoming` are
    * always empty and episode counters must not be shown by the UI.
    */
   special: 'movie' | null;
+  /**
+   * Date-named variety (`variety_format='date'`) counts 期 instead of 集.
+   * `'date'` means the four `*Dates` arrays are authoritative; the episode
+   * counters stay zero/empty so old clients never invent gaps.
+   */
+  mode: 'episode' | 'date';
+  /** Observed-but-unarchived date units (`2026-11-05 上`); empty in episode mode. */
+  missingDates: string[];
+  /** Subset of `missingDates` that already has a matched/confirmed candidate. */
+  downloadableMissingDates: string[];
+  /** Every date unit ever observed (candidate/episode), by date+part. */
+  observedDates: string[];
+  /** Date units with a usable archived media row (`verify_state <> 'missing'`). */
+  archivedDates: string[];
 }
 
 export interface CoverageInput {
@@ -159,7 +215,7 @@ export interface CoverageInput {
   airedBoundary?: number | null;
   airedBoundarySource?: AiredBoundarySource;
   /** task-36: override; defaults to `dramas.media_type`. */
-  mediaType?: 'tv' | 'movie' | 'unknown';
+  mediaType?: 'tv' | 'variety' | 'movie' | 'unknown';
 }
 
 function toEpisodeCount(value: unknown, max = 9999): number | null {
@@ -173,14 +229,17 @@ function toEpisodeCount(value: unknown, max = 9999): number | null {
  * task-36: read `dramas.media_type` so every coverage caller (catalog detail,
  * scheduler, QQ status) becomes movie-aware without changing its signature.
  */
-function resolveDramaMediaType(dramaId: number): 'tv' | 'movie' | 'unknown' {
+function resolveDramaMediaType(dramaId: number): 'tv' | 'variety' | 'movie' | 'unknown' {
   try {
     const row = get<{ media_type: string | null }>(
       'SELECT media_type FROM dramas WHERE id = ?',
       dramaId,
     );
     const value = row?.media_type;
-    return value === 'movie' ? 'movie' : value === 'tv' ? 'tv' : 'unknown';
+    if (value === 'movie') return 'movie';
+    if (value === 'variety') return 'variety';
+    if (value === 'tv') return 'tv';
+    return 'unknown';
   } catch {
     return 'unknown';
   }
@@ -476,8 +535,20 @@ export function syncAiredCompletion(dramaId: number): AiredSyncResult {
   }
   // task-37: movies complete on archived media, never on an episode count, and
   // never auto-revert (removing the file keeps the completed status).
-  if (resolveDramaMediaType(dramaId) === 'movie') {
+  const mediaType = resolveDramaMediaType(dramaId);
+  if (mediaType === 'movie') {
     return syncMovieCompletion(dramaId, drama);
+  }
+  // Date-named variety has no reliable episode denominator (synthetic keys are
+  // not counts), so it never auto-completes and reports no aired boundary.
+  if (mediaType === 'variety' && resolveDramaVarietyFormat(dramaId) === 'date') {
+    return {
+      statusChanged: null,
+      observedMaxEpisode: 0,
+      crossObservedMaxEpisode: 0,
+      totalEpisodes: drama.total_episodes,
+      boundary: { boundary: 0, source: 'observed' },
+    };
   }
   const observed = queryObservedMaxEpisode(dramaId);
   const evidence = queryCrossSourceEpisodeEvidence(dramaId);
@@ -558,7 +629,8 @@ export function deriveAiredBoundary(
   const aired =
     input.airedEpisodes !== undefined ? input.airedEpisodes : (drama?.aired_episodes ?? null);
   // task-37: a movie boundary is its single archived resource, not an episode count.
-  if (resolveDramaMediaType(dramaId) === 'movie') {
+  const mediaType = resolveDramaMediaType(dramaId);
+  if (mediaType === 'movie') {
     return {
       statusChanged: null,
       observedMaxEpisode: observed,
@@ -568,6 +640,16 @@ export function deriveAiredBoundary(
         firstArchivedMediaFileId(dramaId) === null
           ? { boundary: 0, source: 'observed' }
           : { boundary: 1, source: 'auto_completed' },
+    };
+  }
+  // Date-named variety: synthetic date keys are not counts → no aired boundary.
+  if (mediaType === 'variety' && resolveDramaVarietyFormat(dramaId) === 'date') {
+    return {
+      statusChanged: null,
+      observedMaxEpisode: 0,
+      crossObservedMaxEpisode: 0,
+      totalEpisodes: total,
+      boundary: { boundary: 0, source: 'observed' },
     };
   }
   const evidence = queryCrossSourceEpisodeEvidence(dramaId);
@@ -584,6 +666,114 @@ export function deriveAiredBoundary(
       crossObservedMaxEpisode: evidence.crossSourceMaxEpisode,
       ownSourceMaxEpisode: evidence.ownSourceMaxEpisode,
     }),
+  };
+}
+
+/** `candidates`/`episodes` projection of one date unit. */
+interface DateUnitRow {
+  air_date: string | null;
+  part: number | null;
+  episode_number: number | null;
+}
+
+interface DateUnit {
+  airDate: string;
+  part: number | null;
+  episode: number;
+}
+
+/** De-duplicates by synthetic episode key and orders by (date, part). */
+function collectDateUnits(rows: readonly DateUnitRow[]): DateUnit[] {
+  const byEpisode = new Map<number, DateUnit>();
+  for (const row of rows) {
+    const airDate = row.air_date?.trim();
+    if (!airDate) continue;
+    const part = row.part === 1 || row.part === 2 ? row.part : null;
+    const episode = row.episode_number ?? dateEpisodeKey(airDate, part);
+    if (!byEpisode.has(episode)) byEpisode.set(episode, { airDate, part, episode });
+  }
+  return [...byEpisode.values()].sort(
+    (left, right) =>
+      left.airDate.localeCompare(right.airDate) || (left.part ?? 0) - (right.part ?? 0),
+  );
+}
+
+function dateUnitRef(unit: DateUnit): CoverageEpisodeRef {
+  return { season: 1, episode: unit.episode, airDate: unit.airDate, part: unit.part };
+}
+
+/**
+ * Date-named variety coverage: every observed date unit (matched/confirmed
+ * candidate or `episodes` row) is a cell; a usable archived media row makes it
+ * 已入库. `missing`/`downloadableMissing` keep the synthetic refs (so
+ * `subscription_missing` and old clients still count correctly), while the
+ * `*Dates` arrays carry the display labels.
+ */
+function computeDateCoverage(dramaId: number): CoverageDTO {
+  const observed = collectDateUnits(
+    all<DateUnitRow>(
+      `SELECT air_date, part, episode_number FROM candidates
+        WHERE drama_id = ? AND air_date IS NOT NULL AND episode_number IS NOT NULL
+          AND (verdict = 'matched' OR review_state = 'confirmed')
+       UNION ALL
+       SELECT air_date, part, episode_number FROM episodes
+        WHERE drama_id = ? AND air_date IS NOT NULL AND episode_number IS NOT NULL`,
+      dramaId,
+      dramaId,
+    ),
+  );
+  const archived = collectDateUnits(
+    all<DateUnitRow>(
+      `SELECT e.air_date, e.part, e.episode_number
+         FROM episodes e
+         JOIN media_files m ON m.episode_id = e.id
+        WHERE e.drama_id = ? AND e.air_date IS NOT NULL
+          AND m.verify_state <> 'missing'`,
+      dramaId,
+    ),
+  );
+  const downloadableKeys = new Set(
+    collectDateUnits(
+      all<DateUnitRow>(
+        `SELECT DISTINCT air_date, part, episode_number FROM candidates
+          WHERE drama_id = ? AND air_date IS NOT NULL AND episode_number IS NOT NULL
+            AND (verdict = 'matched' OR review_state = 'confirmed')`,
+        dramaId,
+      ),
+    ).map((unit) => unit.episode),
+  );
+  const archivedKeys = new Set(archived.map((unit) => unit.episode));
+  const missing = observed.filter((unit) => !archivedKeys.has(unit.episode));
+  const downloadableMissing = missing.filter((unit) => downloadableKeys.has(unit.episode));
+  return {
+    have: archived.length,
+    missing: missing.map(dateUnitRef),
+    missingTotal: missing.length,
+    downloadableMissing: downloadableMissing.map(dateUnitRef),
+    downloadableMissingCount: downloadableMissing.length,
+    unlocatedMissingCount: missing.length - downloadableMissing.length,
+    total: observed.length,
+    totalKnown: observed.length > 0,
+    season: 1,
+    missingEpisodes: missing.map(dateUnitRef),
+    knownAiredEpisode: 0,
+    airedBoundarySource: 'observed',
+    observedMaxEpisode: 0,
+    crossObservedMaxEpisode: 0,
+    completedAutoDetected: false,
+    upcoming: [],
+    upcomingCount: 0,
+    airedMissing: [],
+    airedMissingCount: 0,
+    mediaType: 'variety',
+    special: null,
+    mode: 'date',
+    missingDates: missing.map((unit) => formatAirDateLabel(unit.airDate, unit.part)),
+    downloadableMissingDates: downloadableMissing.map((unit) =>
+      formatAirDateLabel(unit.airDate, unit.part),
+    ),
+    observedDates: observed.map((unit) => formatAirDateLabel(unit.airDate, unit.part)),
+    archivedDates: archived.map((unit) => formatAirDateLabel(unit.airDate, unit.part)),
   };
 }
 
@@ -624,7 +814,17 @@ export function computeCoverage(input: CoverageInput): CoverageDTO {
       airedMissingCount: 0,
       mediaType: 'movie',
       special: 'movie',
+      mode: 'episode',
+      missingDates: [],
+      downloadableMissingDates: [],
+      observedDates: [],
+      archivedDates: [],
     };
+  }
+
+  // Date-named variety: count 期, never 集 (synthetic keys are not a denominator).
+  if (mediaType === 'variety' && resolveDramaVarietyFormat(input.dramaId) === 'date') {
+    return computeDateCoverage(input.dramaId);
   }
 
   // The DTO reports both the global observation and the cross-source evidence,
@@ -720,5 +920,10 @@ export function computeCoverage(input: CoverageInput): CoverageDTO {
     airedMissingCount: airedMissing.length,
     mediaType,
     special: null,
+    mode: 'episode',
+    missingDates: [],
+    downloadableMissingDates: [],
+    observedDates: [],
+    archivedDates: [],
   };
 }

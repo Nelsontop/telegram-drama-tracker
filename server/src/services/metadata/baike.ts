@@ -23,8 +23,8 @@ export interface BaikeParseResult {
   totalEpisodes: number | null;
   season: number | null;
   firstAirDate: string | null;
-  /** task-35: tv/movie classification from 类型/标题/描述 (null = undetermined). */
-  mediaType: 'tv' | 'movie' | null;
+  /** task-35: tv/movie/variety classification from 类型/标题/描述 (null = undetermined). */
+  mediaType: 'tv' | 'variety' | 'movie' | null;
   /** task-32 extra metadata (null/empty when the page does not expose it). */
   synopsis: string | null;
   cast: string[];
@@ -145,18 +145,23 @@ function parseSeason(raw: string | null | undefined): number | null {
 const TV_MEDIA_PATTERN = /电视剧|网络剧|连续剧|剧集|电视连续剧|季播|分集/;
 const MOVIE_MEDIA_PATTERN = /电影|影片|院线|大电影|上映/;
 const SEASON_PATTERN = /第\s*[0-9一二三四五六七八九十两]{1,2}\s*季/;
+/** variety plan §4: 综艺类关键词（优先于同页 季播/分集 等 tv 弱信号）。 */
+const VARIETY_MEDIA_PATTERN = /综艺|真人秀|脱口秀|选秀|访谈|晚会/;
 
 /**
- * task-35: classify tv vs movie from infoBox「类型」/标题/描述/首播时间 hints.
- * Conflicting signals return null + `conflict` (caller marks the suggestion
- * ambiguous); a page with no signal also returns null but is NOT ambiguous, so
- * unrelated high-confidence fields (episodes/poster) still apply.
+ * task-35: classify tv/movie/variety from infoBox「类型」/标题/描述/首播时间 hints.
+ * A variety signal wins over the weaker tv/movie signals on the same page (a
+ * variety page may also mention 季播/分集), and never counts as a conflict.
+ * Conflicting tv+movie signals otherwise return null + `conflict` (caller marks
+ * the suggestion ambiguous); a page with no signal also returns null but is NOT
+ * ambiguous, so unrelated high-confidence fields (episodes/poster) still apply.
  */
 function classifyMediaType(sources: (string | null | undefined)[]): {
-  mediaType: 'tv' | 'movie' | null;
+  mediaType: 'tv' | 'variety' | 'movie' | null;
   conflict: boolean;
 } {
   const text = sources.filter((value): value is string => Boolean(value)).join(' ');
+  if (VARIETY_MEDIA_PATTERN.test(text)) return { mediaType: 'variety', conflict: false };
   const tv = TV_MEDIA_PATTERN.test(text) || SEASON_PATTERN.test(text);
   const movie = MOVIE_MEDIA_PATTERN.test(text);
   if (tv && movie) return { mediaType: null, conflict: true };

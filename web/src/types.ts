@@ -274,6 +274,10 @@ export interface EpisodeDTO {
   episode?: number;
   episodeNumber?: number;
   title?: string | null;
+  /** `YYYY-MM-DD` for variety episodes named by air date (additive). */
+  airDate?: string | null;
+  /** Split part of a date episode: 1 = 上, 2 = 下, null = whole episode. */
+  part?: number | null;
   hasMedia?: boolean;
   mediaFileId?: number | null;
   mediaFiles?: MediaFileDTO[];
@@ -293,6 +297,16 @@ export interface CoverageMissing {
 }
 
 export interface CoverageDTO {
+  /** Date-named variety coverage; old backends omit it and behave as `episode`. */
+  mode?: 'episode' | 'date' | string;
+  /**
+   * Date-mode cell labels: `YYYY-MM-DD`, `YYYY-MM-DD 上`, `YYYY-MM-DD 下`.
+   * A 上/下 pair is two separate cells. Empty in episode mode.
+   */
+  missingDates?: string[];
+  downloadableMissingDates?: string[];
+  observedDates?: string[];
+  archivedDates?: string[];
   have?: number;
   missing?: Array<number | CoverageMissing>;
   total?: number | null;
@@ -395,14 +409,21 @@ export interface CandidateDTO {
   reviewState?: 'auto' | 'confirmed' | 'rejected' | string | null;
   seasonNumber?: number | null;
   episodeNumber?: number | null;
+  /** `YYYY-MM-DD` when the resource is named by air date (additive). */
+  airDate?: string | null;
+  /** 1 = 上, 2 = 下, null = whole episode. */
+  part?: number | null;
   firstSeenAt?: string;
   updatedAt?: string;
 }
 
 export type MetadataProvider = 'baike' | 'douban' | 'manual' | string;
 
-/** Catalog media classification; unknown means "let metadata detection decide". */
-export type MediaType = 'unknown' | 'tv' | 'movie' | string;
+/**
+ * Catalog media classification; unknown means "let metadata detection decide".
+ * variety uses the episodic flow and parses 「第N期」 as the episode number.
+ */
+export type MediaType = 'unknown' | 'tv' | 'variety' | 'movie' | string;
 
 export interface DramaMetadataSuggestion {
   provider?: MetadataProvider | null;
@@ -461,8 +482,10 @@ export interface DramaDTO {
   /** Manually pinned last aired episode; null/undefined means auto-inferred. */
   airedEpisodes?: number | null;
   status?: DramaStatus;
-  /** tv | movie | unknown (missing on old backends → treat as tv UI). */
+  /** tv | variety | movie | unknown (missing on old backends → treat as tv UI). */
   mediaType?: MediaType;
+  /** Variety naming mode; null/undefined on old backends and non-variety dramas. */
+  varietyFormat?: 'episode' | 'date' | null;
   posterUrl?: string | null;
   /** Ingestion progress on list responses; undefined on old backends. */
   progress?: DramaProgressDTO | null;
@@ -594,9 +617,13 @@ export interface ManualScanResult {
 /** Resource rejected by the minimum-size floor; downloading it needs an explicit override. */
 export interface SizeBlockedResource {
   candidateId: number;
-  mediaType: 'tv' | 'movie';
+  mediaType: 'tv' | 'variety' | 'movie';
   season: number | null;
   episode: number | null;
+  /** `YYYY-MM-DD` for date-named variety resources (additive). */
+  airDate?: string | null;
+  /** 1 = 上, 2 = 下, null = whole episode. */
+  part?: number | null;
   sizeBytes: number;
   minSizeBytes: number;
   quality?: string | null;

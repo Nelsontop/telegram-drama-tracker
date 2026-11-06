@@ -6,15 +6,19 @@
  * Preview never creates download tasks — it only upserts `candidates`.
  */
 
+import { stat } from 'node:fs/promises';
 import { all, get, getDb, run, transaction } from '../db/index.ts';
 import { getAdapter } from '../runtime.ts';
 import { isAdapterError, type ScanPage } from '../adapters/types.ts';
 import { AppError, errors } from '../lib/errors.ts';
+import { resolvePathUnder } from '../lib/media.ts';
 import { nowIso } from '../lib/util.ts';
 import { recordEvent } from '../events.ts';
+import { getSettings } from './settings.ts';
 import {
   QUALITIES,
   matchMessage,
+  parseAirDate,
   type MatchContext,
   type MatchRules,
   type ParsedInfo,
@@ -23,6 +27,7 @@ import {
 } from './matcher.ts';
 import {
   computeCoverage,
+  dateEpisodeKey,
   deriveAiredBoundary,
   queryDownloadableEpisodes,
   syncAiredCompletion,
@@ -53,6 +58,8 @@ interface DramaRow {
   notes: string | null;
   /** tv | movie | unknown (schema 007); read-only here, used for progress totals. */
   media_type?: string | null;
+  /** 'episode' | 'date' | NULL (migration 025); decides 集 vs 期 wording. */
+  variety_format?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -114,6 +121,10 @@ interface CandidateRow {
   review_state: string;
   season_number: number | null;
   episode_number: number | null;
+  /** `YYYY-MM-DD` for date-named variety units (migration 025). */
+  air_date: string | null;
+  /** 上/下 part of a date unit (`1`/`2`); `null` = whole 期. */
+  part: number | null;
   first_seen_at: string;
   updated_at: string;
 }
@@ -124,6 +135,10 @@ interface EpisodeRow {
   season_number: number;
   episode_number: number;
   title: string | null;
+  /** `YYYY-MM-DD` for date-named variety units (migration 025). */
+  air_date: string | null;
+  /** 上/下 part of a date unit (`1`/`2`); `null` = whole 期. */
+  part: number | null;
   media_file_id?: number | null;
 }
 
@@ -158,6 +173,8 @@ export interface DramaDTO {
   notes: string | null;
   /** Present on list responses; null when the path does not aggregate media. */
   progress: DramaProgressDTO | null;
+  /** Variety naming mode (migration 025): `date` means the UI counts 期. */
+  varietyFormat: 'episode' | 'date' | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -209,6 +226,10 @@ export interface CandidateDTO {
   /** Same values as `season`/`episode`, for DTO consumers using the long names. */
   seasonNumber: number | null;
   episodeNumber: number | null;
+  /** `YYYY-MM-DD` for date-named variety units (additive). */
+  airDate: string | null;
+  /** 上/下 part of a date unit (`1`/`2`); `null` = whole 期. */
+  part: number | null;
   parsed: ParsedInfo | null;
   firstSeenAt: string;
   updatedAt: string;
@@ -220,6 +241,10 @@ export interface EpisodeDTO {
   season: number;
   episode: number;
   title: string | null;
+  /** `YYYY-MM-DD` for date-named variety units (additive). */
+  airDate: string | null;
+  /** 上/下 part of a date unit (`1`/`2`); `null` = whole 期. */
+  part: number | null;
   hasMedia: boolean;
   mediaFileId: number | null;
 }
@@ -595,6 +620,10 @@ function toDramaDto(
     posterUrl: row.poster_url,
     notes: row.notes,
     progress,
+    varietyFormat:
+      row.variety_format === 'date' || row.variety_format === 'episode'
+        ? row.variety_format
+        : null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -670,6 +699,8 @@ function toCandidateDto(row: CandidateRow): CandidateDTO {
     episode: row.episode_number,
     seasonNumber: row.season_number,
     episodeNumber: row.episode_number,
+    airDate: row.air_date ?? null,
+    part: row.part ?? null,
     parsed: candidateParsed(row),
     firstSeenAt: row.first_seen_at,
     updatedAt: row.updated_at,
@@ -684,6 +715,8 @@ function toEpisodeDto(row: EpisodeRow): EpisodeDTO {
     season: row.season_number,
     episode: row.episode_number,
     title: row.title,
+    airDate: row.air_date ?? null,
+    part: row.part ?? null,
     hasMedia: mediaFileId !== null,
     mediaFileId,
   };
@@ -857,18 +890,58 @@ function countRows(sql: string, ...params: (string | number | null)[]): number {
   return row ? Number(row.total) : 0;
 }
 
-export function deleteDrama(id: number): void {
+/**
+ * Whether a `media_files` row still points at a real file. A stale row (file
+ * already deleted from disk) must not block drama deletion, while an
+ * unresolvable path or a permission error is treated as "still present" so we
+ * never delete a drama whose files we cannot positively prove are gone.
+ */
+async function mediaFileStillOnDisk(mediaDir: string, mediaPath: string): Promise<boolean> {
+  let absolute: string;
+  try {
+    absolute = resolvePathUnder(mediaDir, mediaPath);
+  } catch {
+    return true;
+  }
+  try {
+    await stat(absolute);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code !== 'ENOENT' && code !== 'ENOTDIR';
+  }
+}
+
+export async function deleteDrama(id: number): Promise<void> {
   getDramaOrThrow(id);
-  const mediaCount = countRows('SELECT COUNT(*) AS total FROM media_files WHERE drama_id = ?', id);
-  if (mediaCount > 0) {
-    throw errors.conflict('该剧已有入库媒体文件，不能删除；请先在库存中处理文件');
+  const mediaPaths = all<{ path: string }>(
+    'SELECT path FROM media_files WHERE drama_id = ?',
+    id,
+  ).map((row) => row.path);
+  if (mediaPaths.length > 0) {
+    const mediaDir = getSettings().mediaDir;
+    const present = await Promise.all(
+      mediaPaths.map((mediaPath) => mediaFileStillOnDisk(mediaDir, mediaPath)),
+    );
+    const onDisk = present.filter(Boolean).length;
+    if (onDisk > 0) {
+      throw errors.conflict(
+        `该剧还有 ${onDisk} 个媒体文件仍在磁盘上，不能删除；请先从媒体目录删除对应文件后重试`,
+      );
+    }
   }
   const taskCount = countRows('SELECT COUNT(*) AS total FROM download_tasks WHERE drama_id = ?', id);
   if (taskCount > 0) {
     throw errors.conflict('该剧仍有下载任务，不能删除；请先取消或清理任务');
   }
   run('DELETE FROM dramas WHERE id = ?', id);
-  recordEvent({ category: 'catalog', refType: 'drama', refId: id, message: '已删除剧集' });
+  recordEvent({
+    category: 'catalog',
+    refType: 'drama',
+    refId: id,
+    message: '已删除剧集',
+    data: { staleMediaFiles: mediaPaths.length },
+  });
 }
 
 /* -------------------------------------------------------- subscriptions */
@@ -1378,6 +1451,8 @@ export function ensureEpisode(
   season: number,
   episode: number,
   title: string | null = null,
+  airDate: string | null = null,
+  part: number | null = null,
 ): number {
   run(
     'INSERT INTO seasons (drama_id, number) VALUES (?, ?) ON CONFLICT(drama_id, number) DO NOTHING',
@@ -1385,13 +1460,17 @@ export function ensureEpisode(
     season,
   );
   run(
-    `INSERT INTO episodes (drama_id, season_number, episode_number, title)
-     VALUES (?, ?, ?, ?)
-     ON CONFLICT(drama_id, season_number, episode_number) DO NOTHING`,
+    `INSERT INTO episodes (drama_id, season_number, episode_number, title, air_date, part)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(drama_id, season_number, episode_number) DO UPDATE SET
+       air_date = COALESCE(episodes.air_date, excluded.air_date),
+       part = COALESCE(episodes.part, excluded.part)`,
     dramaId,
     season,
     episode,
     title,
+    airDate,
+    part,
   );
   const row = get<{ id: number }>(
     'SELECT id FROM episodes WHERE drama_id = ? AND season_number = ? AND episode_number = ?',
@@ -1417,30 +1496,73 @@ function getEpisodeRow(id: number): EpisodeRow {
 
 export interface ConfirmInput {
   season: number | null;
-  episode: number;
+  /** 期号/集号; may be omitted for a date-named candidate. */
+  episode?: number | null;
+  /** Date identity override; defaults to the candidate's own `air_date`. */
+  airDate?: string | null;
+  /** 上/下 part override; defaults to the candidate's own `part`. */
+  part?: number | null;
   reviewState?: 'confirmed';
 }
 
-/** Confirms the human season/episode mapping and idempotently creates the episode row. */
+/**
+ * Confirms the human season/episode mapping and idempotently creates the episode row.
+ * Date-named variety candidates may be confirmed with just `airDate`/`part` (or
+ * nothing, read from the candidate): their identity is the synthetic date key.
+ */
 export function confirmCandidate(candidateId: number, input: ConfirmInput): ConfirmResult {
   const candidate = getCandidateRow(candidateId);
+  // Date identity is variety-only: a stray `air_date` on a tv/movie candidate
+  // (legacy rows) must not turn a normal episode confirmation into a date key.
+  const dramaMediaType = getDramaRow(candidate.drama_id)?.media_type ?? null;
+  const requestedAirDate =
+    dramaMediaType === 'variety'
+      ? input.airDate !== undefined
+        ? input.airDate
+        : (candidate.air_date ?? null)
+      : null;
   const season = input.season ?? candidate.season_number ?? 1;
-  const episode = input.episode;
+  let episode: number;
+  let airDate: string | null = null;
+  let part: number | null = null;
+  let dateLabel: string | null = null;
+  if (requestedAirDate !== null) {
+    const normalized = parseAirDate(requestedAirDate);
+    if (normalized === null) throw errors.badRequest('日期格式必须是 YYYY-MM-DD');
+    airDate = normalized;
+    part = input.part !== undefined ? input.part : (candidate.part ?? null);
+    if (part !== null && part !== 1 && part !== 2) {
+      throw errors.badRequest('上/下部分只能是 1（上）或 2（下）');
+    }
+    episode = dateEpisodeKey(airDate, part);
+    dateLabel = part === 1 ? `${airDate} 上` : part === 2 ? `${airDate} 下` : airDate;
+  } else {
+    if (input.episode === undefined || input.episode === null) {
+      throw errors.badRequest('集号不能为空');
+    }
+    episode = input.episode;
+  }
   if (!Number.isInteger(season) || season < 1 || season > 99) {
     throw errors.badRequest('季号必须是 1–99 的整数');
   }
-  if (!Number.isInteger(episode) || episode < 1 || episode > 9999) {
+  if (!Number.isInteger(episode) || episode < 1 || (dateLabel === null && episode > 9999)) {
     throw errors.badRequest('集号必须是 1–9999 的整数');
+  }
+  if (dateLabel !== null && season !== 1) {
+    throw errors.badRequest('日期型综艺的季号固定为 1');
   }
 
   const episodeId = transaction(() => {
-    const id = ensureEpisode(candidate.drama_id, season, episode);
+    const id = ensureEpisode(candidate.drama_id, season, episode, null, airDate, part);
     run(
       `UPDATE candidates
-       SET season_number = ?, episode_number = ?, review_state = 'confirmed', updated_at = ?
+       SET season_number = ?, episode_number = ?, air_date = ?, part = ?,
+           review_state = 'confirmed', updated_at = ?
        WHERE id = ?`,
       season,
       episode,
+      airDate,
+      part,
       nowIso(),
       candidate.id,
     );
@@ -1451,7 +1573,10 @@ export function confirmCandidate(candidateId: number, input: ConfirmInput): Conf
     category: 'catalog',
     refType: 'candidate',
     refId: candidate.id,
-    message: `候选已确认：第 ${season} 季第 ${episode} 集`,
+    message:
+      dateLabel !== null
+        ? `候选已确认：${dateLabel} 期`
+        : `候选已确认：第 ${season} 季第 ${episode} 集`,
   });
   return {
     candidate: toCandidateDto(getCandidateRow(candidate.id)),
@@ -1581,6 +1706,17 @@ function buildCoverageHint(drama: DramaRow, coverage: CoverageDTO): CoverageHint
     crossObservedMaxEpisode: coverage.crossObservedMaxEpisode,
   };
   const crossSuffix = crossSourceHintSuffix(coverage);
+  // Date-named variety has no total-episode denominator; report 期 counts.
+  if (coverage.mode === 'date') {
+    return {
+      code: 'ok',
+      message: `缺期计算完成：已入库 ${coverage.have} 期，已知 ${coverage.observedDates.length} 期，缺 ${coverage.missingTotal} 期`,
+      ...(coverage.downloadableMissingCount > 0
+        ? { suggestion: `其中 ${coverage.downloadableMissingCount} 期已有可下载资源` }
+        : {}),
+      ...boundaryFields,
+    };
+  }
   if (drama.total_episodes === null) {
     const episodeCount = countRows(
       'SELECT COUNT(*) AS total FROM episodes WHERE drama_id = ?',

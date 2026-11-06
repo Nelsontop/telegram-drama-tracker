@@ -5,7 +5,7 @@ import { pipeline } from 'node:stream/promises';
 import { all, get, run } from '../db/index.ts';
 import { recordEvent } from '../events.ts';
 import { nowIso, newId, sha256File, safeUnlink } from '../lib/util.ts';
-import { archiveExtensionFor, probeMediaFile } from '../lib/media.ts';
+import { archiveExtensionFor, probeMediaFile, resolvePathUnder } from '../lib/media.ts';
 import { computeCoverage, deriveAiredBoundary, syncAiredCompletion } from './coverage.ts';
 import { replaceSubscriptionMissing } from './catalog.ts';
 import { getSettings, probeStorage } from './settings.ts';
@@ -100,22 +100,35 @@ export interface TargetPathInput {
   episode: number;
   quality?: string | null;
   fileName?: string | null;
+  /** Date-named variety unit: `YYYY-MM-DD` wins over the SxxEyy form. */
+  airDate?: string | null;
+  /** 上/下 part of a date unit (`1`/`2`); `null` = whole 期. */
+  part?: number | null;
 }
 
 /**
  * Plan §8 naming: `剧名 (年份)/Season 01/剧名 - S01E01 - 2160p.ext`.
+ * Date-named variety units use
+ * `剧名 (年份)/Season 01/剧名 - YYYY-MM-DD[ 上| 下] - 2160p.ext` instead.
  * The relative path doubles as part of the task idempotency key, so it must be
- * deterministic for a given (drama, season, episode, quality, attachment).
+ * deterministic for a given (drama, season, episode/date, quality, attachment).
  */
 export function buildMediaRelativePath(input: TargetPathInput): string {
   const ext = archiveExtensionFor(input.fileName ?? '');
   const title = sanitizeSegment(input.title);
   const folder = input.year ? `${title} (${input.year})` : title;
   const seasonNumber = Math.max(1, Math.trunc(input.season));
-  const episodeNumber = Math.max(1, Math.trunc(input.episode));
   const seasonFolder = `Season ${String(seasonNumber).padStart(2, '0')}`;
-  const qualityTag = input.quality ? ` - ${sanitizeSegment(input.quality, 24)}` : '';
   const format = ext.replace(/^\./, '');
+  if (input.airDate) {
+    // Quality falls back to `unknown` for date units (the name must stay stable).
+    const qualityTag = ` - ${sanitizeSegment(input.quality ?? 'unknown', 24)}`;
+    const partSuffix = input.part === 1 ? ' 上' : input.part === 2 ? ' 下' : '';
+    const fileName = `${title} - ${input.airDate}${partSuffix}${qualityTag}.${format}`;
+    return path.posix.join(folder, seasonFolder, fileName);
+  }
+  const episodeNumber = Math.max(1, Math.trunc(input.episode));
+  const qualityTag = input.quality ? ` - ${sanitizeSegment(input.quality, 24)}` : '';
   const fileName = `${title} - S${String(seasonNumber).padStart(2, '0')}E${String(
     episodeNumber,
   ).padStart(2, '0')}${qualityTag}.${format}`;
@@ -124,16 +137,7 @@ export function buildMediaRelativePath(input: TargetPathInput): string {
 
 /** Resolve a media-relative path and prove it stays inside the media root. */
 export function resolveMediaAbsolutePath(relativeOrAbsolute: string): string {
-  const settings = getSettings();
-  const mediaDir = path.resolve(settings.mediaDir);
-  const candidate = path.isAbsolute(relativeOrAbsolute)
-    ? path.resolve(relativeOrAbsolute)
-    : path.resolve(mediaDir, relativeOrAbsolute);
-  const relative = path.relative(mediaDir, candidate);
-  if (relative.startsWith('..') || path.isAbsolute(relative)) {
-    throw new Error(`目标路径逃出媒体目录: ${relativeOrAbsolute}`);
-  }
-  return candidate;
+  return resolvePathUnder(getSettings().mediaDir, relativeOrAbsolute);
 }
 
 export function getArchiveOperation(opId: string): ArchiveOperationRow | null {

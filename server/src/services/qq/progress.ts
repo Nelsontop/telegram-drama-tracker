@@ -137,7 +137,12 @@ export interface CompletionCardInput {
   coverage: Pick<
     CoverageDTO,
     'have' | 'total' | 'totalKnown' | 'missingTotal' | 'knownAiredEpisode' | 'season'
-  >;
+  > & {
+    /** Date-named variety counts 期 instead of 集 (additive; absent = episode mode). */
+    mode?: CoverageDTO['mode'];
+    /** Date-unit labels for the card body (`2026-11-05 上`). */
+    archivedDates?: string[];
+  };
   /** Season-scoped archived episode numbers already filtered to [start..aired]. */
   archivedEpisodes: number[];
   liveTasks: number;
@@ -167,6 +172,13 @@ export function buildCompletionCard(input: CompletionCardInput): string | null {
   const headline = wholeSeries
     ? `✅ 《${input.dramaTitle}》已全部完成`
     : `✅ 《${input.dramaTitle}》已追平更新`;
+
+  // Date-named variety: list 期 labels, never 集 numbers or 8-digit synthetic keys.
+  if (coverage.mode === 'date') {
+    const dates = [...new Set(coverage.archivedDates ?? [])].sort();
+    if (dates.length === 0) return `${headline}\n\n📺 共 ${coverage.have} 期已入库`;
+    return `${headline}\n\n📺 已入库 ${dates.join('、')}（共 ${dates.length} 期）`;
+  }
 
   const episodes = [
     ...new Set(

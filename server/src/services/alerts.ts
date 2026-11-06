@@ -22,6 +22,7 @@ import { getSettings } from './settings.ts';
 import { sanitizeReplyText } from './qq/commands.ts';
 import { getQqTransport } from './qq/transport.ts';
 import { isActiveBackoffResult, qqErrorCodeFromMessage } from './qq/official.ts';
+import { formatAirDateLabel } from './coverage.ts';
 
 export const ALERT_RETRY_DELAYS_MS = [0, 5_000, 10_000] as const;
 export const ALERT_DEDUPE_WINDOW_MS = 60 * 60 * 1000;
@@ -121,9 +122,11 @@ export interface DailySummary {
 export interface DailyAddition {
   dramaId: number;
   title: string;
-  mediaType: 'tv' | 'movie' | 'unknown';
-  /** Empty for movies (they have no episode number). */
+  mediaType: 'tv' | 'variety' | 'movie' | 'unknown';
+  /** Empty for movies (they have no episode number) and date-named variety. */
   episodes: number[];
+  /** Date-named variety units (`2026-11-05`, `2026-11-05 上`); empty otherwise. */
+  dates: string[];
 }
 
 export interface InstanceLockInfo {
@@ -573,10 +576,14 @@ export function buildDailyAdditions(
     drama_id: number;
     title: string;
     media_type: string | null;
+    variety_format: string | null;
     episode_number: number | null;
+    air_date: string | null;
+    part: number | null;
   }>(
     `SELECT mf.drama_id AS drama_id, d.title AS title, d.media_type AS media_type,
-            e.episode_number AS episode_number
+            d.variety_format AS variety_format,
+            e.episode_number AS episode_number, e.air_date AS air_date, e.part AS part
        FROM media_files mf
        JOIN dramas d ON d.id = mf.drama_id
        LEFT JOIN episodes e ON e.id = mf.episode_id
@@ -586,21 +593,43 @@ export function buildDailyAdditions(
     startIso,
     endIso,
   );
-  const byDrama = new Map<number, { title: string; mediaType: DailyAddition['mediaType']; episodes: Set<number> }>();
+  const byDrama = new Map<
+    number,
+    {
+      title: string;
+      mediaType: DailyAddition['mediaType'];
+      varietyFormat: string | null;
+      episodes: Set<number>;
+      dates: Set<string>;
+    }
+  >();
   for (const row of rows) {
     const dramaId = Number(row.drama_id);
     if (!Number.isFinite(dramaId)) continue;
     let entry = byDrama.get(dramaId);
     if (!entry) {
+      // variety is episodic; date-named variety lists air dates instead of 期号.
       const mediaType =
-        row.media_type === 'movie' || row.media_type === 'tv' ? row.media_type : 'unknown';
-      entry = { title: String(row.title ?? ''), mediaType, episodes: new Set<number>() };
+        row.media_type === 'movie' || row.media_type === 'tv' || row.media_type === 'variety'
+          ? row.media_type
+          : 'unknown';
+      entry = {
+        title: String(row.title ?? ''),
+        mediaType,
+        varietyFormat: row.variety_format ?? null,
+        episodes: new Set<number>(),
+        dates: new Set<string>(),
+      };
       byDrama.set(dramaId, entry);
     }
     const episode = row.episode_number === null ? null : Number(row.episode_number);
     // Movies carry no episode number in the card even if a placeholder episode row
     // exists (media_files.episode_id is NOT NULL in the schema).
     if (entry.mediaType === 'movie') continue;
+    if (entry.varietyFormat === 'date' && row.air_date) {
+      entry.dates.add(formatAirDateLabel(row.air_date, row.part));
+      continue;
+    }
     if (episode !== null && Number.isFinite(episode) && episode > 0) entry.episodes.add(episode);
   }
   // Deterministic ordering (code-unit compare + drama id tie-break): locale-aware
@@ -618,6 +647,7 @@ export function buildDailyAdditions(
       title: entry.title,
       mediaType: entry.mediaType,
       episodes: [...entry.episodes].sort((a, b) => a - b),
+      dates: [...entry.dates].sort(),
     }));
 }
 
@@ -627,10 +657,14 @@ export function buildDailyAdditions(
  */
 export { formatEpisodeRanges } from '../lib/episodes.ts';
 
-/** One card line for a drama: movie → `《X》电影`, tv → `《X》第 3、5-7 集`. */
+/**
+ * One card line for a drama: movie → `《X》电影`, tv → `《X》第 3、5-7 集`,
+ * date-named variety → `《X》2026-11-05 上、2026-11-05 下`.
+ */
 export function formatDailyAdditionLine(addition: DailyAddition): string {
   const title = addition.title.trim() === '' ? '未知剧名' : addition.title;
   if (addition.mediaType === 'movie') return `《${title}》电影`;
+  if (addition.dates.length > 0) return `《${title}》${addition.dates.join('、')}`;
   const ranges = formatEpisodeRanges(addition.episodes);
   return ranges === '' ? `《${title}》` : `《${title}》第 ${ranges} 集`;
 }

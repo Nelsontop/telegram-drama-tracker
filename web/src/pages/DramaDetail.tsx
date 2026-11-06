@@ -110,7 +110,7 @@ function intOrNull(text: string): number | null {
 /** Rebuild the blocked-resource row from a 409 `size_floor` error payload. */
 function sizeBlockedFromError(
   details: unknown,
-  mediaType: 'tv' | 'movie',
+  mediaType: 'tv' | 'variety' | 'movie',
 ): SizeBlockedResource | null {
   if (typeof details !== 'object' || details === null) return null;
   const record = details as Record<string, unknown>;
@@ -122,6 +122,13 @@ function sizeBlockedFromError(
     mediaType,
     season: typeof record.season === 'number' ? record.season : null,
     episode: typeof record.episode === 'number' ? record.episode : null,
+    airDate:
+      typeof record.airDate === 'string'
+        ? record.airDate
+        : typeof record.air_date === 'string'
+          ? record.air_date
+          : null,
+    part: typeof record.part === 'number' ? record.part : null,
     sizeBytes: typeof record.sizeBytes === 'number' ? record.sizeBytes : 0,
     minSizeBytes: typeof record.minSizeBytes === 'number' ? record.minSizeBytes : 0,
     quality: typeof record.quality === 'string' ? record.quality : null,
@@ -157,12 +164,15 @@ function editFormFrom(drama: DramaDTO): EditFormState {
   };
 }
 
-const MEDIA_TYPE_META: Record<string, { label: string; tone: 'blue' | 'purple' }> = {
+const MEDIA_TYPE_META: Record<string, { label: string; tone: 'blue' | 'green' | 'purple' }> = {
   tv: { label: '电视剧', tone: 'blue' },
+  variety: { label: '综艺节目', tone: 'green' },
   movie: { label: '电影', tone: 'purple' },
 };
 
-function mediaTypeMeta(mediaType?: string | null): { label: string; tone: 'blue' | 'purple' } | null {
+function mediaTypeMeta(
+  mediaType?: string | null,
+): { label: string; tone: 'blue' | 'green' | 'purple' } | null {
   if (!mediaType) return null;
   return MEDIA_TYPE_META[mediaType] ?? null;
 }
@@ -201,6 +211,77 @@ function metadataProviderLabel(provider?: string | null): string {
 function formatConfidence(value?: number | null): string | null {
   if (typeof value !== 'number' || !Number.isFinite(value)) return null;
   return value.toFixed(2);
+}
+
+/** Date-mode cell label: `YYYY-MM-DD`, plus ` 上` / ` 下` for a split part. */
+function formatDateCellLabel(airDate: string, part?: number | null): string {
+  const base = airDate.trim();
+  if (part === 1) return `${base} 上`;
+  if (part === 2) return `${base} 下`;
+  return base;
+}
+
+function splitDateCellLabel(label: string): { date: string; part: number | null } | null {
+  const match = /^(\d{4}-\d{2}-\d{2})(?:\s*(上|下))?$/.exec(label.trim());
+  if (!match) return null;
+  return {
+    date: match[1],
+    part: match[2] === '上' ? 1 : match[2] === '下' ? 2 : null,
+  };
+}
+
+/** Compact grid text; the full label stays in the title/aria name. */
+function dateCellDisplay(label: string): string {
+  const parsed = splitDateCellLabel(label);
+  if (!parsed) return label;
+  const suffix = parsed.part === 1 ? '上' : parsed.part === 2 ? '下' : '';
+  return `${parsed.date.slice(5)}${suffix}`;
+}
+
+/** Synthetic date-mode episode key: `YYYYMMDD * 10 + (part ?? 0)`. */
+function episodeKeyFromDateLabel(label: string): number | null {
+  const parsed = splitDateCellLabel(label);
+  if (!parsed) return null;
+  return Number(parsed.date.replace(/-/g, '')) * 10 + (parsed.part ?? 0);
+}
+
+/** Inverse of {@link episodeKeyFromDateLabel}; tolerates legacy 8-digit date keys. */
+function dateLabelFromEpisodeKey(episode?: number | null): string | null {
+  if (typeof episode !== 'number' || !Number.isInteger(episode) || episode <= 0) return null;
+  if (episode >= 100000000) {
+    const part = episode % 10;
+    const base = Math.floor(episode / 10);
+    if (base < 20000101 || base > 20991231 || part > 2) return null;
+    const text = String(base);
+    return formatDateCellLabel(
+      `${text.slice(0, 4)}-${text.slice(4, 6)}-${text.slice(6, 8)}`,
+      part === 0 ? null : part,
+    );
+  }
+  if (episode >= 20000101 && episode <= 20991231) {
+    const text = String(episode);
+    return `${text.slice(0, 4)}-${text.slice(4, 6)}-${text.slice(6, 8)}`;
+  }
+  return null;
+}
+
+function resourceDateLabel(item: SizeBlockedResource): string | null {
+  const value = item.airDate?.trim();
+  if (value) return formatDateCellLabel(value, item.part);
+  return dateLabelFromEpisodeKey(item.episode);
+}
+
+/** Air date wins over the episode number whenever the backend provides one. */
+function sizeBlockedTitle(item: SizeBlockedResource): string {
+  if (item.mediaType === 'movie') return '电影资源';
+  return resourceDateLabel(item) ?? `第 ${item.episode ?? 0} 集`;
+}
+
+/** Prefer the backend's synthetic key; otherwise derive it from the date label. */
+function sizeBlockedEpisodeKey(item: SizeBlockedResource): number | null {
+  if (typeof item.episode === 'number' && item.episode > 0) return item.episode;
+  const label = resourceDateLabel(item);
+  return label ? episodeKeyFromDateLabel(label) : null;
 }
 
 export function DramaDetailPage({ dramaId }: { dramaId: number }) {
@@ -303,6 +384,46 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
   const upcomingKeys = useMemo(() => upcomingEpisodeKeys(drama?.coverage), [drama]);
   const fileRefs = useMemo(() => libraryFileRefs(library.data), [library.data]);
 
+  // Date-named variety: the grid renders dates, and every count speaks in 期.
+  const dateMode = drama?.coverage?.mode === 'date';
+  const missingDates = drama?.coverage?.missingDates ?? [];
+  const downloadableDates = drama?.coverage?.downloadableMissingDates ?? [];
+  const observedDates = drama?.coverage?.observedDates ?? [];
+  const downloadableDateSet = new Set(downloadableDates);
+  const missingDateSet = new Set(missingDates);
+  const observedDateSet = new Set(observedDates);
+  const hasDateDownloadableInfo = Array.isArray(drama?.coverage?.downloadableMissingDates);
+  const dateCells = useMemo(() => {
+    const cells = new Map<string, { label: string; have: boolean; episodeNumber: number | null }>();
+    const ensure = (value?: string | null) => {
+      const label = value?.trim();
+      if (!label) return null;
+      let cell = cells.get(label);
+      if (!cell) {
+        cell = { label, have: false, episodeNumber: null };
+        cells.set(label, cell);
+      }
+      return cell;
+    };
+    for (const episode of episodes) {
+      const airDate = episode.airDate?.trim();
+      if (!airDate) continue;
+      const cell = ensure(formatDateCellLabel(airDate, episode.part));
+      if (!cell) continue;
+      if (episodeHasMedia(episode)) cell.have = true;
+      const number = numberOfEpisode(episode);
+      if (number > 0) cell.episodeNumber = number;
+    }
+    for (const label of drama?.coverage?.archivedDates ?? []) {
+      const cell = ensure(label);
+      if (cell) cell.have = true;
+    }
+    for (const label of drama?.coverage?.observedDates ?? []) ensure(label);
+    for (const label of drama?.coverage?.missingDates ?? []) ensure(label);
+    for (const label of drama?.coverage?.downloadableMissingDates ?? []) ensure(label);
+    return Array.from(cells.values()).sort((left, right) => left.label.localeCompare(right.label));
+  }, [episodes, drama]);
+
   const handleSaveRule = async (patch?: Partial<RuleFormState>) => {
     if (!ruleForm || ruleSaving) return;
     const form = patch ? { ...ruleForm, ...patch } : ruleForm;
@@ -344,7 +465,7 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
         clearFlash();
         setCoverageHint(hint);
       } else {
-        showFlash('success', '缺集已重新计算');
+        showFlash('success', dateMode ? '缺期已重新计算' : '缺集已重新计算');
       }
       detail.reload();
     } catch (reason) {
@@ -378,7 +499,9 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
         parts.push(
           result.scan.tasksCreated > 0
             ? `已创建手动任务 ${result.scan.tasksCreated} 个`
-            : '没有可补的缺集',
+            : dateMode
+              ? '没有可补的缺期'
+              : '没有可补的缺集',
         );
         showFlash('success', parts.join('，'));
       }
@@ -399,22 +522,26 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
   };
 
   /** Queue one episode right away instead of waiting for the scheduler. */
-  const handleQueueEpisode = async (season: number, episode: number) => {
+  const handleQueueEpisode = async (season: number, episode: number, label?: string) => {
     const key = `${season}:${episode}`;
     if (queueingEpisode) return;
     setQueueingEpisode(key);
+    const target = label ?? episodeLabel(season, episode);
     try {
       const result = await api.downloadEpisode(dramaId, season, episode);
       showFlash(
         'success',
         result.duplicate
-          ? `${episodeLabel(season, episode)} 已有任务（#${result.task.id}）`
-          : `已创建手动任务 #${result.task.id}：${episodeLabel(season, episode)}`,
+          ? `${target} 已有任务（#${result.task.id}）`
+          : `已创建手动任务 #${result.task.id}：${target}`,
       );
       detail.reload();
     } catch (reason) {
       const error = toApiError(reason);
-      const blocked = sizeBlockedFromError(error.details, 'tv');
+      const blocked = sizeBlockedFromError(
+        error.details,
+        drama?.mediaType === 'variety' ? 'variety' : 'tv',
+      );
       if (blocked) {
         setSizeBlockedError(null);
         setSizeBlockedPrompt([blocked]);
@@ -458,7 +585,12 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
           setSizeBlockedPrompt(null);
           setSizeBlockedNotice(null);
         } else {
-          await api.downloadEpisode(dramaId, item.season ?? 1, item.episode ?? 0, {
+          const episodeKey = sizeBlockedEpisodeKey(item);
+          if (episodeKey === null) {
+            lastError = '缺少期次标识，无法创建下载任务';
+            continue;
+          }
+          await api.downloadEpisode(dramaId, item.season ?? 1, episodeKey, {
             candidateId: item.candidateId,
             ignoreSizeFloor: true,
             scan: false,
@@ -706,7 +838,9 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
       : scanHint.code === 'no_candidates_matched'
         ? '没有匹配到资源'
         : scanHint.code === 'no_missing_to_queue'
-          ? '没有需要补的缺集'
+          ? dateMode
+            ? '没有需要补的缺期'
+            : '没有需要补的缺集'
           : '扫描提示'
     : '';
   const scanHintGuidance = scanHint
@@ -715,7 +849,9 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
       : scanHint.code === 'no_candidates_matched'
         ? '请检查剧名/别名、包含词/排除词与画质偏好，或检查来源消息后重新扫描。'
         : scanHint.code === 'no_missing_to_queue'
-          ? '相关单集可能已入库或在订阅范围之外，可核对起始集/总集数，或点击缺集格子手动下载。'
+          ? dateMode
+            ? '相关期数可能已入库或在订阅范围之外，可点击缺期格子手动下载。'
+            : '相关单集可能已入库或在订阅范围之外，可核对起始集/总集数，或点击缺集格子手动下载。'
           : null
     : null;
   const scanHintAction: 'sources' | 'rules' | 'total' | null = scanHint
@@ -778,7 +914,7 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                     isMovie
                       ? '电影'
                       : drama.totalEpisodes != null
-                        ? `共 ${drama.totalEpisodes} 集`
+                        ? `共 ${drama.totalEpisodes} ${dateMode ? '期' : '集'}`
                         : null,
                   ]
                     .filter(Boolean)
@@ -828,12 +964,20 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                       <span className="detail-stat-label">已入库</span>
                     </div>
                     <div className="detail-stat">
-                      <span className="detail-stat-value">{missing != null ? missing : '—'}</span>
-                      <span className="detail-stat-label">缺集</span>
+                      <span className="detail-stat-value">
+                        {dateMode ? missingDates.length : missing != null ? missing : '—'}
+                      </span>
+                      <span className="detail-stat-label">{dateMode ? '缺期' : '缺集'}</span>
                     </div>
                     <div className="detail-stat">
-                      <span className="detail-stat-value">{total != null ? total : '—'}</span>
-                      <span className="detail-stat-label">总集数</span>
+                      <span className="detail-stat-value">
+                        {dateMode
+                          ? observedDates.length
+                          : total != null
+                            ? total
+                            : '—'}
+                      </span>
+                      <span className="detail-stat-label">{dateMode ? '已知期数' : '总集数'}</span>
                     </div>
                   </div>
                 ) : (
@@ -985,13 +1129,25 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
               <div className="card-head">
                 <div>
                   <h2 className="card-title">
-                    集数与缺集
+                    {dateMode ? '期数与缺期' : '集数与缺集'}
                     <InfoTip
-                      label="缺集与扫描说明"
-                      tip="「立即扫描补集」只补已播出的集；点击已播范围内的缺集可创建任务，未播出格不会创建任务。"
+                      label={dateMode ? '缺期与扫描说明' : '缺集与扫描说明'}
+                      tip={
+                        dateMode
+                          ? '「立即扫描补期」只补已观测到的期；点击缺期可创建任务。'
+                          : '「立即扫描补集」只补已播出的集；点击已播范围内的缺集可创建任务，未播出格不会创建任务。'
+                      }
                     />
                   </h2>
-                  {completedByBoundary || boundary ? (
+                  {dateMode ? (
+                    <p className="card-sub">
+                      已入库 {coverage?.have ?? '—'} 期{' · '}缺期 {missingDates.length} 期
+                      {hasDateDownloadableInfo && missingDates.length > 0
+                        ? `（可补 ${downloadableDates.length} 期）`
+                        : ''}
+                      {' · '}已知 {observedDates.length} 期
+                    </p>
+                  ) : completedByBoundary || boundary ? (
                     <p className="card-sub">
                       {completedByBoundary
                         ? '已完结'
@@ -1016,13 +1172,15 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                     variant="secondary"
                     icon="search"
                     loading={scanningNow}
-                    title="只补已播出的集，未播出集不会创建任务"
+                    title={
+                      dateMode ? '只补已观测到的期' : '只补已播出的集，未播出集不会创建任务'
+                    }
                     onClick={() => void handleScanNow()}
                   >
-                    立即扫描补集
+                    {dateMode ? '立即扫描补期' : '立即扫描补集'}
                   </Button>
                   <Button variant="secondary" icon="refresh" loading={recomputing} onClick={() => void handleRecompute()}>
-                    重算缺集
+                    {dateMode ? '重算缺期' : '重算缺集'}
                   </Button>
                 </div>
               </div>
@@ -1064,7 +1222,7 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
               {sizeBlockedNotice && sizeBlockedNotice.length > 0 ? (
                 <Notice
                   tone="warning"
-                  title={`${sizeBlockedNotice.length} 集仅有小体积资源`}
+                  title={`${sizeBlockedNotice.length} ${dateMode ? '期' : '集'}仅有小体积资源`}
                   onDismiss={() => setSizeBlockedNotice(null)}
                 >
                   <Button size="sm" variant="secondary" onClick={reopenSizeBlocked}>
@@ -1076,7 +1234,7 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
               {coverageHint ? (
                 <Notice
                   tone="warning"
-                  title="重算完成，但没有生成缺集"
+                  title={dateMode ? '重算完成，但没有生成缺期' : '重算完成，但没有生成缺集'}
                   onDismiss={() => setCoverageHint(null)}
                 >
                   <p>{coverageHint.message}</p>
@@ -1099,7 +1257,80 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                 </Notice>
               ) : null}
 
-              {seasonGroups.length > 0 ? (
+              {dateMode ? (
+                dateCells.length > 0 ? (
+                  <>
+                    <div className="episode-grid">
+                      {dateCells.map((cell) => {
+                        const episodeNumber =
+                          cell.episodeNumber ?? episodeKeyFromDateLabel(cell.label);
+                        const cellKey = `1:${episodeNumber ?? cell.label}`;
+                        const isDownloadable = !cell.have && downloadableDateSet.has(cell.label);
+                        const isMissing = !cell.have && missingDateSet.has(cell.label);
+                        const isObserved = !cell.have && observedDateSet.has(cell.label);
+                        const isUnlocated = isMissing && hasDateDownloadableInfo && !isDownloadable;
+                        const isCatchupPending = isUnlocated && catchupActive;
+                        const state = cell.have
+                          ? '已入库'
+                          : isDownloadable
+                            ? '可补'
+                            : isCatchupPending
+                              ? '待回补'
+                              : isUnlocated
+                                ? '未定位'
+                                : isMissing
+                                  ? '缺期'
+                                  : isObserved
+                                    ? '已观测未入库'
+                                    : '未入库';
+                        const queuing = queueingEpisode === cellKey;
+                        return (
+                          <button
+                            type="button"
+                            key={cell.label}
+                            className={[
+                              'episode-cell',
+                              cell.have ? 'have' : '',
+                              isMissing && !isUnlocated ? 'missing' : '',
+                            ]
+                              .filter(Boolean)
+                              .join(' ')}
+                            title={
+                              cell.have
+                                ? `${cell.label} · 已入库，不可重复下载`
+                                : isCatchupPending
+                                  ? `${cell.label} · 正在回补历史，稍后自动检查；点击立即尝试`
+                                  : isUnlocated
+                                    ? `${cell.label} · 来源暂未找到可下载资源，点击尝试刷新来源`
+                                    : `${cell.label} · ${state}，点击立即创建下载任务`
+                            }
+                            aria-label={`${cell.label} · ${state}`}
+                            disabled={cell.have || queuing || episodeNumber === null}
+                            onClick={() => {
+                              if (!cell.have && episodeNumber !== null) {
+                                void handleQueueEpisode(1, episodeNumber, cell.label);
+                              }
+                            }}
+                          >
+                            {queuing ? <Spinner size="sm" /> : dateCellDisplay(cell.label)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <p className="muted episode-legend">
+                      {hasDateDownloadableInfo
+                        ? '蓝色为已入库；橙色为可补缺期（点击下载）；灰色为未定位或未入库（点击重试）。'
+                        : '蓝色为已入库；橙色为缺期（点击下载）；灰色为未入库（点击手动创建任务）。'}
+                    </p>
+                  </>
+                ) : (
+                  <EmptyState
+                    icon="film"
+                    title="还没有期数记录"
+                    description="重新扫描或「重算缺期」后会生成期数记录。"
+                  />
+                )
+              ) : seasonGroups.length > 0 ? (
                 <>
                   <div className="episode-seasons">
                     {seasonGroups.map((group) => (
@@ -1109,6 +1340,10 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                           {group.episodes.map((episode) => {
                             const number = numberOfEpisode(episode);
                             const have = episodeHasMedia(episode);
+                            const airDate = episode.airDate?.trim()
+                              ? formatDateCellLabel(episode.airDate, episode.part)
+                              : null;
+                            const label = airDate ?? `第 ${number} 集`;
                             const cellKey = `${group.season}:${number}`;
                             const isUpcoming = upcomingKeys.has(cellKey);
                             const isMissing = !isUpcoming && missingKeys.has(cellKey);
@@ -1143,32 +1378,42 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                                   .join(' ')}
                                 title={
                                   have
-                                    ? `第 ${number} 集 · 已入库，不可重复下载`
+                                    ? `${label} · 已入库，不可重复下载`
                                     : isUpcoming
-                                      ? `第 ${number} 集 · 暂未观察到更新${
+                                      ? `${label} · 暂未观察到更新${
                                           boundary ? `（已播到第 ${boundary.episode} 集）` : ''
                                         }，点击查看说明`
                                       : isCatchupPending
-                                        ? `第 ${number} 集 · 正在回补历史，稍后自动检查；点击立即尝试`
+                                        ? `${label} · 正在回补历史，稍后自动检查；点击立即尝试`
                                         : isUnlocated
-                                          ? `第 ${number} 集 · 来源暂未找到可下载资源，点击尝试刷新来源`
-                                          : `第 ${number} 集 · ${state}，点击立即创建下载任务`
+                                          ? `${label} · 来源暂未找到可下载资源，点击尝试刷新来源`
+                                          : `${label} · ${state}，点击立即创建下载任务`
                                 }
                                 disabled={have || queuing}
                                 onClick={() => {
                                   if (isUpcoming) {
                                     setUpcomingInfo(
-                                      boundary
-                                        ? `暂未观察到更新（已播到第 ${boundary.episode} 集），暂不创建任务。`
-                                        : '暂未观察到更新，暂不创建任务。',
+                                      airDate
+                                        ? `暂未观察到更新（${airDate}），暂不创建任务。`
+                                        : boundary
+                                          ? `暂未观察到更新（已播到第 ${boundary.episode} 集），暂不创建任务。`
+                                          : '暂未观察到更新，暂不创建任务。',
                                     );
                                     return;
                                   }
-                                  if (!have) void handleQueueEpisode(group.season, number);
+                                  if (!have) {
+                                    void handleQueueEpisode(group.season, number, airDate ?? undefined);
+                                  }
                                 }}
                               >
                                 {isUpcoming ? <LockGlyph /> : null}
-                                {queuing ? <Spinner size="sm" /> : number}
+                                {queuing ? (
+                                  <Spinner size="sm" />
+                                ) : airDate ? (
+                                  dateCellDisplay(airDate)
+                                ) : (
+                                  number
+                                )}
                               </button>
                             );
                           })}
@@ -1314,7 +1559,7 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
           <Row
             key={`${item.mediaType}-${item.candidateId}`}
             leading={<RowIcon name="download" tone="blue" />}
-            title={item.mediaType === 'movie' ? '电影资源' : `第 ${item.episode ?? 0} 集`}
+            title={sizeBlockedTitle(item)}
             subtitle={
               <>
                 {`${formatBytes(item.sizeBytes)} / 下限 ${formatBytes(item.minSizeBytes)}`}
@@ -1408,6 +1653,7 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
               >
                 <option value="unknown">自动识别</option>
                 <option value="tv">电视剧</option>
+                <option value="variety">综艺节目</option>
                 <option value="movie">电影</option>
               </Select>
             </Field>

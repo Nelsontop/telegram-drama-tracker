@@ -44,7 +44,11 @@ import {
   startMovieDownload,
   type ManualScanResult,
 } from '../services/scheduler.ts';
-import { deriveAiredBoundary, syncAiredCompletion } from '../services/coverage.ts';
+import {
+  deriveAiredBoundary,
+  resolveDramaVarietyFormat,
+  syncAiredCompletion,
+} from '../services/coverage.ts';
 import {
   findSizeBlockedResource,
   isSizeBlockedCandidate,
@@ -86,8 +90,8 @@ const CANDIDATE_FILTER_STATES = ['needs_review', 'confirmed', 'rejected'] as con
 /** Matcher outcomes accepted by `?verdict=` (excluded = hidden from the default tabs). */
 const CANDIDATE_VERDICTS = ['matched', 'needs_review', 'excluded', 'rejected'] as const;
 
-/** task-35: tv/movie classification vocabulary (unknown = not classified yet). */
-const DRAMA_MEDIA_TYPES = ['unknown', 'tv', 'movie'] as const;
+/** task-35: tv/variety/movie classification vocabulary (unknown = not classified yet). */
+const DRAMA_MEDIA_TYPES = ['unknown', 'tv', 'variety', 'movie'] as const;
 type DramaMediaType = (typeof DRAMA_MEDIA_TYPES)[number];
 
 function parseMediaTypeField(body: Record<string, unknown>): DramaMediaType | undefined {
@@ -98,7 +102,7 @@ function parseMediaTypeField(body: Record<string, unknown>): DramaMediaType | un
 function readDramaMediaType(dramaId: number): DramaMediaType {
   const row = get<{ media_type: string }>('SELECT media_type FROM dramas WHERE id = ?', dramaId);
   const value = row?.media_type;
-  return value === 'tv' || value === 'movie' ? value : 'unknown';
+  return value === 'tv' || value === 'variety' || value === 'movie' ? value : 'unknown';
 }
 
 function writeDramaMediaType(dramaId: number, value: DramaMediaType): void {
@@ -125,7 +129,7 @@ function attachMediaTypes<T extends { id: number }>(dramas: T[]): (T & { mediaTy
     const value = byId.get(drama.id);
     return {
       ...drama,
-      mediaType: value === 'tv' || value === 'movie' ? value : 'unknown',
+      mediaType: value === 'tv' || value === 'variety' || value === 'movie' ? value : 'unknown',
     };
   });
 }
@@ -160,7 +164,7 @@ export interface ScanHint {
   airedBoundary?: number;
 }
 
-function buildScanHint(scan: ManualScanResult): ScanHint | null {
+function buildScanHint(scan: ManualScanResult, dateMode = false): ScanHint | null {
   if (scan.scanned === 0) {
     return {
       code: 'no_messages_scanned',
@@ -198,6 +202,14 @@ function buildScanHint(scan: ManualScanResult): ScanHint | null {
     };
   }
   if (scan.tasksCreated === 0) {
+    // Date-named variety counts 期: there is no episode ladder, so talk about 缺期.
+    if (dateMode) {
+      return {
+        code: 'no_missing_to_queue',
+        message: `已发现 ${Math.max(scan.ingested, scan.matchedCandidates)} 条候选，但没有可补的缺期（可能已入库或不在订阅范围内）`,
+        suggestion: '检查订阅规则，点击缺期格重试或重新扫描',
+      };
+    }
     const upcomingNote =
       scan.upcomingCount > 0
         ? `；已播到第 ${scan.airedBoundary} 集，第 ${scan.airedBoundary + 1} 集起共 ${scan.upcomingCount} 集尚未播出，不会创建任务`
@@ -258,6 +270,8 @@ function sizeFloorDetails(
     candidateId: resource.candidateId,
     season: resource.season ?? overrides.season ?? null,
     episode: resource.episode ?? overrides.episode ?? null,
+    airDate: resource.airDate,
+    part: resource.part,
     sizeBytes: resource.sizeBytes,
     minSizeBytes: resource.minSizeBytes,
     quality: resource.quality,
@@ -525,7 +539,7 @@ export function register(app: FastifyInstance): void {
   });
 
   app.delete('/api/dramas/:id', async (request, reply) => {
-    deleteDrama(pathId(request.params));
+    await deleteDrama(pathId(request.params));
     return reply.code(204).send();
   });
 
@@ -574,11 +588,22 @@ export function register(app: FastifyInstance): void {
     const candidateId = pathId(request.params);
     const body = bodyObject(request.body);
     const season = optionalInt(body, 'season', { min: 1, max: 99, label: '季号' }) ?? null;
-    const episode = optionalInt(body, 'episode', { min: 1, max: 9999, label: '集号' });
-    if (episode === undefined || episode === null) throw errors.badRequest('集号不能为空');
+    // Date-named variety: a synthetic episode key is 9 digits, so the field is
+    // bounded loosely here and the 1–9999 rule is enforced for episode identities
+    // inside `confirmCandidate()`.
+    const episode = optionalInt(body, 'episode', { min: 1, max: 999_999_999, label: '集号' });
+    // `airDate`/`part` may be omitted entirely: a date candidate reads its own.
+    const airDate = optionalString(body, 'airDate', { max: 20, label: '播出日期' });
+    const part = optionalInt(body, 'part', { min: 1, max: 2, label: '上/下部分' });
     const reviewState =
       oneOf(body, 'reviewState', CONFIRM_REVIEW_STATES, '审核状态') ?? 'confirmed';
-    return confirmCandidate(candidateId, { season, episode, reviewState });
+    return confirmCandidate(candidateId, {
+      season,
+      ...(episode !== undefined && episode !== null ? { episode } : {}),
+      ...(airDate !== undefined && airDate !== null ? { airDate } : {}),
+      ...(part !== undefined && part !== null ? { part } : {}),
+      reviewState,
+    });
   });
 
   app.post('/api/candidates/:id/reject', async (request) => {
@@ -614,7 +639,12 @@ export function register(app: FastifyInstance): void {
     }
     try {
       const scan = await scanSubscriptionNow(subscription.id, { queueMissing });
-      const hint = buildScanHint(scan);
+      // Read after the scan: the first matched candidate may have just decided
+      // `variety_format`.
+      const dateMode =
+        readDramaMediaType(dramaId) === 'variety' &&
+        resolveDramaVarietyFormat(dramaId) === 'date';
+      const hint = buildScanHint(scan, dateMode);
       // Detail-page rescue list: resources the scan skipped only because they are
       // below the size floor (the raw candidate section is gone). Additive fields.
       // `deriveAiredBoundary` is read-only and supplies the boundary *source* so
@@ -847,7 +877,12 @@ export function register(app: FastifyInstance): void {
         candidate !== null &&
         ignoreSizeFloor &&
         isSizeBlockedCandidate(candidate, subscription.id);
-      if (episode > airedBoundary && !forcedBlocked) {
+      // Date-named variety has no aired boundary (0 = synthetic keys are not
+      // counts), so the 集 boundary guard must not apply to it.
+      const dateMode =
+        readDramaMediaType(dramaId) === 'variety' &&
+        resolveDramaVarietyFormat(dramaId) === 'date';
+      if (!dateMode && episode > airedBoundary && !forcedBlocked) {
         throw errors.conflict(
           `第 ${episode} 集尚未在来源中出现（可能尚未播出），已跳过（已播边界=${airedBoundary}）；未找到第 ${episode} 集可下载候选`,
         );
@@ -897,7 +932,9 @@ export function register(app: FastifyInstance): void {
         // task is not reused for a different (below-floor) resource.
         idempotencyKey: ignoreSizeFloor
           ? `candidate:${candidate.id}:${targetPath}`
-          : `subscription:${subscription.id}:episode:${season}x${episode}`,
+          : candidate.air_date
+            ? `subscription:${subscription.id}:date:${candidate.air_date}:${candidate.part ?? 0}`
+            : `subscription:${subscription.id}:episode:${season}x${episode}`,
         candidateId: candidate.id,
         episodeId: episodeRow.id,
         dramaId,

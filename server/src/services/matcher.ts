@@ -114,6 +114,14 @@ export interface ParsedInfo {
   episodeRange: EpisodeRange | null;
   quality: Quality | null;
   collection: boolean;
+  /**
+   * `YYYY-MM-DD` when the text carries an air date (date-named variety).
+   * Optional so existing ParsedInfo producers (candidate DTO rebuild) stay
+   * source-compatible; the matcher always fills it.
+   */
+  airDate?: string | null;
+  /** 1 = 上, 2 = 下, `null` = whole 期 (date-named variety parts). */
+  part?: 1 | 2 | null;
 }
 
 export interface MatchRules {
@@ -135,8 +143,11 @@ export interface MatchContext {
   /**
    * task-36: tv (default/unknown) requires an episode number; movie requires only
    * a title/alias hit + quality, and ignores episode/season/aired-boundary rules.
+   * task-variety: `variety` is episodic like tv but additionally accepts the
+   * 「第N期」 wording (tv deliberately does not, so tv rules stay the first,
+   * stricter auto-detection pass).
    */
-  mediaType?: 'tv' | 'movie' | 'unknown';
+  mediaType?: 'tv' | 'variety' | 'movie' | 'unknown';
   /** Override for the multi-episode size heuristic (bytes). */
   collectionSizeBytes?: number;
   /**
@@ -166,6 +177,10 @@ export interface MatchDecision {
   seasonNumber: number | null;
   episodeNumber: number | null;
   quality: Quality | null;
+  /** `YYYY-MM-DD` for date-named variety posts; `null` when absent. */
+  airDate: string | null;
+  /** 上/下 part of a date-named 期 (`1`/`2`); `null` for a whole 期. */
+  part: 1 | 2 | null;
   parsed: ParsedInfo;
   /**
    * Why an otherwise-recognized attachment was excluded. `'size'` means the
@@ -322,6 +337,174 @@ export function parseEpisode(text: string): number | null {
   return null;
 }
 
+const VARIETY_CJK_MARKER = new RegExp(
+  `第\\s*(\\d{1,3}|[${CN_NUMBER_CLASS}]{1,4})\\s*期`,
+);
+/**
+ * Bare `N期` (`12期`). The left boundary must not be a digit, so a date stamp
+ * like `20261105期` is never read as episode 105.
+ */
+const VARIETY_BARE_MARKER = /(?:^|[^\d])(\d{1,3})\s*期/;
+/**
+ * Date stamps are not episode numbers. They are stripped before the bare `N期`
+ * rule so `2026.11.05期` cannot become episode 5. The `第N期` form is matched
+ * first and is never affected: a date only ever precedes it
+ * (`2026.11.05_第4期` → 4).
+ */
+const DATE_STAMP = /\d{4}\s*[.\-_/年]\s*\d{1,2}\s*[.\-_/月]\s*\d{1,2}\s*日?/g;
+const VARIETY_RANGE_PAIR = /第?\s*(\d{1,3})\s*[-~—–至到]\s*(\d{1,3})\s*期/;
+const VARIETY_RANGE_TOTAL = /(?:全|共)\s*(\d{1,3})\s*期/;
+
+/**
+ * Extracts a variety episode number (「期号」). The episode field is reused for
+ * variety resources, exactly like a tv episode number. Accepts `第12期`,
+ * `第十二期`, `第3期（上）`, `第4期下` and bare `12期`.
+ *
+ * Deliberately *not* used by tv mode: a variety post must not satisfy a tv
+ * subscription rule, otherwise the tv → variety → movie auto-detection order
+ * could never be decided.
+ */
+export function parseVarietyEpisode(text: string): number | null {
+  const value = normalizeText(text);
+  const cjk = VARIETY_CJK_MARKER.exec(value);
+  if (cjk) return validEpisode(chineseToInt(cjk[1] ?? ''));
+  // Strip date stamps first: `2026.11.05期` must not become episode 5.
+  const withoutDates = value.replace(DATE_STAMP, ' ');
+  const bare = VARIETY_BARE_MARKER.exec(withoutDates);
+  if (bare) return validEpisode(Number.parseInt(bare[1] ?? '', 10));
+  return null;
+}
+
+/** `第6-12期` / `全12期` → range (a pack, never auto-downloaded as one episode). */
+export function parseVarietyEpisodeRange(text: string): EpisodeRange | null {
+  const value = normalizeText(text);
+  const pair = VARIETY_RANGE_PAIR.exec(value);
+  if (pair) {
+    const first = Number.parseInt(pair[1] ?? '', 10);
+    const second = Number.parseInt(pair[2] ?? '', 10);
+    if (Number.isFinite(first) && Number.isFinite(second)) {
+      return first <= second ? { from: first, to: second } : { from: second, to: first };
+    }
+  }
+  const whole = VARIETY_RANGE_TOTAL.exec(value);
+  if (whole) {
+    const count = Number.parseInt(whole[1] ?? '', 10);
+    if (Number.isFinite(count) && count >= 2) return { from: 1, to: count };
+  }
+  return null;
+}
+
+/**
+ * 上/下 part of a variety 期. Only markers tied to an episode word or a
+ * parenthesised form count, so a title containing 上/下 is never guessed:
+ * `第4期（上）`, `第3期下`, `2026.11.05-期上`, `(下)`.
+ */
+const PART_PAREN = /[（(]\s*([上下])\s*[）)]/;
+const PART_AFTER_MARKER =
+  /(?:期|集|话|話)\s*[（(]?\s*([上下])\s*[）)]?(?![一-鿿])/;
+
+/** `1` = 上, `2` = 下, `null` = whole 期 / no marker. */
+export function parsePart(text: string): 1 | 2 | null {
+  const value = normalizeText(text);
+  const match = PART_PAREN.exec(value) ?? PART_AFTER_MARKER.exec(value);
+  if (!match) return null;
+  if (match[1] === '上') return 1;
+  if (match[1] === '下') return 2;
+  return null;
+}
+
+/**
+ * Air-date vocabulary for date-named variety shows (`你好2026.10.24-期.mp4`).
+ * Two shapes are accepted:
+ * - separated `2026-10-24` / `2026.10.24` / `2026_10_24` / `2026/10/24` /
+ *   `2026年10月24日`;
+ * - compact `20261024` (8 digits, both sides must be non-digits so a longer
+ *   number is never truncated into a date).
+ * No date library: year 2000–2099, month 1–12, day 1–31.
+ */
+const AIR_DATE_SEPARATED_SOURCE =
+  '(?<!\\d)(\\d{4})\\s*[.\\-_/年]\\s*(\\d{1,2})\\s*[.\\-_/月]\\s*(\\d{1,2})(?!\\d)\\s*日?';
+const AIR_DATE_COMPACT_SOURCE = '(?<!\\d)(\\d{8})(?!\\d)';
+/** Words a date usually sits next to in a date-named variety post. */
+const AIR_DATE_CONTEXT = /期|正片|完整版|高清/g;
+
+function formatAirDate(year: number, month: number, day: number): string | null {
+  if (!Number.isFinite(year) || year < 2000 || year > 2099) return null;
+  if (!Number.isFinite(month) || month < 1 || month > 12) return null;
+  if (!Number.isFinite(day) || day < 1 || day > 31) return null;
+  return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+interface AirDateHit {
+  date: string;
+  /** Character span of the date token, used for the nearest-keyword rule. */
+  start: number;
+  end: number;
+}
+
+/** Distance from a keyword position to the date token's span (0 when inside). */
+function airDateDistance(hit: AirDateHit, position: number): number {
+  if (position < hit.start) return hit.start - position;
+  if (position > hit.end) return position - hit.end;
+  return 0;
+}
+
+/**
+ * Extracts the air date from a message/file name as `YYYY-MM-DD`.
+ *
+ * When several dates appear, the one closest to `期|正片|完整版|高清` wins (the
+ * post usually stamps the actual episode's date next to those words); without
+ * such a word the first date wins. Returns `null` when there is no valid date.
+ */
+export function parseAirDate(text: string): string | null {
+  const value = normalizeText(text);
+  const hits: AirDateHit[] = [];
+  const separated = new RegExp(AIR_DATE_SEPARATED_SOURCE, 'g');
+  for (const match of value.matchAll(separated)) {
+    const date = formatAirDate(
+      Number(match[1] ?? ''),
+      Number(match[2] ?? ''),
+      Number(match[3] ?? ''),
+    );
+    if (date !== null) {
+      const start = match.index ?? 0;
+      hits.push({ date, start, end: start + (match[0]?.length ?? 0) });
+    }
+  }
+  const compact = new RegExp(AIR_DATE_COMPACT_SOURCE, 'g');
+  for (const match of value.matchAll(compact)) {
+    const digits = match[1] ?? '';
+    const date = formatAirDate(
+      Number(digits.slice(0, 4)),
+      Number(digits.slice(4, 6)),
+      Number(digits.slice(6, 8)),
+    );
+    if (date !== null) {
+      const start = match.index ?? 0;
+      hits.push({ date, start, end: start + (match[0]?.length ?? 0) });
+    }
+  }
+  if (hits.length === 0) return null;
+  hits.sort((left, right) => left.start - right.start);
+
+  const contextPositions = [...value.matchAll(AIR_DATE_CONTEXT)].map(
+    (match) => match.index ?? 0,
+  );
+  if (contextPositions.length === 0) return hits[0]?.date ?? null;
+  let best = hits[0] as AirDateHit;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  for (const hit of hits) {
+    for (const position of contextPositions) {
+      const distance = airDateDistance(hit, position);
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        best = hit;
+      }
+    }
+  }
+  return best.date;
+}
+
 const SEASON_CJK = new RegExp(`第\\s*(\\d{1,2}|[${CN_NUMBER_CLASS}]{1,3})\\s*季`);
 const SEASON_WORD = /\bseason\s*(\d{1,2})\b/;
 const SEASON_S_E = /\bs(\d{1,2})\s*[._-]?\s*e(?:p)?\s*\d{1,4}\b/;
@@ -377,6 +560,13 @@ export function parseQuality(text: string): Quality | null {
 
 const COLLECTION_WORDS =
   /(合集|全集|季全|打包|完整版|全\d{1,3}集|\d{1,3}集全|complete\s*season|full\s*season|season\s*pack|完结)/;
+/**
+ * Date-only variety rows drop 「完整版」: for a variety show it normally means
+ * "full-length cut of this 期", not a multi-episode pack. Everything that is
+ * unambiguously a pack (合集/全集/打包/全N集/N集全/…) still applies.
+ */
+const PURE_DATE_COLLECTION_WORDS =
+  /(合集|全集|季全|打包|全\d{1,3}集|\d{1,3}集全|complete\s*season|full\s*season|season\s*pack|完结)/;
 
 /** Human-readable size for audit/UI messages (`500 MiB`, `1.2 GiB`). */
 export function formatBytes(bytes: number): string {
@@ -407,16 +597,23 @@ export function matchMessage(
   const fileName = attachment.fileName ?? '';
   const combined = `${text}\n${fileName}`;
   const compact = compactText(combined);
-  const range = parseEpisodeRange(combined);
-  const collectionWord = COLLECTION_WORDS.test(normalizeText(combined));
+  // tv keeps the historical 集-only range vocabulary; variety additionally
+  // understands 期 ranges (a pack ⇒ collection ⇒ needs_review).
+  const range =
+    parseEpisodeRange(combined) ??
+    (context.mediaType === 'variety' ? parseVarietyEpisodeRange(combined) : null);
   const sizeLimit =
     context.collectionSizeBytes !== undefined && context.collectionSizeBytes > 0
       ? context.collectionSizeBytes
       : COLLECTION_SIZE_BYTES;
-  const sizeCollection = attachment.sizeBytes != null && attachment.sizeBytes >= sizeLimit;
 
-  const textEpisode = parseEpisode(text);
-  const fileEpisode = parseEpisode(fileName);
+  // Explicit 集/explicit markers win; variety falls back to 期 only when nothing
+  // else parsed, so `S01E12` stays episode 12 in both modes.
+  const episodeOf = (value: string): number | null =>
+    parseEpisode(value) ??
+    (context.mediaType === 'variety' ? parseVarietyEpisode(value) : null);
+  const textEpisode = episodeOf(text);
+  const fileEpisode = episodeOf(fileName);
   const episode = textEpisode ?? fileEpisode;
   const textQualities = parseQualities(text);
   const fileQualities = parseQualities(fileName);
@@ -424,6 +621,23 @@ export function matchMessage(
   const fileQuality = fileQualities[0] ?? null;
   const quality = textQuality ?? fileQuality;
   const explicitSeason = parseSeason(text) ?? parseSeason(fileName);
+  // Date stamps are not episode numbers in tv mode, but they are the episode
+  // identity for date-named variety; bind also uses this to keep a date-only
+  // resource from being swallowed by the movie fallback.
+  const airDate = parseAirDate(text) ?? parseAirDate(fileName);
+  const textPart = parsePart(text);
+  const filePart = parsePart(fileName);
+  const part = textPart ?? filePart;
+  // A date identity row is a single 期 (上/下 are separate units): the generic
+  // ≥4GiB multi-episode heuristic would misread a 4K episode as a pack, and
+  // 「完整版」 usually means the full-length cut of that 期. Explicit
+  // 合集/全集/打包/全N集/期号区间 still mark it as a collection.
+  const dateIdentity = context.mediaType === 'variety' && airDate !== null;
+  const collectionWord = (dateIdentity ? PURE_DATE_COLLECTION_WORDS : COLLECTION_WORDS).test(
+    normalizeText(combined),
+  );
+  const sizeCollection =
+    !dateIdentity && attachment.sizeBytes != null && attachment.sizeBytes >= sizeLimit;
   const collection = range !== null || collectionWord || sizeCollection;
 
   const parsed: ParsedInfo = {
@@ -432,6 +646,8 @@ export function matchMessage(
     episodeRange: range,
     quality,
     collection,
+    airDate,
+    part,
   };
 
   const decide = (
@@ -446,6 +662,8 @@ export function matchMessage(
     seasonNumber,
     episodeNumber,
     quality: decidedQuality,
+    airDate,
+    part,
     parsed,
   });
 
@@ -575,7 +793,58 @@ export function matchMessage(
     );
   }
 
-  // 4) 集数必须可解析。
+  // 3.9) 正文与附件对同一期的上/下标注冲突时不能自动下载。
+  if (
+    context.mediaType === 'variety' &&
+    textPart !== null &&
+    filePart !== null &&
+    textPart !== filePart
+  ) {
+    const label = (value: 1 | 2): string => (value === 1 ? '上' : '下');
+    const reviewDate = dateIdentity && airDate !== null;
+    return decide(
+      'needs_review',
+      `正文标注${label(textPart)}、文件名标注${label(filePart)}，上/下归属不一致，需人工确认`,
+      reviewDate ? 1 : explicitSeason,
+      reviewDate ? null : episode,
+      quality,
+    );
+  }
+
+  // 4) Date identity wins for variety: when the post carries an air date, that
+  // date (plus 上/下 part) is the episode identity even if a 期号 is also
+  // present. The 期号 stays in `parsed.episode` for audit only. This is what
+  // makes `20261105 上` and `20261105 下` two independent units.
+  if (dateIdentity && airDate !== null) {
+    if (collection) {
+      const detail = range
+        ? `集数区间 ${range.from}-${range.to}`
+        : collectionWord
+          ? '包含合集/全集等关键词'
+          : `附件体积 ${formatBytes(attachment.sizeBytes ?? 0)} 明显偏大`;
+      return decide(
+        'needs_review',
+        `疑似多集集合附件（${detail}），需人工拆分确认季集`,
+        1,
+        null,
+        quality,
+      );
+    }
+    const dateIssue = qualityIssue();
+    if (dateIssue !== null) return dateIssue;
+    const partLabel = part === 1 ? '（上）' : part === 2 ? '（下）' : '';
+    return decide(
+      'matched',
+      `命中「${context.dramaTitle}」${airDate}${partLabel} 期${
+        quality === null ? '，画质未标注' : `，画质 ${quality}`
+      }${downgradeNote}`,
+      1,
+      null,
+      quality,
+    );
+  }
+
+  // 5) 期号身份：无日期时可解析期号即 matched（上/下不拆分，已知边界）。
   if (episode === null) {
     return decide('excluded', '无法解析集数（正文与文件名都没有明确的集号）');
   }

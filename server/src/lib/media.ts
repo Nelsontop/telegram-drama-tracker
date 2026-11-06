@@ -32,6 +32,24 @@ export interface MediaProbe {
   reason: string | null;
 }
 
+/**
+ * Resolve a caller-supplied media path and prove it stays inside `root`.
+ * Relative paths are resolved against `root`; absolute paths are accepted only
+ * when they already live under it. Throws on escape so callers can treat an
+ * unresolvable path as unsafe instead of guessing.
+ */
+export function resolvePathUnder(root: string, relativeOrAbsolute: string): string {
+  const base = path.resolve(root);
+  const candidate = path.isAbsolute(relativeOrAbsolute)
+    ? path.resolve(relativeOrAbsolute)
+    : path.resolve(base, relativeOrAbsolute);
+  const relative = path.relative(base, candidate);
+  if (relative.startsWith('..') || path.isAbsolute(relative)) {
+    throw new Error(`目标路径逃出媒体目录: ${relativeOrAbsolute}`);
+  }
+  return candidate;
+}
+
 export function extensionOf(fileName: string): string {
   return path.extname(fileName).toLowerCase();
 }

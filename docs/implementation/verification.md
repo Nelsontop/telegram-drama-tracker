@@ -877,3 +877,104 @@ SQLite 备份快照读取（未写生产库、未改用户配置、未重启 878
 
 旧库从任意历史版本升级到当前 schema 的路径不再有自动化测试；若未来需要支持旧库升级，应重新引入针对性的迁移测试，而不是恢复整套历史用例。
 
+## 22. 综艺节目（variety）媒体类型（2026-11-05）
+
+### 22.1 交付范围
+
+- `dramas.media_type` 增加 `variety`（综艺节目）；007 迁移未加 CHECK，**本次无迁移**。
+- `unknown` 剧绑定来源的自动匹配顺序改为 **电视剧 → 综艺节目 → 电影**；命中后 CAS 回填（`WHERE media_type='unknown'`）并写审计事件「根据来源资源自动识别媒体类型：综艺节目」。显式 `tv/variety/movie` 只跑各自规则集，不回落。
+- matcher：`variety` 为分集类型，接受 `第12期` / `第十二期` / `第3期（上）` / `第4期下` / `12期` / `第6-12期` / `全12期`；`tv` 不认「期」。日期戳（`20261105期`、`2026.11.05期`、`2026-11-05期`、`2026_11_05期`、`2026年11月05期`）不作为期号；`2026.11.05_第4期` 仍取 4。
+- scheduler / coverage / size-blocked / alerts / qq-llm / routes：`variety` 与 `tv` 同构（缺集、已播边界、首轮回补、自动换源），只有 `movie` 走单资源分支。
+- 元数据：百度百科类型/作品类型、豆瓣 `sub_type` 命中 `综艺|真人秀|脱口秀|选秀|访谈|晚会` → `variety`；通用 `type:'movie'` 不参与推断。
+- 前端：追剧库筛选 `全部 / 电视剧 / 综艺节目 / 电影`，「全部」分区 `电视剧 → 综艺节目 → 电影 → 未分类`，表单/详情 Pill/空状态/`?type=variety` 全部支持。
+
+### 22.2 独立验收（受控应用 E2E + 命令级；非真实 Telegram 接入）
+
+验收 agent 在最终指纹上执行（`whole_tree_diff_excl_public_assets_sha256=1d4c5d44…`；`matcher.ts=750ad6a5…`、`test/60=cd5f5120…`）：
+
+| 命令 | 结果 |
+| --- | --- |
+| `npm test`（v3，最终树，权威） | **584/584 通过，0 失败**，`EXIT_CODE=0`（266.7s） |
+| `npx tsc -p tsconfig.json --noEmit` | `EXIT_CODE=0` |
+| `node --test server/test/60-variety-mode.test.ts server/test/61-metadata-variety.test.ts` | **23/23 通过** |
+| 独立验收脚本 `verify-variety.mts` | **14/14 PASS**（自动顺序、真实「后会友期」形态 episode=4、覆盖率/命名、API、日期戳回归） |
+| `npm run build:web` | `EXIT_CODE=0`；构建前后 `git status` 完全一致 |
+| `node scripts/e2e-controlled.mjs` | 3 passed / 5 failed / 0 blocked；失败断言与 2026-11-02 基线**逐条相同**（VS04/05/06/07/09 既有问题）；脚本**无 variety 段** |
+
+- 真实形态探测（验收只读/独立脚本）：`偏爱2026.10.27_第2期上`→2、`2026.10.24-第3期下`→3、`2026_10_25_第9期（上）`→9、`2026.10.17-第二期上`→2、`后2026_11_05_第4期（上）`→4；`你好2026.10.24-期`/`2026.11.05期`→null；`E824` 型先被 tv 规则命中（824）。
+- 验收期间另一个 session 的「删除剧集/陈旧媒体」切片并发写入（`lib/media.ts`、`archive.ts`、`catalog.ts`、`routes/dramas.ts` 的 `await deleteDrama`、`test/62`），首轮全量跨越写入；v3 在最终稳定树上重跑，结果为 584/584。该切片不在本次验收范围。
+
+### 22.3 证据
+
+- 实现证据：`artifacts/e2e/variety/2026-11-05T15-17-16Z/`、`artifacts/e2e/variety/2026-11-05T15-19-50Z/`、`artifacts/e2e/variety/2026-11-05T15-32-01Z/`（delta：test 60 17/17、受影响 51/51、tsc 0）、`artifacts/e2e/variety/20261105T151322Z/`（web tsc/build）、`artifacts/e2e/variety/20261105T151359Z/`（metadata 6/6 + 9/9 + 26/26）。
+- 验收证据：`artifacts/lead-acceptance/20261105T151928Z/`（`npm-test-v3.log`、`tsc-v3.log`、`commands.txt`、`tree-fingerprint-v3-after-run.txt`、`verify-variety.mts`、`verify-variety-v3b.log`、`prod-real-forms-v3.txt`、`full-diff-v3-excl-assets.patch`）。
+
+### 22.4 已知边界 / 未覆盖风险
+
+- `第N期（上/下）` 与 `seg1/seg2` 切片按同一期处理，每期只建 1 个任务、只下载其中一份；多部分合并需要独立数据模型。
+- 纯日期且无 `第N期`（如《你好星期六》`2026.10.24-期.mp4`）不识别，保持 excluded。
+- `E824` 型综艺先命中 tv 规则（用户指定的 tv 优先顺序）；若需要按类型强制，依赖元数据（百科/豆瓣）或手动类型。
+- 前端只做了 `tsc` + `build:web` 与代码审查，未做浏览器视觉/截图验证。
+- 自动换源对 variety 的同构仅代码审查 + 共享路径回归，未构造 variety 专属换源场景。
+- `scripts/e2e-controlled.mjs` 无 variety 片；本次受控 E2E 由 `server/test/60` + 独立验收脚本承担。
+- 生产库 `dramas.id=10 后会友期` 已于 2026-11-05T15:12:24Z 被硬删除（此前 15:03:23Z 被自动识别为 movie）；重新建剧后由新代码的绑定流程自动识别为 variety。本次未做任何生产数据订正。
+
+## 23. 综艺「日期命名」支持（air_date + 上/下 part，2026-11-06）
+
+### 23.1 交付范围
+
+- 迁移 `025_variety_air_date.sql`：`dramas.variety_format`、`candidates/episodes.air_date + part`、
+  `(drama_id, air_date)` 索引；无 CHECK。
+- **日期优先**：variety 资源只要带日期，身份就是 `airDate + part`（上=1/下=2/整期=null），
+  即使同时有「第N期」；期号仅保留在 `parsed` 审计。无日期才走期号身份。
+- 内部键 `episode_number = YYYYMMDD*10 + (part??0)`；同一日期上/下是两个独立单元。
+- 调度/覆盖率/命名/归档/API/QQ/前端：
+  - 任务幂等键 `subscription:{id}:date:{YYYY-MM-DD}:{0|1|2}`；目标
+    `剧名 (年份)/Season 01/剧名 - YYYY-MM-DD 上|下 - 2160p.ext`。
+  - `CoverageDTO` 增加 `mode:'episode'|'date'` 与 `missingDates/downloadableMissingDates/observedDates/archivedDates`；
+    日期模式按「期」计数，旧 `missing` 保留合成 refs 兼容 `subscription_missing`/列表进度。
+  - `EpisodeDTO`/`CandidateDTO`/`SizeBlockedResource` 增加 `airDate/part`；`DramaDTO.varietyFormat`；
+    confirm 支持 `{airDate,part}`；日期模式跳过自动完结/自动换源/fallback/reconcile。
+  - 前端详情页日期网格（同一天上/下两个格子）、追剧库「期」文案；期号/movie 模式不变。
+- **TV 防回归**：`air_date/part` 仅在 `isVariety` 时写入；`computeMissingEpisodes`/`size-blocked`/`download`
+  的日期判定另有 `media_type='variety'` 门禁。TV 文件名带日期（`某剧.2026.10.24.第5/6集`）仍按 2 个 SxxEyy 任务。
+
+### 23.2 独立验收（T3 最终冻结树，受控应用 E2E + 命令级）
+
+- 冻结指纹：`freeze-T3.txt`（`git diff HEAD` 排除 assets = `0adccd93…`；source-only = `96464239…`）。
+- `npm test`（全量）：**612/612 pass，0 fail，EXIT 0**（246.5s；含新增 TV 日期回归用例）。
+- `npx tsc -p tsconfig.json --noEmit`：EXIT 0；`npm run build:web`：EXIT 0（前后 git status 一致）。
+- `node --test 63 64`：**28/28 pass**。
+- 独立场景脚本（真实搜索结果两条 20261105 上/下）：**28/28 PASS** ——
+  matchMessage 日期/part、2 候选/2 任务/命名/幂等、coverage mode=date、归档上期后 missing 只剩下期、API/confirm/sizeBlocked。
+- TV 回归探针：**6/6 PASS** —— 2 任务、S01E05/06、`air_date=NULL`、幂等键 `episode:1x5/1x6`。
+- **真实搜索复跑（只读，profile 副本 + 临时 dataDir，未发消息、未写生产库）**：
+  adapter `ready`，频道 `luolimeimei`，搜索「后会友期」命中 12 条；最新两条：
+  - `mid 4294987266`，2026-11-05T08:02:30Z，`《后会友期》20261105期上 #4K #后会友期 #综艺`，
+    附件 `后2026_11_05_第4期（上）_4K_…seg1.mp4`，2,487,508,969 B；
+  - `mid 4294987269`，2026-11-05T11:42:52Z，`《后会友期》20261105期下 #4K #后会友期 #综艺`，
+    附件 `后2026_11_05_第4期（下）_4K_…seg1.mp4`，2,614,957,719 B。
+  最新 50 条频道消息中，20261105 下 seg3 之后无《后会友期》更新，确认「最新为 20261105 上/下」。
+- 过程说明：T1 冻结后 17s 实现方补写 `qq/progress.ts`（completion card 日期模式），属冻结违规；
+  已停止首轮并重新冻结。T2 独立验收发现 TV 日期文件名回归（同日 5/6 集合并为 1 任务），实现方最小修复；
+  T3 复验全绿。证据见 `report.txt` 的 T3 段。
+
+### 23.3 证据
+
+- 验收：`artifacts/lead-acceptance/20261105T164014Z/`（`report.txt`、`freeze-T3.txt`、`npm-test-T3.log`、
+  `tsc-T3.log`、`build-web-T3.log`、`date-tests-63-64-T3.log`、`independent-scenario-T3.out`、
+  `tv-date-regression-T3.out`、`real-search-rerun-T3/20261105T164827Z/`）。
+- 实现：`artifacts/e2e/variety-date/20261105T163301Z/`、`20261105T163946Z/`、`20261105T164033Z/`、`20261105T164702Z/`；
+  首次真实搜索 `artifacts/e2e/variety-date/real-search/20261105T162122Z/`。
+
+### 23.4 已知边界 / 未覆盖风险
+
+- **seg1/seg2/seg3**：真实频道每期上/下再切 3 段，只有 seg1 带正文；标题门禁下只取 seg1，
+  一期对应一个 seg 文件；完整分段合并/多文件入库需独立切片。
+- 同一日期用 `期1/期2`（真实 `20261022期1/期2`）时 `part` 只认上/下，两个 `期N` 会合并为同一日期单元。
+- `reconcile.ts` 跳过日期资源（不重复建任务、无漏集告警）；`refreshCrossSourceCandidates` 复用未写日期键
+  （只损失复用收益，不误建任务）。
+- 完成卡日期模式输出「已入库 2026-11-05 上、2026-11-05 下（共 N 期）」；标题仍是通用「已全部完成/已追平更新」。
+- 前端无浏览器视觉验证；生产应用未重启，代码尚未在线上加载（真实搜索用 profile 副本在独立进程中完成）。
+- 工作区含并发 delete-stale-media / metadata / qq-llm 切片，全量测试为整树回归。
+

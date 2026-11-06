@@ -27,8 +27,8 @@ export interface DramaMetadataSuggestion {
   totalEpisodes: number | null;
   season: number | null;
   firstAirDate: string | null;
-  /** task-35: tv/movie classification (null when the provider cannot tell). */
-  mediaType: 'tv' | 'movie' | null;
+  /** task-35: tv/movie/variety classification (null when the provider cannot tell). */
+  mediaType: 'tv' | 'variety' | 'movie' | null;
   /** task-32: extra metadata (nullable — providers may not expose a field). */
   synopsis: string | null;
   cast: string[];
@@ -58,7 +58,7 @@ export interface RawMetadataHit {
   season: number | null;
   firstAirDate: string | null;
   /** task-35: classification hint from the provider (optional). */
-  mediaType?: 'tv' | 'movie' | null;
+  mediaType?: 'tv' | 'variety' | 'movie' | null;
   /** task-32 extras: optional so providers that don't scrape them stay valid. */
   synopsis?: string | null;
   cast?: string[];

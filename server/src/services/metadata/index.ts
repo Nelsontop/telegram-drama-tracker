@@ -74,8 +74,8 @@ export interface MetadataAuditRecord {
   metadataConfidence: number | null;
   metadataFetchedAt: string | null;
   metadataNote: string | null;
-  /** task-35: tv/movie/unknown (first-class drama attribute). */
-  mediaType: 'tv' | 'movie' | 'unknown';
+  /** task-35: tv/variety/movie/unknown (first-class drama attribute). */
+  mediaType: 'tv' | 'variety' | 'movie' | 'unknown';
   /** task-32 extra metadata exposed on `GET /api/dramas/:id`. */
   synopsis: string | null;
   cast: string[];
@@ -125,8 +125,8 @@ export interface MetadataAppliedExtraFields {
 export interface MetadataApplied extends MetadataAppliedExtraFields {
   totalEpisodes?: MetadataAppliedTotalEpisodes;
   poster?: MetadataAppliedPoster;
-  /** task-35: media type overwrite (unknown → tv/movie, or correcting a wrong kind). */
-  mediaType?: { before: 'tv' | 'movie' | 'unknown'; after: 'tv' | 'movie' };
+  /** task-35: media type overwrite (unknown → tv/variety/movie, or correcting a wrong kind). */
+  mediaType?: { before: 'tv' | 'variety' | 'movie' | 'unknown'; after: 'tv' | 'variety' | 'movie' };
   /** Legacy scalar mirrors kept for older clients. */
   totalEpisodesValue?: number;
   posterUrl?: string;
@@ -436,7 +436,7 @@ function buildAuditNote(input: {
   totalUpdate: MetadataAppliedTotalEpisodes | null;
   posterUpdate: MetadataAppliedPoster | null;
   extraUpdates: MetadataAppliedExtraFields;
-  mediaUpdate: { before: 'tv' | 'movie' | 'unknown'; after: 'tv' | 'movie' } | null;
+  mediaUpdate: { before: 'tv' | 'variety' | 'movie' | 'unknown'; after: 'tv' | 'variety' | 'movie' } | null;
   overwroteManual: boolean;
   overwroteManualMediaType: boolean;
   providerNotes: string[];
@@ -457,7 +457,13 @@ function buildAuditNote(input: {
     changeParts.push(input.posterUpdate.before === null ? '封面已补齐' : '海报已更新');
   }
   if (input.mediaUpdate !== null) {
-    changeParts.push(`媒体类型：${input.mediaUpdate.after === 'movie' ? '电影' : '电视剧'}`);
+    const mediaLabel =
+      input.mediaUpdate.after === 'movie'
+        ? '电影'
+        : input.mediaUpdate.after === 'variety'
+          ? '综艺节目'
+          : '电视剧';
+    changeParts.push(`媒体类型：${mediaLabel}`);
   }
   const extraKeys = Object.keys(input.extraUpdates) as (keyof MetadataAppliedExtraFields)[];
   if (extraKeys.length > 0) {
@@ -538,7 +544,7 @@ export async function refreshDramaMetadata(
   const beforePoster = ctx.posterUrl;
   let totalUpdate: MetadataAppliedTotalEpisodes | null = null;
   let posterUpdate: MetadataAppliedPoster | null = null;
-  let mediaUpdate: { before: 'tv' | 'movie' | 'unknown'; after: 'tv' | 'movie' } | null = null;
+  let mediaUpdate: { before: 'tv' | 'variety' | 'movie' | 'unknown'; after: 'tv' | 'variety' | 'movie' } | null = null;
 
   if (
     applicable !== null &&
@@ -576,7 +582,7 @@ export async function refreshDramaMetadata(
     // task-35: tv/movie classification is applied by default too.
     if (applicable.mediaType !== null && applicable.mediaType !== row.media_type) {
       mediaUpdate = {
-        before: (row.media_type as 'tv' | 'movie' | 'unknown') ?? 'unknown',
+        before: (row.media_type as 'tv' | 'variety' | 'movie' | 'unknown') ?? 'unknown',
         after: applicable.mediaType,
       };
     }
@@ -830,7 +836,7 @@ export function metadataAuditRecord(dramaId: number): MetadataAuditRecord {
     metadataConfidence: row.metadata_confidence,
     metadataFetchedAt: row.metadata_fetched_at,
     metadataNote: row.metadata_note,
-    mediaType: (row.media_type as 'tv' | 'movie' | 'unknown') ?? 'unknown',
+    mediaType: (row.media_type as 'tv' | 'variety' | 'movie' | 'unknown') ?? 'unknown',
     synopsis: row.synopsis,
     cast: dramaCast(row.id),
     directors: dramaDirectors(row.id),
@@ -845,8 +851,8 @@ export function metadataAuditRecord(dramaId: number): MetadataAuditRecord {
 export interface ManualMetadataInput {
   totalEpisodes?: number | null;
   poster?: string | null;
-  /** task-35: manual tv/movie/unknown (provider=manual, confidence=1). */
-  mediaType?: 'tv' | 'movie' | 'unknown';
+  /** task-35: manual tv/variety/movie/unknown (provider=manual, confidence=1). */
+  mediaType?: 'tv' | 'variety' | 'movie' | 'unknown';
   synopsis?: string | null;
   cast?: string[] | null;
   directors?: string[] | null;

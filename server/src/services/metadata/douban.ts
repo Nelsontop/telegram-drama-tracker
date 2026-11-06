@@ -28,8 +28,8 @@ export interface DoubanParseResult {
   totalEpisodes: number | null;
   season: number | null;
   firstAirDate: string | null;
-  /** task-35: tv/movie classification (null when the item has no safe hint). */
-  mediaType: 'tv' | 'movie' | null;
+  /** task-35: tv/movie/variety classification (null when the item has no safe hint). */
+  mediaType: 'tv' | 'variety' | 'movie' | null;
   posterUrl: string | null;
   ambiguous: boolean;
   note: string | null;
@@ -79,18 +79,27 @@ function itemTitle(item: DoubanSuggestItem): string {
   return main || sub;
 }
 
+/** variety plan §4: 综艺类关键词（优先于 tv/movie 信号）。 */
+const VARIETY_MEDIA_PATTERN = /综艺|真人秀|脱口秀|选秀|访谈|晚会/;
+
 /**
- * task-35: conservative tv/movie hint. `sub_type` is authoritative when present;
- * otherwise only unambiguous title markers count (the generic `type:'movie'`
- * field is ignored because douban also uses it for TV entries).
+ * task-35: conservative tv/movie/variety hint. `sub_type` is authoritative when
+ * present; otherwise only unambiguous title markers count (the generic
+ * `type:'movie'` field is ignored because douban also uses it for TV entries).
  */
-function classifyDoubanMediaType(item: DoubanSuggestItem, title: string): 'tv' | 'movie' | null {
-  const subType = (item.sub_type ?? '').toLowerCase();
+function classifyDoubanMediaType(
+  item: DoubanSuggestItem,
+  title: string,
+): 'tv' | 'variety' | 'movie' | null {
+  const subTypeRaw = item.sub_type ?? '';
+  const subType = subTypeRaw.toLowerCase();
   if (subType !== '') {
+    if (VARIETY_MEDIA_PATTERN.test(subTypeRaw)) return 'variety';
     if (/movie|film|电影/.test(subType)) return 'movie';
     if (/tv|series|剧/.test(subType)) return 'tv';
   }
   const text = `${title} ${item.subTitle ?? ''}`;
+  if (VARIETY_MEDIA_PATTERN.test(text)) return 'variety';
   if (/电影|影片|剧场版/.test(text)) return 'movie';
   if (/电视剧|网络剧|连续剧|第\s*[0-9一二三四五六七八九十]{1,2}\s*季/.test(text)) return 'tv';
   return null;
