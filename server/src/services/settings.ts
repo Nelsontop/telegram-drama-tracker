@@ -261,6 +261,17 @@ function writeListSetting(table: string, column: string, values: string[] | unde
 
 export function getSettings(): AppSettings {
   if (cache) return cache;
+  cache = loadSettingsFromDb();
+  return cache;
+}
+
+/**
+ * Read every setting from storage. Table-backed lists are rebuilt from their
+ * dedicated tables rather than trusted from `app_settings`, which is also why
+ * `updateSettings` re-runs this instead of caching the patch object (a patch
+ * may contain duplicate/blank entries that the tables normalize away).
+ */
+function loadSettingsFromDb(): AppSettings {
   const defaults = defaultSettings();
   const merged = { ...defaults } as Record<string, unknown>;
   const rows = getDb().prepare('SELECT key, value FROM app_settings').all() as {
@@ -290,8 +301,7 @@ export function getSettings(): AppSettings {
     )
     .all() as { member_openid: string }[];
   merged.qqDevOwnerOpenIds = devOwners.map((row) => row.member_openid);
-  cache = merged as unknown as AppSettings;
-  return cache;
+  return merged as unknown as AppSettings;
 }
 
 /** Bytes floor for downloads; `0` means "no floor". Tolerates stale/bad values. */
@@ -327,8 +337,10 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
   // caller already opened one, otherwise make the whole settings write atomic.
   if (db.isTransaction) write();
   else transaction(write);
-  cache = next;
-  return next;
+  // Rebuild from storage so table-backed allowlists reflect what was actually
+  // written (deduplicated/trimmed/ordered) instead of the raw patch object.
+  cache = null;
+  return getSettings();
 }
 
 export function resetSettingsCache(): void {

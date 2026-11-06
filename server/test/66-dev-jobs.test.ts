@@ -15,7 +15,7 @@ import {
   TestClient,
   type TestApp,
 } from '../src/testing/harness.ts';
-import { resetSettingsCache, updateSettings } from '../src/services/settings.ts';
+import { getSettings, resetSettingsCache, updateSettings } from '../src/services/settings.ts';
 import {
   resetQqLlmForTests,
   saveQqLlmApiKey,
@@ -430,6 +430,158 @@ test('listJobs 支持状态过滤与分页', async () => {
     const page = listJobs({ limit: 1, offset: 1 });
     assert.equal(page.total, 3);
     assert.equal(page.jobs.length, 1);
+
+    // limit=0 is clamped to a single row, not "unlimited".
+    const zero = listJobs({ limit: 0 });
+    assert.equal(zero.total, 3);
+    assert.equal(zero.jobs.length, 1);
+  } finally {
+    await t.close();
+  }
+});
+
+/* ------------------------------------------------------- Slice 2A additions */
+
+test('状态机：testing → branch_ready 是终态，不能再迁移', async () => {
+  const t = await createTestApp({ initialized: true });
+  try {
+    assert.equal(canTransitionDevJob('testing', 'branch_ready'), true);
+    assert.equal(canTransitionDevJob('testing', 'merging'), true);
+    assert.equal(canTransitionDevJob('branch_ready', 'merging'), false);
+
+    const id = makeJob('branch-sm', 'testing');
+    const ready = transition(id, 'branch_ready');
+    assert.equal(ready.status, 'branch_ready');
+    assert.ok(ready.finishedAt);
+    assert.throws(() => transition(id, 'pushing'), /不能从 branch_ready 变为 pushing/);
+  } finally {
+    await t.close();
+  }
+});
+
+test('settings：updateSettings 后缓存由独立表重建，PUT/GET 不回显重复项', async () => {
+  const t = await createTestApp({ initialized: true });
+  try {
+    updateSettings({
+      qqDevGroupAllowlist: ['group-a', 'group-a', ' group-b ', ''],
+      qqDevOwnerOpenIds: ['owner-a', 'owner-a', ''],
+    });
+    const direct = getSettings();
+    assert.deepEqual(direct.qqDevGroupAllowlist, ['group-a', 'group-b']);
+    assert.deepEqual(direct.qqDevOwnerOpenIds, ['owner-a']);
+
+    const login = await t.client.login('admin', 'test-password-123');
+    assert.equal(login.status, 200);
+    const put = await t.client.put('/api/settings', {
+      qqDevGroupAllowlist: ['group-a', 'group-a'],
+      qqDevOwnerOpenIds: ['owner-a', 'owner-a'],
+    });
+    assert.equal(put.status, 200, JSON.stringify(put.body));
+    const body = put.body as { qqDevGroupAllowlist: string[]; qqDevOwnerOpenIds: string[] };
+    assert.deepEqual(body.qqDevGroupAllowlist, ['group-a']);
+    assert.deepEqual(body.qqDevOwnerOpenIds, ['owner-a']);
+
+    const get2 = await t.client.get('/api/settings');
+    assert.equal(get2.status, 200);
+    const got = get2.body as { qqDevGroupAllowlist: string[]; qqDevOwnerOpenIds: string[] };
+    assert.deepEqual(got.qqDevGroupAllowlist, ['group-a']);
+    assert.deepEqual(got.qqDevOwnerOpenIds, ['owner-a']);
+
+    const counts = get<{ groups: number; owners: number }>(
+      `SELECT
+         (SELECT COUNT(*) FROM qq_dev_group_allowlist) AS groups,
+         (SELECT COUNT(*) FROM qq_dev_owner_allowlist) AS owners`,
+    );
+    assert.equal(Number(counts?.groups), 1);
+    assert.equal(Number(counts?.owners), 1);
+
+    // Round-trip through the DB cache reset must keep the deduplicated shape.
+    resetSettingsCache();
+    assert.deepEqual(getSettings().qqDevGroupAllowlist, ['group-a']);
+  } finally {
+    await t.close();
+  }
+});
+
+test('限额：每群每小时上限与每日上限分别生效', async () => {
+  const scene = await createScene();
+  try {
+    updateSettings({ qqDevHourlyPerGroup: 1, qqDevDailyLimit: 100 });
+    const first = await scene.dispatch('/dev 第一个需求');
+    assert.match(first.replies.join('\n'), /已加入开发队列/);
+    await scene.dispatch('/dev 停止');
+    const second = await scene.dispatch('/dev 第二个需求');
+    assert.match(second.replies.join('\n'), /过于频繁/);
+    assert.equal(jobCount(), 1);
+
+    updateSettings({ qqDevHourlyPerGroup: 100, qqDevDailyLimit: 1 });
+    // The cancelled first job already counts against today's limit.
+    const third = await scene.dispatch('/dev 第三个需求');
+    assert.match(third.replies.join('\n'), /今日开发任务已达上限/);
+    assert.equal(jobCount(), 1);
+  } finally {
+    await scene.close();
+  }
+});
+
+test('限额：qqDevHourlyPerGroup=0 按 1 处理，不会变成无限制', async () => {
+  const scene = await createScene();
+  try {
+    updateSettings({ qqDevHourlyPerGroup: 0, qqDevDailyLimit: 100 });
+    await scene.dispatch('/dev 第一条');
+    await scene.dispatch('/dev 停止');
+    const blocked = await scene.dispatch('/dev 第二条');
+    assert.match(blocked.replies.join('\n'), /过于频繁/);
+    assert.equal(jobCount(), 1);
+  } finally {
+    await scene.close();
+  }
+});
+
+test('全局单活跃：别的群有活跃任务时新群也被拒绝', async () => {
+  const scene = await createScene();
+  try {
+    updateSettings({ qqDevGroupAllowlist: [DEV_GROUP, 'group-dev-2'] });
+    const first = await scene.dispatch('/dev 第一个需求');
+    assert.match(first.replies.join('\n'), /已加入开发队列/);
+
+    const other = await scene.dispatch('/dev 另一个群的需求', {
+      groupOpenId: 'group-dev-2',
+      messageId: 'other-group-msg-1',
+    });
+    assert.match(other.replies.join('\n'), /已有开发任务在进行/);
+    assert.equal(jobCount(), 1);
+  } finally {
+    await scene.close();
+  }
+});
+
+test('终态任务取消返回 409，而不是改写状态', async () => {
+  const t = await createTestApp({ initialized: true });
+  try {
+    const id = makeJob('terminal-cancel', 'pushing');
+    transition(id, 'succeeded');
+    const login = await t.client.login('admin', 'test-password-123');
+    assert.equal(login.status, 200);
+    const response = await t.client.post(`/api/dev/jobs/${id}/cancel`);
+    assert.equal(response.status, 409, JSON.stringify(response.body));
+    assert.equal(getJob(id)?.status, 'succeeded');
+    assert.throws(() => transition(id, 'cancelled'), /不能从 succeeded 变为 cancelled/);
+  } finally {
+    await t.close();
+  }
+});
+
+test('终态 branch_ready 也不能再取消', async () => {
+  const t = await createTestApp({ initialized: true });
+  try {
+    const id = makeJob('branch-cancel', 'testing');
+    transition(id, 'branch_ready');
+    const login = await t.client.login('admin', 'test-password-123');
+    assert.equal(login.status, 200);
+    const response = await t.client.post(`/api/dev/jobs/${id}/cancel`);
+    assert.equal(response.status, 409, JSON.stringify(response.body));
+    assert.equal(getJob(id)?.status, 'branch_ready');
   } finally {
     await t.close();
   }

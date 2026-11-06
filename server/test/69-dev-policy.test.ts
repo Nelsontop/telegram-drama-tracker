@@ -1,0 +1,348 @@
+/**
+ * Slice 2A — diff policy (pure): forbidden paths, dependency/migration rules,
+ * destructive SQL, secret patterns, protected paths and diff caps.
+ */
+
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  diffFiles,
+  diffText,
+  redactCredentials,
+  toGitError,
+  type GitExec,
+} from '../src/services/dev/git.ts';
+import {
+  evaluateDiff,
+  hasDependencyChange,
+  isUnsafeMigrationSql,
+  MAX_DIFF_FILES,
+  MAX_DIFF_LINES,
+} from '../src/services/dev/policy.ts';
+import { selectVerification } from '../src/services/dev/verify.ts';
+
+function codes(input: Parameters<typeof evaluateDiff>[0]): string[] {
+  return evaluateDiff(input).violations;
+}
+
+function has(input: Parameters<typeof evaluateDiff>[0], prefix: string): boolean {
+  return evaluateDiff(input).violations.some((code) => code.startsWith(prefix));
+}
+
+/* ---------------------------------------------------------------- allowed */
+
+test('policy：普通源码/测试/文档改动允许', () => {
+  const result = evaluateDiff({
+    files: ['server/src/services/coverage.ts', 'server/test/66-dev-jobs.test.ts', 'docs/x.md'],
+    diffText: [
+      'diff --git a/server/src/services/coverage.ts b/server/src/services/coverage.ts',
+      '--- a/server/src/services/coverage.ts',
+      '+++ b/server/src/services/coverage.ts',
+      '@@ -1 +1 @@',
+      '-const a = 1;',
+      '+const a = 2;',
+    ].join('\n'),
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.branchOnly, false);
+  assert.deepEqual(result.violations, []);
+});
+
+test('policy：新增 additive migration 允许但强制 branch-only', () => {
+  const result = evaluateDiff({
+    files: [{ path: 'server/src/db/migrations/027_x.sql', status: 'added' }],
+    diffText: [
+      'diff --git a/server/src/db/migrations/027_x.sql b/server/src/db/migrations/027_x.sql',
+      '+++ b/server/src/db/migrations/027_x.sql',
+      '@@ -0,0 +1,2 @@',
+      '+CREATE TABLE demo (id INTEGER PRIMARY KEY);',
+      '+CREATE INDEX idx_demo ON demo (id);',
+    ].join('\n'),
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.branchOnly, true);
+  assert.ok(result.reasons.some((reason) => reason.includes('数据库迁移')));
+});
+
+/* -------------------------------------------------------------- forbidden */
+
+test('policy：.env / data / logs / artifacts 一律禁止', () => {
+  assert.ok(has({ files: ['.env'], diffText: '' }, 'forbidden_path'));
+  assert.ok(has({ files: ['.env.production'], diffText: '' }, 'forbidden_path'));
+  assert.ok(has({ files: ['data/app.db'], diffText: '' }, 'forbidden_path'));
+  assert.ok(has({ files: ['data'], diffText: '' }, 'forbidden_path'));
+  assert.ok(has({ files: ['logs/app.log'], diffText: '' }, 'forbidden_path'));
+  assert.ok(has({ files: ['logs'], diffText: '' }, 'forbidden_path'));
+  assert.ok(has({ files: ['artifacts/e2e/run/report.json'], diffText: '' }, 'forbidden_path'));
+  assert.ok(has({ files: ['artifacts'], diffText: '' }, 'forbidden_path'));
+  const result = evaluateDiff({ files: ['docs/ok.md'], diffText: '' });
+  assert.equal(result.ok, true);
+});
+
+test('policy：package.json 任何改动都被拒绝（不只是依赖段）', () => {
+  assert.ok(has({ files: ['package-lock.json'], diffText: '' }, 'dependency_change'));
+  assert.ok(has({ files: ['pnpm-lock.yaml'], diffText: '' }, 'dependency_change'));
+  assert.ok(has({ files: ['yarn.lock'], diffText: '' }, 'dependency_change'));
+
+  const dependencyDiff = [
+    'diff --git a/package.json b/package.json',
+    '--- a/package.json',
+    '+++ b/package.json',
+    '@@ -3,6 +3,7 @@',
+    '   "dependencies": {',
+    '     "fastify": "^5.2.1",',
+    '+    "left-pad": "^1.3.0",',
+    '     "react": "^19.0.0"',
+    '   }',
+  ].join('\n');
+  assert.equal(hasDependencyChange(dependencyDiff), true);
+  assert.ok(has({ files: ['package.json'], diffText: dependencyDiff }, 'package_json_changed'));
+
+  // Metadata/script-only edits are still rejected: any manifest change can
+  // alter install/build behavior.
+  const scriptDiff = [
+    'diff --git a/package.json b/package.json',
+    '--- a/package.json',
+    '+++ b/package.json',
+    '@@ -1,8 +1,8 @@',
+    ' {',
+    '-  "version": "0.1.0",',
+    '+  "version": "0.1.1",',
+    '   "scripts": {',
+    '-    "test": "node --test"',
+    '+    "test": "node --test --test-concurrency=1"',
+    '   },',
+    '   "dependencies": {',
+    '     "fastify": "^5.2.1"',
+    '   }',
+  ].join('\n');
+  assert.equal(hasDependencyChange(scriptDiff), false);
+  const result = evaluateDiff({ files: ['package.json'], diffText: scriptDiff });
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.ok(result.violations.includes('package_json_changed'));
+  assert.equal(result.branchOnly, true);
+});
+
+test('policy：修改/删除已有迁移被拒绝', () => {
+  const modified = evaluateDiff({
+    files: [{ path: 'server/src/db/migrations/026_qq_dev_jobs.sql', status: 'modified' }],
+    diffText: '+ALTER TABLE dev_jobs ADD COLUMN x TEXT;',
+  });
+  assert.equal(modified.ok, false);
+  assert.ok(modified.violations.includes('migration_modified'));
+
+  const deleted = evaluateDiff({
+    files: [{ path: 'server/src/db/migrations/026_qq_dev_jobs.sql', status: 'deleted' }],
+    diffText: '',
+  });
+  assert.equal(deleted.ok, false);
+  assert.ok(deleted.violations.includes('migration_deleted'));
+});
+
+test('policy：删表/删列/DELETE FROM/TRUNCATE 被拒绝', () => {
+  const cases = [
+    '+DROP TABLE dev_jobs;',
+    '+ALTER TABLE dev_jobs DROP COLUMN error;',
+    '+DELETE FROM dev_jobs WHERE id = 1;',
+    '+TRUNCATE TABLE dev_jobs;',
+  ];
+  for (const line of cases) {
+    const result = evaluateDiff({ files: ['server/src/db/migrations/027_x.sql'], diffText: line });
+    assert.equal(result.ok, false, line);
+    assert.ok(result.violations.includes('destructive_sql'), line);
+  }
+});
+
+function addedMigration(sql: string[]): Parameters<typeof evaluateDiff>[0] {
+  return {
+    files: [{ path: 'server/src/db/migrations/027_new.sql', status: 'added' }],
+    diffText: [
+      'diff --git a/server/src/db/migrations/027_new.sql b/server/src/db/migrations/027_new.sql',
+      'new file mode 100644',
+      '--- /dev/null',
+      '+++ b/server/src/db/migrations/027_new.sql',
+      `@@ -0,0 +1,${sql.length} @@`,
+      ...sql.map((line) => `+${line}`),
+    ].join('\n'),
+  };
+}
+
+test('policy：新迁移只允许 CREATE TABLE/INDEX 与 ALTER TABLE ADD COLUMN', () => {
+  const allowed = [
+    addedMigration(['CREATE TABLE demo (id INTEGER PRIMARY KEY);', 'CREATE INDEX idx ON demo (id);']),
+    addedMigration(['CREATE UNIQUE INDEX IF NOT EXISTS idx2 ON demo (id);']),
+    addedMigration(['ALTER TABLE demo ADD COLUMN note TEXT;']),
+    addedMigration(['-- 注释', 'CREATE TABLE IF NOT EXISTS demo2 (id INTEGER);']),
+  ];
+  for (const input of allowed) {
+    const result = evaluateDiff(input);
+    assert.equal(result.ok, true, `${input.diffText}\n${JSON.stringify(result.violations)}`);
+  }
+
+  const rejected = [
+    ['DROP TABLE demo;'],
+    ['ALTER TABLE demo RENAME TO demo_old;'],
+    ['ALTER TABLE demo RENAME COLUMN a TO b;'],
+    ['DELETE FROM demo;'],
+    ['TRUNCATE TABLE demo;'],
+    ['PRAGMA foreign_keys = OFF;'],
+    ['CREATE TRIGGER trg AFTER INSERT ON demo BEGIN SELECT 1; END;'],
+    ['UPDATE demo SET a = 1;'],
+    ['INSERT INTO demo (a) VALUES (1);'],
+    ['CREATE VIEW v AS SELECT 1;'],
+  ];
+  for (const sql of rejected) {
+    const result = evaluateDiff(addedMigration(sql));
+    assert.equal(result.ok, false, sql.join('\n'));
+    assert.ok(
+      result.violations.includes('migration_unsafe') ||
+        result.violations.includes('destructive_sql'),
+      sql.join('\n'),
+    );
+  }
+  assert.equal(isUnsafeMigrationSql('PRAGMA user_version = 1;'), true);
+  assert.equal(isUnsafeMigrationSql('CREATE TABLE demo (id INTEGER);'), false);
+});
+
+/* ------------------------------------------------------------- fail closed */
+
+test('git：diffFiles/diffText 失败时 fail-closed（抛错而不是返回空）', async () => {
+  const failingExec: GitExec = async () => ({
+    ok: false,
+    exitCode: 128,
+    stdout: '',
+    stderr: 'fatal: https://user:tok3n@example.com/repo.git denied',
+    timedOut: false,
+    spawnError: null,
+  });
+  await assert.rejects(() => diffFiles('/tmp', 'HEAD', failingExec), /读取 diff 文件列表失败/);
+  await assert.rejects(() => diffText('/tmp', 'HEAD', failingExec), /读取 diff 内容失败/);
+});
+
+test('git：错误与 stderr 脱敏 remote URL 凭据', () => {
+  const text = 'fatal: unable to access https://user:ghp_abcdefgh12345678@github.com/o/r.git';
+  const redacted = redactCredentials(text);
+  assert.equal(redacted.includes('ghp_abcdefgh12345678'), false);
+  assert.equal(redacted.includes('user:'), false);
+  assert.match(redacted, /https:\/\/\*\*\*@github\.com/);
+
+  const error = toGitError(
+    {
+      ok: false,
+      exitCode: 128,
+      stdout: '',
+      stderr: text,
+      timedOut: false,
+      spawnError: null,
+    },
+    'push 失败',
+  );
+  assert.equal(error.stderrTail.includes('ghp_'), false);
+  assert.equal(error.stderrTail.includes('user:'), false);
+});
+
+/* -------------------------------------------------- verification mapping */
+
+test('verify：selectVerification 按 AGENTS §7.2 映射 S/M/L', () => {
+  const matcher = selectVerification(['server/src/services/matcher.ts']);
+  assert.equal(matcher.level, 'M');
+  for (const testFile of [
+    'server/test/55-bare-episode-parse.test.ts',
+    'server/test/51-size-floor-accept.test.ts',
+    'server/test/03-catalog.test.ts',
+    'server/test/18-quality-4k.test.ts',
+    'server/test/28-movie-mode.test.ts',
+  ]) {
+    assert.ok(matcher.testFiles.includes(testFile), `missing ${testFile}`);
+  }
+  assert.ok(matcher.commands.some((command) => command.name === 'node-test'));
+  assert.ok(matcher.commands.some((command) => command.name === 'tsc'));
+
+  const docs = selectVerification(['docs/implementation/x.md']);
+  assert.equal(docs.level, 'S');
+  assert.equal(docs.commands.some((command) => command.name === 'node-test'), false);
+
+  const shared = selectVerification(['server/src/app.ts']);
+  assert.equal(shared.level, 'L');
+  assert.ok(shared.commands.some((command) => command.name === 'npm-test'));
+
+  const unknown = selectVerification(['server/src/unknown/module.ts']);
+  assert.equal(unknown.level, 'L');
+
+  const dev = selectVerification(['server/src/services/dev/agent.ts']);
+  assert.equal(dev.level, 'M');
+  assert.ok(dev.testFiles.includes('server/test/70-dev-sandbox.test.ts'));
+  assert.ok(dev.testFiles.includes('server/test/71-dev-agent.test.ts'));
+
+  const directTest = selectVerification(['server/test/69-dev-policy.test.ts']);
+  assert.equal(directTest.level, 'S');
+  assert.deepEqual(directTest.testFiles, ['server/test/69-dev-policy.test.ts']);
+
+  const empty = selectVerification([]);
+  assert.equal(empty.level, 'L');
+});
+
+test('policy：密钥模式被拒绝且不回显内容', () => {
+  const secrets = [
+    '+const key = "sk-abcdefgh12345678";',
+    '+const token = "gho_abcdefgh12345678";',
+    '+-----BEGIN RSA PRIVATE KEY-----',
+    '+APP_SESSION_SECRET=abcdefgh12345678',
+    '+QQ_LLM_API_KEY=abcdefgh12345678',
+    '+client_secret: "abcdefghijklmnopqrstuvwxyz012345"',
+  ];
+  for (const line of secrets) {
+    const result = evaluateDiff({ files: ['server/src/foo.ts'], diffText: line });
+    assert.equal(result.ok, false, line);
+    assert.ok(result.violations.includes('secret_leak'), line);
+    assert.ok(
+      result.reasons.every((reason) => !reason.includes('abcdefgh')),
+      'reasons 不得回显密钥',
+    );
+  }
+});
+
+/* ----------------------------------------------------------- branch-only */
+
+test('policy：受保护路径强制 branch-only', () => {
+  const protectedPaths = [
+    'server/src/services/qq/workflow.ts',
+    'server/src/services/dev/runner.ts',
+    'server/src/routes/auth.ts',
+    'server/src/services/settings.ts',
+    'server/src/routes/settings.ts',
+    'server/src/services/auth.ts',
+  ];
+  for (const file of protectedPaths) {
+    const result = evaluateDiff({ files: [file], diffText: '' });
+    assert.equal(result.ok, true, file);
+    assert.equal(result.branchOnly, true, file);
+    assert.ok(result.reasons.some((reason) => reason.includes('受保护路径')), file);
+  }
+});
+
+/* ---------------------------------------------------------------- limits */
+
+test('policy：diff 上限 40 文件 / 3000 行', () => {
+  const manyFiles = Array.from({ length: MAX_DIFF_FILES + 1 }, (_, index) => `docs/f${index}.md`);
+  assert.ok(has({ files: manyFiles, diffText: '' }, 'diff_too_many_files'));
+
+  const atLimit = Array.from({ length: MAX_DIFF_FILES }, (_, index) => `docs/f${index}.md`);
+  assert.equal(has({ files: atLimit, diffText: '' }, 'diff_too_many_files'), false);
+
+  const bigDiff = Array.from({ length: MAX_DIFF_LINES + 1 }, (_, index) => `+line ${index}`).join(
+    '\n',
+  );
+  assert.ok(has({ files: ['server/src/foo.ts'], diffText: bigDiff }, 'diff_too_large'));
+
+  const okDiff = Array.from({ length: MAX_DIFF_LINES }, (_, index) => `+line ${index}`).join('\n');
+  assert.equal(has({ files: ['server/src/foo.ts'], diffText: okDiff }, 'diff_too_large'), false);
+});
+
+test('policy：删除的行不计入新增密钥检测', () => {
+  const result = evaluateDiff({
+    files: ['server/src/foo.ts'],
+    diffText: '-const key = "sk-abcdefgh12345678";',
+  });
+  assert.equal(result.ok, true);
+});

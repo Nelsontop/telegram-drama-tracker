@@ -463,3 +463,167 @@ export function updatePlanningFields(
   params.push(jobId);
   run(`UPDATE dev_jobs SET ${sets.join(', ')} WHERE id = ?`, ...params);
 }
+
+/* ------------------------------------------------------- Slice 2A execution */
+
+export interface DevExecutionPatch {
+  branch?: string | null;
+  worktreePath?: string | null;
+  baseSha?: string | null;
+  headSha?: string | null;
+  verifyLevel?: string | null;
+  logPath?: string | null;
+  error?: string | null;
+  opencodeSessionId?: string | null;
+  opencodePid?: number | null;
+}
+
+/** Persist executor-owned columns (`branch`/`*_sha`/`verify_*`/`log_path`/…). */
+export function updateExecutionFields(jobId: number, patch: DevExecutionPatch): void {
+  const columns: Array<[keyof DevExecutionPatch, string]> = [
+    ['branch', 'branch'],
+    ['worktreePath', 'worktree_path'],
+    ['baseSha', 'base_sha'],
+    ['headSha', 'head_sha'],
+    ['verifyLevel', 'verify_level'],
+    ['logPath', 'log_path'],
+    ['error', 'error'],
+    ['opencodeSessionId', 'opencode_session_id'],
+    ['opencodePid', 'opencode_pid'],
+  ];
+  const sets: string[] = [];
+  const params: (string | number | null)[] = [];
+  for (const [key, column] of columns) {
+    if (patch[key] === undefined) continue;
+    sets.push(`${column} = ?`);
+    params.push(patch[key] as string | number | null);
+  }
+  if (sets.length === 0) return;
+  sets.push('updated_at = ?');
+  params.push(nowIso());
+  params.push(jobId);
+  run(`UPDATE dev_jobs SET ${sets.join(', ')} WHERE id = ?`, ...params);
+}
+
+/**
+ * Atomically take a queued job. Returns false when another worker/process got it
+ * first or the row is no longer `queued` (idempotent claim).
+ */
+export function claimQueuedJob(
+  jobId: number,
+  options: { owner: string; leaseMs: number; deadlineAt?: string | null; now?: Date },
+): boolean {
+  const now = options.now ?? new Date();
+  const stamp = now.toISOString();
+  const leaseExpires = new Date(now.getTime() + Math.max(1_000, options.leaseMs)).toISOString();
+  const result = run(
+    `UPDATE dev_jobs
+        SET status = 'provisioning', lease_owner = ?, lease_expires_at = ?, heartbeat_at = ?,
+            deadline_at = COALESCE(?, deadline_at), attempt = attempt + 1, updated_at = ?
+      WHERE id = ? AND status = 'queued'
+        AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)`,
+    options.owner,
+    leaseExpires,
+    stamp,
+    options.deadlineAt ?? null,
+    stamp,
+    jobId,
+    stamp,
+  );
+  if (result.changes !== 1) return false;
+  recordEvent(jobId, 'claim', `任务由 ${options.owner} 领取`, {
+    leaseExpiresAt: leaseExpires,
+    deadlineAt: options.deadlineAt ?? null,
+  });
+  return true;
+}
+
+export function heartbeatJob(
+  jobId: number,
+  owner: string,
+  leaseMs: number,
+  now: Date = new Date(),
+): void {
+  run(
+    `UPDATE dev_jobs
+        SET heartbeat_at = ?, lease_expires_at = ?, updated_at = ?
+      WHERE id = ? AND lease_owner = ?`,
+    now.toISOString(),
+    new Date(now.getTime() + Math.max(1_000, leaseMs)).toISOString(),
+    now.toISOString(),
+    jobId,
+    owner,
+  );
+}
+
+export function clearJobLease(jobId: number): void {
+  run(
+    'UPDATE dev_jobs SET lease_owner = NULL, lease_expires_at = NULL WHERE id = ?',
+    jobId,
+  );
+}
+
+/** Oldest queued job (FIFO); null when the queue is empty. */
+export function nextQueuedJob(): DevJob | null {
+  const row = get<DevJobRow>(
+    "SELECT * FROM dev_jobs WHERE status = 'queued' ORDER BY id ASC LIMIT 1",
+  );
+  return row ? mapRow(row) : null;
+}
+
+const EXECUTING_STATUSES: readonly DevJobStatus[] = [
+  'provisioning',
+  'running',
+  'testing',
+  'merging',
+  'restarting',
+  'verifying',
+  'pushing',
+  'rolling_back',
+];
+
+/** The job currently inside the executor (plan G1: only one globally). */
+export function findExecutingJob(): DevJob | null {
+  const placeholders = EXECUTING_STATUSES.map(() => '?').join(', ');
+  const row = get<DevJobRow>(
+    `SELECT * FROM dev_jobs WHERE status IN (${placeholders}) ORDER BY id ASC LIMIT 1`,
+    ...EXECUTING_STATUSES,
+  );
+  return row ? mapRow(row) : null;
+}
+
+/** Active jobs whose lease expired (process crash / lost worker). */
+export function findExpiredLeaseJobs(nowIsoValue: string): DevJob[] {
+  const placeholders = EXECUTING_STATUSES.map(() => '?').join(', ');
+  return all<DevJobRow>(
+    `SELECT * FROM dev_jobs
+      WHERE status IN (${placeholders})
+        AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?
+      ORDER BY id ASC`,
+    ...EXECUTING_STATUSES,
+    nowIsoValue,
+  ).map(mapRow);
+}
+
+/** Clarifying jobs past `clarify_expires_at` (worker-owned timeout). */
+export function findExpiredClarifyingJobs(nowIsoValue: string): DevJob[] {
+  return all<DevJobRow>(
+    `SELECT * FROM dev_jobs
+      WHERE status = 'clarifying'
+        AND clarify_expires_at IS NOT NULL AND clarify_expires_at <= ?
+      ORDER BY id ASC`,
+    nowIsoValue,
+  ).map(mapRow);
+}
+
+/** Move a job to a terminal/other state and release its lease in one place. */
+export function finishJob(
+  jobId: number,
+  to: DevJobStatus,
+  options: TransitionDevJobOptions = {},
+): DevJob {
+  const job = transition(jobId, to, options);
+  clearJobLease(jobId);
+  return job;
+}
+

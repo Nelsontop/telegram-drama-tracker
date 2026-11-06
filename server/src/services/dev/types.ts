@@ -2,9 +2,10 @@
  * Dev agent domain types and the only legal job-state transitions
  * (docs/implementation/qq-dev-agent-plan.md §2).
  *
- * Slice 1 owns intake/clarification/queueing only: `queued` is a terminal state
- * for this slice (Slice 2 starts the sandboxed executor). Every timing field is
- * an ISO 8601 UTC string, matching the rest of the codebase.
+ * Slice 1 owns intake/clarification/queueing only. Slice 2A adds the injectable
+ * executor: `testing -> branch_ready` is its Phase A terminal state (a branch
+ * was pushed, nothing merged). Every timing field is an ISO 8601 UTC string,
+ * matching the rest of the codebase.
  */
 
 export const DEV_JOB_STATUSES = [
@@ -19,6 +20,7 @@ export const DEV_JOB_STATUSES = [
   'verifying',
   'pushing',
   'succeeded',
+  'branch_ready',
   'blocked',
   'superseded',
   'cancelled',
@@ -40,6 +42,7 @@ export function isDevJobStatus(value: unknown): value is DevJobStatus {
 /** Terminal states never transition again (a new job is required instead). */
 export const DEV_TERMINAL_STATUSES: readonly DevJobStatus[] = [
   'succeeded',
+  'branch_ready',
   'blocked',
   'superseded',
   'cancelled',
@@ -90,7 +93,7 @@ export const DEV_JOB_TRANSITIONS: Record<DevJobStatus, readonly DevJobStatus[]> 
   queued: withAborts(['provisioning', 'interrupted']),
   provisioning: withAborts(['running', 'interrupted']),
   running: withAborts(['testing', 'interrupted']),
-  testing: withAborts(['merging', 'interrupted']),
+  testing: withAborts(['branch_ready', 'merging', 'interrupted']),
   merging: withAborts(['restarting', 'rolling_back', 'interrupted']),
   restarting: withAborts(['verifying', 'rolling_back', 'interrupted']),
   verifying: withAborts(['pushing', 'rolling_back', 'interrupted']),
@@ -98,6 +101,7 @@ export const DEV_JOB_TRANSITIONS: Record<DevJobStatus, readonly DevJobStatus[]> 
   rolling_back: ['rolled_back', 'rollback_failed'],
   interrupted: ['queued', 'failed'],
   succeeded: [],
+  branch_ready: [],
   blocked: [],
   superseded: [],
   cancelled: [],
