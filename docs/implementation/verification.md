@@ -978,3 +978,47 @@ SQLite 备份快照读取（未写生产库、未改用户配置、未重启 878
 - 前端无浏览器视觉验证；生产应用未重启，代码尚未在线上加载（真实搜索用 profile 副本在独立进程中完成）。
 - 工作区含并发 delete-stale-media / metadata / qq-llm 切片，全量测试为整树回归。
 
+---
+
+## 24. QQ 群主自动开发 Slice 1：准入、状态机、澄清（2026-11-06）
+
+状态：**待验收**（实现完成，独立验收待 Lead 指定 agent 执行）。
+
+### 24.1 交付范围
+
+- 迁移 `026_qq_dev_jobs.sql`：`dev_jobs`、`dev_job_events`、`dev_job_questions`、
+  `qq_dev_group_allowlist`、`qq_dev_owner_allowlist`；索引 `(status, updated_at)`、
+  `(group_openid, created_at)`、`(job_id, id)`。只新增，不改已有表。
+- 设置 10 项（默认值按 plan §3）；开发群/群主白名单走独立表，**空 = 拒绝**。
+- `services/qq/dev-command.ts`：`/dev`、`开发`、`修复` 前缀；`brief/answer/status/cancel/help`；
+  不抢普通追剧指令，不新增 LLM intent。
+- `services/qq/workflow.ts`：`prepareCommand` 在去重/群白名单/限流之后识别 dev；
+  `enqueueIncomingMessage` / `handleIncomingMessage` 只 ack + 写任务，立即返回，
+  不进入 `enqueueForGroup`、不调用 `finalizeCommand`。
+- `services/dev/{types,jobs,intake}.ts`：状态机（只允许 plan §2 迁移）、create/get/list/cancel/
+  answer/transition/recordEvent；LLM 严格 JSON 澄清（3 问/2 轮/30 分钟，仅原群主可答，回答须 `/dev`）。
+- `routes/dev.ts`：`GET /api/dev/jobs`、`GET /api/dev/jobs/:id`、`POST /api/dev/jobs/:id/cancel`。
+- 文档：`api-contract.md` §10。
+
+### 24.2 验证证据（受控应用单元/集成，fake QQ transport + 注入 LLM fetch）
+
+- runId：`artifacts/implementation/dev-agent-slice1/20261106T082924Z/`
+- `npm test`（全量，L 级）：**628 pass / 0 fail，EXIT 0**（250.7s）。
+- `node --test server/test/65-dev-intake.test.ts server/test/66-dev-jobs.test.ts`：
+  **16 pass / 0 fail，EXIT 0**（8.2s）。
+- `npx tsc -p tsconfig.json --noEmit`：EXIT 0。
+- 前端未改动，未执行 `build:web`。
+
+覆盖：前缀边界、权限矩阵（群/owner/unknown/admin/member/provider/开关/空白名单）、
+LLM clear/missing/失败/未启用、3 问上限、2 轮、30 分钟超时、重复 message_id 单任务、
+单群单活跃、取消、仅原群主回答、重启后 job/settings/白名单持久、只读 API 鉴权、
+dev 不进入每群队列且不写 final reply。
+
+### 24.3 已知边界 / 未覆盖风险
+
+- 不包含真实执行器、clone/worktree、bwrap、finalizer、自动合并/重启/push（Slice 2/3）。
+- 入站事件不携带 appId，只校验 `provider='official'` 与 `qqBotEnabled`；appId 由 runtime 层负责。
+- 澄清回答按“每条 `/dev` 回答一个问题”；每日限流按滚动 24h，不是自然日。
+- 无真实 QQ 平台 / 真实 LLM 外网证据；未做前端页面（Slice 4）。
+
+

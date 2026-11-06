@@ -302,3 +302,130 @@ partial 暂存（无 sha / 大小不符 / 文件缺失）。归档 copy/目标�
 React 19 + Vite，`web/` 目录，API 客户端统一放 `web/src/api.ts`（自动带 `x-dsh-client: web`、cookie）。路由用 `history` 手写简易路由（不新增依赖）。页面：首次初始化、登录、首页、追剧库、剧集详情（规则/预览/候选/集数/文件）、任务中心、来源管理（Telegram 扫码轮询/频道/诊断）、媒体库存、备份、设置。iOS 风格：系统字体、分组列表、大标题、底部 Tab（首页/追剧/任务/设置）、深色模式、44px 触控目标、空状态/错误状态齐全；SSE 进度 + 定时拉取兜底。
 
 构建产物输出到 `public/`（`npm run build:web` 已配置）。前端只读 API；不得直接访问数据库。
+
+---
+
+## 10. Dev Agent（QQ 群主自动开发，Slice 1：准入 / 状态机 / 澄清）
+
+契约来源：`docs/implementation/qq-dev-agent-plan.md`。Slice 1 只实现准入、任务状态机与澄清；
+**不实现** clone/worktree、沙箱执行、finalizer、自动合并/重启/push。
+
+### 10.1 迁移 026 与表
+
+`server/src/db/migrations/026_qq_dev_jobs.sql`（只新增，不改已有表）：
+
+- `dev_jobs`：`id`, `group_openid`, `requester_openid`, `requester_role`,
+  `source_message_id` UNIQUE, `command_id`（→ `qq_commands.id` `ON DELETE SET NULL`）,
+  `title`, `request_text`, `brief_json`, `risk`, `status`, `clarify_round`,
+  `clarify_expires_at`, `branch`, `worktree_path`, `base_sha`, `head_sha`,
+  `prev_main_sha`, `merge_sha`, `opencode_session_id`, `opencode_pid`, `attempt`,
+  `lease_owner`, `lease_expires_at`, `heartbeat_at`, `deadline_at`, `verify_level`,
+  `log_path`, `error`, `created_at`, `updated_at`, `finished_at`。
+  索引：`(status, updated_at)`、`(group_openid, created_at)`。
+- `dev_job_events`：`id`, `job_id`（→ `dev_jobs.id` cascade）, `kind`, `message`,
+  `data_json`（审计 blob）, `created_at`；索引 `(job_id, id)`。
+- `dev_job_questions`：`(job_id, sort_order)` 主键, `question`, `answer`, `answered_at`。
+- `qq_dev_group_allowlist`：`group_openid` 主键, `sort_order`。
+- `qq_dev_owner_allowlist`：`member_openid` 主键, `sort_order`。
+
+状态（`services/dev/types.ts`）：
+
+```text
+received -> clarifying -> queued -> provisioning -> running -> testing
+testing -> merging -> restarting -> verifying -> pushing -> succeeded
+any(active) -> blocked | superseded | cancelled | timed_out | failed | paused
+merging/restarting/verifying -> rolling_back -> rolled_back | rollback_failed
+process lost -> interrupted -> queued | failed
+```
+
+终态不可再迁移。Slice 1 只产生 `received`/`clarifying`/`queued`/`paused`/`cancelled`；
+`queued` 等待 Slice 2 执行器。
+
+### 10.2 设置
+
+新增 10 项（`server/src/services/settings.ts`，默认值严格按 plan §3）：
+
+| key | 默认 | 说明 |
+| --- | --- | --- |
+| `qqDevEnabled` | `false` | 总开关 |
+| `qqDevGroupAllowlist` | `[]` | 群白名单；**空 = 拒绝** |
+| `qqDevOwnerOpenIds` | `[]` | 群主白名单；**空 = 拒绝** |
+| `qqDevAutoMergeEnabled` | `false` | Slice 2/3 使用 |
+| `qqDevPhaseCEnabled` | `false` | Slice 5 使用 |
+| `qqDevMaxRuntimeMinutes` | `60` | 执行 wall clock |
+| `qqDevDailyLimit` | `3` | 每群最近 24h 任务上限 |
+| `qqDevHourlyPerGroup` | `1` | 每群每小时任务上限 |
+| `qqDevClarifyTimeoutMinutes` | `30` | 澄清超时 |
+| `qqDevMaxClarifyRounds` | `2` | 澄清轮次上限 |
+
+两个白名单存独立表（`qq_dev_group_allowlist` / `qq_dev_owner_allowlist`），与
+`qq_group_allowlist` 的“空 = 不限制”语义**相反**：这里空表表示任何人都不能使用开发功能。
+`PUT /api/settings` 校验：布尔/整数（范围见 `routes/settings.ts`）/字符串数组（≤200 项、单项 ≤128）；
+`GET /api/settings` 随 `AppSettings` 原样返回。
+
+### 10.3 QQ 指令（不是 LLM intent）
+
+`server/src/services/qq/dev-command.ts` 纯函数解析，只有显式前缀进入 dev：
+
+| 输入 | 动作 |
+| --- | --- |
+| `/dev <需求>` / `开发 <需求>` / `修复 <需求>` | `brief` |
+| `/dev <回答>`（该群有未超时 `clarifying` 任务） | `answer` |
+| `/dev 状态`、`开发状态`、`/dev 进度` | `status` |
+| `/dev 停止`、`取消开发`、`/dev 取消` | `cancel` |
+| `/dev 帮助`、`开发帮助`、`/dev` | `help` |
+
+容错：大小写不敏感、全角空格/全角字符经 `normalizeCommandText` 归一。普通
+`想看/状态/选 N/帮助` 不会被识别为 dev；dev 也不新增 `QqIntentKind`，不进 `dispatchIntent`。
+工作流审计 `qq_commands.command='dev'`；`QqWorkflowResult.kind` 允许 `'dev'`（`QqWorkflowKind`）。
+
+处理路径：`prepareCommand` 在现有去重/群白名单/限流之后识别 dev；
+`enqueueIncomingMessage` 只做 ack + 创建/更新任务后**立即返回**，不进入
+`enqueueForGroup`、不调用 `finalizeCommand`；`handleIncomingMessage` 同步入口同语义。
+
+### 10.4 准入（G0/G1）
+
+固定拒绝（写 `events` 审计，不创建任务）：
+
+- `provider !== 'official'`；入站事件不携带 appId，appId 由 official runtime 校验。
+- `qqDevEnabled = false`。
+- 群不在 `qqDevGroupAllowlist`（空表 → 全部拒绝）。
+- `member_openid` 不在 `qqDevOwnerOpenIds`（空表 → 全部拒绝）。
+- `memberRole !== 'owner'`（`admin`/`member`/`unknown` 全部拒绝）。
+- 已有活跃任务（全局 1 个；同群也只能 1 个）。
+- 每群每小时 / 最近 24h 任务数超过设置。
+- LLM 未启用/无 key/调用失败 → 固定回复
+  `开发需求分析未启用或不可用，请先在设置中启用 LLM 后重试`，不猜测需求。
+
+### 10.5 澄清（G2）
+
+首次 `brief` 通过 `requestQqChatCompletion`（复用 `services/qq/llm.ts` 的配置、超时与
+测试注入 fetch）请求严格 JSON：
+
+```json
+{"clear":true|false,"missing":["…"],"questions":["…"],"brief":{"goal":"","current":"","expected":"","acceptance":"","outOfScope":"","risk":""},"risk":"…"}
+```
+
+- `clear=true` 且六段 brief 全部非空 → `queued`（`clarify_round=0`）。
+- `clear=false` → `clarifying`，插入最多 3 个问题，`clarify_round=1`，
+  `clarify_expires_at = now + qqDevClarifyTimeoutMinutes`。
+- 只有同一 `(group_openid, member_openid)`（即任务 `requester_openid`）的群主可回答；
+  其他人收到“请等待群主回答开发澄清问题”，问题保持未答。
+- 回答必须用 `/dev` 前缀；`开发/修复` 前缀永远按新 brief 处理。
+- 每轮回答后重新分析；仍不清晰且 `clarify_round < qqDevMaxClarifyRounds` → 下一轮；
+  达到上限 → `paused`。
+- 超时后任意 dev 指令会把任务置 `paused` 并提示群主补充/重新发起。
+- 分析失败（补充轮）→ `paused`，不猜测。
+
+### 10.6 HTTP（管理员会话；无公开路由）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/dev/jobs?status=&limit=&offset=` | `{jobs: DevJob[], total}`；`status` 为状态枚举，`limit` 1–200 |
+| GET | `/api/dev/jobs/:id` | `{job, questions, events}`；不存在 404 |
+| POST | `/api/dev/jobs/:id/cancel` | `202 {job}`；终态 `409` |
+
+`DevJob` 为 camelCase wire 形状（`server/src/services/dev/types.ts`），包含
+`status/clarifyRound/clarifyExpiresAt/brief/risk/createdAt/...`。QQ 取消 `/dev 停止`
+与网页取消共用 `cancelJob`。
+

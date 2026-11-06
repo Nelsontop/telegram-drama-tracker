@@ -8,6 +8,7 @@ import {
   optionalBool,
   optionalInt,
   optionalString,
+  optionalStringList,
 } from '../lib/validate.ts';
 import { getAdapter } from '../runtime.ts';
 import { alertStatus } from '../services/alerts.ts';
@@ -167,6 +168,54 @@ export function register(app: FastifyInstance): void {
         );
       }
       patch.qqDefaultQuality = normalizedQuality;
+    }
+
+    // QQ dev agent (Slice 1). Allowlists are deny-by-default; empty arrays are
+    // valid input and mean "nobody", not "no restriction".
+    for (const field of [
+      'qqDevEnabled',
+      'qqDevAutoMergeEnabled',
+      'qqDevPhaseCEnabled',
+    ] as const) {
+      const value = optionalBool(body, field, field);
+      if (value !== undefined) patch[field] = value;
+    }
+    const devGroups = optionalStringList(body, 'qqDevGroupAllowlist', {
+      maxItems: 200,
+      maxLength: 128,
+      label: '开发群白名单',
+    });
+    if (devGroups !== undefined) patch.qqDevGroupAllowlist = devGroups;
+    const devOwners = optionalStringList(body, 'qqDevOwnerOpenIds', {
+      maxItems: 200,
+      maxLength: 128,
+      label: '开发群主白名单',
+    });
+    if (devOwners !== undefined) patch.qqDevOwnerOpenIds = devOwners;
+    const devInts: Array<{
+      field:
+        | 'qqDevMaxRuntimeMinutes'
+        | 'qqDevDailyLimit'
+        | 'qqDevHourlyPerGroup'
+        | 'qqDevClarifyTimeoutMinutes'
+        | 'qqDevMaxClarifyRounds';
+      min: number;
+      max: number;
+      label: string;
+    }> = [
+      { field: 'qqDevMaxRuntimeMinutes', min: 1, max: 1440, label: '开发任务最长运行时间' },
+      { field: 'qqDevDailyLimit', min: 1, max: 100, label: '开发任务每日上限' },
+      { field: 'qqDevHourlyPerGroup', min: 1, max: 100, label: '开发任务每群每小时上限' },
+      { field: 'qqDevClarifyTimeoutMinutes', min: 1, max: 1440, label: '开发澄清超时' },
+      { field: 'qqDevMaxClarifyRounds', min: 1, max: 10, label: '开发澄清轮次上限' },
+    ];
+    for (const item of devInts) {
+      const value = optionalInt(body, item.field, {
+        min: item.min,
+        max: item.max,
+        label: item.label,
+      });
+      if (value !== undefined && value !== null) patch[item.field] = value;
     }
 
     const merged = { ...current, ...patch };

@@ -57,6 +57,22 @@ export interface AppSettings {
   qqLlmBaseUrl: string;
   qqLlmModel: string;
   qqLlmTimeoutMs: number;
+  /**
+   * QQ dev-agent (plan docs/implementation/qq-dev-agent-plan.md §3). This is a
+   * separate surface from the drama bot: its allowlists are deny-by-default,
+   * i.e. an EMPTY list denies everyone. That is the opposite of
+   * `qqBotGroupAllowlist`, where empty means "no restriction configured yet".
+   */
+  qqDevEnabled: boolean;
+  qqDevGroupAllowlist: string[];
+  qqDevOwnerOpenIds: string[];
+  qqDevAutoMergeEnabled: boolean;
+  qqDevPhaseCEnabled: boolean;
+  qqDevMaxRuntimeMinutes: number;
+  qqDevDailyLimit: number;
+  qqDevHourlyPerGroup: number;
+  qqDevClarifyTimeoutMinutes: number;
+  qqDevMaxClarifyRounds: number;
 }
 
 type SettingKind = 'string' | 'boolean' | 'number';
@@ -93,6 +109,16 @@ const SETTING_KINDS: Record<keyof AppSettings, SettingKind> = {
   qqLlmBaseUrl: 'string',
   qqLlmModel: 'string',
   qqLlmTimeoutMs: 'number',
+  qqDevEnabled: 'boolean',
+  qqDevGroupAllowlist: 'string',
+  qqDevOwnerOpenIds: 'string',
+  qqDevAutoMergeEnabled: 'boolean',
+  qqDevPhaseCEnabled: 'boolean',
+  qqDevMaxRuntimeMinutes: 'number',
+  qqDevDailyLimit: 'number',
+  qqDevHourlyPerGroup: 'number',
+  qqDevClarifyTimeoutMinutes: 'number',
+  qqDevMaxClarifyRounds: 'number',
 };
 
 /** Empty stored string means `null` for these keys. */
@@ -100,6 +126,18 @@ const NULLABLE_SETTING_KEYS = new Set<keyof AppSettings>([
   'mediaIdentityLabel',
   'networkProxyPort',
   'qqDefaultSourceId',
+]);
+
+/**
+ * Settings stored in dedicated tables instead of scalar `app_settings` rows.
+ * `qqDevGroupAllowlist` / `qqDevOwnerOpenIds` are deny-by-default (empty table
+ * = nobody may use dev); `qqBotGroupAllowlist` keeps its own "empty = no
+ * restriction" semantics.
+ */
+const TABLE_SETTING_KEYS = new Set<keyof AppSettings>([
+  'qqBotGroupAllowlist',
+  'qqDevGroupAllowlist',
+  'qqDevOwnerOpenIds',
 ]);
 
 const TRUE_SETTING_VALUES = new Set(['1', 'true', 'yes', 'on']);
@@ -161,6 +199,16 @@ export function defaultSettings(): AppSettings {
     qqLlmBaseUrl: envString('QQ_LLM_BASE_URL', DEFAULT_QQ_LLM_BASE_URL).replace(/\/+$/, ''),
     qqLlmModel: envString('QQ_LLM_MODEL', DEFAULT_QQ_LLM_MODEL),
     qqLlmTimeoutMs: envQqLlmTimeoutMs(),
+    qqDevEnabled: false,
+    qqDevGroupAllowlist: [],
+    qqDevOwnerOpenIds: [],
+    qqDevAutoMergeEnabled: false,
+    qqDevPhaseCEnabled: false,
+    qqDevMaxRuntimeMinutes: 60,
+    qqDevDailyLimit: 3,
+    qqDevHourlyPerGroup: 1,
+    qqDevClarifyTimeoutMinutes: 30,
+    qqDevMaxClarifyRounds: 2,
   };
 }
 
@@ -190,6 +238,27 @@ function serializeStoredSetting(value: unknown): string {
   return String(value);
 }
 
+/**
+ * Replace a table-backed allowlist. `table`/`column` are internal constants, not
+ * user input. Blank/duplicate entries are dropped; order follows the array.
+ */
+function writeListSetting(table: string, column: string, values: string[] | undefined): void {
+  if (!Array.isArray(values)) return;
+  const db = getDb();
+  db.prepare(`DELETE FROM ${table}`).run();
+  const insert = db.prepare(`INSERT OR IGNORE INTO ${table} (${column}, sort_order) VALUES (?, ?)`);
+  const seen = new Set<string>();
+  let index = 0;
+  for (const raw of values) {
+    if (typeof raw !== 'string') continue;
+    const value = raw.trim();
+    if (value === '' || seen.has(value)) continue;
+    seen.add(value);
+    insert.run(value, index);
+    index += 1;
+  }
+}
+
 export function getSettings(): AppSettings {
   if (cache) return cache;
   const defaults = defaultSettings();
@@ -201,14 +270,26 @@ export function getSettings(): AppSettings {
   for (const row of rows) {
     if (!Object.hasOwn(defaults, row.key)) continue;
     const key = row.key as keyof AppSettings;
-    // The allowlist lives in its own table; a stale scalar row must not win.
-    if (key === 'qqBotGroupAllowlist') continue;
+    // Table-backed settings: a stale scalar row must not win.
+    if (TABLE_SETTING_KEYS.has(key)) continue;
     merged[key] = parseStoredSetting(key, row.value, defaults[key]);
   }
   const allowlist = getDb()
     .prepare('SELECT group_openid FROM qq_group_allowlist ORDER BY sort_order ASC, group_openid ASC')
     .all() as { group_openid: string }[];
   merged.qqBotGroupAllowlist = allowlist.map((row) => row.group_openid);
+  const devGroups = getDb()
+    .prepare(
+      'SELECT group_openid FROM qq_dev_group_allowlist ORDER BY sort_order ASC, group_openid ASC',
+    )
+    .all() as { group_openid: string }[];
+  merged.qqDevGroupAllowlist = devGroups.map((row) => row.group_openid);
+  const devOwners = getDb()
+    .prepare(
+      'SELECT member_openid FROM qq_dev_owner_allowlist ORDER BY sort_order ASC, member_openid ASC',
+    )
+    .all() as { member_openid: string }[];
+  merged.qqDevOwnerOpenIds = devOwners.map((row) => row.member_openid);
   cache = merged as unknown as AppSettings;
   return cache;
 }
@@ -235,19 +316,12 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
   );
   const write = (): void => {
     for (const [key, value] of Object.entries(next)) {
-      if (key === 'qqBotGroupAllowlist') continue;
+      if (TABLE_SETTING_KEYS.has(key as keyof AppSettings)) continue;
       upsert.run(key, serializeStoredSetting(value), stamp);
     }
-    db.prepare('DELETE FROM qq_group_allowlist').run();
-    const insertGroup = db.prepare(
-      'INSERT INTO qq_group_allowlist (group_openid, sort_order) VALUES (?, ?)',
-    );
-    next.qqBotGroupAllowlist.forEach((openid, index) => {
-      if (typeof openid !== 'string') return;
-      const trimmed = openid.trim();
-      if (trimmed === '') return;
-      insertGroup.run(trimmed, index);
-    });
+    writeListSetting('qq_group_allowlist', 'group_openid', next.qqBotGroupAllowlist);
+    writeListSetting('qq_dev_group_allowlist', 'group_openid', next.qqDevGroupAllowlist);
+    writeListSetting('qq_dev_owner_allowlist', 'member_openid', next.qqDevOwnerOpenIds);
   };
   // node:sqlite has no nested transactions: join an outer transaction when the
   // caller already opened one, otherwise make the whole settings write atomic.

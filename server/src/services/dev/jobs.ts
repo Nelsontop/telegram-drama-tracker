@@ -1,0 +1,465 @@
+/**
+ * Dev job persistence + the only legal state transitions (plan §2).
+ *
+ * Slice 1 only records jobs and moves them through intake/clarification/queued.
+ * Nothing here starts a process, touches git or writes outside the database.
+ */
+
+import { all, get, run, transaction } from '../../db/index.ts';
+import { errors } from '../../lib/errors.ts';
+import { nowIso, safeJsonParse } from '../../lib/util.ts';
+import {
+  canTransitionDevJob,
+  isDevJobStatus,
+  isDevJobTerminal,
+  DEV_ACTIVE_STATUSES,
+  type DevBrief,
+  type DevJob,
+  type DevJobEvent,
+  type DevJobQuestion,
+  type DevJobRow,
+  type DevJobStatus,
+} from './types.ts';
+
+export interface CreateDevJobInput {
+  groupOpenId: string;
+  requesterOpenid: string;
+  requesterRole: string;
+  sourceMessageId: string;
+  commandId?: number | null;
+  title: string;
+  requestText: string;
+  status?: DevJobStatus;
+  brief?: DevBrief | null;
+  risk?: string | null;
+  clarifyRound?: number;
+  clarifyExpiresAt?: string | null;
+  deadlineAt?: string | null;
+}
+
+export interface CreateDevJobResult {
+  job: DevJob;
+  /** False when the same source message already produced a job. */
+  created: boolean;
+}
+
+function parseBrief(raw: string | null): DevBrief | null {
+  if (!raw) return null;
+  const value = safeJsonParse<Record<string, unknown> | null>(raw, null);
+  if (!value || typeof value !== 'object') return null;
+  const pick = (key: string): string =>
+    typeof value[key] === 'string' ? (value[key] as string).trim() : '';
+  const brief: DevBrief = {
+    goal: pick('goal'),
+    current: pick('current'),
+    expected: pick('expected'),
+    acceptance: pick('acceptance'),
+    outOfScope: pick('outOfScope'),
+    risk: pick('risk'),
+  };
+  return brief.goal === '' && brief.expected === '' ? null : brief;
+}
+
+function mapRow(row: DevJobRow): DevJob {
+  return {
+    id: Number(row.id),
+    groupOpenId: row.group_openid,
+    requesterOpenId: row.requester_openid,
+    requesterRole: row.requester_role,
+    sourceMessageId: row.source_message_id,
+    commandId: row.command_id === null ? null : Number(row.command_id),
+    title: row.title,
+    requestText: row.request_text,
+    brief: parseBrief(row.brief_json),
+    risk: row.risk,
+    status: isDevJobStatus(row.status) ? row.status : 'failed',
+    clarifyRound: Number(row.clarify_round ?? 0),
+    clarifyExpiresAt: row.clarify_expires_at,
+    branch: row.branch,
+    worktreePath: row.worktree_path,
+    baseSha: row.base_sha,
+    headSha: row.head_sha,
+    prevMainSha: row.prev_main_sha,
+    mergeSha: row.merge_sha,
+    opencodeSessionId: row.opencode_session_id,
+    opencodePid:
+      row.opencode_pid === null || row.opencode_pid === undefined
+        ? null
+        : Number(row.opencode_pid),
+    attempt: Number(row.attempt ?? 0),
+    leaseOwner: row.lease_owner,
+    leaseExpiresAt: row.lease_expires_at,
+    heartbeatAt: row.heartbeat_at,
+    deadlineAt: row.deadline_at,
+    verifyLevel: row.verify_level,
+    logPath: row.log_path,
+    error: row.error,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    finishedAt: row.finished_at,
+  };
+}
+
+function rowById(id: number): DevJobRow | undefined {
+  return get<DevJobRow>('SELECT * FROM dev_jobs WHERE id = ?', id);
+}
+
+function briefJson(brief: DevBrief | null | undefined): string | null {
+  return brief ? JSON.stringify(brief) : null;
+}
+
+/**
+ * Insert a job; `source_message_id` is the idempotency key, so a gateway
+ * redelivery returns the existing row instead of creating a second job.
+ */
+export function createJob(input: CreateDevJobInput): CreateDevJobResult {
+  const status = input.status ?? 'received';
+  if (!isDevJobStatus(status)) throw errors.badRequest('开发任务状态不合法');
+  const stamp = nowIso();
+  const result = run(
+    `INSERT INTO dev_jobs
+       (group_openid, requester_openid, requester_role, source_message_id, command_id,
+        title, request_text, brief_json, risk, status, clarify_round, clarify_expires_at,
+        deadline_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(source_message_id) DO NOTHING`,
+    input.groupOpenId,
+    input.requesterOpenid,
+    input.requesterRole,
+    input.sourceMessageId,
+    input.commandId ?? null,
+    input.title,
+    input.requestText,
+    briefJson(input.brief),
+    input.risk ?? null,
+    status,
+    Math.max(0, Math.trunc(input.clarifyRound ?? 0)),
+    input.clarifyExpiresAt ?? null,
+    input.deadlineAt ?? null,
+    stamp,
+    stamp,
+  );
+  const row = get<DevJobRow>(
+    'SELECT * FROM dev_jobs WHERE source_message_id = ?',
+    input.sourceMessageId,
+  );
+  if (!row) throw errors.internal('开发任务写入失败');
+  const created = result.changes === 1;
+  if (created) {
+    recordEvent(row.id, 'created', `开发任务 #${row.id} 已创建`);
+  }
+  return { job: mapRow(row), created };
+}
+
+export function getJob(id: number): DevJob | null {
+  const row = rowById(id);
+  return row ? mapRow(row) : null;
+}
+
+export interface ListDevJobsOptions {
+  status?: DevJobStatus;
+  groupOpenId?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface ListDevJobsResult {
+  jobs: DevJob[];
+  total: number;
+}
+
+export function listJobs(options: ListDevJobsOptions = {}): ListDevJobsResult {
+  const where: string[] = [];
+  const params: (string | number)[] = [];
+  if (options.status) {
+    where.push('status = ?');
+    params.push(options.status);
+  }
+  if (options.groupOpenId) {
+    where.push('group_openid = ?');
+    params.push(options.groupOpenId);
+  }
+  const clause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  const totalRow = get<{ n: number }>(
+    `SELECT COUNT(*) AS n FROM dev_jobs ${clause}`,
+    ...params,
+  );
+  const limit = Math.min(200, Math.max(1, Math.trunc(options.limit ?? 50)));
+  const offset = Math.max(0, Math.trunc(options.offset ?? 0));
+  const rows = all<DevJobRow>(
+    `SELECT * FROM dev_jobs ${clause} ORDER BY id DESC LIMIT ? OFFSET ?`,
+    ...params,
+    limit,
+    offset,
+  );
+  return { jobs: rows.map(mapRow), total: Number(totalRow?.n ?? 0) };
+}
+
+export function findActiveJob(groupOpenId: string): DevJob | null {
+  const placeholders = DEV_ACTIVE_STATUSES.map(() => '?').join(', ');
+  const row = get<DevJobRow>(
+    `SELECT * FROM dev_jobs
+      WHERE group_openid = ? AND status IN (${placeholders})
+      ORDER BY id DESC LIMIT 1`,
+    groupOpenId,
+    ...DEV_ACTIVE_STATUSES,
+  );
+  return row ? mapRow(row) : null;
+}
+
+/** Plan G1: at most one active dev job globally. */
+export function findAnyActiveJob(): DevJob | null {
+  const placeholders = DEV_ACTIVE_STATUSES.map(() => '?').join(', ');
+  const row = get<DevJobRow>(
+    `SELECT * FROM dev_jobs WHERE status IN (${placeholders}) ORDER BY id DESC LIMIT 1`,
+    ...DEV_ACTIVE_STATUSES,
+  );
+  return row ? mapRow(row) : null;
+}
+
+export function findClarifyingJob(groupOpenId: string): DevJob | null {
+  const row = get<DevJobRow>(
+    `SELECT * FROM dev_jobs
+      WHERE group_openid = ? AND status = 'clarifying'
+      ORDER BY id DESC LIMIT 1`,
+    groupOpenId,
+  );
+  return row ? mapRow(row) : null;
+}
+
+export function latestJobForGroup(groupOpenId: string): DevJob | null {
+  const row = get<DevJobRow>(
+    'SELECT * FROM dev_jobs WHERE group_openid = ? ORDER BY id DESC LIMIT 1',
+    groupOpenId,
+  );
+  return row ? mapRow(row) : null;
+}
+
+export function countJobsForGroupSince(groupOpenId: string, sinceIso: string): number {
+  const row = get<{ n: number }>(
+    'SELECT COUNT(*) AS n FROM dev_jobs WHERE group_openid = ? AND created_at >= ?',
+    groupOpenId,
+    sinceIso,
+  );
+  return Number(row?.n ?? 0);
+}
+
+export interface TransitionDevJobOptions {
+  error?: string | null;
+  /** Defaults to "now"; only persisted for terminal states. */
+  finishedAt?: string | null;
+}
+
+/**
+ * Move a job to another state. Illegal transitions throw `409 conflict` so both
+ * the API and the intake layer share one enforcement point.
+ */
+export function transition(
+  jobId: number,
+  to: DevJobStatus,
+  options: TransitionDevJobOptions = {},
+): DevJob {
+  const row = rowById(jobId);
+  if (!row) throw errors.notFound('开发任务不存在');
+  const from = isDevJobStatus(row.status) ? row.status : 'failed';
+  if (!canTransitionDevJob(from, to)) {
+    throw errors.conflict(`开发任务状态不能从 ${from} 变为 ${to}`, { from, to });
+  }
+  const stamp = nowIso();
+  const finished = isDevJobTerminal(to) ? (options.finishedAt ?? stamp) : null;
+  run(
+    `UPDATE dev_jobs
+        SET status = ?, error = ?, finished_at = ?, updated_at = ?
+      WHERE id = ?`,
+    to,
+    options.error === undefined ? row.error : options.error,
+    finished,
+    stamp,
+    jobId,
+  );
+  recordEvent(jobId, 'transition', `状态 ${from} → ${to}`);
+  return getJob(jobId) as DevJob;
+}
+
+export function cancelJob(jobId: number, reason = 'cancelled'): DevJob {
+  const job = getJob(jobId);
+  if (!job) throw errors.notFound('开发任务不存在');
+  if (isDevJobTerminal(job.status)) {
+    throw errors.conflict('开发任务已结束，无需取消', { status: job.status });
+  }
+  return transition(jobId, 'cancelled', { error: reason });
+}
+
+/* ------------------------------------------------------------ clarification */
+
+export function listQuestions(jobId: number): DevJobQuestion[] {
+  return all<{
+    sort_order: number;
+    question: string;
+    answer: string | null;
+    answered_at: string | null;
+  }>(
+    `SELECT sort_order, question, answer, answered_at
+       FROM dev_job_questions WHERE job_id = ? ORDER BY sort_order ASC`,
+    jobId,
+  ).map((row) => ({
+    sortOrder: Number(row.sort_order),
+    question: row.question,
+    answer: row.answer,
+    answeredAt: row.answered_at,
+  }));
+}
+
+/** Appends a clarification round; earlier answers stay as history. */
+export function appendQuestions(jobId: number, questions: string[]): DevJobQuestion[] {
+  const cleaned = questions
+    .map((question) => String(question ?? '').trim())
+    .filter((question) => question !== '')
+    .slice(0, 3);
+  if (cleaned.length === 0) return listQuestions(jobId);
+  const maxRow = get<{ n: number | null }>(
+    'SELECT MAX(sort_order) AS n FROM dev_job_questions WHERE job_id = ?',
+    jobId,
+  );
+  let next = Number(maxRow?.n ?? -1) + 1;
+  transaction(() => {
+    for (const question of cleaned) {
+      run(
+        `INSERT INTO dev_job_questions (job_id, sort_order, question, answer, answered_at)
+         VALUES (?, ?, ?, NULL, NULL)`,
+        jobId,
+        next,
+        question,
+      );
+      next += 1;
+    }
+  });
+  return listQuestions(jobId);
+}
+
+export function nextUnansweredQuestion(jobId: number): DevJobQuestion | null {
+  const row = get<{
+    sort_order: number;
+    question: string;
+    answer: string | null;
+    answered_at: string | null;
+  }>(
+    `SELECT sort_order, question, answer, answered_at
+       FROM dev_job_questions
+      WHERE job_id = ? AND answer IS NULL
+      ORDER BY sort_order ASC LIMIT 1`,
+    jobId,
+  );
+  if (!row) return null;
+  return {
+    sortOrder: Number(row.sort_order),
+    question: row.question,
+    answer: row.answer,
+    answeredAt: row.answered_at,
+  };
+}
+
+export function answerQuestion(jobId: number, sortOrder: number, answer: string): void {
+  const clean = String(answer ?? '').trim();
+  if (clean === '') throw errors.badRequest('回答不能为空');
+  const result = run(
+    `UPDATE dev_job_questions
+        SET answer = ?, answered_at = ?
+      WHERE job_id = ? AND sort_order = ? AND answer IS NULL`,
+    clean,
+    nowIso(),
+    jobId,
+    sortOrder,
+  );
+  if (result.changes === 0) throw errors.conflict('这个问题已经回答过了');
+}
+
+export function countUnansweredQuestions(jobId: number): number {
+  const row = get<{ n: number }>(
+    'SELECT COUNT(*) AS n FROM dev_job_questions WHERE job_id = ? AND answer IS NULL',
+    jobId,
+  );
+  return Number(row?.n ?? 0);
+}
+
+/* ------------------------------------------------------------------- events */
+
+export function recordEvent(
+  jobId: number,
+  kind: string,
+  message: string,
+  data?: unknown,
+): void {
+  run(
+    `INSERT INTO dev_job_events (job_id, kind, message, data_json, created_at)
+     VALUES (?, ?, ?, ?, ?)`,
+    jobId,
+    String(kind ?? 'note'),
+    String(message ?? ''),
+    data === undefined ? null : JSON.stringify(data),
+    nowIso(),
+  );
+}
+
+export function listEvents(jobId: number, limit = 100): DevJobEvent[] {
+  return all<{
+    id: number;
+    job_id: number;
+    kind: string;
+    message: string;
+    data_json: string | null;
+    created_at: string;
+  }>(
+    `SELECT id, job_id, kind, message, data_json, created_at
+       FROM dev_job_events WHERE job_id = ? ORDER BY id ASC LIMIT ?`,
+    jobId,
+    Math.min(500, Math.max(1, Math.trunc(limit))),
+  ).map((row) => ({
+    id: Number(row.id),
+    jobId: Number(row.job_id),
+    kind: row.kind,
+    message: row.message,
+    data: row.data_json === null ? null : safeJsonParse<unknown>(row.data_json, null),
+    createdAt: row.created_at,
+  }));
+}
+
+/** Updates mutable planning fields (brief/risk/clarify bookkeeping). */
+export function updatePlanningFields(
+  jobId: number,
+  patch: {
+    brief?: DevBrief | null;
+    risk?: string | null;
+    clarifyRound?: number;
+    clarifyExpiresAt?: string | null;
+    title?: string;
+  },
+): void {
+  const sets: string[] = [];
+  const params: (string | number | null)[] = [];
+  if (patch.brief !== undefined) {
+    sets.push('brief_json = ?');
+    params.push(briefJson(patch.brief));
+  }
+  if (patch.risk !== undefined) {
+    sets.push('risk = ?');
+    params.push(patch.risk);
+  }
+  if (patch.clarifyRound !== undefined) {
+    sets.push('clarify_round = ?');
+    params.push(Math.max(0, Math.trunc(patch.clarifyRound)));
+  }
+  if (patch.clarifyExpiresAt !== undefined) {
+    sets.push('clarify_expires_at = ?');
+    params.push(patch.clarifyExpiresAt);
+  }
+  if (patch.title !== undefined) {
+    sets.push('title = ?');
+    params.push(patch.title);
+  }
+  if (sets.length === 0) return;
+  sets.push('updated_at = ?');
+  params.push(nowIso());
+  params.push(jobId);
+  run(`UPDATE dev_jobs SET ${sets.join(', ')} WHERE id = ?`, ...params);
+}

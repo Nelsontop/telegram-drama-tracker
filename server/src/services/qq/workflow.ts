@@ -58,6 +58,15 @@ import {
   type QqCommandKind,
 } from './commands.ts';
 import {
+  looksLikeDevCommand,
+  parseDevCommand,
+  type ParsedDevCommand,
+} from './dev-command.ts';
+import {
+  hasPendingClarificationForGroup,
+  runDevIntake,
+} from '../dev/intake.ts';
+import {
   analyzeQqText,
   composeQqChatReply,
   composeQqUserReply,
@@ -368,8 +377,15 @@ export interface QqCommandRow {
   updated_at: string;
 }
 
+/**
+ * Dev-agent triggers are a separate command family (Slice 1). They are NOT an
+ * LLM intent and never flow through `dispatchIntent`; this alias only widens the
+ * workflow result kind so audits can say `dev`.
+ */
+export type QqWorkflowKind = QqCommandKind | 'dev';
+
 export interface QqWorkflowResult {
-  kind: QqCommandKind;
+  kind: QqWorkflowKind;
   commandId: number | null;
   ignored?: 'duplicate' | 'group_not_allowed' | 'disabled' | 'rate_limited' | 'group_disallowed';
   state: string | null;
@@ -378,7 +394,7 @@ export interface QqWorkflowResult {
 
 /** Result of the production async entry point (ack now, final reply later). */
 export interface QqAsyncDispatchResult {
-  kind: QqCommandKind;
+  kind: QqWorkflowKind;
   commandId: number | null;
   ignored?: QqWorkflowResult['ignored'];
   /** True when the ack was accepted by the transport (passive or active fallback). */
@@ -2700,6 +2716,13 @@ type PreparedCommand =
       settings: ReturnType<typeof getSettings>;
     }
   | {
+      /** Dev-agent trigger (`/dev`, `开发`, `修复`): never enters the LLM intent layer. */
+      kind: 'dev';
+      command: QqCommandRow;
+      dev: ParsedDevCommand;
+      settings: ReturnType<typeof getSettings>;
+    }
+  | {
       kind: 'ready';
       command: QqCommandRow;
       parsed: ParsedQqCommand;
@@ -2734,6 +2757,14 @@ function prepareCommand(message: QqIncomingMessage): PreparedCommand {
 
   if (rateLimited(message, settings)) {
     return { kind: 'rate_limited', command, parsed, settings };
+  }
+  // Dev intake is recognized only after the existing dedupe/group-whitelist/
+  // rate-limit gates. It is a separate command branch, never an LLM intent.
+  if (looksLikeDevCommand(message.text ?? '')) {
+    const dev = parseDevCommand(message.text ?? '', {
+      hasPendingClarification: hasPendingClarificationForGroup(message.groupOpenId),
+    });
+    if (dev !== null) return { kind: 'dev', command, dev, settings };
   }
   return { kind: 'ready', command, parsed, settings };
 }
@@ -2869,6 +2900,31 @@ export async function handleIncomingMessage(message: QqIncomingMessage): Promise
     };
   }
 
+  if (prepared.kind === 'dev') {
+    // Dev requests return immediately: no per-group queue, no scan/LLM intent,
+    // no final reply. The handler only acks and updates dev_jobs.
+    const ctx: CommandContext = {
+      msg: message,
+      command: prepared.command,
+      settings: prepared.settings,
+      replies: [],
+    };
+    const intake = await runDevIntake({
+      message,
+      commandId: prepared.command.id,
+      parsed: prepared.dev,
+      settings: prepared.settings,
+    });
+    await reply(ctx, intake.reply);
+    updateCommand(prepared.command.id, { command: 'dev', state: 'done', error: null });
+    return {
+      kind: 'dev',
+      commandId: prepared.command.id,
+      state: 'done',
+      replies: ctx.replies,
+    };
+  }
+
   const ctx: CommandContext = {
     msg: message,
     command: prepared.command,
@@ -2925,6 +2981,26 @@ export async function enqueueIncomingMessage(
       kind: prepared.parsed.kind,
       commandId: prepared.command.id,
       ignored: 'rate_limited',
+      acked,
+      queued: false,
+    };
+  }
+
+  if (prepared.kind === 'dev') {
+    // Long dev work must never block the group's drama queue. Slice 1 only
+    // acks and persists the job; `enqueueForGroup` / `finalizeCommand` are
+    // intentionally skipped.
+    const intake = await runDevIntake({
+      message,
+      commandId: prepared.command.id,
+      parsed: prepared.dev,
+      settings: prepared.settings,
+    });
+    const acked = await sendImmediateReply(message, prepared.command.id, intake.reply);
+    updateCommand(prepared.command.id, { command: 'dev', state: 'done', error: null });
+    return {
+      kind: 'dev',
+      commandId: prepared.command.id,
       acked,
       queued: false,
     };
