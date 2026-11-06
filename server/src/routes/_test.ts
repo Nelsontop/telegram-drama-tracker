@@ -48,4 +48,10 @@ export function register(app: FastifyInstance): void {
     await runTickOnce();
     return { ok: true };
   });
+
+  // Controlled 5xx for the incident/alert pipeline E2E (never in production:
+  // the whole module is inert unless allowTestRoutes).
+  app.post('/api/_test/boom', async () => {
+    throw new Error('controlled boom');
+  });
 }
