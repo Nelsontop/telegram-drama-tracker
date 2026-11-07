@@ -21,6 +21,7 @@ import {
   AsyncSection,
   Button,
   Card,
+  ConfirmDialog,
   EmptyState,
   Field,
   FlashBar,
@@ -1341,6 +1342,7 @@ function DevAgentCard() {
     null,
   );
   const [cancelling, setCancelling] = useState<number | null>(null);
+  const [cancelTarget, setCancelTarget] = useState<DevJobDTO | null>(null);
   const [detailId, setDetailId] = useState<number | null>(null);
   const [detail, setDetail] = useState<DevJobDetailResponse | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -1384,6 +1386,7 @@ function DevAgentCard() {
       setNotice({ tone: 'error', text: toApiError(reason).message });
     } finally {
       setCancelling(null);
+      setCancelTarget(null);
     }
   };
 
@@ -1692,7 +1695,7 @@ function DevAgentCard() {
                       variant="destructive"
                       loading={cancelling === job.id}
                       disabled={cancelling !== null}
-                      onClick={() => void handleCancel(job)}
+                      onClick={() => setCancelTarget(job)}
                     >
                       取消
                     </Button>
@@ -1784,6 +1787,19 @@ function DevAgentCard() {
           </div>
         ) : null}
       </Sheet>
+
+      <ConfirmDialog
+        open={cancelTarget !== null}
+        title={`取消开发任务 #${cancelTarget?.id ?? ''}`}
+        description="取消后任务无法恢复，正在执行的工作会被终止。"
+        confirmLabel="确认取消"
+        cancelLabel="暂不取消"
+        loading={cancelling !== null}
+        onConfirm={() => {
+          if (cancelTarget) void handleCancel(cancelTarget);
+        }}
+        onCancel={() => setCancelTarget(null)}
+      />
     </Card>
   );
 }
