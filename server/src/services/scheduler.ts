@@ -9,6 +9,8 @@ import { createTask, isMaintenanceActive, transitionTask, type TaskDTO, type Tas
 import {
   computeCoverage,
   dateEpisodeKey,
+  formatAirDateLabel,
+  isUnitArchived,
   resolveDramaVarietyFormat,
   syncAiredCompletion,
 } from './coverage.ts';
@@ -24,12 +26,16 @@ import {
   compareCandidatesByPreference,
   matchMessage,
   normalizeQuality,
+  parseSegment,
   qualityRank,
+  segmentGroupKey,
   type MatchContext,
+  type MatchDecision,
   type MatchRules,
   type Quality,
 } from './matcher.ts';
 import { getSettings, minDownloadSizeBytes } from './settings.ts';
+import { normalizeSegmentIndex } from './archive.ts';
 import {
   candidateRelativeTargetPath,
   ensureEpisode,
@@ -90,6 +96,8 @@ export interface MissingEpisode {
   airDate?: string | null;
   /** 上/下 part (`1`/`2`); `null` = whole 期 / not a date unit. */
   part?: number | null;
+  /** Split-期 segment (1..99). Absent = 1 (single/legacy resource). */
+  segment?: number;
 }
 
 /** Target episode of a fallback subscription. */
@@ -467,6 +475,239 @@ function countMatchedCandidates(subscriptionId: number): number {
   return Number(row?.n ?? 0);
 }
 
+/** One matched message/attachment pair, before anything is persisted. */
+interface PreparedCandidate {
+  message: WebMessage;
+  attachment: WebMessage['attachments'][number];
+  decision: MatchDecision;
+  /** Segment group key for variety rows; `null` for non-segment files. */
+  segmentBase: string | null;
+}
+
+/** Identity tuple a segment continuation inherits from its seg1 anchor. */
+interface SegmentIdentity {
+  seasonNumber: number | null;
+  episodeNumber: number | null;
+  airDate: string | null;
+  part: 1 | 2 | null;
+}
+
+function segmentIdentityKey(identity: SegmentIdentity): string {
+  return JSON.stringify([
+    identity.seasonNumber,
+    identity.episodeNumber,
+    identity.airDate,
+    identity.part,
+  ]);
+}
+
+function segmentIdentityOf(decision: MatchDecision): SegmentIdentity {
+  return {
+    seasonNumber: decision.seasonNumber,
+    episodeNumber: decision.episodeNumber,
+    airDate: decision.airDate,
+    part: decision.part,
+  };
+}
+
+/** `随主消息并入 <日期/期号标签>` (`2026-11-05 下` / `第 4 期`). */
+function segmentIdentityLabel(identity: SegmentIdentity): string {
+  if (identity.airDate !== null) {
+    return formatAirDateLabel(identity.airDate, identity.part);
+  }
+  if (identity.episodeNumber !== null) return `第 ${identity.episodeNumber} 期`;
+  if (identity.seasonNumber !== null) return `第 ${identity.seasonNumber} 季`;
+  return '主消息';
+}
+
+/** A seg1 anchor: the identity a continuation adopts plus its quality. */
+interface SegmentAnchor {
+  identity: SegmentIdentity;
+  quality: Quality | null;
+}
+
+/**
+ * Continuation association for one scanned batch (plan §3.2).
+ *
+ * A 期 split into several videos uploads seg2/seg3 as empty-text messages whose
+ * file name (`第4期（下）_4K_…_seg2.mp4`) has no show title, so the title gate
+ * stores them as `excluded`. When the same batch also contains the seg1 message
+ * of the same segment group, the continuation inherits the anchor's identity
+ * (season/episode/airDate/part) and becomes `matched`; it is not re-run through
+ * the title/include/quality gates. Ambiguous anchors keep it `excluded` with an
+ * explicit reason, and a missing anchor leaves it for the historical relink.
+ */
+function associateSegmentContinuations(entries: PreparedCandidate[]): void {
+  const anchors = new Map<string, Map<string, SegmentAnchor>>();
+  for (const entry of entries) {
+    if (
+      entry.segmentBase === null ||
+      entry.decision.segment !== 1 ||
+      entry.decision.verdict !== 'matched'
+    ) {
+      continue;
+    }
+    const identity = segmentIdentityOf(entry.decision);
+    let bucket = anchors.get(entry.segmentBase);
+    if (bucket === undefined) {
+      bucket = new Map();
+      anchors.set(entry.segmentBase, bucket);
+    }
+    bucket.set(segmentIdentityKey(identity), { identity, quality: entry.decision.quality });
+  }
+  if (anchors.size === 0) return;
+
+  for (const entry of entries) {
+    const decision = entry.decision;
+    if (decision.verdict !== 'excluded') continue;
+    if (decision.segment === null || decision.segment < 2) continue;
+    if (entry.message.text.trim() !== '') continue;
+    if (entry.segmentBase === null) continue;
+    const bucket = anchors.get(entry.segmentBase);
+    if (bucket === undefined || bucket.size === 0) continue;
+
+    if (bucket.size > 1) {
+      entry.decision = {
+        ...decision,
+        reason: '分段续传无法唯一归属主消息，已跳过',
+      };
+      continue;
+    }
+    const anchor = bucket.values().next().value as SegmentAnchor;
+    entry.decision = {
+      ...decision,
+      verdict: 'matched',
+      reason: `分段续传（seg${decision.segment}），随主消息并入 ${segmentIdentityLabel(
+        anchor.identity,
+      )}`,
+      seasonNumber: anchor.identity.seasonNumber,
+      episodeNumber: anchor.identity.episodeNumber,
+      airDate: anchor.identity.airDate,
+      part: anchor.identity.part,
+      // 画质取续传文件自身标注，缺失则继承锚点.
+      quality: decision.quality ?? anchor.quality,
+    };
+  }
+}
+
+/** Hard bound per ingest; a production library has far fewer segment rows. */
+const SEGMENT_RELINK_LIMIT = 1000;
+
+/** Segment fields read back for the historical relink (migration 027). */
+interface SegmentCandidateRow {
+  id: number;
+  attachment_name: string | null;
+  verdict: string;
+  review_state: string;
+  season_number: number | null;
+  episode_number: number | null;
+  air_date: string | null;
+  part: number | null;
+  segment_index: number | null;
+  segment_base: string | null;
+}
+
+/**
+ * Repairs segment candidates stored before multi-segment support (or whose
+ * message the scan cursor will never read again) without re-reading the
+ * message. Runs at the end of every variety ingest (plan §3.2).
+ *
+ * - `segment_index`/`segment_base` are derived from `attachment_name` and
+ *   backfilled for every seg-like row: pure metadata, human review decisions
+ *   are not touched;
+ * - an `excluded` + `review_state='auto'` continuation is matched against
+ *   `segment=1` anchors (`matched`, or human `confirmed`) of the same group;
+ *   only a unique identity is adopted — ambiguous groups stay `excluded`,
+ *   and `needs_review`/`confirmed`/`rejected` rows are never overwritten.
+ */
+export function relinkSegmentContinuations(
+  subscriptionId: number,
+  dramaId: number,
+  now: Date = new Date(),
+): number {
+  const rows = all<SegmentCandidateRow>(
+    `SELECT id, attachment_name, verdict, review_state, season_number, episode_number,
+            air_date, part, segment_index, segment_base
+       FROM candidates
+      WHERE subscription_id = ? AND drama_id = ?
+        AND attachment_name LIKE '%seg%'
+      ORDER BY id ASC
+      LIMIT ?`,
+    subscriptionId,
+    dramaId,
+    SEGMENT_RELINK_LIMIT,
+  );
+  if (rows.length === 0) return 0;
+
+  const entries = rows.map((row) => {
+    const name = row.attachment_name ?? '';
+    return { row, segment: parseSegment(name), group: segmentGroupKey(name) };
+  });
+
+  // Metadata backfill first, so later grouping can use `segment_base` directly.
+  for (const entry of entries) {
+    if (entry.segment === null || entry.group === null) continue;
+    if (entry.row.segment_index === entry.segment && entry.row.segment_base === entry.group) {
+      continue;
+    }
+    run(
+      'UPDATE candidates SET segment_index = ?, segment_base = ? WHERE id = ?',
+      entry.segment,
+      entry.group,
+      entry.row.id,
+    );
+  }
+
+  const anchors = new Map<string, Map<string, SegmentIdentity>>();
+  for (const entry of entries) {
+    if (entry.segment !== 1 || entry.group === null) continue;
+    if (entry.row.verdict !== 'matched' && entry.row.review_state !== 'confirmed') continue;
+    // An anchor without any identity cannot help a continuation.
+    if (entry.row.episode_number === null && entry.row.air_date === null) continue;
+    const identity: SegmentIdentity = {
+      seasonNumber: entry.row.season_number,
+      episodeNumber: entry.row.episode_number,
+      airDate: entry.row.air_date,
+      part: entry.row.part === 1 || entry.row.part === 2 ? entry.row.part : null,
+    };
+    let bucket = anchors.get(entry.group);
+    if (bucket === undefined) {
+      bucket = new Map();
+      anchors.set(entry.group, bucket);
+    }
+    bucket.set(segmentIdentityKey(identity), identity);
+  }
+  if (anchors.size === 0) return 0;
+
+  let relinked = 0;
+  for (const entry of entries) {
+    const { row } = entry;
+    if (entry.segment === null || entry.segment < 2) continue;
+    if (entry.group === null) continue;
+    if (row.verdict !== 'excluded' || row.review_state !== 'auto') continue;
+    const bucket = anchors.get(entry.group);
+    if (bucket === undefined || bucket.size !== 1) continue;
+    const anchor = bucket.values().next().value as SegmentIdentity;
+    const updated = run(
+      `UPDATE candidates
+          SET verdict = 'matched', season_number = ?, episode_number = ?, air_date = ?,
+              part = ?, segment_index = ?, segment_base = ?, reason = ?, updated_at = ?
+        WHERE id = ? AND verdict = 'excluded' AND review_state = 'auto'`,
+      anchor.seasonNumber,
+      anchor.episodeNumber,
+      anchor.airDate,
+      anchor.part,
+      entry.segment,
+      entry.group,
+      `分段续传（seg${entry.segment}），随主消息并入 ${segmentIdentityLabel(anchor)}`,
+      now.toISOString(),
+      row.id,
+    );
+    if (updated.changes > 0) relinked += 1;
+  }
+  return relinked;
+}
+
 /**
  * Match and upsert candidates for a batch of messages. Shared by the scheduler
  * and the daily reconciliation so both use exactly the same rule semantics.
@@ -483,9 +724,11 @@ export function ingestCandidateMessages(
 ): number {
   const matchContext = buildMatchContext(subscription, drama);
   const isVariety = drama.media_type === 'variety';
-  // First matched candidate decides the drama's naming (CAS: only while NULL).
-  let varietyFormat = isVariety ? resolveDramaVarietyFormat(drama.id) : null;
-  let ingested = 0;
+
+  // First pass: match everything, then associate segment continuations. An
+  // anchor may appear after its continuations in the scanned batch, so the
+  // identity cannot be resolved inline.
+  const prepared: PreparedCandidate[] = [];
   for (const message of messages) {
     for (const attachment of message.attachments) {
       const decision = matchMessage(matchContext, message, {
@@ -493,87 +736,118 @@ export function ingestCandidateMessages(
         fileName: attachment.fileName,
         sizeBytes: attachment.sizeBytes ?? null,
       });
-      // Date identity (variety only): the air date + 上/下 part is the episode
-      // identity even when a 期号 is present. The synthetic key keeps 上/下 as two
-      // independent units and leaves `parsed_episode` free for audit.
-      const dateIdentity = isVariety && decision.airDate !== null && decision.episodeNumber === null;
-      const seasonNumber = dateIdentity ? 1 : decision.seasonNumber;
-      const episodeNumber = dateIdentity
-        ? dateEpisodeKey(decision.airDate as string, decision.part)
-        : decision.episodeNumber;
-      const reviewState = decision.verdict === 'needs_review' ? 'needs_review' : 'auto';
-      const inserted = run(
-        `INSERT INTO candidates
-           (subscription_id, source_id, drama_id, message_key, message_link, raw_text,
-            parsed_season, parsed_episode, parsed_range_from, parsed_range_to,
-            parsed_quality, parsed_collection,
-            quality, size_bytes, attachment_key, attachment_name, verdict, reason, review_state,
-            season_number, episode_number, air_date, part, first_seen_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(subscription_id, message_key, attachment_key) DO UPDATE SET
-           verdict = excluded.verdict,
-           reason = excluded.reason,
-           quality = excluded.quality,
-           parsed_season = excluded.parsed_season,
-           parsed_episode = excluded.parsed_episode,
-           parsed_range_from = excluded.parsed_range_from,
-           parsed_range_to = excluded.parsed_range_to,
-           parsed_quality = excluded.parsed_quality,
-           parsed_collection = excluded.parsed_collection,
-           season_number = excluded.season_number,
-           episode_number = excluded.episode_number,
-           air_date = excluded.air_date,
-           part = excluded.part,
-           updated_at = excluded.updated_at
-         WHERE candidates.review_state = 'auto'
-           AND (candidates.verdict <> excluded.verdict
-                OR candidates.quality IS NOT excluded.quality
-                OR candidates.season_number IS NOT excluded.season_number
-                OR candidates.episode_number IS NOT excluded.episode_number
-                OR candidates.air_date IS NOT excluded.air_date
-                OR candidates.part IS NOT excluded.part)`,
-        subscription.id,
-        source.id,
-        drama.id,
-        message.messageKey,
-        message.link ?? null,
-        message.text,
-        decision.parsed.season,
-        dateIdentity ? null : decision.parsed.episode,
-        decision.parsed.episodeRange?.from ?? null,
-        decision.parsed.episodeRange?.to ?? null,
-        decision.parsed.quality,
-        decision.parsed.collection ? 1 : 0,
-        decision.quality,
-        attachment.sizeBytes ?? null,
-        attachment.attachmentKey,
-        attachment.fileName,
-        decision.verdict,
-        decision.reason,
-        reviewState,
-        seasonNumber,
-        episodeNumber,
-        // Only variety has date identity. A tv/movie post may mention a date in
-        // its title/file name; persisting it here would turn episode 5/6 of the
-        // same day into one synthetic date unit.
-        isVariety ? decision.airDate : null,
-        isVariety ? decision.part : null,
-        now.toISOString(),
-        now.toISOString(),
-      );
-      if (inserted.changes > 0) ingested += 1;
-      if (isVariety && varietyFormat === null && decision.verdict === 'matched') {
-        varietyFormat = decision.airDate !== null ? 'date' : 'episode';
-        run(
-          `UPDATE dramas SET variety_format = ?, updated_at = ?
-            WHERE id = ? AND variety_format IS NULL`,
-          varietyFormat,
-          now.toISOString(),
-          drama.id,
-        );
-      }
+      prepared.push({
+        message,
+        attachment,
+        decision,
+        segmentBase: isVariety ? segmentGroupKey(attachment.fileName) : null,
+      });
     }
   }
+  if (isVariety) associateSegmentContinuations(prepared);
+
+  // First matched candidate decides the drama's naming (CAS: only while NULL).
+  let varietyFormat = isVariety ? resolveDramaVarietyFormat(drama.id) : null;
+  let ingested = 0;
+  for (const entry of prepared) {
+    const { message, attachment, decision } = entry;
+    // Date identity (variety only): the air date + 上/下 part is the episode
+    // identity even when a 期号 is present. The synthetic key keeps 上/下 as two
+    // independent units and leaves `parsed_episode` free for audit.
+    const dateIdentity = isVariety && decision.airDate !== null && decision.episodeNumber === null;
+    const seasonNumber = dateIdentity ? 1 : decision.seasonNumber;
+    const episodeNumber = dateIdentity
+      ? dateEpisodeKey(decision.airDate as string, decision.part)
+      : decision.episodeNumber;
+    const reviewState = decision.verdict === 'needs_review' ? 'needs_review' : 'auto';
+    // Split-期 metadata is variety-only; tv/movie keep it NULL so a stray
+    // `seg1` in a TV file name never turns into multi-file semantics.
+    const segmentIndex = isVariety ? decision.segment : null;
+    const segmentBase = isVariety ? entry.segmentBase : null;
+    const inserted = run(
+      `INSERT INTO candidates
+         (subscription_id, source_id, drama_id, message_key, message_link, raw_text,
+          parsed_season, parsed_episode, parsed_range_from, parsed_range_to,
+          parsed_quality, parsed_collection,
+          quality, size_bytes, attachment_key, attachment_name, verdict, reason, review_state,
+          season_number, episode_number, air_date, part, segment_index, segment_base,
+          first_seen_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(subscription_id, message_key, attachment_key) DO UPDATE SET
+         verdict = excluded.verdict,
+         reason = excluded.reason,
+         quality = excluded.quality,
+         parsed_season = excluded.parsed_season,
+         parsed_episode = excluded.parsed_episode,
+         parsed_range_from = excluded.parsed_range_from,
+         parsed_range_to = excluded.parsed_range_to,
+         parsed_quality = excluded.parsed_quality,
+         parsed_collection = excluded.parsed_collection,
+         season_number = excluded.season_number,
+         episode_number = excluded.episode_number,
+         air_date = excluded.air_date,
+         part = excluded.part,
+         segment_index = excluded.segment_index,
+         segment_base = excluded.segment_base,
+         updated_at = excluded.updated_at
+       WHERE candidates.review_state = 'auto'
+         AND (candidates.verdict <> excluded.verdict
+              OR candidates.quality IS NOT excluded.quality
+              OR candidates.season_number IS NOT excluded.season_number
+              OR candidates.episode_number IS NOT excluded.episode_number
+              OR candidates.air_date IS NOT excluded.air_date
+              OR candidates.part IS NOT excluded.part
+              OR candidates.segment_index IS NOT excluded.segment_index
+              OR candidates.segment_base IS NOT excluded.segment_base)`,
+      subscription.id,
+      source.id,
+      drama.id,
+      message.messageKey,
+      message.link ?? null,
+      message.text,
+      decision.parsed.season,
+      dateIdentity ? null : decision.parsed.episode,
+      decision.parsed.episodeRange?.from ?? null,
+      decision.parsed.episodeRange?.to ?? null,
+      decision.parsed.quality,
+      decision.parsed.collection ? 1 : 0,
+      decision.quality,
+      attachment.sizeBytes ?? null,
+      attachment.attachmentKey,
+      attachment.fileName,
+      decision.verdict,
+      decision.reason,
+      reviewState,
+      seasonNumber,
+      episodeNumber,
+      // Only variety has date identity. A tv/movie post may mention a date in
+      // its title/file name; persisting it here would turn episode 5/6 of the
+      // same day into one synthetic date unit.
+      isVariety ? decision.airDate : null,
+      isVariety ? decision.part : null,
+      segmentIndex,
+      segmentBase,
+      now.toISOString(),
+      now.toISOString(),
+    );
+    if (inserted.changes > 0) ingested += 1;
+    if (isVariety && varietyFormat === null && decision.verdict === 'matched') {
+      varietyFormat = decision.airDate !== null ? 'date' : 'episode';
+      run(
+        `UPDATE dramas SET variety_format = ?, updated_at = ?
+          WHERE id = ? AND variety_format IS NULL`,
+        varietyFormat,
+        now.toISOString(),
+        drama.id,
+      );
+    }
+  }
+
+  // Historical fix: rows stored as `excluded` before this feature (or whose
+  // message is no longer on a scanned page) are repaired without re-reading the
+  // message, so production seg2/seg3 rows get downloaded after a restart.
+  if (isVariety) relinkSegmentContinuations(subscription.id, drama.id, now);
+
   return ingested;
 }
 
@@ -1753,6 +2027,11 @@ function rebuildFailedTaskOrEscalate(task: TaskRow, now: Date): void {
  * view, written by `computeCoverage()`): a coverage gap that never appeared in
  * the channel cannot be downloaded, so it must not become a task.
  *
+ * Split-期 variety (plan §5.1): a unit is one episode row but may have several
+ * observed segments. Expected segments are the distinct `segment_index` values
+ * of this subscription's matched/confirmed candidates (no segment marker = 1);
+ * one missing item is returned per observed-but-not-archived segment.
+ *
  * A `failed` task no longer suppresses the episode: it is re-queued with
  * backoff (or escalated to `awaiting_manual`) instead of being skipped forever.
  */
@@ -1776,8 +2055,64 @@ export function computeMissingEpisodes(
     subscription.kind === 'fallback'
       ? new Set(parseFallbackEpisodes(subscription.id).map(fallbackTargetKey))
       : null;
-  const seen = new Set<string>();
-  const missing: MissingEpisode[] = [];
+
+  // Archived segments of every unit of this drama in one grouped query. Merge
+  // products are NOT segment rows (plan §11.3); their coverage is read below.
+  const archivedByUnit = new Map<string, Set<number>>();
+  for (const row of all<{ season_number: number; episode_number: number; segment: number }>(
+    `SELECT e.season_number AS season_number,
+            e.episode_number AS episode_number,
+            COALESCE(m.segment_index, 1) AS segment
+       FROM media_files m
+       JOIN episodes e ON e.id = m.episode_id
+      WHERE m.drama_id = ? AND m.verify_state <> 'missing'
+        AND m.merged_at IS NULL
+      GROUP BY e.season_number, e.episode_number, COALESCE(m.segment_index, 1)`,
+    drama.id,
+  )) {
+    const key = `${Number(row.season_number)}x${Number(row.episode_number)}`;
+    let bucket = archivedByUnit.get(key);
+    if (bucket === undefined) {
+      bucket = new Set<number>();
+      archivedByUnit.set(key, bucket);
+    }
+    bucket.add(Number(row.segment));
+  }
+
+  // Merged coverage: a usable merge product covers segments `1..mergedCount`.
+  const mergedByUnit = new Map<string, number>();
+  for (const row of all<{
+    season_number: number;
+    episode_number: number;
+    merged_count: number;
+  }>(
+    `SELECT e.season_number AS season_number,
+            e.episode_number AS episode_number,
+            MAX(m.merged_segment_count) AS merged_count
+       FROM media_files m
+       JOIN episodes e ON e.id = m.episode_id
+      WHERE m.drama_id = ? AND m.verify_state <> 'missing'
+        AND m.merged_at IS NOT NULL AND m.merged_segment_count IS NOT NULL
+      GROUP BY e.season_number, e.episode_number`,
+    drama.id,
+  )) {
+    const count = Number(row.merged_count);
+    if (!Number.isFinite(count) || count <= 0) continue;
+    mergedByUnit.set(
+      `${Number(row.season_number)}x${Number(row.episode_number)}`,
+      Math.trunc(count),
+    );
+  }
+
+  interface CandidateUnit {
+    season: number;
+    episode: number;
+    airDate: string | null;
+    part: number | null;
+    isDateUnit: boolean;
+    segments: Set<number>;
+  }
+  const units = new Map<string, CandidateUnit>();
   for (const candidate of rows) {
     const season = candidate.season_number ?? 1;
     const episode = candidate.episode_number as number;
@@ -1786,76 +2121,147 @@ export function computeMissingEpisodes(
     // Defence in depth: only a variety drama may use date identity, so legacy /
     // externally written `air_date` rows on a tv/movie drama stay normal episodes.
     const isDateUnit = drama.media_type === 'variety' && candidate.air_date !== null;
-    const airDate = isDateUnit ? candidate.air_date : null;
-    const part = isDateUnit ? (candidate.part ?? null) : null;
     const key = `${season}x${episode}`;
+    let unit = units.get(key);
+    if (unit === undefined) {
+      unit = {
+        season,
+        episode,
+        airDate: isDateUnit ? candidate.air_date : null,
+        part: isDateUnit ? (candidate.part ?? null) : null,
+        isDateUnit,
+        segments: new Set<number>(),
+      };
+      units.set(key, unit);
+    }
+    // Fallback targets are explicit episodes only; they keep the historical
+    // one-task-per-episode behaviour (segment 1, no multi-segment fan-out).
+    unit.segments.add(
+      fallbackTargets ? 1 : normalizeSegmentIndex(candidate.segment_index),
+    );
+  }
+
+  const missing: MissingEpisode[] = [];
+  for (const [unitKeyValue, unit] of units) {
     // A fallback subscription targets explicit episodes only; date units are not
     // part of that per-episode flow.
-    if (fallbackTargets && (isDateUnit || !fallbackTargets.has(key))) continue;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    if (!isDateUnit) {
-      if (subscription.start_episode !== null && episode < subscription.start_episode) continue;
+    if (fallbackTargets && (unit.isDateUnit || !fallbackTargets.has(unitKeyValue))) continue;
+    if (!unit.isDateUnit) {
+      if (subscription.start_episode !== null && unit.episode < subscription.start_episode) continue;
       // Unaired episodes must never be queued (task-21 v2).
-      if (episode > airedBoundary) continue;
-      if (drama.total_episodes !== null && episode > drama.total_episodes) continue;
+      if (unit.episode > airedBoundary) continue;
+      if (drama.total_episodes !== null && unit.episode > drama.total_episodes) continue;
     }
-    if (hasMedia(drama.id, season, episode)) continue;
-    const idempotencyKey = isDateUnit
-      ? `subscription:${subscription.id}:date:${airDate}:${part ?? 0}`
-      : `subscription:${subscription.id}:episode:${season}x${episode}`;
-    const existingTask = get<TaskRow>(
-      'SELECT * FROM download_tasks WHERE idempotency_key = ?',
-      idempotencyKey,
-    );
-    // Legacy cleanup (plan §3.2): `hasLiveTask` counts `awaiting_manual` as live,
-    // so an exhausted legacy task would keep the episode tracked forever. Retire
-    // it once its rebuild budget is spent; a human-confirmed candidate keeps the
-    // task in manual handling.
-    if (
-      existingTask?.state === 'awaiting_manual' &&
-      (existingTask.scheduler_rebuilds ?? 0) >= SCHEDULER_REBUILD_HARD_CAP
-    ) {
-      retireExhaustedTask(existingTask, now);
-      // Never queue in the scan that retired (or preserved) the task.
-      continue;
+    const archived = archivedByUnit.get(unitKeyValue) ?? new Set<number>();
+    const mergedCount = mergedByUnit.get(unitKeyValue) ?? 0;
+    const segments = [...unit.segments].sort((left, right) => left - right);
+    for (const segment of segments) {
+      if (archived.has(segment) || segment <= mergedCount) continue;
+      const idempotencyKey = unitTaskIdempotencyKey(subscription.id, {
+        season: unit.season,
+        episode: unit.episode,
+        airDate: unit.airDate,
+        part: unit.part,
+        segment,
+      });
+      const existingTask = get<TaskRow>(
+        'SELECT * FROM download_tasks WHERE idempotency_key = ?',
+        idempotencyKey,
+      );
+      // Legacy cleanup (plan §3.2): `hasLiveTask` counts `awaiting_manual` as live,
+      // so an exhausted legacy task would keep the episode tracked forever. Retire
+      // it once its rebuild budget is spent; a human-confirmed candidate keeps the
+      // task in manual handling.
+      if (
+        existingTask?.state === 'awaiting_manual' &&
+        (existingTask.scheduler_rebuilds ?? 0) >= SCHEDULER_REBUILD_HARD_CAP
+      ) {
+        retireExhaustedTask(existingTask, now);
+        // Never queue in the scan that retired (or preserved) the task.
+        continue;
+      }
+      if (hasLiveTask(drama.id, unit.season, unit.episode, segment)) continue;
+      if (existingTask) {
+        // `failed` is retryable now; every other state (queued/downloading/...)
+        // already represents a tracked episode.
+        rebuildFailedTaskOrEscalate(existingTask, now);
+        continue;
+      }
+      // Keep the historical `{season, episode}` shape for 期号/集号 gaps; date
+      // units additionally carry their air date and 上/下 part. Segment 1 omits
+      // the field so single-file callers keep the old object shape.
+      const base: MissingEpisode = unit.isDateUnit
+        ? { season: unit.season, episode: unit.episode, airDate: unit.airDate, part: unit.part }
+        : { season: unit.season, episode: unit.episode };
+      missing.push(segment >= 2 ? { ...base, segment } : base);
     }
-    if (hasLiveTask(drama.id, season, episode)) continue;
-    if (existingTask) {
-      // `failed` is retryable now; every other state (queued/downloading/...)
-      // already represents a tracked episode.
-      rebuildFailedTaskOrEscalate(existingTask, now);
-      continue;
-    }
-    // Keep the historical `{season, episode}` shape for 期号/集号 gaps; date
-    // units additionally carry their air date and 上/下 part.
-    missing.push(isDateUnit ? { season, episode, airDate, part } : { season, episode });
   }
   return missing;
 }
 
-function hasMedia(dramaId: number, season: number, episode: number): boolean {
+/**
+ * Unit idempotency key shared by the scheduler, manual download and reconcile
+ * (plan §5.2). Segment 1 keeps the historical key; segment >= 2 appends
+ * `:seg{N}` so every segment of the same 期 gets its own task.
+ */
+export function unitTaskIdempotencyKey(
+  subscriptionId: number,
+  item: {
+    season: number;
+    episode: number;
+    airDate?: string | null;
+    part?: number | null;
+    segment?: number | null;
+  },
+): string {
+  const segment = normalizeSegmentIndex(item.segment);
+  const segmentSuffix = segment >= 2 ? `:seg${segment}` : '';
+  if (item.airDate !== null && item.airDate !== undefined) {
+    return `subscription:${subscriptionId}:date:${item.airDate}:${item.part ?? 0}${segmentSuffix}`;
+  }
+  return `subscription:${subscriptionId}:episode:${item.season}x${item.episode}${segmentSuffix}`;
+}
+
+function hasMedia(
+  dramaId: number,
+  season: number,
+  episode: number,
+  segment = 1,
+): boolean {
+  const normalized = normalizeSegmentIndex(segment);
   const row = get<{ n: number }>(
     `SELECT COUNT(*) AS n FROM media_files m
      JOIN episodes e ON e.id = m.episode_id
-     WHERE m.drama_id = ? AND e.season_number = ? AND e.episode_number = ?`,
+     WHERE m.drama_id = ? AND e.season_number = ? AND e.episode_number = ?
+       AND m.verify_state <> 'missing'
+       AND (COALESCE(m.segment_index, 1) = ?
+            OR (? = 1 AND m.merged_at IS NOT NULL))`,
     dramaId,
     season,
     episode,
+    normalized,
+    normalized,
   );
   return Number(row?.n ?? 0) > 0;
 }
 
-function hasLiveTask(dramaId: number, season: number, episode: number): boolean {
+function hasLiveTask(
+  dramaId: number,
+  season: number,
+  episode: number,
+  segment = 1,
+): boolean {
   const row = get<{ id: number }>(
     `SELECT t.id FROM download_tasks t
      JOIN episodes e ON e.id = t.episode_id
      WHERE t.drama_id = ? AND e.season_number = ? AND e.episode_number = ?
+       AND COALESCE(t.segment_index, 1) = ?
        AND t.state NOT IN ('failed', 'cancelled')
      LIMIT 1`,
     dramaId,
     season,
     episode,
+    normalizeSegmentIndex(segment),
   );
   return row !== undefined;
 }
@@ -1871,25 +2277,33 @@ function enqueueMissingTasks(
   for (const item of missing) {
     const candidate = pickBestCandidate(subscription.id, item);
     if (!candidate) continue;
-    const isDateUnit = item.airDate != null;
     const airDate = item.airDate ?? null;
     const part = item.part ?? null;
+    const segment = item.segment ?? 1;
     // Date units keep the synthetic season/episode as the task anchor; the date
     // itself is written onto the episode row and drives the media name.
     const episode = ensureEpisode(drama.id, item.season, item.episode, airDate, part);
     const targetPath = candidateRelativeTargetPath(candidate, drama, item.season, item.episode, {
       airDate,
       part,
+      segment,
     });
     const result = createTask({
-      idempotencyKey: isDateUnit
-        ? `subscription:${subscription.id}:date:${airDate}:${part ?? 0}`
-        : `subscription:${subscription.id}:episode:${item.season}x${item.episode}`,
+      idempotencyKey: unitTaskIdempotencyKey(subscription.id, {
+        season: item.season,
+        episode: item.episode,
+        airDate,
+        part,
+        segment,
+      }),
       candidateId: candidate.id,
       episodeId: episode.id,
       dramaId: drama.id,
       targetPath,
       targetQuality: candidate.quality,
+      // TV/movie rows stay segment-free (no multi-file semantics); variety
+      // persists the segment (1 for single-file units too).
+      segmentIndex: drama.media_type === 'variety' ? segment : null,
       automated,
     });
     if (!result.duplicate) {
@@ -1932,15 +2346,18 @@ export function pickBestCandidate(
   subscriptionId: number,
   item: MissingEpisode,
 ): CandidateRow | null {
+  const segment = normalizeSegmentIndex(item.segment);
   const rows = all<CandidateRow>(
     `SELECT * FROM candidates
      WHERE subscription_id = ? AND season_number = ? AND episode_number = ?
+       AND COALESCE(segment_index, 1) = ?
        AND (verdict = 'matched' OR review_state = 'confirmed')
      ORDER BY updated_at DESC
      LIMIT 100`,
     subscriptionId,
     item.season,
     item.episode,
+    segment,
   );
   if (rows.length === 0) return null;
   const pref = subscriptionQualityPref(subscriptionId);
@@ -2894,17 +3311,90 @@ export function requestImmediateScan(subscriptionId: number, now: Date = new Dat
   );
 }
 
-export function hasArchivedEpisode(dramaId: number, season: number, episode: number): boolean {
-  return hasMedia(dramaId, season, episode);
+/**
+ * Expected/archived/missing segments of one 期 unit for a subscription, used by
+ * the manual download route. Expected segments come from this subscription's
+ * matched/confirmed candidates (no marker = 1); archived from usable media rows
+ * of the drama (shared across subscriptions).
+ */
+export interface UnitSegmentDemand {
+  expected: number[];
+  archived: number[];
+  missing: number[];
 }
 
-/** Best matched/confirmed candidate for one episode (manual download support). */
+export function unitSegmentDemand(
+  subscriptionId: number,
+  dramaId: number,
+  season: number,
+  episode: number,
+): UnitSegmentDemand {
+  const expectedSet = new Set<number>();
+  for (const row of all<{ segment: number }>(
+    `SELECT DISTINCT COALESCE(segment_index, 1) AS segment
+       FROM candidates
+      WHERE subscription_id = ? AND COALESCE(season_number, 1) = ? AND episode_number = ?
+        AND (verdict = 'matched' OR review_state = 'confirmed')`,
+    subscriptionId,
+    Math.trunc(season),
+    Math.trunc(episode),
+  )) {
+    expectedSet.add(normalizeSegmentIndex(Number(row.segment)));
+  }
+  if (expectedSet.size === 0) expectedSet.add(1);
+  const archivedSet = new Set<number>();
+  for (const row of all<{ segment: number }>(
+    `SELECT DISTINCT COALESCE(m.segment_index, 1) AS segment
+       FROM media_files m
+       JOIN episodes e ON e.id = m.episode_id
+      WHERE m.drama_id = ? AND e.season_number = ? AND e.episode_number = ?
+        AND m.verify_state <> 'missing'
+        AND m.merged_at IS NULL`,
+    dramaId,
+    Math.trunc(season),
+    Math.trunc(episode),
+  )) {
+    archivedSet.add(normalizeSegmentIndex(Number(row.segment)));
+  }
+  // A merge product covers segments 1..MAX(merged_segment_count): those are
+  // archived even though their segment rows were deleted (plan §11.3).
+  const mergedRow = get<{ merged_count: number | null }>(
+    `SELECT MAX(m.merged_segment_count) AS merged_count
+       FROM media_files m
+       JOIN episodes e ON e.id = m.episode_id
+      WHERE m.drama_id = ? AND e.season_number = ? AND e.episode_number = ?
+        AND m.verify_state <> 'missing'
+        AND m.merged_at IS NOT NULL`,
+    dramaId,
+    Math.trunc(season),
+    Math.trunc(episode),
+  );
+  const mergedCountRaw = Number(mergedRow?.merged_count ?? 0);
+  const mergedCount =
+    Number.isFinite(mergedCountRaw) && mergedCountRaw > 0 ? Math.trunc(mergedCountRaw) : 0;
+  for (let segment = 1; segment <= mergedCount; segment += 1) archivedSet.add(segment);
+  const expected = [...expectedSet].sort((left, right) => left - right);
+  const archived = [...archivedSet].sort((left, right) => left - right);
+  return {
+    expected,
+    archived,
+    missing: expected.filter((segment) => !archivedSet.has(segment)),
+  };
+}
+
+/** Complete-unit "已入库": every expected segment has a usable media row. */
+export function hasArchivedEpisode(dramaId: number, season: number, episode: number): boolean {
+  return isUnitArchived(dramaId, season, episode);
+}
+
+/** Best matched/confirmed candidate for one episode segment (manual support). */
 export function pickCandidateForEpisode(
   subscriptionId: number,
   season: number,
   episode: number,
+  segment = 1,
 ): CandidateRow | null {
-  return pickBestCandidate(subscriptionId, { season, episode });
+  return pickBestCandidate(subscriptionId, { season, episode, segment });
 }
 
 /**

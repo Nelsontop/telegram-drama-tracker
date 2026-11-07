@@ -19,6 +19,8 @@ export interface MediaFileRow {
   size_bytes: number;
   sha256: string;
   verify_state: string;
+  merged_at?: string | null;
+  merged_segment_count?: number | null;
   archived_at: string;
   created_at: string;
 }
@@ -41,6 +43,9 @@ export interface MediaFileDTO {
   sizeBytes: number;
   sha256: string;
   verifyState: string;
+  /** Merge product marker / highest merged segment (migration 028, additive). */
+  mergedAt?: string | null;
+  mergedSegmentCount?: number | null;
   archivedAt: string;
 }
 
@@ -79,6 +84,8 @@ export function mediaFileDto(row: MediaFileRow): MediaFileDTO {
     sizeBytes: row.size_bytes,
     sha256: row.sha256,
     verifyState: row.verify_state,
+    mergedAt: row.merged_at ?? null,
+    mergedSegmentCount: row.merged_segment_count ?? null,
     archivedAt: row.archived_at,
   };
 }

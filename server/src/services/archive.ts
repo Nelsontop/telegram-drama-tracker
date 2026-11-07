@@ -104,6 +104,20 @@ export interface TargetPathInput {
   airDate?: string | null;
   /** 上/下 part of a date unit (`1`/`2`); `null` = whole 期. */
   part?: number | null;
+  /** Split-期 segment (1..99); `null` = not a segment. */
+  segment?: number | null;
+}
+
+/**
+ * Normalise a split-期 segment to `1..99`; `null`/invalid values mean segment 1
+ * (the historical single-file unit). Old rows store NULL and are read through
+ * `COALESCE(segment_index, 1)`, so every caller agrees on the same default.
+ */
+export function normalizeSegmentIndex(value: number | null | undefined): number {
+  const raw = Number(value);
+  if (!Number.isFinite(raw)) return 1;
+  const integer = Math.trunc(raw);
+  return integer >= 1 && integer <= 99 ? integer : 1;
 }
 
 /**
@@ -112,6 +126,10 @@ export interface TargetPathInput {
  * `剧名 (年份)/Season 01/剧名 - YYYY-MM-DD[ 上| 下] - 2160p.ext` instead.
  * The relative path doubles as part of the task idempotency key, so it must be
  * deterministic for a given (drama, season, episode/date, quality, attachment).
+ *
+ * A split-期 segment >= 2 appends ` - segN` before the extension. Segment 1
+ * keeps the historical name unchanged, so already archived single-file /
+ * seg1 resources are never renamed.
  */
 export function buildMediaRelativePath(input: TargetPathInput): string {
   const ext = archiveExtensionFor(input.fileName ?? '');
@@ -120,18 +138,21 @@ export function buildMediaRelativePath(input: TargetPathInput): string {
   const seasonNumber = Math.max(1, Math.trunc(input.season));
   const seasonFolder = `Season ${String(seasonNumber).padStart(2, '0')}`;
   const format = ext.replace(/^\./, '');
+  const segment = normalizeSegmentIndex(input.segment);
+  const segmentSuffix = segment >= 2 ? ` - seg${segment}` : '';
   if (input.airDate) {
     // Quality falls back to `unknown` for date units (the name must stay stable).
     const qualityTag = ` - ${sanitizeSegment(input.quality ?? 'unknown', 24)}`;
     const partSuffix = input.part === 1 ? ' 上' : input.part === 2 ? ' 下' : '';
-    const fileName = `${title} - ${input.airDate}${partSuffix}${qualityTag}.${format}`;
+    // Folders already carry the drama title; the filename must not repeat it.
+    const fileName = `${input.airDate}${partSuffix}${qualityTag}${segmentSuffix}.${format}`;
     return path.posix.join(folder, seasonFolder, fileName);
   }
   const episodeNumber = Math.max(1, Math.trunc(input.episode));
   const qualityTag = input.quality ? ` - ${sanitizeSegment(input.quality, 24)}` : '';
-  const fileName = `${title} - S${String(seasonNumber).padStart(2, '0')}E${String(
+  const fileName = `S${String(seasonNumber).padStart(2, '0')}E${String(
     episodeNumber,
-  ).padStart(2, '0')}${qualityTag}.${format}`;
+  ).padStart(2, '0')}${qualityTag}${segmentSuffix}.${format}`;
   return path.posix.join(folder, seasonFolder, fileName);
 }
 
@@ -267,6 +288,14 @@ export interface MediaFileRow {
   size_bytes: number;
   sha256: string;
   verify_state: string;
+  /** Split-期 segment (migration 027); NULL/1 = single or legacy row. */
+  segment_index: number | null;
+  /** Merge product marker (migration 028); NULL = ordinary segment/single row. */
+  merged_at: string | null;
+  /** Highest segment number covered by this merge product (migration 028). */
+  merged_segment_count: number | null;
+  /** Merged output duration in seconds (migration 028); NULL for segment rows. */
+  duration_seconds: number | null;
   archived_at: string;
   created_at: string;
 }
@@ -283,6 +312,10 @@ export function ensureMediaFileRecord(input: {
   relativePath: string;
   sizeBytes: number;
   sha256: string;
+  segmentIndex?: number | null;
+  mergedAt?: string | null;
+  mergedSegmentCount?: number | null;
+  durationSeconds?: number | null;
 }): { mediaFile: MediaFileRow; conflict: boolean } {
   const existing = get<MediaFileRow>('SELECT * FROM media_files WHERE path = ?', input.relativePath);
   if (existing) {
@@ -291,8 +324,9 @@ export function ensureMediaFileRecord(input: {
   const createdAt = nowIso();
   run(
     `INSERT INTO media_files
-       (drama_id, episode_id, task_id, quality, path, size_bytes, sha256, verify_state, archived_at, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'verified', ?, ?)
+       (drama_id, episode_id, task_id, quality, path, size_bytes, sha256, verify_state,
+        segment_index, merged_at, merged_segment_count, duration_seconds, archived_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'verified', ?, ?, ?, ?, ?, ?)
      ON CONFLICT(path) DO NOTHING`,
     input.dramaId,
     input.episodeId,
@@ -301,6 +335,10 @@ export function ensureMediaFileRecord(input: {
     input.relativePath,
     input.sizeBytes,
     input.sha256,
+    input.segmentIndex ?? null,
+    input.mergedAt ?? null,
+    input.mergedSegmentCount ?? null,
+    input.durationSeconds ?? null,
     createdAt,
     createdAt,
   );
@@ -713,6 +751,7 @@ export async function archiveTask(
     relativePath: input.relativeTargetPath,
     sizeBytes: input.expectedSize,
     sha256: input.expectedSha256,
+    segmentIndex: task.segment_index,
   });
   if (record.conflict) {
     progress.fail();

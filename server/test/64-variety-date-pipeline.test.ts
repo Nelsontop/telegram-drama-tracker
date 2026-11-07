@@ -247,8 +247,8 @@ test('日期调度：20261105 上/下 分别入库、建任务、命名，重扫
     assert.deepEqual(
       tasks.map((row) => row.target_path),
       [
-        `${TITLE} (2026)/Season 01/${TITLE} - ${AIR_DATE} 上 - 2160p.mp4`,
-        `${TITLE} (2026)/Season 01/${TITLE} - ${AIR_DATE} 下 - 2160p.mp4`,
+        `${TITLE} (2026)/Season 01/${AIR_DATE} 上 - 2160p.mp4`,
+        `${TITLE} (2026)/Season 01/${AIR_DATE} 下 - 2160p.mp4`,
       ],
     );
     assert.deepEqual(tasks.map((row) => row.idempotency_key), [
@@ -589,8 +589,8 @@ test('回归：TV 剧文件名带日期仍按集处理，不被日期合成键�
     const tasks = taskRows();
     assert.equal(tasks.length, 2, '同一天的第 5、6 集必须是两个任务');
     assert.deepEqual(tasks.map((row) => row.target_path), [
-      '某剧/Season 01/某剧 - S01E05 - 2160p.mp4',
-      '某剧/Season 01/某剧 - S01E06 - 2160p.mp4',
+      '某剧/Season 01/S01E05 - 2160p.mp4',
+      '某剧/Season 01/S01E06 - 2160p.mp4',
     ]);
     assert.deepEqual(tasks.map((row) => row.idempotency_key), [
       `subscription:${subscriptionId}:episode:1x5`,

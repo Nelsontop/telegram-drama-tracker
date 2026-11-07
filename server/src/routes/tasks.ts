@@ -157,6 +157,7 @@ export function register(app: FastifyInstance): void {
       dramaId: drama.id,
       targetPath,
       targetQuality: quality ?? candidate.quality,
+      segmentIndex: drama.media_type === 'variety' ? candidate.segment_index ?? null : null,
       automated: false,
     });
     void reply.code(result.duplicate ? 200 : 201);

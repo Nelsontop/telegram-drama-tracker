@@ -1174,23 +1174,157 @@ export async function startDownloadInPage(arg: StartDownloadArg): Promise<StartD
   const cache = w.__dramaAdapterMessages;
   const cached = cache ? cache.get(`${arg.cachePrefix}:${arg.mid}`) : null;
   let message: unknown = cached;
-  if (!isObj(message) && messagesManager && typeof messagesManager.getMessageByPeer === 'function') {
+  const getMessageByPeer =
+    messagesManager && typeof messagesManager.getMessageByPeer === 'function'
+      ? (messagesManager.getMessageByPeer as unknown as (
+          peerIdValue: number,
+          mid: number,
+        ) => unknown)
+      : undefined;
+  if (!isObj(message) && getMessageByPeer) {
     try {
-      const getMessageByPeer = messagesManager.getMessageByPeer as unknown as (
-        peerIdValue: number,
-        mid: number,
-      ) => unknown;
       // Worker-proxied manager: this returns a thenable in current builds.
       message = await getMessageByPeer.call(messagesManager, peerId, arg.mid);
     } catch {
       message = null;
     }
   }
+
+  // Old messages (e.g. a seg2/seg3 continuation of a multi-part upload) sit
+  // outside the currently loaded history window: neither the scan cache nor
+  // `getMessageByPeer` can see them, so a retry of an old task must force-load
+  // a history page around the target mid before declaring it unavailable.
   if (!isObj(message)) {
-    return fail(
-      'attachment_unavailable',
-      '来源消息在页面缓存与历史中都不可读（消息可能已删除，或页面已重新加载）',
-    );
+    const store =
+      w.__dramaAdapterMessages ?? (w.__dramaAdapterMessages = new Map<string, unknown>());
+    const remember = (raw: unknown): void => {
+      if (!isObj(raw)) return;
+      const mid = Number(raw.mid);
+      if (!Number.isFinite(mid)) return;
+      store.set(`${arg.cachePrefix}:${mid}`, raw);
+      for (const key of store.keys()) {
+        if (store.size <= 4000) break;
+        store.delete(key);
+      }
+    };
+
+    const getHistory =
+      messagesManager && typeof messagesManager.getHistory === 'function'
+        ? (messagesManager.getHistory as unknown as (
+            options: Record<string, unknown>,
+          ) => unknown)
+        : undefined;
+    const attempts: string[] = [];
+    let floodSeen = false;
+    let floodSeconds = 0;
+    let missingCount = 0;
+    let thrownCount = 0;
+
+    if (!getHistory) {
+      attempts.push('页面管理器缺少 getHistory');
+    } else {
+      // `offsetId = mid + 1` puts the target at the top of the returned page;
+      // the second attempt (`offsetId = mid`) covers builds that page downwards
+      // inclusively. Both are needed because paging direction is not part of the
+      // documented contract and differs across Web K builds.
+      for (const offsetId of [arg.mid + 1, arg.mid]) {
+        let result: unknown;
+        try {
+          result = await getHistory.call(messagesManager, { peerId, limit: 100, offsetId });
+        } catch (error) {
+          attempts.push(`offsetId=${offsetId} 调用失败（${String((error as Error)?.message ?? error)}）`);
+          continue;
+        }
+        if (!isObj(result)) {
+          attempts.push(`offsetId=${offsetId} 返回无法识别的结果`);
+          continue;
+        }
+        if (isObj(result.flood)) {
+          const flood = result.flood;
+          floodSeen = true;
+          floodSeconds =
+            Number(flood.seconds) ||
+            Number(flood.wait) ||
+            Number(flood.remaining) ||
+            Number(flood.next_rate) ||
+            0;
+          break;
+        }
+
+        const legacyMessages = Array.isArray(result.messages)
+          ? (result.messages as unknown[])
+          : [];
+        for (const raw of legacyMessages) remember(raw);
+
+        const historyEntries = Array.isArray(result.history)
+          ? (result.history as unknown[])
+          : [];
+        const mids: number[] = [];
+        for (const entry of historyEntries) {
+          // Some builds store `"<peerId>_<mid>"` strings instead of numeric mids.
+          const raw = String(entry);
+          const tail = raw.includes('_') ? (raw.split('_').pop() ?? '') : raw;
+          const mid = Number(tail);
+          if (Number.isFinite(mid)) mids.push(mid);
+        }
+        if (mids.length > 0) {
+          if (!getMessageByPeer) {
+            missingCount += mids.length;
+          } else {
+            const concurrency = 8;
+            for (let start = 0; start < mids.length; start += concurrency) {
+              const slice = mids.slice(start, start + concurrency);
+              const settled = await Promise.all(
+                slice.map(async (mid) => {
+                  try {
+                    // Worker-proxied manager: this returns a thenable.
+                    const raw = await getMessageByPeer.call(messagesManager, peerId, mid);
+                    return { raw: isObj(raw) ? raw : null, error: false };
+                  } catch {
+                    return { raw: null, error: true };
+                  }
+                }),
+              );
+              for (const item of settled) {
+                if (item.raw) remember(item.raw);
+                else {
+                  missingCount += 1;
+                  if (item.error) thrownCount += 1;
+                }
+              }
+            }
+          }
+        }
+        attempts.push(
+          `offsetId=${offsetId} 返回 ${legacyMessages.length} 条消息/${mids.length} 个 mid`,
+        );
+
+        const found = store.get(`${arg.cachePrefix}:${arg.mid}`);
+        if (isObj(found)) {
+          message = found;
+          break;
+        }
+      }
+    }
+
+    if (!isObj(message)) {
+      if (floodSeen) {
+        return {
+          ...fail('flood_wait', 'Telegram 限制搜索频率，请稍后重试'),
+          floodWaitSeconds: floodSeconds || 60,
+        };
+      }
+      const tried = attempts.length > 0 ? attempts.join('；') : '未执行';
+      return fail(
+        'attachment_unavailable',
+        `来源消息 mid=${arg.mid} 不可读：页面缓存与 getMessageByPeer 均未返回该消息，` +
+          `历史窗口加载（${tried}）也未找到目标 mid` +
+          (missingCount > 0
+            ? `，其中 ${missingCount} 个 mid 无法解析${thrownCount > 0 ? `（${thrownCount} 次异常）` : ''}`
+            : '') +
+          '；消息可能已删除、超出可加载历史或页面已重新加载',
+      );
+    }
   }
   const media = isObj(message.media) ? message.media : null;
   const documentMedia = media && isObj(media.document) ? media.document : null;

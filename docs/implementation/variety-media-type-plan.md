@@ -39,6 +39,10 @@
 
 - `variety` 在调度、覆盖率、归档、下载命名、任务幂等键等**所有 episodic 路径上与 `tv` 同构**，
   唯一差异是匹配规则接受「期」标记。
+- `variety` 的 episodic pipeline 还包含**分段自动合并**（date 与 episode 两种命名模式）：
+  完整分段由常驻 `media-merge` worker 自动合并成一集，无手动入口/逐资源开关
+  （仅 `MEDIA_MERGE_ENABLED=0` 全局停用）。该规则只适用于 `media_type='variety'`，
+  `tv` / `movie` 永不参与分段合并。
 - UI 类型名统一为「综艺节目」；来源标签 `#综艺` 只作为消息文本，不作为唯一判据。
 
 ## 3. 匹配规则（核心）

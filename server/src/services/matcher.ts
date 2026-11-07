@@ -122,6 +122,12 @@ export interface ParsedInfo {
   airDate?: string | null;
   /** 1 = 上, 2 = 下, `null` = whole 期 (date-named variety parts). */
   part?: 1 | 2 | null;
+  /**
+   * `segN` marker parsed from the attachment file name (migration 027).
+   * Optional like `airDate`/`part` so non-matcher builders stay compatible;
+   * the matcher always fills it.
+   */
+  segment?: number | null;
 }
 
 export interface MatchRules {
@@ -181,6 +187,12 @@ export interface MatchDecision {
   airDate: string | null;
   /** 上/下 part of a date-named 期 (`1`/`2`); `null` for a whole 期. */
   part: 1 | 2 | null;
+  /**
+   * `segN` segment of a split 期 (1..99), parsed from the attachment file name
+   * only; `null` when the file is not a segment. Never changes the verdict by
+   * itself — continuation association happens in the scheduler ingest.
+   */
+  segment: number | null;
   parsed: ParsedInfo;
   /**
    * Why an otherwise-recognized attachment was excluded. `'size'` means the
@@ -414,6 +426,70 @@ export function parsePart(text: string): 1 | 2 | null {
 }
 
 /**
+ * Segment marker for a 期 uploaded as several files (`..._seg2.mp4`).
+ * Only an independent `seg` token counts: `segment` (no digits) and a bare
+ * `seg` are ignored, and a 3+ digit suffix (`seg123`) is not a segment either.
+ */
+const SEGMENT_MARKER = /(?:^|[^a-z0-9])seg[._-]?(\d{1,2})(?![0-9])/i;
+/** Trailing `_00_24_52_808_00_53_27_321_seg2` timecode + segment tail. */
+const SEGMENT_TIMECODE_TAIL = /[._-](?:\d{2,4}[._-]){3,}\d{0,4}seg\d{1,2}$/i;
+/** `_seg2` when the file name carries no start/end timecode. */
+const SEGMENT_TAIL = /[._-]?seg\d{1,2}$/i;
+/** Video extensions stripped before computing the group key. */
+const SEGMENT_VIDEO_EXT = /\.(?:mp4|mkv|webm|avi|mov|m4v|ts|flv|wmv)$/i;
+
+/**
+ * `segN` marker of a split 期 file name; `1..99`, otherwise `null`.
+ *
+ * Examples: `..._seg1.mp4` → 1, `..._seg2.mp4` → 2, `第1期：…_seg2.mp4` → 2.
+ */
+export function parseSegment(text: string): number | null {
+  const value = normalizeText(text);
+  const match = SEGMENT_MARKER.exec(value);
+  if (!match) return null;
+  const segment = Number.parseInt(match[1] ?? '', 10);
+  if (!Number.isFinite(segment) || segment < 1 || segment > 99) return null;
+  return segment;
+}
+
+/**
+ * Full-width alphanumerics (`４Ｋ`, ASCII-adjacent) fold to ASCII, mirroring
+ * NFKC where filenames actually vary, while CJK/full-width punctuation such as
+ * `（下）` and `：` is preserved so the stored group key stays readable and
+ * matches the documented examples.
+ */
+function foldFullWidthAlnum(value: string): string {
+  return value.replace(/[\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]+/g, (run) =>
+    run.normalize('NFKC'),
+  );
+}
+
+/**
+ * Group key shared by every segment of the same split 期: the file name stem
+ * with the trailing timecode and `segN` removed, lower-cased and trimmed.
+ *
+ * - `后2026_11_05_第4期（下）_4K_00_00_00_000_00_24_52_808_seg1.mp4`
+ *   → `后2026_11_05_第4期（下）_4k`
+ * - `第1期：再见朋友！出发前采_00_57_13_131_01_53_55_699_seg2.mp4`
+ *   → `第1期：再见朋友！出发前采`
+ *
+ * Returns `null` when the file name has no `segN` marker (a single-file 期).
+ */
+export function segmentGroupKey(fileName: string): string | null {
+  if (typeof fileName !== 'string') return null;
+  const basename = fileName.split(/[\\/]/).pop() ?? '';
+  const stem = SEGMENT_VIDEO_EXT.test(basename)
+    ? basename.replace(SEGMENT_VIDEO_EXT, '')
+    : basename;
+  if (parseSegment(stem) === null) return null;
+  const withoutTimecode = stem.replace(SEGMENT_TIMECODE_TAIL, '');
+  const withoutSegment =
+    withoutTimecode === stem ? stem.replace(SEGMENT_TAIL, '') : withoutTimecode;
+  const key = foldFullWidthAlnum(withoutSegment).toLowerCase().trim();
+  return key === '' ? null : key;
+}
+
+/**
  * Air-date vocabulary for date-named variety shows (`你好2026.10.24-期.mp4`).
  * Two shapes are accepted:
  * - separated `2026-10-24` / `2026.10.24` / `2026_10_24` / `2026/10/24` /
@@ -628,6 +704,10 @@ export function matchMessage(
   const textPart = parsePart(text);
   const filePart = parsePart(fileName);
   const part = textPart ?? filePart;
+  // Segment marker is a file-name-only signal (migration 027): the message text
+  // of a continuation is empty, and the scheduler decides whether it belongs to
+  // the anchor message. It never changes the verdict by itself.
+  const segment = parseSegment(fileName);
   // A date identity row is a single 期 (上/下 are separate units): the generic
   // ≥4GiB multi-episode heuristic would misread a 4K episode as a pack, and
   // 「完整版」 usually means the full-length cut of that 期. Explicit
@@ -648,6 +728,7 @@ export function matchMessage(
     collection,
     airDate,
     part,
+    segment,
   };
 
   const decide = (
@@ -664,6 +745,7 @@ export function matchMessage(
     quality: decidedQuality,
     airDate,
     part,
+    segment,
     parsed,
   });
 

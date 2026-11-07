@@ -969,8 +969,7 @@ SQLite 备份快照读取（未写生产库、未改用户配置、未重启 878
 
 ### 23.4 已知边界 / 未覆盖风险
 
-- **seg1/seg2/seg3**：真实频道每期上/下再切 3 段，只有 seg1 带正文；标题门禁下只取 seg1，
-  一期对应一个 seg 文件；完整分段合并/多文件入库需独立切片。
+- **seg1/seg2/seg3**：已由 §34（2026-11-07）修复；本节的「一期只对应一个 seg」不再成立。
 - 同一日期用 `期1/期2`（真实 `20261022期1/期2`）时 `part` 只认上/下，两个 `期N` 会合并为同一日期单元。
 - `reconcile.ts` 跳过日期资源（不重复建任务、无漏集告警）；`refreshCrossSourceCandidates` 复用未写日期键
   （只损失复用收益，不误建任务）。
@@ -1715,3 +1714,155 @@ remote + 临时 SQLite；健康服务器读取 repo `health.json` 与 `git rev-p
   无设置页 UI 段（依据 §7 判 S）。
 - `npm run build:web` 重写了 `public/` 构建产物（未提交、未手改）。
 
+
+---
+
+## 34. 综艺「多段视频」（seg1/seg2/seg3）支持（2026-11-07）
+
+状态：**已验收（PASS）**。实施契约：`docs/implementation/variety-multiseg-plan.md`。
+
+### 34.1 修复范围
+
+- 迁移 `027_variety_segments.sql`：`candidates.segment_index/segment_base`、
+  `download_tasks.segment_index`、`media_files.segment_index` + 2 索引；无 CHECK。
+- `matcher.ts`：`parseSegment` / `segmentGroupKey`；`MatchDecision.segment`。
+- `scheduler.ts` ingest：空正文 seg2/3 继承同组 seg1 锚点身份；
+  `relinkSegmentContinuations` 在不重读消息的情况下修复历史 `excluded` 行；
+  `computeMissingEpisodes` 按「已观测分段」逐段返回缺失；seg1 保留旧幂等键/路径，
+  segN≥2 追加 `:segN` 与 ` - segN`。
+- `archive.ts`/`download.ts`/`task-queue.ts`：任务与媒体写入 `segment_index`，
+  归档命名保持 seg1 兼容。
+- `coverage.ts`：一期只有在**全部已观测分段**都有可用媒体时才算已入库；
+  `have`/`archivedDates`/`queryArchivedEpisodeNumbers` 同步。
+- `routes/dramas.ts`：手动期下载在部分分段时补齐缺失段（响应新增 `tasks`）；
+  `qq/workflow.ts` 不再把部分分段说成「已经下载好了」；`reconcile.ts` 多段单元交给调度 tick。
+
+### 34.2 独立验收（T 冻结树）
+
+- `npm test`（全量，独立执行）：**797/797 pass，0 fail，EXIT 0**（312s）。
+- `npx tsc -p tsconfig.json --noEmit`：EXIT 0；`npm run build:web`：EXIT 0。
+- 独立场景脚本（真实 20261105 下 3 段、空正文 seg2/3）：**25/25 checks PASS**：
+  3 候选/3 任务/重扫幂等；只归档 seg1 仍缺期，3 段齐全 `have=1`；
+  手动下载只补 seg2/3；历史 pre-027 行 relink 成功且不覆盖人工 rejected；
+  TV `seg1` 仍 1 任务；20261029 上两段恰好 2 任务。
+- 生产库只读检查 + 克隆升级演练：生产当前仍是迁移 026；克隆应用 027 后
+  `relinkSegmentContinuations` 修复 9 行，202611052 期望 `{1,2,3}`、已归档 `{1}`、
+  缺失 `{2,3}`。即重启并成功扫描一次后会补下 seg2/seg3。
+
+### 34.3 证据
+
+`artifacts/lead-acceptance/20261107T030000Z/`（`report.txt`、`npm-test.log`、`tsc.log`、
+`build-web.log`、`independent-scenario.mts/.log`、`prod-db-readonly.*`、
+`prod-clone-upgrade-check.*`）、实现证据 `artifacts/e2e/variety-multiseg/20261106T173254Z/`、
+`20261106T175233Z/`。
+
+### 34.4 已知边界 / 未覆盖风险
+
+- 分段不合并/转码，每段是独立文件。
+- `20261022期1/期2` 槽位仍合并为同一日期单元（真实数据会漏其中一份）；
+  修复需独立 `part slot` 数据模型，另开切片。
+- 体积下限救援列表仍按集去重，多段混合低于下限时提示不完整。
+- relink 每次按 id 取前 1000 行；当前生产规模未触发。
+- 生产需重启应用以应用迁移 027 并触发历史 relink；本次未执行部署/重启。
+
+---
+
+## 35. 综艺分段自动合并成一集（2026-11-07）
+
+状态：**已验收（PASS）**。契约：`docs/implementation/variety-multiseg-plan.md` §11。
+
+### 35.1 修复范围
+
+- 迁移 `028_media_merge.sql`：`media_files.merged_at`、`merged_segment_count`、
+  `duration_seconds`，`media_merge_jobs` 表与索引。
+- `services/media-merge.ts` + `workers/media-merge-worker.ts`：
+  - 全部已观测分段归档后，用 ffmpeg concat demuxer + `-c copy` 无损合并为 canonical 文件；
+  - ffprobe 预检容器/视频/音频参数一致；合并后校验时长（max(5s,2%)）与体积；
+  - seg1 占用 canonical 名时改名/回滚；发布原子化；崩溃后按 duration 认领已发布文件；
+  - append 新段、D1/D2/D3 崩溃窗口修复、残留覆盖段清理；
+  - 同一日期单元存在多个 `segment_base`（如 `期1/期2` 塌缩）时 `skipped`，拒绝混合合并；
+  - 合并成功后删除分段行/文件，只保留一条合并媒体行；失败保留全部分段并按 10m/1h/6h 退避。
+- `coverage.ts`/`scheduler.ts`：合并产物覆盖 `1..merged_segment_count`；
+  完整性与缺段任务按该规则计算，合并后不会重复下载。
+- `archive.ts` 媒体行新增 `merged_at`/`merged_segment_count`/`duration_seconds`；
+  `mediaFileDto` 加法式返回合并字段。
+
+### 35.2 独立验收
+
+- 全量 `npm test`（独立执行，守卫版）：**819/819 pass，0 fail，EXIT 0**（339s）。
+- `npx tsc -p tsconfig.json --noEmit` EXIT 0；`npm run build:web` EXIT 0。
+- 独立场景（真实 ffmpeg 1s 片段 + createTestApp）：**48/48 checks PASS**；
+  D1（append 崩溃不重复拼接）、D2a/D2b（seg1 改名双向恢复）、D3（残留段清理）、
+  多 `segment_base` 守卫 **7/7 PASS**、单 base 合并正常。
+- 迁移 028 克隆演练：列/表/索引齐全，`quick_check=ok`、FK=0；生产验收前保持 027、未写入。
+
+### 35.3 线上存量处理（2026-11-06T21:14Z 重启）
+
+- 重启 `drama-tracker.service`：PID 1001920 → 1593713，schema 027 → 028。
+- 等 task 96 完成后由 merge worker 自动处理，共 4 个单元合并成功：
+
+| 日期单元 | 段数 | 合并后大小 | 时长(s) | 结果 |
+| --- | --- | --- | --- | --- |
+| 2026-11-05 上 | 3 | 8,397,223,901 | 4799.36 | done |
+| 2026-11-05 下 | 3 | 8,681,534,360 | 4964.32 | done |
+| 2026-10-29 上 | 2 | 6,174,373,925 | 4472.64 | done |
+| 2026-10-29 下 | 2 | 5,997,471,185 | 5374.76 | done |
+
+- 每个单元只剩 1 条 `media_files` 合并行（`merged_at` 非空、`merged_segment_count` 3/3/2/2），
+  分段文件与行已删除；`Season 01` 仅 7 个文件、无临时文件残留；`1900` 盘空间无异常。
+- **2026-10-22**：因 `期1/期2` 塌缩为同一日期单元且存在两个 `segment_base`，
+  merge job `skipped`，3 个文件与行原样保留（避免把两期内容混拼）。
+
+### 35.4 证据
+
+`artifacts/lead-acceptance/20261106T204538Z/`、`20261106T210228Z/`（独立验收）；
+`artifacts/e2e/variety-multiseg/20261106T204420Z-media-merge-crash-safety/`、
+`20261106T210125Z-media-merge-segment-base-guard/`（实现）；
+`artifacts/deploy/20261106T211415Z/`（线上重启、合并、ffprobe、目录与 DB 快照）。
+
+### 35.5 已知边界
+
+- 段号空洞（如 seg1/seg2/seg4 缺 seg3）不合并，保留分段并退避失败。
+- 多 `segment_base` 的日期单元不自动合并；需要先解决 `期1/期2` 槽位归属。
+- 合并使用流拷贝，要求输入编码参数完全一致；不一致时安全失败、保留分段。
+- 历史合并行若缺少 `duration_seconds`，append 崩溃认领会安全失败而非误拼。
+
+## 36. 命名规则：文件名不带剧名（2026-11-07）
+
+- episodic（tv / variety）未来归档文件名不再重复剧名，目录仍为
+  `剧名 (年份)/Season NN/`：
+  - 日期单元：`后会友期 (2026)/Season 01/2026-11-05 上 - 2160p.mp4`
+  - 集/期号单元：`某剧/Season 01/S01E05 - 2160p.mp4`
+  - 分段：`S01E05 - 2160p - seg2.mp4` / `2026-11-05 下 - 2160p - seg3.mp4`
+- 电影命名不变（`movieRelativeTargetPath`）。
+- 现有媒体文件与已有合并行**不重命名**；合并 append / 残留清理继续使用
+  `mergedRow.path`，因此旧标题路径仍可原地追加。
+- 实现见 `server/src/services/archive.ts` 与 `server/src/services/media-merge.ts`；
+  细则见 `docs/implementation/variety-multiseg-plan.md` §12。
+
+### 36.1 独立验收
+
+- 全量 `npm test`：**823/823 pass，0 fail，EXIT 0**（329s）。
+- `npx tsc -p tsconfig.json --noEmit` EXIT 0；测试 64/68/70 = 32/32。
+- 独立场景 **7/7 PASS**：日期/集号新命名、首次合并新命名、旧标题合并行追加 seg4 原地保留、
+  旧标题合并行 D3 清理、movie 命名不变。
+- 证据：`artifacts/lead-acceptance/20261107T021817Z/`、
+  `artifacts/e2e/variety-multiseg/20261107T021647Z-no-title-filenames/`。
+
+### 36.2 线上部署与磁盘/DB 对账（2026-11-07 10:35 CST）
+
+- 重启 `drama-tracker.service`：PID 1593713 → 3153287，schema 028，健康 ok。
+- 外部已把 4 个合并文件改成新命名；本次只更新 DB 路径（未再改名）：
+  - 93 `2026-11-05 上 - 2160p.mp4`、94 `2026-11-05 下 - 2160p.mp4`、
+    95 `2026-10-29 上 - 2160p.mp4`、96 `2026-10-29 下 - 2160p.mp4`；
+  - 4 个文件 size + sha256 与 DB 完全一致，`merged_at/merged_segment_count` 保留。
+- 2026-10-22 的 3 个文件已被外部删除：对应媒体行标记 `missing`；
+  该塌缩单元（期1/期2）的 5 个候选改为 `needs_review`，避免错误自动补下。
+- 触发订阅 10 扫描：2 页/100 条，`downloadable: []`，未新建任务；
+  4 个已合并单元仍计为已入库，10-22 不再参与下载。
+- 证据：`artifacts/deploy/20261107T103131/`。
+
+### 36.3 已知边界
+
+- 存量文件不会自动改名；若需要批量迁移旧命名，应走显式 DB 更新 + 校验，而不是带外 rename。
+- 2026-10-22 的 `期1/期2` 槽位问题仍需独立切片；当前保持 `needs_review`。

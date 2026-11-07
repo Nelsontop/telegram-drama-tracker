@@ -42,8 +42,11 @@ import {
   refreshCrossSourceCandidates,
   scanSubscriptionNow,
   startMovieDownload,
+  unitSegmentDemand,
+  unitTaskIdempotencyKey,
   type ManualScanResult,
 } from '../services/scheduler.ts';
+import { normalizeSegmentIndex } from '../services/archive.ts';
 import {
   deriveAiredBoundary,
   resolveDramaVarietyFormat,
@@ -229,25 +232,6 @@ function buildScanHint(scan: ManualScanResult, dateMode = false): ScanHint | nul
 }
 
 /** Candidate selection for the manual "download this episode" action. */
-function resolveManualCandidate(input: {
-  subscriptionId: number;
-  season: number;
-  episode: number;
-  candidateId: number | null;
-}): CandidateRow | null {
-  if (input.candidateId !== null) {
-    const candidate = findCandidate(input.candidateId);
-    if (!candidate) throw errors.notFound('候选资源不存在');
-    if (candidate.subscription_id !== input.subscriptionId) {
-      throw errors.conflict('该候选不属于这部剧的订阅');
-    }
-    if (candidate.episode_number !== null && candidate.episode_number !== input.episode) {
-      throw errors.conflict('候选的集号与请求不一致');
-    }
-    return candidate;
-  }
-  return pickCandidateForEpisode(input.subscriptionId, input.season, input.episode);
-}
 
 function telegramScanError(error: unknown): AppError {
   const message = error instanceof Error ? error.message : String(error);
@@ -812,30 +796,43 @@ export function register(app: FastifyInstance): void {
       if (!subscription) {
         throw errors.conflict('请先保存该剧的订阅规则（来源与匹配规则）后再手动下载');
       }
+      // "Already archived" means the whole 期 is complete: a partial split-期
+      // (seg1 only) must still allow the remaining segments to be downloaded.
       if (hasArchivedEpisode(dramaId, season, episode)) {
         throw errors.conflict('该集已入库，无需重复下载');
       }
 
-      let candidate = resolveManualCandidate({
-        subscriptionId: subscription.id,
-        season,
-        episode,
-        candidateId,
-      });
       let scanResult: ManualScanResult | null = null;
       let scanError: string | null = null;
-      if (!candidate && allowScan) {
+      let explicitCandidate: CandidateRow | null = null;
+      if (candidateId !== null) {
+        explicitCandidate = findCandidate(candidateId);
+        if (!explicitCandidate) throw errors.notFound('候选资源不存在');
+        if (explicitCandidate.subscription_id !== subscription.id) {
+          throw errors.conflict('该候选不属于这部剧的订阅');
+        }
+        if (explicitCandidate.episode_number !== null && explicitCandidate.episode_number !== episode) {
+          throw errors.conflict('候选的集号与请求不一致');
+        }
+      }
+
+      const pickForSegments = (segments: readonly number[]): CandidateRow[] =>
+        segments
+          .map((segment) => pickCandidateForEpisode(subscription.id, season, episode, segment))
+          .filter((candidate): candidate is CandidateRow => candidate !== null);
+
+      let demand = unitSegmentDemand(subscription.id, dramaId, season, episode);
+      let picks: CandidateRow[] = explicitCandidate
+        ? [explicitCandidate]
+        : pickForSegments(demand.missing);
+      if (picks.length === 0 && allowScan && explicitCandidate === null) {
         try {
           scanResult = await scanSubscriptionNow(subscription.id, { queueMissing: false });
         } catch (error) {
           scanError = (error as Error).message;
         }
-        candidate = resolveManualCandidate({
-          subscriptionId: subscription.id,
-          season,
-          episode,
-          candidateId,
-        });
+        demand = unitSegmentDemand(subscription.id, dramaId, season, episode);
+        picks = pickForSegments(demand.missing);
       }
 
       // task-21 v2: check the aired boundary *after* the optional source refresh
@@ -845,38 +842,39 @@ export function register(app: FastifyInstance): void {
       const aired = syncAiredCompletion(dramaId);
       const airedBoundary = aired.boundary.boundary;
 
-      if (!candidate) {
-        if (ignoreSizeFloor) {
-          // Force path: fall back to the best below-floor candidate for this episode.
-          candidate = pickSizeBlockedCandidateForEpisode(subscription.id, season, episode);
-        } else {
-          // Only a size-floor skip is actionable; tell the client which resource
-          // could be force-downloaded instead of a generic "no candidate". This
-          // lookup runs before the aired-boundary guard so an observed-only `0`
-          // boundary (all resources below the floor) still yields size_floor.
-          const blocked = findSizeBlockedResource({
-            dramaId,
-            subscriptionId: subscription.id,
-            airedBoundary,
-            boundarySource: aired.boundary.source,
-            season,
-            episode,
-          });
-          if (blocked) {
-            throw errors.conflict(
-              `文件仅 ${formatBytes(blocked.sizeBytes)}，小于最小下载限制 ${formatBytes(blocked.minSizeBytes)}；可强制下载该小体积资源`,
-              sizeFloorDetails(blocked, { season, episode }),
-            );
-          }
+      if (picks.length === 0 && ignoreSizeFloor) {
+        // Force path: fall back to the best below-floor candidate for this episode.
+        const forced = pickSizeBlockedCandidateForEpisode(subscription.id, season, episode);
+        if (forced) picks = [forced];
+      }
+
+      if (picks.length === 0 && !ignoreSizeFloor) {
+        // Only a size-floor skip is actionable; tell the client which resource
+        // could be force-downloaded instead of a generic "no candidate". This
+        // lookup runs before the aired-boundary guard so an observed-only `0`
+        // boundary (all resources below the floor) still yields size_floor.
+        const blocked = findSizeBlockedResource({
+          dramaId,
+          subscriptionId: subscription.id,
+          airedBoundary,
+          boundarySource: aired.boundary.source,
+          season,
+          episode,
+        });
+        if (blocked) {
+          throw errors.conflict(
+            `文件仅 ${formatBytes(blocked.sizeBytes)}，小于最小下载限制 ${formatBytes(blocked.minSizeBytes)}；可强制下载该小体积资源`,
+            sizeFloorDetails(blocked, { season, episode }),
+          );
         }
       }
 
       // An explicit force for a below-floor candidate is an intentional override:
       // it must not be blocked by a boundary that only counted downloadable rows.
       const forcedBlocked =
-        candidate !== null &&
+        picks.length === 1 &&
         ignoreSizeFloor &&
-        isSizeBlockedCandidate(candidate, subscription.id);
+        isSizeBlockedCandidate(picks[0] as CandidateRow, subscription.id);
       // Date-named variety has no aired boundary (0 = synthetic keys are not
       // counts), so the 集 boundary guard must not apply to it.
       const dateMode =
@@ -888,73 +886,96 @@ export function register(app: FastifyInstance): void {
         );
       }
 
-      if (!candidate) {
+      if (picks.length === 0) {
         throw errors.conflict(
           scanError
             ? `未找到第 ${episode} 集可下载候选，且刷新来源失败：${scanError}`
             : `未找到第 ${episode} 集可下载候选：请确认频道中存在该集，或稍后重试`,
         );
       }
-      if (ignoreSizeFloor) {
-        // Explicit candidate ids must be a real size-blocked candidate; implicit
-        // picks may also be a normal downloadable candidate.
-        if (candidateId !== null && !isSizeBlockedCandidate(candidate, subscription.id)) {
-          throw errors.conflict('该候选不是被体积下限挡住的小体积资源，无法强制下载');
-        }
-        const downloadable =
-          candidate.verdict === 'matched' || candidate.review_state === 'confirmed';
-        if (!downloadable && !isSizeBlockedCandidate(candidate, subscription.id)) {
-          throw errors.conflict('该候选处于待核对状态，请先在详情页确认后再下载');
-        }
-      } else {
-        if (candidate.verdict !== 'matched' && candidate.review_state !== 'confirmed') {
-          throw errors.conflict('该候选处于待核对状态，请先在详情页确认后再下载');
-        }
-        // Uniform floor (settings: minDownloadSizeMb) applies to manual downloads too.
-        const minBytes = minDownloadSizeBytes();
-        if (
-          minBytes > 0 &&
-          typeof candidate.size_bytes === 'number' &&
-          candidate.size_bytes > 0 &&
-          candidate.size_bytes < minBytes
-        ) {
-          throw errors.conflict(
-            `文件仅 ${formatBytes(candidate.size_bytes)}，小于最小下载限制 ${formatBytes(minBytes)}，已跳过`,
-            { sizeBytes: candidate.size_bytes, minSizeBytes: minBytes },
-          );
+
+      for (const candidate of picks) {
+        if (ignoreSizeFloor) {
+          // Explicit candidate ids must be a real size-blocked candidate; implicit
+          // picks may also be a normal downloadable candidate.
+          if (candidateId !== null && !isSizeBlockedCandidate(candidate, subscription.id)) {
+            throw errors.conflict('该候选不是被体积下限挡住的小体积资源，无法强制下载');
+          }
+          const downloadable =
+            candidate.verdict === 'matched' || candidate.review_state === 'confirmed';
+          if (!downloadable && !isSizeBlockedCandidate(candidate, subscription.id)) {
+            throw errors.conflict('该候选处于待核对状态，请先在详情页确认后再下载');
+          }
+        } else {
+          if (candidate.verdict !== 'matched' && candidate.review_state !== 'confirmed') {
+            throw errors.conflict('该候选处于待核对状态，请先在详情页确认后再下载');
+          }
+          // Uniform floor (settings: minDownloadSizeMb) applies to manual downloads too.
+          const minBytes = minDownloadSizeBytes();
+          if (
+            minBytes > 0 &&
+            typeof candidate.size_bytes === 'number' &&
+            candidate.size_bytes > 0 &&
+            candidate.size_bytes < minBytes
+          ) {
+            throw errors.conflict(
+              `文件仅 ${formatBytes(candidate.size_bytes)}，小于最小下载限制 ${formatBytes(minBytes)}，已跳过`,
+              { sizeBytes: candidate.size_bytes, minSizeBytes: minBytes },
+            );
+          }
         }
       }
 
-      const episodeRow = ensureEpisode(dramaId, season, episode);
-      const targetPath = candidateRelativeTargetPath(candidate, drama, season, episode);
-      const result = createTask({
-        // The force path keys on the candidate so a previous failed subscription
-        // task is not reused for a different (below-floor) resource.
-        idempotencyKey: ignoreSizeFloor
-          ? `candidate:${candidate.id}:${targetPath}`
-          : candidate.air_date
-            ? `subscription:${subscription.id}:date:${candidate.air_date}:${candidate.part ?? 0}`
-            : `subscription:${subscription.id}:episode:${season}x${episode}`,
-        candidateId: candidate.id,
-        episodeId: episodeRow.id,
+      const episodeRow = ensureEpisode(
         dramaId,
-        targetPath,
-        targetQuality: candidate.quality,
-        automated: false,
+        season,
+        episode,
+        picks[0]?.air_date ?? null,
+        picks[0]?.part ?? null,
+      );
+      const results = picks.map((candidate) => {
+        const segment = normalizeSegmentIndex(candidate.segment_index);
+        const targetPath = candidateRelativeTargetPath(candidate, drama, season, episode, {
+          segment,
+        });
+        const result = createTask({
+          // The force path keys on the candidate so a previous failed subscription
+          // task is not reused for a different (below-floor) resource.
+          idempotencyKey: ignoreSizeFloor
+            ? `candidate:${candidate.id}:${targetPath}`
+            : unitTaskIdempotencyKey(subscription.id, {
+                season,
+                episode,
+                airDate: candidate.air_date,
+                part: candidate.part,
+                segment,
+              }),
+          candidateId: candidate.id,
+          episodeId: episodeRow.id,
+          dramaId,
+          targetPath,
+          targetQuality: candidate.quality,
+          segmentIndex: drama.media_type === 'variety' ? candidate.segment_index ?? null : null,
+          automated: false,
+        });
+        return { candidate, result };
       });
-      reply.code(result.duplicate ? 200 : 201);
+      const first = results[0] as (typeof results)[number];
+      reply.code(results.some((entry) => !entry.result.duplicate) ? 201 : 200);
       return {
-        task: result.task,
-        duplicate: result.duplicate,
+        task: first.result.task,
+        duplicate: first.result.duplicate,
         candidate: {
-          id: candidate.id,
-          messageKey: candidate.message_key,
-          messageLink: candidate.message_link,
-          quality: candidate.quality,
+          id: first.candidate.id,
+          messageKey: first.candidate.message_key,
+          messageLink: first.candidate.message_link,
+          quality: first.candidate.quality,
           season,
           episode,
         },
         scan: scanResult,
+        // Additive: every task created for this unit (one per missing segment).
+        tasks: results.map((entry) => entry.result.task),
       };
     },
   );

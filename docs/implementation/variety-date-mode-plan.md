@@ -117,8 +117,10 @@ CREATE INDEX IF NOT EXISTS idx_episodes_air_date ON episodes(drama_id, air_date)
 
 ## 5. 命名与归档
 
-- 日期键目标路径：`剧名 (年份)/Season 01/剧名 - YYYY-MM-DD [上|下] - 2160p.ext`
+- 日期键目标路径：`剧名 (年份)/Season 01/YYYY-MM-DD [上|下] - 2160p.ext`
   （无年份时省略年份；画质缺失用 `unknown`；扩展名沿用附件；part 1/2 分别加 ` 上`/` 下`，整期不加）。
+  自 2026-11-07 起文件名不再重复剧名（见 `variety-multiseg-plan.md` §12）；
+  已存在的旧命名文件不会因该规则被重命名。
   实际实现见 `server/src/services/archive.ts` 的 `buildMediaRelativePath`。
 - `candidateRelativeTargetPath` 增加可选 `airDate` 参数；日期键优先。
 - `ensureEpisode`（`download.ts` 与 `catalog.ts`）增加可选 `airDate`：
@@ -239,9 +241,9 @@ unknown + 纯日期 → inferredMediaType=variety、movie 兜底不再误吞、�
 
 - 混合格式节目按首次命中格式处理（第一条候选决定 `variety_format`）。
 - 同一文本多个日期取「靠近期/正片」或第一个；不做日期区间解析。
-- **seg1/seg2/seg3 切片**：真实频道把每期上/下再切成 3 段，只有 seg1 消息带正文
-  （含剧名），seg2/seg3 是空正文续传消息；标题门禁下只有 seg1 进入候选/任务。
-  因此「一期」目前对应一个 seg 文件，完整分段合并/多文件入库需要独立切片（已知缺口）。
+- **seg1/seg2/seg3 切片**：已由 `docs/implementation/variety-multiseg-plan.md` 修复（2026-11-07）：
+  同组 seg2/seg3 续传消息继承 seg1 锚点身份，逐段建任务/归档；「一期」全部已观测分段归档后才算已入库。
+  仍需注意该切片不支持分段合并/转码，每段是独立文件。
 - 同一日期用 `期1/期2`（而非上/下）区分时，当前 `part` 只认上/下，两个 `期N` 会合并为同一日期单元
   （真实数据 `20261022期1/期2`）。如需支持，扩展 `part` 为日期槽位（后续切片）。
 - TV/movie 资源即使文件名带日期也不写 `air_date`（ingest 仅 variety 写），因此 TV 同日多集不会被日期合成键吞并；

@@ -262,7 +262,7 @@ test('VS04: 手动下载候选 → 归档字节/哈希正确、media_files 写�
     assert.equal(facts[0]?.sha256, sha256(content));
     assert.match(
       facts[0]?.relativePath ?? '',
-      /测试剧 \(2026\)\/Season 01\/测试剧 - S01E01 - 1080p\.mp4$/,
+      /测试剧 \(2026\)\/Season 01\/S01E01 - 1080p\.mp4$/,
     );
 
     // Staging is only removed after the media record is durable.

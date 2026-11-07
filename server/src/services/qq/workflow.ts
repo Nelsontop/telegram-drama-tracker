@@ -195,12 +195,13 @@ function latestDramaTask(dramaId: number): DramaTaskSummary | null {
   );
 }
 
+/**
+ * "已入库" count: complete units only (plan §6.2). A split-期 with only some
+ * segments archived must not be reported as downloaded; `computeDramaCoverage`
+ * already applies the expected-segment rule (and date-mode 期 counting).
+ */
 function countArchivedMedia(dramaId: number): number {
-  const row = get<{ n: number }>(
-    "SELECT COUNT(*) AS n FROM media_files WHERE drama_id = ? AND verify_state != 'missing'",
-    dramaId,
-  );
-  return Number(row?.n ?? 0);
+  return computeDramaCoverage(dramaId).have;
 }
 
 /** Read the facts a status-aware reply is allowed to mention (contract §5.4). */

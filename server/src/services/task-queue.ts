@@ -87,6 +87,8 @@ export interface TaskRow {
   drama_id: number | null;
   target_path: string;
   target_quality: string | null;
+  /** Split-期 segment (migration 027); NULL/1 = single or legacy task. */
+  segment_index: number | null;
   state: TaskState;
   priority: number;
   attempts: number;
@@ -124,6 +126,8 @@ export interface TaskDTO {
   dramaId: number | null;
   targetPath: string;
   targetQuality: string | null;
+  /** Split-期 segment (NULL/1 = single or legacy task). */
+  segmentIndex: number | null;
   state: TaskState;
   priority: number;
   attempts: number;
@@ -206,6 +210,7 @@ export function taskToDto(row: TaskRow): TaskDTO {
     dramaId: row.drama_id,
     targetPath: row.target_path,
     targetQuality: row.target_quality,
+    segmentIndex: row.segment_index ?? null,
     state: row.state,
     priority: row.priority,
     attempts: row.attempts,
@@ -324,6 +329,8 @@ export interface CreateTaskInput {
   dramaId?: number | null;
   targetPath: string;
   targetQuality?: string | null;
+  /** Split-期 segment to persist (variety only; NULL/1 = single). */
+  segmentIndex?: number | null;
   priority?: number;
   automated?: boolean;
   state?: TaskState;
@@ -353,9 +360,9 @@ export function createTask(input: CreateTaskInput): CreateTaskResult {
   const result = run(
     `INSERT INTO download_tasks
        (idempotency_key, kind, candidate_id, episode_id, drama_id, target_path, target_quality,
-        state, priority, attempts, max_attempts, generation, progress_bytes, result_unknown,
-        automated, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 0, 0, ?, ?, ?)
+        segment_index, state, priority, attempts, max_attempts, generation, progress_bytes,
+        result_unknown, automated, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 0, 0, ?, ?, ?)
      ON CONFLICT(idempotency_key) DO NOTHING`,
     input.idempotencyKey,
     input.kind ?? 'download',
@@ -364,6 +371,7 @@ export function createTask(input: CreateTaskInput): CreateTaskResult {
     input.dramaId ?? null,
     input.targetPath,
     input.targetQuality ?? null,
+    input.segmentIndex ?? null,
     input.state ?? 'queued',
     input.priority ?? 0,
     maxAttempts,

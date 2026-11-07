@@ -29,8 +29,10 @@ import {
   hasArchivedEpisode,
   ingestCandidateMessages,
   pickMovieCandidate,
+  unitTaskIdempotencyKey,
   type SubscriptionRow,
 } from './scheduler.ts';
+import { queryMultiSegmentUnits } from './coverage.ts';
 import { matchMessage } from './matcher.ts';
 
 /**
@@ -183,6 +185,7 @@ async function adoptPublishedTarget(task: TaskRow): Promise<'completed' | 'confl
     relativePath: toMediaRelativePath(targetAbs),
     sizeBytes: expectedSize,
     sha256: expectedSha,
+    segmentIndex: task.segment_index,
   });
   if (record.conflict) {
     if (intent) updateArchiveState(intent.id, 'conflict');
@@ -295,6 +298,7 @@ async function resolveArchiveIntent(
         relativePath,
         sizeBytes: op.expected_size,
         sha256: op.expected_sha256,
+        segmentIndex: task?.segment_index ?? null,
       });
       if (record.conflict) {
         updateArchiveState(op.id, 'conflict');
@@ -397,6 +401,7 @@ async function finalizePublishedOperation(
     relativePath: toMediaRelativePath(op.target_path),
     sizeBytes: op.expected_size,
     sha256: op.expected_sha256,
+    segmentIndex: task.segment_index,
   });
   if (record.conflict) {
     updateArchiveState(op.id, 'conflict');
@@ -780,6 +785,11 @@ function reconcileSubscriptionWindow(
   ingestCandidateMessages(subscription, source, drama, messages, now);
   const context = buildMatchContext(subscription, drama);
   const isMovie = drama.media_type === 'movie';
+  // Split-期 variety units are completed by the scheduler tick, which knows how
+  // to fan out one task per segment. The reconcile loop must not create a
+  // legacy segment-free task for such a unit (plan §5.4).
+  const multiSegmentUnits =
+    drama.media_type === 'variety' ? queryMultiSegmentUnits(drama.id) : new Set<string>();
   const seen = new Set<string>();
   let movieHandled = false;
 
@@ -847,15 +857,22 @@ function reconcileSubscriptionWindow(
       }
 
       if (episode === null) continue;
-      const episodeKey = `${season}x${episode}`;
-      if (seen.has(episodeKey)) continue;
-      seen.add(episodeKey);
+      const unitKey = `${season}x${episode}`;
+      if (multiSegmentUnits.has(unitKey)) continue;
+      const segment = candidate?.segment_index ?? decision.segment ?? 1;
+      const seenKey = `${unitKey}:seg${segment}`;
+      if (seen.has(seenKey)) continue;
+      seen.add(seenKey);
       if (subscription.start_episode !== null && episode < subscription.start_episode) continue;
       // Deliberately no `drama.total_episodes` gate: reconciliation treats the
       // source as the authority (review §0), not metadata totals.
       if (hasArchivedEpisode(drama.id, season, episode)) continue;
 
-      const idempotencyKey = `subscription:${subscription.id}:episode:${episodeKey}`;
+      const idempotencyKey = unitTaskIdempotencyKey(subscription.id, {
+        season,
+        episode,
+        segment,
+      });
       const existing = queue.getTaskByIdempotencyKey(idempotencyKey);
       if (existing && isTrackedTask(existing.state)) continue;
       recordGap({

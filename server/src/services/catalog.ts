@@ -125,6 +125,10 @@ interface CandidateRow {
   air_date: string | null;
   /** 上/下 part of a date unit (`1`/`2`); `null` = whole 期. */
   part: number | null;
+  /** 1..N split-期 segment (migration 027); `null` = not a segment / non-variety. */
+  segment_index?: number | null;
+  /** Segment group key shared by seg1/seg2/seg3 of the same 期 upload. */
+  segment_base?: string | null;
   first_seen_at: string;
   updated_at: string;
 }

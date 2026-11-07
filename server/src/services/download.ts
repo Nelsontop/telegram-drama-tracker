@@ -54,6 +54,10 @@ export interface CandidateRow {
   air_date: string | null;
   /** 上/下 part of a date unit (`1`/`2`); `null` = whole 期. */
   part: number | null;
+  /** 1..N split-期 segment (migration 027); `null` = not a segment / non-variety. */
+  segment_index?: number | null;
+  /** Segment group key shared by seg1/seg2/seg3 of the same 期 upload. */
+  segment_base?: string | null;
   first_seen_at: string;
   updated_at: string;
 }
@@ -176,13 +180,17 @@ function runInsertEpisode(
  * Date-named units use `剧名 (年份)/Season 01/剧名 - YYYY-MM-DD[ 上| 下] - 2160p.ext`.
  * The date defaults to the candidate's own `air_date`/`part`, so every caller
  * (scheduler, manual download, reconcile) names a date unit consistently.
+ *
+ * `segment` defaults to the candidate's own `segment_index`; only segment >= 2
+ * changes the name (` - segN`), so single-file / seg1 resources keep the exact
+ * historical path. TV/movie candidates never get a segment suffix.
  */
 export function candidateRelativeTargetPath(
   candidate: CandidateRow,
   drama: DramaRow,
   seasonNumber: number,
   episodeNumber: number,
-  dateOverride: { airDate?: string | null; part?: number | null } = {},
+  override: { airDate?: string | null; part?: number | null; segment?: number | null } = {},
 ): string {
   // task-36: movie mode uses a single-resource name without SxxEyy.
   if (drama.media_type === 'movie') {
@@ -191,11 +199,18 @@ export function candidateRelativeTargetPath(
   // Date naming is variety-only (defence in depth against a stray `air_date` on a
   // tv/movie candidate, e.g. rows written before the ingest guard).
   const dateIdentity = drama.media_type === 'variety';
-  const airDate = dateIdentity ? (dateOverride.airDate ?? candidate.air_date ?? null) : null;
+  const airDate = dateIdentity ? (override.airDate ?? candidate.air_date ?? null) : null;
   const part = dateIdentity
-    ? dateOverride.part !== undefined
-      ? dateOverride.part
+    ? override.part !== undefined
+      ? override.part
       : (candidate.part ?? null)
+    : null;
+  // Segments are variety-only; tv/movie stay single-file even if a row carried
+  // a stale value from an earlier scan.
+  const segment = dateIdentity
+    ? override.segment !== undefined
+      ? override.segment
+      : (candidate.segment_index ?? null)
     : null;
   return buildMediaRelativePath({
     title: drama.title,
@@ -206,6 +221,7 @@ export function candidateRelativeTargetPath(
     fileName: candidate.attachment_name,
     airDate,
     part,
+    segment,
   });
 }
 
@@ -273,7 +289,7 @@ interface FailureDisposition {
   retryAfterMs?: number;
 }
 
-function classifyDownloadError(error: unknown): FailureDisposition {
+export function classifyDownloadError(error: unknown): FailureDisposition {
   if (isAdapterError(error)) {
     const message = error.message || error.code;
     switch (error.code) {
@@ -295,7 +311,9 @@ function classifyDownloadError(error: unknown): FailureDisposition {
       case 'message_deleted':
         return { kind: 'fatal', code: 'message_deleted', message: '来源消息已删除' };
       case 'attachment_unavailable':
-        return { kind: 'fatal', code: 'attachment_unavailable', message: '附件不可用或已被删除' };
+        // Keep the page-provided detail (which mid failed and what was tried);
+        // the fixed text made production 0-byte failures undiagnosable.
+        return { kind: 'fatal', code: 'attachment_unavailable', message };
       case 'web_changed':
         return { kind: 'review', code: 'web_changed', message: '网页适配待更新，任务需要人工核对' };
       default:
