@@ -1036,10 +1036,10 @@ dev 不进入每群队列且不写 final reply。
   参数数组、结构化错误与 stderr 尾部。
 - `services/dev/policy.ts`：`evaluateDiff` 返回 `{ok,branchOnly,violations,reasons}`；禁止
   `.env*`/`data`/`logs`/依赖/改删迁移/删表删列/`DELETE FROM`/密钥；protected paths branch-only；
-  40 文件 / 3000 行上限。
+  源码 40 文件 / 3000 行，构建产物单独 120 个（`diff_too_many_generated_files`）。
 - `services/dev/verify.ts`：按 `AGENTS.md §7.2` 选 S/M/L；在全新 branch-tip clone 上执行
-  `node --test --test-concurrency=1`、`tsc`、按需 `build:web`，L 用全量 `npm test`；日志落盘；
-  runner 可注入。
+  `node --test --test-concurrency=1`、`tsc`、按需 `build:web`，L 用全量 `npm test`；构建产物
+  不计未知路径，仍触发 tsc + `build:web`（S）；日志落盘；runner 可注入。
 - `services/dev/runner.ts`：claim → clone/base → brief → 可注入 agentRunner → commit/clean →
   policy → verify → push `auto/<id>` → `branch_ready`；取消/超时检查点；默认 agentRunner 明确失败；
   `autoMerge` 固定 false；记录 branch/base/head/worktree/verify/log/error。
@@ -1840,6 +1840,20 @@ remote + 临时 SQLite；健康服务器读取 repo `health.json` 与 `git rev-p
 - 实现见 `server/src/services/archive.ts` 与 `server/src/services/media-merge.ts`；
   细则见 `docs/implementation/variety-multiseg-plan.md` §12。
 
+## 37. Dev UI 文案：Phase C → 自动上线（2026-11-07）
+
+- 设置页 dev 卡可见文案改为普通中文：
+  - `qqDevAutoMergeEnabled`：「自动合并」→「自动上线」，InfoTip「自动合并后果」→「自动上线说明」；
+  - `qqDevPhaseCEnabled`：「Phase C」→「大改动与迁移也自动上线」，
+    InfoTip「Phase C 后果」→「大改动上线说明」。
+- 仅改可见文案：内部 setting key、事件 kind（`phase_c_required` / `auto_merge_disabled` /
+  `branch_only`）、状态码与保存逻辑均未变；总开关关闭时大改动开关仍禁用且不单独持久化。
+- 用户可见事件/QQ 通知改为：
+  - 「当前设置不允许这类改动自动上线，已保留分支」
+  - 「受保护路径不允许自动上线，已保留分支」
+  - 「未开启自动上线，仅保留分支」
+  - 「自动上线未执行：<detail>」
+
 ### 36.1 独立验收
 
 - 全量 `npm test`：**823/823 pass，0 fail，EXIT 0**（329s）。
@@ -1866,3 +1880,149 @@ remote + 临时 SQLite；健康服务器读取 repo `health.json` 与 `git rev-p
 
 - 存量文件不会自动改名；若需要批量迁移旧命名，应走显式 DB 更新 + 校验，而不是带外 rename。
 - 2026-10-22 的 `期1/期2` 槽位问题仍需独立切片；当前保持 `needs_review`。
+
+## 38. Dev intake：截断 JSON 纠正重试 + `/dev 重试`（2026-11-07）
+
+现场：live dev job #1 在 3 个澄清回答后停在 `paused / analysis_unavailable`；
+`analysis_failed` 事件 error=`输出不是 JSON`。LLM 超时已放大到 15000 且请求成功，
+但 dev analysis `max_tokens=900` 在追加长问答上下文后截断 JSON（无结尾 `}`），
+旧 `extractJsonObject`（首个 `{`…最后一个 `}`）返回 null，用户只看到“暂不可用”。
+
+修复范围：
+
+- `services/dev/intake.ts`：dev analysis `max_tokens` 900→2000（后续按需求提升到 100000；共享 QQ intent analyzer 不变）；
+  balanced-brace / 字符串感知扫描取第一个完整对象；首次不可解析时追加纠正提示并**只重试一次**；
+  失败回复按原因区分（未启用/无 key、超时、格式异常、`HTTP nnn`、其它）；
+  `analysis_failed` 事件记录 `error` / `contentLength` / `rawPreview`（≤600 字单行，不含 API Key）。
+- `services/qq/dev-command.ts`：新增 `retry`，接受 `/dev 重试`、`/dev 继续`、`/dev重试`、
+  `/dev retry`、`/dev resume`，帮助文案新增一行。
+- `services/dev/types.ts`：允许 `paused → clarifying | queued` 恢复迁移。
+- `/dev 重试`：对最近一条可重试 `paused` 任务（`analysis_unavailable` / `clarify_timeout` / 无 error）
+  用已存问答重新分析；明确→`queued`；仍不清晰→追加问题并回 `clarifying`（轮次满保持 paused）；
+  失败→保持 paused 并回复具体原因；无任务→`没有可重试的开发任务。`
+
+验证（受控应用；fake QQ transport + 注入 LLM fetch）：
+
+- `npx tsc -p tsconfig.json --noEmit`：EXIT 0。
+- `node --test --test-concurrency=1 server/test/65-dev-intake.test.ts server/test/66-dev-jobs.test.ts server/test/67-dev-runner.test.ts`：
+  **47/47 pass，0 fail**（65 单文件 14/14，66+67 合计 33/33）。
+- 新增用例：首次截断→重试一次入队且两次 `max_tokens=100000`；两次不可解析→paused + 格式异常提示 +
+  事件 rawPreview/length；多对象/代码块取第一个完整对象且不重试；`/dev 重试` 用已存问答重新入队 + 5 种变体解析；HTTP 500 不触发格式重试。
+- 证据：`artifacts/e2e/dev-intake-retry/20261107T035103Z/`（`tsc.log` / `node-test.log`）。
+
+部署后处置：live job #1 无需重答问题，部署后发 `/dev 重试` 即可用已存 3 个问答重新分析并入队；
+本次未重启线上服务、未改生产数据。
+
+## 39. Dev intake：新需求不再提问，按推荐默认定稿（2026-11-07）
+
+现场：开发助手对信息不全的新需求先回 3 个澄清问题（最多 2 轮、30 分钟超时），
+群主要先答问卷任务才入队；本次把新需求改为“推荐默认定稿”，直接排队。
+
+行为变更：
+
+- `services/dev/intake.ts`：新增 `DEV_DEFAULTS_SYSTEM_PROMPT`（“不要再向用户提问”、
+  六项 brief 必填、`questions=[]`、`clear=true`、默认假设写入 `brief.risk` /
+  `brief.outOfScope`），用于每个新 `开发`/`修复`/`/dev <需求>` 的首次分析。
+- 新 brief 直接创建为 `queued`（`clarify_round=0`、`clarify_expires_at=NULL`），
+  不写 `dev_job_questions`；回复 `已按推荐默认进入开发队列（任务 #N）。`
+- 模型仍返回 `clear=false` / brief 不完整 → 一次“补推荐默认”纠正重试；仍不可用 →
+  服务端安全默认 brief 入队（goal=requestText、current=按仓库现状实现、
+  expected=按需求完成改动，不破坏现有行为、acceptance=tsc 与相关测试通过、
+  outOfScope=不改未提及模块/不新增依赖/不做破坏性数据库变更、risk=需求信息不完整…），
+  整体风险“中”，记录 `analysis_defaults` 事件（含 error/contentLength/rawPreview）。
+- 首次调用即不可用（LLM 未启用/无 key/HTTP 失败）仍不建任务，保留原可操作提示；
+  `max_tokens=100000`、JSON 平衡扫描与一次纠正重试逻辑不变。
+- `/dev 重试`：对 `paused`（`analysis_unavailable`/`clarify_timeout`/无 error）任务复用
+  已存问答，无论模型输出是否可用都按推荐默认定稿并 `queued`、清空 error，记录
+  `analysis_retry`；同时恢复历史 `clarifying` 任务（任意轮次/是否超时）：不因该任务
+  自身是活跃任务而阻断，只有**其他**活跃任务会阻断；未答问题直接忽略、不追加，复用
+  已答问答定稿并 `queued`、清空 error/`clarify_expires_at`。live job #1 部署后可直接恢复。
+- 历史 `clarifying` 任务：继续接受原群主 `/dev <回答>`；答完全部已存问题后同样按推荐
+  默认定稿入队，不再追加问题、不再按轮次/超时暂停。也可直接 `/dev 重试` 跳过剩余问题。
+  澄清表/指令/超时清理保留，只是新 intake 不再产生 `clarifying`。
+- `services/qq/dev-command.ts`：`DEV_HELP_TEXT` 说明直接按推荐默认开工、无需回答问卷；
+  `/dev 重试` 保留。
+
+验证（受控应用；fake QQ transport + 注入 LLM fetch，未启动/重启线上服务）：
+
+- `npx tsc -p tsconfig.json --noEmit`：EXIT 0。
+- `node --test --test-concurrency=1 server/test/65-dev-intake.test.ts server/test/66-dev-jobs.test.ts server/test/67-dev-runner.test.ts`：
+  **47/47 pass，0 fail**（65 单文件 14/14；66 15/15；67 18/18）。
+- 新增/改写用例：`clear=false`+questions → `queued`、0 条问题、reply 含“推荐默认”；
+  两次非法 JSON → 服务端默认 brief 仍入队（brief 六项与 risk 断言 + `analysis_defaults`
+  rawPreview/length）；`/dev 重试` paused → 复用 QA 后按默认入队；历史 clarifying 回答后
+  入队且不追加问题；历史澄清超时仍可 paused；LLM 未启用/HTTP 失败仍不建任务；
+  截断 JSON 一次纠正入队且两次 `max_tokens=100000`。
+- 证据：`artifacts/e2e/dev-intake-defaults/20261107T043546Z/`（`tsc.log` / `node-test.log`）。
+
+## 40. Dev intake：`/dev 重试` 恢复历史 `clarifying` 任务（2026-11-07）
+
+现场：live job #1 仍停在 `clarifying`（第 2 轮，3 个问题未答），它是推荐默认策略上线前创建的。
+旧 `retryBrief()` 只认 `paused`，因此 `/dev 重试` 回 `没有可重试的开发任务`，无法在不重答问题的
+前提下恢复；而 `clarifying` 本身属于活跃状态，旧的全局活跃检查也会阻断重试。
+
+修复：
+
+- `services/dev/intake.ts`：`isRetryableJob()` 认为 `clarifying`（任意轮次/是否超时）与
+  `paused`（`analysis_unavailable` / `clarify_timeout` / 无 error）都可重试。
+- 活跃阻断改为 `active.id !== job.id`：正在重试的 `clarifying` 任务不算第二个任务；其他群/其他
+  活跃任务仍然阻断。
+- 复用 `buildQaContext()` 中已答问答，未答问题忽略；运行同一套推荐默认分析（含服务端默认
+  brief 回退），更新 brief/risk/title，清空 error 与 `clarify_expires_at`，
+  `clarifying -> queued`（或 `paused -> queued`），记录 `analysis_retry`，不追加问题。
+- 无任务回复更新为 `没有可重试的开发任务（暂停或历史澄清任务可重试）。`；`/dev 状态`
+  对超时澄清提示改用 `/dev 重试`。
+
+验证（受控应用；fake QQ transport + 注入 LLM fetch，未启动/重启线上服务）：
+
+- `npx tsc -p tsconfig.json --noEmit`：EXIT 0。
+- `node --test --test-concurrency=1 server/test/65-dev-intake.test.ts server/test/66-dev-jobs.test.ts server/test/67-dev-runner.test.ts`：
+  **49/49 pass，0 fail**。
+- 新增用例：历史 `clarifying`（含未答问题）`/dev 重试` → 同一 job `queued`、error/
+  `clarify_expires_at` 清空、问题数不变且未答问题保持未答、`analysis_retry.usedDefaults=true`；
+  其他群活跃任务仍阻断且不调用 LLM。
+- 独立验收场景（`artifacts/lead-acceptance/20261107T043941Z/scenario.mjs` h1–h3）：
+  **47/47 checks pass**，其中 h2（clarifying）/h3（已超时 clarifying）均恢复为 `queued`。
+- 证据：`artifacts/e2e/dev-intake-clarifying-retry/20261107T045354Z/`
+  （`tsc.log` / `node-test.log` / `acceptance-scenario.log`）。
+
+## 41. Dev 沙箱挂载顺序与前端构建产物策略修复（2026-11-07～08）
+
+线上任务 #1 报 `沙箱不可用：sandbox_unavailable`。根因不是主机能力缺失：生产服务无
+`TMPDIR`，job 目录位于 `/tmp/drama-tracker-dev/<id>`，而 `buildBwrapArgs()` 先 bind job 目录、
+之后才 `--tmpfs /tmp`，后挂的 tmpfs 遮蔽了先前 bind，bwrap `Can't chdir` 被误判为
+`sandbox_unavailable`。
+
+修复：
+
+- `services/dev/sandbox.ts`：`--tmpfs /tmp --dev /dev --proc /proc` 移到所有 bind 之前；
+  `BWRAP_FAILURE_PATTERN` 不再匹配裸 `bwrap:`（`Can't chdir`/`Can't execvp` 不再算沙箱不可用）；
+  新增 `sandboxReason` 透出真实 stderr，`agent.ts`/`runner.ts` 失败文案带真实原因。
+- `services/dev/policy.ts`：前端构建产物（`public/assets/**`、`public/index.html`、
+  `public/icons/**`、`public/manifest.webmanifest`）不计入源码 40 文件预算，单独上限 120，
+  超限报 `diff_too_many_generated_files`；产物仍走全部安全检查。
+- `services/dev/verify.ts`：复用 `isGeneratedAsset()`，构建产物不再被判“无法收窄 → L”，
+  仍触发 `tsc` + `build:web`（S 级）。
+- 测试：`70-dev-sandbox.test.ts` 新增挂载顺序/`/tmp` fixture/误判回归；`69-dev-policy.test.ts`
+  新增产物预算与验收选择用例。
+
+验证（真实生产 dev-agent 任务 + 独立验收）：
+
+- 任务 #2：沙箱 `exit=0`（约 20 分钟）后因 agent 提交 53 文件触发旧策略 `diff_too_many_files`。
+  证据：`artifacts/e2e/dev-sandbox-ui-task/20261107T095928Z/`。
+- 任务 #3（策略修复后）：沙箱 `exit=0`，diff 1 文件，`tsc`/`build:web` 通过，分支 `auto/3`
+  推送成功，因 live 工作区未提交改动按设计 `live_dirty` → `blocked`。
+  证据：`artifacts/e2e/dev-sandbox-ui-task-2/20261107T114053Z/`。
+- 独立验收：sandbox 修复 `artifacts/lead-acceptance/20261107T055247Z/`；产物预算
+  `artifacts/e2e/dev-policy-generated-assets/20261107T110308Z/`；验收选择器
+  `artifacts/lead-acceptance/20261107T233635Z-verify-assets/`（69+76 `22/22 pass`，dev 集合
+  `149/149 pass`，`tsc` exit 0）。
+- `auto/3`（`3a0095d`：开发任务取消二次确认）已 ff 合入 `main` 并推送；运行时不需重启，
+  新 `Settings` chunk 已生效。证据：`artifacts/ops/merge-auto3-20261107T230516Z/`。
+
+已知边界：
+
+- 构建产物按路径识别，不校验是否真由 `build:web` 生成；`public/` 下未匹配规则的路径
+  （如 `public/favicon.ico`）仍保守判 L。
+- `public/assets/../.env` 等归一化路径仍按禁止路径拒绝；`.//public/...` 形式在验收选择器里
+  会保守升 L（git 正常不产生该形态）。

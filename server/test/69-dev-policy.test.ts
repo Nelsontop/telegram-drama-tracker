@@ -18,6 +18,7 @@ import {
   isUnsafeMigrationSql,
   MAX_DIFF_FILES,
   MAX_DIFF_LINES,
+  MAX_GENERATED_FILES,
 } from '../src/services/dev/policy.ts';
 import { selectVerification } from '../src/services/dev/verify.ts';
 
@@ -282,6 +283,42 @@ test('verify：selectVerification 按 AGENTS §7.2 映射 S/M/L', () => {
   assert.equal(empty.level, 'L');
 });
 
+test('verify：仅构建产物（或含文档）按前端 S 验收，不判无法收窄', () => {
+  const mixed = selectVerification([
+    'web/src/pages/Settings.tsx',
+    ...Array.from({ length: 52 }, (_, index) => `public/assets/chunk-${index}.js`),
+  ]);
+  assert.equal(mixed.level, 'S');
+  assert.equal(mixed.buildWeb, true);
+  assert.ok(mixed.commands.some((command) => command.name === 'tsc'));
+  assert.ok(mixed.commands.some((command) => command.name === 'build-web'));
+  assert.equal(mixed.commands.some((command) => command.name === 'npm-test'), false);
+  assert.equal(mixed.reason.includes('无法收窄'), false);
+
+  const generatedOnly = selectVerification(['public/assets/x.js', 'public/index.html']);
+  assert.equal(generatedOnly.level, 'S');
+  assert.equal(generatedOnly.buildWeb, true);
+  assert.ok(generatedOnly.commands.some((command) => command.name === 'tsc'));
+  assert.ok(generatedOnly.commands.some((command) => command.name === 'build-web'));
+  assert.equal(generatedOnly.commands.some((command) => command.name === 'npm-test'), false);
+  assert.equal(generatedOnly.reason.includes('无法收窄'), false);
+
+  const generatedWithDocs = selectVerification([
+    'public/assets/x.js',
+    'docs/implementation/x.md',
+  ]);
+  assert.equal(generatedWithDocs.level, 'S');
+  assert.equal(generatedWithDocs.buildWeb, true);
+  assert.ok(generatedWithDocs.commands.some((command) => command.name === 'tsc'));
+  assert.ok(generatedWithDocs.commands.some((command) => command.name === 'build-web'));
+  assert.equal(generatedWithDocs.commands.some((command) => command.name === 'npm-test'), false);
+  assert.equal(generatedWithDocs.reason.includes('无法收窄'), false);
+
+  // Unknown/shared paths still escalate: build-output support must not soften them.
+  assert.equal(selectVerification(['server/src/unknown/module.ts']).level, 'L');
+  assert.equal(selectVerification(['server/src/app.ts']).level, 'L');
+});
+
 test('policy：密钥模式被拒绝且不回显内容', () => {
   const secrets = [
     '+const key = "sk-abcdefgh12345678";',
@@ -337,6 +374,76 @@ test('policy：diff 上限 40 文件 / 3000 行', () => {
 
   const okDiff = Array.from({ length: MAX_DIFF_LINES }, (_, index) => `+line ${index}`).join('\n');
   assert.equal(has({ files: ['server/src/foo.ts'], diffText: okDiff }, 'diff_too_large'), false);
+});
+
+/* -------------------------------------------------- generated build outputs */
+
+function generatedAssets(count: number): string[] {
+  return Array.from({ length: count }, (_, index) => `public/assets/chunk-${index}.js`);
+}
+
+test('policy：构建产物不占用源码 40 文件上限', () => {
+  const result = evaluateDiff({
+    files: ['web/src/pages/Settings.tsx', ...generatedAssets(60)],
+    diffText: '',
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.violations.includes('diff_too_many_files'), false);
+  assert.equal(result.violations.includes('diff_too_many_generated_files'), false);
+
+  // Boundary: exactly MAX_GENERATED_FILES build outputs still pass.
+  const atLimit = evaluateDiff({
+    files: ['web/src/pages/Settings.tsx', ...generatedAssets(MAX_GENERATED_FILES)],
+    diffText: '',
+  });
+  assert.equal(atLimit.ok, true, JSON.stringify(atLimit));
+});
+
+test('policy：构建产物超过独立上限报 diff_too_many_generated_files', () => {
+  const result = evaluateDiff({
+    files: ['web/src/pages/Settings.tsx', ...generatedAssets(MAX_GENERATED_FILES + 1)],
+    diffText: '',
+  });
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.ok(result.violations.includes('diff_too_many_generated_files'));
+  assert.equal(result.violations.includes('diff_too_many_files'), false);
+  assert.ok(result.reasons.some((reason) => reason.includes(String(MAX_GENERATED_FILES))));
+});
+
+test('policy：public/index.html 计入构建产物而非源码', () => {
+  const docsAtLimit = Array.from({ length: MAX_DIFF_FILES }, (_, index) => `docs/f${index}.md`);
+  const withIndex = evaluateDiff({ files: [...docsAtLimit, 'public/index.html'], diffText: '' });
+  assert.equal(withIndex.ok, true, JSON.stringify(withIndex));
+  assert.equal(withIndex.violations.includes('diff_too_many_files'), false);
+
+  const docsOver = Array.from({ length: MAX_DIFF_FILES + 1 }, (_, index) => `docs/f${index}.md`);
+  const over = evaluateDiff({ files: [...docsOver, 'public/index.html'], diffText: '' });
+  assert.equal(over.ok, false, JSON.stringify(over));
+  assert.ok(over.violations.includes('diff_too_many_files'));
+});
+
+test('policy：构建产物路径归一化后才分类，且不绕过既有禁止规则', () => {
+  const withNoise = evaluateDiff({
+    files: [
+      'web/src/pages/Settings.tsx',
+      './/public/assets/chunk-0.js',
+      './public/index.html',
+      'public\\assets\\chunk-1.js',
+      'public/manifest.webmanifest',
+      'public/icons/icon-192.png',
+    ],
+    diffText: '',
+  });
+  assert.equal(withNoise.ok, true, JSON.stringify(withNoise));
+
+  // `./` and backslashes must not let a forbidden path skip the check.
+  assert.ok(has({ files: ['./.env'], diffText: '' }, 'forbidden_path'));
+  assert.ok(has({ files: ['public\\assets\\..\\.env'], diffText: '' }, 'forbidden_path'));
+  // Normalized (public/.env) still matches the `.env` rule; it must not be
+  // silently counted as a build output instead.
+  const escaped = evaluateDiff({ files: ['public/assets/../.env'], diffText: '' });
+  assert.equal(escaped.ok, false, JSON.stringify(escaped));
+  assert.ok(escaped.violations.some((code) => code.startsWith('forbidden_path:')));
 });
 
 test('policy：删除的行不计入新增密钥检测', () => {

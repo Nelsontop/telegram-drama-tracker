@@ -15,6 +15,8 @@ import { spawn } from 'node:child_process';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
+import { isGeneratedAsset } from './policy.ts';
+
 export type VerifyLevel = 'S' | 'M' | 'L';
 
 export interface VerifyCommand {
@@ -301,7 +303,11 @@ export function selectVerification(files: string[]): VerificationPlan {
   const fullSuitePath = normalized.find((file) =>
     FULL_SUITE_PATTERNS.some((pattern) => pattern.test(file)),
   );
-  const hasFrontend = normalized.some(isFrontend);
+  // `build:web` outputs only exist because the frontend changed, so they keep
+  // the frontend acceptance surface (tsc + build:web) even when the accompanying
+  // `web/src/**` edit is not part of the same diff.
+  const hasGeneratedAssets = normalized.some(isGeneratedAsset);
+  const hasFrontend = hasGeneratedAssets || normalized.some(isFrontend);
   if (fullSuitePath) {
     return {
       level: 'L',
@@ -318,7 +324,12 @@ export function selectVerification(files: string[]): VerificationPlan {
     const rule = MODULE_RULES.find((candidate) => candidate.pattern.test(file));
     if (rule) {
       if (!matchedRules.some((item) => item.id === rule.id)) matchedRules.push(rule);
-    } else if (!isTestFile(file) && !isFrontend(file) && !isDoc(file)) {
+    } else if (
+      !isTestFile(file) &&
+      !isFrontend(file) &&
+      !isDoc(file) &&
+      !isGeneratedAsset(file)
+    ) {
       unmatched.push(file);
     }
   }

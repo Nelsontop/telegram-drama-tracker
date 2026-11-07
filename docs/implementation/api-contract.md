@@ -307,7 +307,8 @@ React 19 + Vite，`web/` 目录，API 客户端统一放 `web/src/api.ts`（自�
 
 ## 10. Dev Agent（QQ 群主自动开发，Slice 1 + 2A + 2B）
 
-契约来源：`docs/implementation/qq-dev-agent-plan.md`。Slice 1 实现准入、任务状态机与澄清；
+契约来源：`docs/implementation/qq-dev-agent-plan.md`。Slice 1 实现准入、任务状态机与
+推荐默认定稿（新需求不再向群主提问，直接入队）；
 Slice 2A 实现**可注入执行器 + 独立 clone + diff 策略 + 确定性验收 + push 分支**；
 Slice 2B1/2B2 实现 bwrap 沙箱、模型凭据代理、真实 OpenCode 驱动、judge-loop 兜底与生产接线。
 **仍不实现** finalizer、自动合并/重启/push main（`autoMerge` 固定 false，Phase A 只出分支）。
@@ -347,8 +348,8 @@ process lost -> interrupted -> queued(有限重试) | failed
 终态（`succeeded`/`push_failed`/`deploy_failed`/`branch_ready`/`blocked`/`superseded`/
 `cancelled`/`timed_out`/`failed`/`paused`/`rolled_back`/`rollback_failed`）不可再迁移。
 `deploy_interrupted` 是可恢复状态（阻止新任务，重新验证健康后才能继续）。
-Slice 1 只产生 `received`/`clarifying`/`queued`/`paused`/`cancelled`；Slice 2A 产生
-`provisioning`/`running`/`testing`/`branch_ready`/`failed`/`timed_out`/`interrupted`；
+Slice 1 新 intake 只产生 `queued`（历史数据中的 `clarifying`/`paused`/`cancelled` 仍可读取和恢复）；
+Slice 2A 产生 `provisioning`/`running`/`testing`/`branch_ready`/`failed`/`timed_out`/`interrupted`；
 Slice 3A 扩展 `push_failed`/`deploy_failed`/`deploy_interrupted`；Slice 3B1 接上
 `testing → merging → restarting`（自动合并成功只到 `restarting`，重启/健康/push main 由
 finalizer 负责），预检失败落 `blocked`/`superseded`，finalizer 启动失败落 `deploy_failed`。
@@ -362,8 +363,8 @@ finalizer 负责），预检失败落 `blocked`/`superseded`，finalizer 启动�
 | `qqDevEnabled` | `false` | 总开关 |
 | `qqDevGroupAllowlist` | `[]` | 群白名单；**空 = 拒绝** |
 | `qqDevOwnerOpenIds` | `[]` | 群主白名单；**空 = 拒绝** |
-| `qqDevAutoMergeEnabled` | `false` | Phase B/C 自动合并总闸（false = 只出分支） |
-| `qqDevPhaseCEnabled` | `false` | true = Phase C（允许 M/L、additive migration、前端产物） |
+| `qqDevAutoMergeEnabled` | `false` | Phase B/C 自动合并总闸（false = 只出分支）；设置页可见标签为「自动上线」 |
+| `qqDevPhaseCEnabled` | `false` | true = Phase C（允许 M/L、additive migration、前端产物）；设置页可见标签为「大改动与迁移也自动上线」 |
 | `qqDevMaxRuntimeMinutes` | `60` | 执行 wall clock |
 | `qqDevDailyLimit` | `3` | 每群最近 24h 任务上限 |
 | `qqDevHourlyPerGroup` | `1` | 每群每小时任务上限 |
@@ -375,6 +376,10 @@ finalizer 负责），预检失败落 `blocked`/`superseded`，finalizer 启动�
 `PUT /api/settings` 校验：布尔/整数（范围见 `routes/settings.ts`）/字符串数组（≤200 项、单项 ≤128）；
 `GET /api/settings` 随 `AppSettings` 原样返回。
 
+设置页只改可见文案：`qqDevAutoMergeEnabled` 显示为「自动上线」，
+`qqDevPhaseCEnabled` 显示为「大改动与迁移也自动上线」；设置 key、事件 kind
+（`phase_c_required` / `auto_merge_disabled` / `branch_only`）与状态码均不变。
+
 ### 10.3 QQ 指令（不是 LLM intent）
 
 `server/src/services/qq/dev-command.ts` 纯函数解析，只有显式前缀进入 dev：
@@ -382,8 +387,9 @@ finalizer 负责），预检失败落 `blocked`/`superseded`，finalizer 启动�
 | 输入 | 动作 |
 | --- | --- |
 | `/dev <需求>` / `开发 <需求>` / `修复 <需求>` | `brief` |
-| `/dev <回答>`（该群有未超时 `clarifying` 任务） | `answer` |
+| `/dev <回答>`（该群有未超时的历史 `clarifying` 任务） | `answer` |
 | `/dev 状态`、`开发状态`、`/dev 进度` | `status` |
+| `/dev 重试`、`/dev 继续`、`/dev重试`、`/dev retry`、`/dev resume` | `retry` |
 | `/dev 停止`、`取消开发`、`/dev 取消` | `cancel` |
 | `/dev 帮助`、`开发帮助`、`/dev` | `help` |
 
@@ -409,28 +415,47 @@ finalizer 负责），预检失败落 `blocked`/`superseded`，finalizer 启动�
   （`findBlockingDevJob()`）→ 新 brief 固定回复
   `上一次自动上线未收尾，请先处理任务 #<id>。`，不创建任务。
 - 每群每小时 / 最近 24h 任务数超过设置。
-- LLM 未启用/无 key/调用失败 → 固定回复
-  `开发需求分析未启用或不可用，请先在设置中启用 LLM 后重试`，不猜测需求。
+- LLM 未启用/无 key/首次调用失败 → 固定回复
+  `开发需求分析未启用或不可用，请先在设置中启用 LLM 后重试`，不创建任务。
+  （模型已返回但输出不可用时不再拒绝，改走 §10.5 的服务端默认 brief。）
 
-### 10.5 澄清（G2）
+### 10.5 推荐默认定稿（G2）
 
 首次 `brief` 通过 `requestQqChatCompletion`（复用 `services/qq/llm.ts` 的配置、超时与
-测试注入 fetch）请求严格 JSON：
+测试注入 fetch）请求严格 JSON。系统提示为“开发需求定稿器”：**不再向用户提问**，
+缺失信息采用最合理的推荐默认值，并把默认假设写入 `brief.risk` / `brief.outOfScope`。
 
 ```json
-{"clear":true|false,"missing":["…"],"questions":["…"],"brief":{"goal":"","current":"","expected":"","acceptance":"","outOfScope":"","risk":""},"risk":"…"}
+{"clear":true,"missing":[],"questions":[],"brief":{"goal":"","current":"","expected":"","acceptance":"","outOfScope":"","risk":""},"risk":"…"}
 ```
 
-- `clear=true` 且六段 brief 全部非空 → `queued`（`clarify_round=0`）。
-- `clear=false` → `clarifying`，插入最多 3 个问题，`clarify_round=1`，
-  `clarify_expires_at = now + qqDevClarifyTimeoutMinutes`。
-- 只有同一 `(group_openid, member_openid)`（即任务 `requester_openid`）的群主可回答；
-  其他人收到“请等待群主回答开发澄清问题”，问题保持未答。
-- 回答必须用 `/dev` 前缀；`开发/修复` 前缀永远按新 brief 处理。
-- 每轮回答后重新分析；仍不清晰且 `clarify_round < qqDevMaxClarifyRounds` → 下一轮；
-  达到上限 → `paused`。
-- 超时后任意 dev 指令会把任务置 `paused` 并提示群主补充/重新发起。
-- 分析失败（补充轮）→ `paused`，不猜测。
+- 新 `brief` 只会产生 `queued`（`clarify_round=0`、`clarify_expires_at=NULL`），
+  不写 `dev_job_questions`；`questions` 必须为空、`clear` 必须为 true。
+- 模型返回 `clear=false` 或六段 brief 不完整 → 服务端追加“补推荐默认”纠正提示并
+  **只重试一次**；仍不可用 → 使用服务端安全默认 brief 入队：
+  `goal=requestText`、`current=按仓库现状实现`、
+  `expected=按需求完成改动，不破坏现有行为`、
+  `acceptance=npx tsc -p tsconfig.json --noEmit 与相关测试通过`、
+  `outOfScope=不改未提及的模块、不新增依赖、不做破坏性数据库变更`、
+  `risk=需求信息不完整，系统按推荐默认执行；如需调整请先停止任务再重新描述`，
+  整体风险为“中：需求信息不完整，系统按推荐默认执行”。
+- 用户回复固定为 `已按推荐默认进入开发队列（任务 #N）。`（模型直接定稿时为
+  `需求已明确，已加入开发队列（任务 #N）。`），不再列问题。
+- 历史 `clarifying` 任务（升级前创建）仍接受原群主带 `/dev` 前缀的回答；所有问题
+  答完后用同一套推荐默认定稿并 `queued`，不再追加问题、不再按轮次/超时暂停。
+- 分析请求 `max_tokens = 100000`（六段 brief + 问答上下文；900/2000 都曾在长上下文下截断；
+  请求值只是输出上限，provider/model 高于自身限制时可能 clamp 或拒绝，拒绝走 `HTTP nnn` 回复）。首次输出不是
+  可解析 JSON（无完整对象/截断）时，服务端追加一句「上一次输出不是合法 JSON（可能被
+  截断）…」并**只重试一次**；模型已返回但两次都不可用时使用上面的默认 brief 入队，
+  并在 `analysis_defaults` 事件记录 `error` / `contentLength` / `rawPreview`
+  （≤600 字、单行，不含 API Key）。首次调用即不可用（未启用/无 key/HTTP 失败）
+  仍不创建任务，回复按原因区分（未启用/无 key、超时、格式异常、`HTTP nnn`、其它）。
+- `/dev 重试`（兼容 `/dev 继续`、`/dev重试`、`/dev retry`、`/dev resume`）：
+  恢复本群最近一条 `paused`（error ∈ {`analysis_unavailable`, `clarify_timeout`, null}）
+  或历史 `clarifying`（任意轮次/是否超时）任务；历史 `clarifying` 任务不因自身是活跃任务
+  而被阻断，只有**其他**活跃任务会阻断。复用已存问答重新分析；未答问题直接忽略、不追加；
+  无论模型输出是否可用，都按同一套推荐默认定稿并 `queued`（清空 error 与
+  `clarify_expires_at`），记录 `analysis_retry`。无此类任务 → `没有可重试的开发任务。`。
 
 ### 10.6 HTTP（管理员会话；无公开路由）
 
@@ -459,9 +484,12 @@ finalizer 负责），预检失败落 `blocked`/`superseded`，finalizer 启动�
     `TRUNCATE`、疑似密钥（`sk-`、`gho_`、私钥、`APP_SESSION_SECRET`、QQ/LLM key）。
   - `branchOnly`：`services/qq/**`、`services/dev/**`、`routes/auth.ts`、`services/settings.ts`、
     `routes/settings.ts`、认证/权限、依赖、迁移。
-  - 上限：40 文件 / 3000 changed lines。
+  - 上限：源码/配置等普通文件 40 个 / 3000 changed lines；前端构建产物
+    （`public/assets/**`、`public/index.html`、`public/icons/**`、`public/manifest.webmanifest`）
+    单独预算 120 个，超限报 `diff_too_many_generated_files`。产物仍走禁止路径/依赖/迁移/密钥检查。
 - `services/dev/verify.ts`：`selectVerification(files)` 按 `AGENTS.md §7.2` 返回 S/M/L 与
-  `server/test/**` 列表；app.ts、db/index.ts、testing、迁移、package.json、未知路径 → L。
+  `server/test/**` 列表；构建产物（同上）不计未知路径，仍触发 tsc + `build:web`（S）；
+  app.ts、db/index.ts、testing、迁移、package.json、未知路径 → L。
   `runVerification({cwd,files,logDir,runner})` 在**全新 branch-tip clone** 上顺序执行：
   S/M `node --test --test-concurrency=1 <files>` + `npx tsc --noEmit`（前端改动再加
   `npm run build:web`）；L `npm test` + tsc +（前端）build:web。每命令 stdout/stderr 写入

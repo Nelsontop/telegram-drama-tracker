@@ -8,6 +8,8 @@
  *    auto-merge must never take it (protected path / risk surface).
  */
 
+import path from 'node:path';
+
 import type { DevDiffFile } from './git.ts';
 
 export type DevDiffEntry = string | DevDiffFile;
@@ -30,6 +32,26 @@ export interface EvaluateDiffResult {
 
 export const MAX_DIFF_FILES = 40;
 export const MAX_DIFF_LINES = 3000;
+/**
+ * `npm run build:web` (vite root `web`, `outDir: '../public'`, then
+ * `scripts/precompress-assets.mjs`) rewrites every hashed bundle plus gzip/br
+ * siblings on each build. One page edit can therefore produce dozens of files
+ * that are required for deployment (`public/` is tracked) but are not source
+ * changes, so they get their own budget instead of sharing the source cap.
+ */
+export const MAX_GENERATED_FILES = 120;
+
+/**
+ * Build outputs of `build:web`. Vite empties `public/` and copies `web/public`
+ * into it, so the icons/manifest are regenerated too; .gz/.br siblings from the
+ * precompress step live under `public/assets/` and are covered by the prefix.
+ */
+const GENERATED_PATH_PATTERNS: readonly RegExp[] = [
+  /^public\/assets(?:\/|$)/,
+  /^public\/index\.html$/,
+  /^public\/icons(?:\/|$)/,
+  /^public\/manifest\.webmanifest$/,
+];
 
 interface ProtectedRule {
   pattern: RegExp;
@@ -109,6 +131,29 @@ function normalizeFiles(files: DevDiffEntry[]): DevDiffFile[] {
   return files.map((file) =>
     typeof file === 'string' ? { path: file, status: 'modified' } : file,
   );
+}
+
+/**
+ * Repo-relative posix path used by every policy check. Git normally emits
+ * `a/b`, but `./`, `.//` and Windows separators must not let a path slip past
+ * the generated/forbidden classification.
+ */
+function normalizeRepoPath(filePath: string): string {
+  return path.posix.normalize(String(filePath ?? '').replace(/\\/g, '/'));
+}
+
+function isGeneratedPath(filePath: string): boolean {
+  return GENERATED_PATH_PATTERNS.some((pattern) => pattern.test(filePath));
+}
+
+/**
+ * Shared classifier for `build:web` outputs, normalizing the path first so
+ * `.//public/...` or backslash variants classify the same way here and in
+ * `evaluateDiff`. `verify.ts` imports this so generated assets are not treated
+ * as unclassifiable paths (which would escalate a frontend-only change to L).
+ */
+export function isGeneratedAsset(file: string): boolean {
+  return isGeneratedPath(normalizeRepoPath(file));
 }
 
 interface DiffLine {
@@ -257,10 +302,23 @@ export function evaluateDiff(input: EvaluateDiffInput): EvaluateDiffResult {
   };
 
   /* ---------------------------------------------------------------- limits */
-  if (files.length > MAX_DIFF_FILES) {
+  const entries = files.map((file) => ({
+    file,
+    repoPath: normalizeRepoPath(file.path),
+  }));
+  const sourceEntries = entries.filter((entry) => !isGeneratedPath(entry.repoPath));
+  const generatedEntries = entries.filter((entry) => isGeneratedPath(entry.repoPath));
+
+  if (sourceEntries.length > MAX_DIFF_FILES) {
     addViolation(
       'diff_too_many_files',
-      `改动文件 ${files.length} 个，超过上限 ${MAX_DIFF_FILES}`,
+      `源码/文档改动 ${sourceEntries.length} 个（不含构建产物），超过上限 ${MAX_DIFF_FILES}`,
+    );
+  }
+  if (generatedEntries.length > MAX_GENERATED_FILES) {
+    addViolation(
+      'diff_too_many_generated_files',
+      `构建产物 ${generatedEntries.length} 个，超过上限 ${MAX_GENERATED_FILES}`,
     );
   }
   const lines = changedLines(input.diffText);
@@ -270,8 +328,7 @@ export function evaluateDiff(input: EvaluateDiffInput): EvaluateDiffResult {
   }
 
   /* --------------------------------------------------------------- paths */
-  for (const file of files) {
-    const filePath = file.path.replace(/^\.\//, '');
+  for (const { file, repoPath: filePath } of entries) {
     if (FORBIDDEN_PATH_PATTERNS.some((pattern) => pattern.test(filePath))) {
       addViolation(`forbidden_path:${filePath}`, `禁止修改 ${filePath}`);
     }

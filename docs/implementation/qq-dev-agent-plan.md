@@ -6,6 +6,9 @@
 ## 1. 固定决策
 
 - 触发：`/dev`、`开发`、`修复` 前缀。
+- 恢复：`/dev 重试`（兼容 `/dev 继续` / `/dev重试` / `/dev retry` / `/dev resume`）对
+  `paused` 任务或历史 `clarifying` 任务用已存问答重新分析，无需重发需求或重答问题；
+  未答问题直接忽略，历史 `clarifying` 不因自身是活跃任务而被阻断。
 - 鉴权：开发功能独立白名单，双键 `(group_openid, member_openid)`，空 = 全部拒绝；`memberRole` 必须为 `owner`；`admin`/`member`/`unknown` 拒绝。
 - 看剧诉求：`想看/状态/选N/帮助` 走现有 workflow，不新增第 7 类 LLM intent。
 - 执行：独立 clone（不是共享 gitdir 的 worktree）+ `bwrap` 文件系统隔离，基于 `origin/main`，分支 `auto/<jobId>`。
@@ -48,6 +51,7 @@ process lost -> interrupted -> queued (bounded resume) | failed
 verifying -> pushing -> succeeded | push_failed
 restarting/verifying -> deploy_failed (无法恢复的部署失败；需人工)
 finalizer lost -> deploy_interrupted -> verifying | rolling_back
+paused -> clarifying | queued (仅 `/dev 重试` 恢复路径)
 ```
 
 `branch_ready` 是 Phase A（Slice 2A）的唯一成功终态：分支 `auto/<jobId>` 已推送，
@@ -110,14 +114,14 @@ Slice 3A 的部署终态（与内部状态区分）：
 
 - G0：开关打开；群 + owner openid 双键白名单命中；`memberRole=owner`；provider/appId 一致；显式前缀。
 - G1：消息幂等；全局仅 1 个活跃 job；每群每小时 1 个、每日 3 个；无 `push_failed`/`deploy_interrupted`/`rollback_failed` 待处理；live main 干净且等于 `origin/main`。
-- G2：LLM brief 必须包含目标/现状/期望/验收标准/范围外/风险；最多 3 问、2 轮、30 分钟；只有双键群主能回答；回答必须带 `/dev` 前缀。
+- G2：LLM brief 必须包含目标/现状/期望/验收标准/范围外/风险；**新需求不再向群主提问**，缺失信息由模型或服务端采用最合理的推荐默认值补全并写入 `brief.risk` / `brief.outOfScope`；只有历史 `clarifying` 任务仍接受双键群主带 `/dev` 前缀的回答。分析请求的输出上限为 `max_tokens=100000`（按需求设定；provider/model 高于自身限制时可能 clamp 或拒绝，拒绝走 `HTTP nnn` 错误回复）。
 - G3：`/goal` 冒烟通过或 judge loop 可用；sandbox 可用；node_modules 只读；模型凭据代理可用；60 分钟 wall clock；高风险需求默认 branch_only。
 
 ### 准出门槛
 
 - E0：agent 正常退出；无残留进程；新 commit；clone 干净；分支已 push。
 - E1：沙箱无越权访问/外联；无 push/systemctl/gh/sudo 成功；违规即 security_violation。
-- E2：diff 白名单；禁止依赖/删迁移/删列删表/密钥；diff 上限 40 文件、3000 行；protected path 强制 branch_only。
+- E2：diff 白名单；禁止依赖/删迁移/删列删表/密钥；diff 上限：源码/配置 40 文件、3000 行，前端构建产物单独上限 120（`diff_too_many_generated_files`）；protected path 强制 branch_only。
 - E3：在全新 clone 的 branch tip 上复跑；按 `AGENTS.md §7.2` 选 S/M/L；0 fail；`tsc` 0；前端 `build:web` 0；证据落盘。
 - E4：全局 merge 锁；live 干净；`live HEAD = origin/main = base_sha`；branch tip = E3 sha；`merge --ff-only`；迁移号无冲突。
 - E5：finalizer 用 `systemd-run --user --collect --no-block`；`stop -> reset-failed` 后重启；MainPID 变化；`/api/health` 的 `build.commit=head_sha`；`/api/health/ready.status='ready'` 且 database/frontendBuilt 为 true；schema 匹配；worker 心跳新鲜；90 秒内 `NRestarts <= 2`。
@@ -142,7 +146,7 @@ Slice 5。任何一档都不允许 app 进程内 push main/重启——只有 fi
 
 ## 6. 实现切片与写入范围
 
-### Slice 1：准入、状态机、澄清
+### Slice 1：准入、状态机、推荐默认定稿
 
 写入范围：
 
