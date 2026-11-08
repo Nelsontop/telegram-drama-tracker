@@ -13,10 +13,22 @@ interface RegisteredHandler {
 const handlers: RegisteredHandler[] = [];
 const workersDir = path.join(import.meta.dirname);
 
+/**
+ * Heartbeat cadence. The dev finalizer treats a heartbeat older than 60s as a
+ * dead process, but a healthy worker can legitimately spend longer than that
+ * inside one pass (multi-GB download, ffmpeg merge, source scan). The liveness
+ * interval below keeps `lastTickAt` fresh while such work is still in flight;
+ * a genuinely wedged process is caught by the `/api/health` HTTP probe, not by
+ * this timestamp.
+ */
+const HEARTBEAT_INTERVAL_MS = 15_000;
+
 let timer: ReturnType<typeof setInterval> | null = null;
+let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+let heartbeatIntervalOverrideMs: number | null = null;
 let pumping = false;
 let loaded = false;
-/** Last time a tick pass finished (health heartbeat for the dev finalizer). */
+/** Last time the worker process proved it was alive (health heartbeat). */
 let lastTickAt: string | null = null;
 
 /** Worker modules call this at import time (see server/src/workers/*.ts). */
@@ -36,9 +48,14 @@ export async function autoloadWorkers(): Promise<void> {
   }
 }
 
+/** Mark the worker process as alive (health heartbeat / dev finalizer gate). */
+export function touchWorkerHeartbeat(): void {
+  lastTickAt = new Date().toISOString();
+}
+
 export async function runTickOnce(): Promise<void> {
   if (handlers.length === 0) {
-    lastTickAt = new Date().toISOString();
+    touchWorkerHeartbeat();
     return;
   }
   for (const handler of handlers) {
@@ -53,7 +70,7 @@ export async function runTickOnce(): Promise<void> {
       });
     }
   }
-  lastTickAt = new Date().toISOString();
+  touchWorkerHeartbeat();
 }
 
 export interface WorkerHeartbeat {
@@ -69,9 +86,18 @@ export function resetWorkerHeartbeatForTests(): void {
   lastTickAt = null;
 }
 
+/** Test seam: shorten the liveness interval so tests need not wait 15s. */
+export function setWorkerHeartbeatIntervalForTests(ms: number | null): void {
+  heartbeatIntervalOverrideMs = ms;
+}
+
 export async function startWorkerLoop(intervalMs: number): Promise<void> {
   await autoloadWorkers();
   if (timer) return;
+  const heartbeatMs = Math.max(5, heartbeatIntervalOverrideMs ?? HEARTBEAT_INTERVAL_MS);
+  heartbeatTimer = setInterval(() => touchWorkerHeartbeat(), heartbeatMs);
+  // Liveness must never be what keeps a short-lived process alive (tests).
+  heartbeatTimer.unref?.();
   timer = setInterval(() => {
     if (pumping) return;
     pumping = true;
@@ -93,6 +119,8 @@ export async function startWorkerLoop(intervalMs: number): Promise<void> {
 export function stopWorkerLoop(): void {
   if (timer) clearInterval(timer);
   timer = null;
+  if (heartbeatTimer) clearInterval(heartbeatTimer);
+  heartbeatTimer = null;
 }
 
 export function registeredWorkerNames(): string[] {

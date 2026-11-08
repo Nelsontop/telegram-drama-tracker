@@ -7,7 +7,19 @@ import { createAdmin, createSession } from '../src/auth/store.ts';
 import { getDb } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
 import { replaceSubscriptionMissing, subscriptionMissing } from '../src/services/catalog.ts';
+import type { IncidentInput } from '../src/services/incident.ts';
+import {
+  activeLeaseRenewTimersForTests,
+  setLeaseRenewIntervalForTests,
+} from '../src/services/download.ts';
 import { updateSettings } from '../src/services/settings.ts';
+import {
+  awaitDownloadWorkerIdle,
+  downloadTick,
+  downloadWorkerInFlight,
+  resetDownloadWorkerDepsForTests,
+  setDownloadWorkerDepsForTests,
+} from '../src/workers/download-worker.ts';
 import {
   createTestApp,
   listFileFacts,
@@ -667,6 +679,176 @@ test('VS04/task14: 网络重试超过独立上限 → failed(attempts_exhausted)
   } finally {
     if (previous === undefined) delete process.env.DOWNLOAD_MAX_NETWORK_RETRIES;
     else process.env.DOWNLOAD_MAX_NETWORK_RETRIES = previous;
+    await scene.close();
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* Worker pump: a long download must not block the shared tick         */
+/* ------------------------------------------------------------------ */
+
+async function expectResolvesQuickly(pending: Promise<unknown>, label: string): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      pending,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(label)), 1000);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function stubWorkerDeps(): {
+  isMaintenanceActive: () => boolean;
+  ensureStartupReconcile: () => Promise<void>;
+  reclaimExpiredLeases: () => Promise<number>;
+  promoteWaitingTasks: () => Promise<{ network: number; auth: number; storage: number; awaitingManual: number }>;
+  owner: () => string;
+  now: () => Date;
+} {
+  return {
+    isMaintenanceActive: () => false,
+    ensureStartupReconcile: async () => undefined,
+    reclaimExpiredLeases: async () => 0,
+    promoteWaitingTasks: async () => ({ network: 0, auth: 0, storage: 0, awaitingManual: 0 }),
+    owner: () => 'test-owner',
+    now: () => new Date('2026-01-01T00:00:00.000Z'),
+  };
+}
+
+test('worker pump：download tick 立即返回，同一时刻只领取一个任务', async () => {
+  let calls = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  setDownloadWorkerDepsForTests({
+    ...stubWorkerDeps(),
+    claimAndProcessOne: async () => {
+      calls += 1;
+      if (calls === 1) await gate;
+      return null;
+    },
+  });
+  try {
+    await expectResolvesQuickly(downloadTick(), 'download tick blocked on claimAndProcessOne');
+    assert.equal(calls, 1);
+    assert.equal(downloadWorkerInFlight(), true, 'claim must still be running in background');
+
+    // A second tick while the first claim is unresolved must not claim again.
+    await downloadTick();
+    assert.equal(calls, 1, 'concurrent tick must not claim a second task');
+
+    release();
+    await awaitDownloadWorkerIdle();
+    assert.equal(downloadWorkerInFlight(), false);
+
+    // After the background run settles the next tick may claim again.
+    await downloadTick();
+    assert.equal(calls, 2);
+    await awaitDownloadWorkerIdle();
+    assert.equal(downloadWorkerInFlight(), false);
+  } finally {
+    resetDownloadWorkerDepsForTests();
+  }
+});
+
+test('worker pump：后台领取抛错 → 上报 download incident 且无未处理 rejection', async () => {
+  const incidents: IncidentInput[] = [];
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown): void => {
+    unhandled.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandled);
+  setDownloadWorkerDepsForTests({
+    ...stubWorkerDeps(),
+    claimAndProcessOne: async () => {
+      throw new Error('claim boom');
+    },
+    reportIncident: (input) => {
+      incidents.push(input);
+    },
+  });
+  try {
+    await downloadTick();
+    await awaitDownloadWorkerIdle();
+    assert.equal(incidents.length, 1, 'one incident per failed background claim');
+    assert.equal(incidents[0]?.kind, 'incident.worker_tick_failed');
+    assert.equal(incidents[0]?.title, '下载任务异常');
+    assert.equal(incidents[0]?.context?.worker, 'download');
+    assert.match((incidents[0]?.error as Error).message, /claim boom/);
+    assert.equal(downloadWorkerInFlight(), false);
+
+    // Let any stray rejection surface before asserting there is none.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    resetDownloadWorkerDepsForTests();
+  }
+});
+
+test('download：无进度回调时租约仍被定时续期，取消后清理定时器', async () => {
+  const content = video(1, 256 * 1024);
+  const scene = await createScene([
+    {
+      messageKey: '601',
+      attachmentKey: 'att-lease-renew',
+      fileName: 'ep01.mp4',
+      text: '第1集 1080p',
+      content,
+    },
+  ]);
+  setLeaseRenewIntervalForTests(20);
+  try {
+    const created = await scene.api.post(
+      `/api/candidates/${scene.candidateIds['att-lease-renew']}/download`,
+    );
+    const taskId = created.body.task.id as number;
+    // Slow chunks but no progress callbacks during each delay, so only the
+    // independent renewal timer can keep the lease alive.
+    await scene.setFaults({ downloadChunkDelayMs: 200 });
+
+    const tickPromise = scene.api.post('/api/_test/tick');
+    const leaseOf = (): string | null => {
+      const row = getDb()
+        .prepare('SELECT lease_expires_at FROM download_tasks WHERE id = ?')
+        .get(taskId) as { lease_expires_at: string | null } | undefined;
+      return row?.lease_expires_at ?? null;
+    };
+    await waitFor(
+      async () => {
+        const row = getDb()
+          .prepare('SELECT state FROM download_tasks WHERE id = ?')
+          .get(taskId) as { state: string } | undefined;
+        return row?.state === 'downloading';
+      },
+      { timeoutMs: 3000, label: 'task downloading' },
+    );
+    const before = leaseOf();
+    assert.ok(before);
+    const renewed = await waitFor(
+      async () => {
+        const current = leaseOf();
+        return current && Date.parse(current) > Date.parse(before) ? current : null;
+      },
+      { timeoutMs: 3000, label: 'lease renewed without progress' },
+    );
+    assert.ok(Date.parse(renewed) > Date.parse(before));
+
+    const cancel = await scene.api.post(`/api/tasks/${taskId}/cancel`);
+    assert.equal(cancel.status, 202, JSON.stringify(cancel.body));
+    await tickPromise;
+
+    assert.equal(activeLeaseRenewTimersForTests(), 0, 'renewal timer must be cleared on cancel');
+    const finished = await scene.api.get(`/api/tasks/${taskId}`);
+    assert.equal(finished.body.task.state, 'cancelled');
+    assert.deepEqual(await listFileFacts(scene.t.mediaDir), []);
+  } finally {
+    setLeaseRenewIntervalForTests(null);
     await scene.close();
   }
 });

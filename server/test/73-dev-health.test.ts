@@ -17,11 +17,15 @@ import {
   getBuildCommit,
   resetBuildInfoCacheForTests,
 } from '../src/services/build-info.ts';
-import { createTestApp } from '../src/testing/harness.ts';
+import { createTestApp, waitFor } from '../src/testing/harness.ts';
 import {
   getWorkerHeartbeat,
+  registerTickHandler,
   resetWorkerHeartbeatForTests,
   runTickOnce,
+  setWorkerHeartbeatIntervalForTests,
+  startWorkerLoop,
+  stopWorkerLoop,
 } from '../src/workers/registry.ts';
 
 const GIT_ENV = {
@@ -145,5 +149,42 @@ test('build-info：没有 git / 不是仓库时返回 null 且不抛错', async 
     else process.env.APP_BUILD_COMMIT = previousCommit;
     resetBuildInfoCacheForTests();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('worker 心跳：handler 长时间不返回时 lastTickAt 仍按 liveness 周期推进', async () => {
+  const t = await createTestApp({ telegramReady: true });
+  resetWorkerHeartbeatForTests();
+  setWorkerHeartbeatIntervalForTests(20);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  registerTickHandler('heartbeat-hang-test', () => gate);
+  let tickPromise: Promise<void> | null = null;
+  try {
+    // Long tick interval: the only thing that can refresh the heartbeat during
+    // the hanging pass is the independent liveness timer.
+    await startWorkerLoop(60_000);
+    tickPromise = runTickOnce();
+    const first = await waitFor(async () => getWorkerHeartbeat().lastTickAt, {
+      timeoutMs: 3000,
+      label: 'initial heartbeat',
+    });
+    const advanced = await waitFor(
+      async () => {
+        const current = getWorkerHeartbeat().lastTickAt;
+        return current && Date.parse(current) > Date.parse(first) ? current : null;
+      },
+      { timeoutMs: 3000, label: 'heartbeat advanced while handler hangs' },
+    );
+    assert.ok(Date.parse(advanced) > Date.parse(first));
+  } finally {
+    stopWorkerLoop();
+    release();
+    if (tickPromise) await tickPromise;
+    setWorkerHeartbeatIntervalForTests(null);
+    resetWorkerHeartbeatForTests();
+    await t.close();
   }
 });

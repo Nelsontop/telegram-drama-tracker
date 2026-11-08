@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { getConfig, getAdapter } from '../runtime.ts';
 import { MockTelegramAdapter, type MockFaults } from '../adapters/mock.ts';
 import { runTickOnce } from '../workers/registry.ts';
+import { awaitDownloadWorkerIdle } from '../workers/download-worker.ts';
 import { errors } from '../lib/errors.ts';
 
 /**
@@ -46,6 +47,10 @@ export function register(app: FastifyInstance): void {
 
   app.post('/api/_test/tick', async () => {
     await runTickOnce();
+    // Production ticks return as soon as a download is handed to the
+    // background; controlled E2E scripts expect one request to have processed
+    // the claimed task, so the test route drains it explicitly.
+    await awaitDownloadWorkerIdle();
     return { ok: true };
   });
 

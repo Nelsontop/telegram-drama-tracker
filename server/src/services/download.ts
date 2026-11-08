@@ -26,6 +26,26 @@ export const DEFAULT_RETRY_BACKOFF_MS = 10_000;
 const PROGRESS_THROTTLE_MS = 150;
 const LEASE_RENEW_MS = 10_000;
 
+/**
+ * The worker pump no longer waits for a download, so reclaim-expired-leases
+ * runs on every tick. A download without progress callbacks (stalled network,
+ * slow mirror) would then lose its lease mid-flight and be claimed twice.
+ * This timer is independent of `onProgress` and keeps the lease fresh for the
+ * whole download phase.
+ */
+let leaseRenewIntervalOverrideMs: number | null = null;
+let activeLeaseRenewTimers = 0;
+
+/** Test seam: shorten the renewal cadence (defaults to 10s). */
+export function setLeaseRenewIntervalForTests(ms: number | null): void {
+  leaseRenewIntervalOverrideMs = ms;
+}
+
+/** Test seam: how many renewal timers are currently alive. */
+export function activeLeaseRenewTimersForTests(): number {
+  return activeLeaseRenewTimers;
+}
+
 export interface CandidateRow {
   id: number;
   subscription_id: number;
@@ -426,6 +446,18 @@ export async function processTask(task: TaskRow, options: ProcessOptions): Promi
     const controller = new AbortController();
     let lastProgressWrite = 0;
     let lastLeaseRenew = Date.now();
+    // Independent of progress: fires even when the adapter reports nothing.
+    // A renewal failure must not crash the process from a timer callback; the
+    // lease-expiry recovery path is the existing fallback for a lost lease.
+    const leaseTimer = setInterval(() => {
+      try {
+        queue.renewLease(task.id, task.generation, leaseMs);
+      } catch {
+        /* lease will be reclaimed if it truly expires */
+      }
+    }, leaseRenewIntervalOverrideMs ?? LEASE_RENEW_MS);
+    leaseTimer.unref?.();
+    activeLeaseRenewTimers += 1;
 
     const onProgress = (bytes: number, totalBytes: number | null): void => {
       const nowMs = Date.now();
@@ -465,6 +497,10 @@ export async function processTask(task: TaskRow, options: ProcessOptions): Promi
       }
       await finalizeFailure(task, attempt.id, stagedFile, classifyDownloadError(error));
       return;
+    } finally {
+      // Every download exit (success / failure / cancel / throw) stops renewal.
+      clearInterval(leaseTimer);
+      activeLeaseRenewTimers -= 1;
     }
   }
 
