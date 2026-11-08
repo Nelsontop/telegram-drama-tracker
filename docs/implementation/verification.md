@@ -2026,3 +2026,12 @@ remote + 临时 SQLite；健康服务器读取 repo `health.json` 与 `git rev-p
   （如 `public/favicon.ico`）仍保守判 L。
 - `public/assets/../.env` 等归一化路径仍按禁止路径拒绝；`.//public/...` 形式在验收选择器里
   会保守升 L（git 正常不产生该形态）。
+
+## 2026-11-08 worker 泵与预检 resync
+
+- 缺陷 A：`workers/registry.ts` 串行 await handler，`download-worker` 的 tick 会等整个下载结束，导致 `worker.lastTickAt` 冻结（实测 31 分钟）、dev 任务饿死、finalizer 60s 心跳门槛误判并可能回滚自动上线。
+- 修复 A（`af23351`）：下载 tick 后台化（`inFlight` 单飞 + `void claimAndProcessOne` + incident 上报）；下载阶段每 10s 无条件续租；registry 增加 15s liveness 心跳（进程存活语义，真卡死由 `/api/health` 兜底）。
+- 缺陷 B：预检发现 `origin/main != baseSha` 时直接 `superseded`（任务 #5），分支只能人工处理。
+- 修复 B（`394f032`）：resync —— 先把 `origin/main` 以 `--no-ff` 合入任务分支；冲突则 `resync_conflict` → `blocked` 保留分支；以新主线为 base 重算 diff/策略/验收计划，复验通过后推送新 tip 并 ff 合并 main；最多 2 轮，仍前进才 `superseded`。
+- 事件：`resync_start` / `resync_merge` / `resync_conflict` / `resync_merge_failed` / `resync_verify` / `resync_verify_failed`。
+- 证据：`artifacts/lead-acceptance/2026-11-08-worker-pump*`、`2026-11-08-dev-resync*`。
