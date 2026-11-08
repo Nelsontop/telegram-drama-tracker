@@ -17,6 +17,7 @@ const PRIMARY_NAV: ReadonlyArray<NavItem> = [
 ];
 
 const MANAGE_NAV: ReadonlyArray<NavItem> = [
+  { to: '/dev-tasks', label: '开发任务', icon: 'sparkle' },
   { to: '/sources', label: '来源', icon: 'sources' },
   { to: '/inventory', label: '媒体库', icon: 'inventory' },
   { to: '/backup', label: '备份', icon: 'backup' },

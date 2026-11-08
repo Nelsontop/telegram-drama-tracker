@@ -5,6 +5,7 @@
  * Nothing here starts a process, touches git or writes outside the database.
  */
 
+import { randomUUID } from 'node:crypto';
 import { all, get, run, transaction } from '../../db/index.ts';
 import { errors } from '../../lib/errors.ts';
 import { nowIso, safeJsonParse } from '../../lib/util.ts';
@@ -152,6 +153,37 @@ export function createJob(input: CreateDevJobInput): CreateDevJobResult {
   return { job: mapRow(row), created };
 }
 
+export interface CreateWebDevJobInput {
+  title: string;
+  requestText: string;
+  brief?: DevBrief | null;
+  risk?: string | null;
+  /** Admin username behind the web session; used only for audit fields. */
+  createdBy?: string | null;
+}
+
+/**
+ * Create a job from the admin web UI. Web jobs have no QQ group/message, so the
+ * idempotency key is generated per submission and the requester role is fixed
+ * to `admin`. The job starts `queued` so the existing dev worker picks it up
+ * without any new execution path.
+ */
+export function createWebJob(input: CreateWebDevJobInput): DevJob {
+  const result = createJob({
+    groupOpenId: 'web',
+    requesterOpenid: String(input.createdBy ?? '').trim() || 'admin',
+    requesterRole: 'admin',
+    sourceMessageId: `web:${randomUUID()}`,
+    title: input.title,
+    requestText: input.requestText,
+    status: 'queued',
+    brief: input.brief ?? null,
+    risk: input.risk ?? null,
+  });
+  recordEvent(result.job.id, 'web_created', '已从管理后台创建开发任务');
+  return result.job;
+}
+
 export function getJob(id: number): DevJob | null {
   const row = rowById(id);
   return row ? mapRow(row) : null;
@@ -160,6 +192,8 @@ export function getJob(id: number): DevJob | null {
 export interface ListDevJobsOptions {
   status?: DevJobStatus;
   groupOpenId?: string;
+  /** Case-insensitive substring match on title/request text. */
+  q?: string;
   limit?: number;
   offset?: number;
 }
@@ -179,6 +213,12 @@ export function listJobs(options: ListDevJobsOptions = {}): ListDevJobsResult {
   if (options.groupOpenId) {
     where.push('group_openid = ?');
     params.push(options.groupOpenId);
+  }
+  const q = String(options.q ?? '').trim();
+  if (q !== '') {
+    where.push('(title LIKE ? OR request_text LIKE ?)');
+    const pattern = `%${q}%`;
+    params.push(pattern, pattern);
   }
   const clause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
   const totalRow = get<{ n: number }>(
@@ -303,6 +343,115 @@ export function cancelJob(jobId: number, reason = 'cancelled'): DevJob {
     throw errors.conflict('开发任务已结束，无需取消', { status: job.status });
   }
   return transition(jobId, 'cancelled', { error: reason });
+}
+
+/* ---------------------------------------------------- admin web controls */
+
+/**
+ * Pause an actively running job. The conditional UPDATE is the idempotency
+ * guard: two concurrent clicks cannot both record a pause, and a job that
+ * already left `running` gets `409` instead of a stale status overwrite.
+ *
+ * Executor stop/abort is intentionally out of scope (task #4 boundary); this
+ * only owns the control-plane status, exactly like the existing web cancel.
+ */
+export function pauseJob(jobId: number): DevJob {
+  const job = getJob(jobId);
+  if (!job) throw errors.notFound('开发任务不存在');
+  if (job.status !== 'running') {
+    throw errors.conflict('仅运行中的开发任务可以暂停', { status: job.status });
+  }
+  const stamp = nowIso();
+  const result = run(
+    `UPDATE dev_jobs
+        SET status = 'paused', error = NULL, finished_at = ?, updated_at = ?
+      WHERE id = ? AND status = 'running'`,
+    stamp,
+    stamp,
+    jobId,
+  );
+  if (result.changes !== 1) {
+    const latest = getJob(jobId);
+    if (!latest) throw errors.notFound('开发任务不存在');
+    throw errors.conflict('开发任务状态已变化，请刷新后重试', {
+      from: latest.status,
+      to: 'paused',
+    });
+  }
+  recordEvent(jobId, 'paused', '任务已从管理后台暂停', { from: 'running' });
+  return getJob(jobId) as DevJob;
+}
+
+/**
+ * Requeue a failed or paused job for another executor attempt. Only one of two
+ * concurrent clicks can flip the row, so no duplicate execution is queued.
+ */
+export function retryJob(jobId: number): DevJob {
+  const job = getJob(jobId);
+  if (!job) throw errors.notFound('开发任务不存在');
+  if (job.status !== 'failed' && job.status !== 'paused') {
+    throw errors.conflict('仅失败或已暂停的开发任务可以重试', { status: job.status });
+  }
+  const stamp = nowIso();
+  const result = run(
+    `UPDATE dev_jobs
+        SET status = 'queued', error = NULL, finished_at = NULL,
+            lease_owner = NULL, lease_expires_at = NULL, heartbeat_at = NULL,
+            attempt = attempt + 1, updated_at = ?
+      WHERE id = ? AND status IN ('failed', 'paused')`,
+    stamp,
+    jobId,
+  );
+  if (result.changes !== 1) {
+    const latest = getJob(jobId);
+    if (!latest) throw errors.notFound('开发任务不存在');
+    throw errors.conflict('开发任务状态已变化，请刷新后重试', {
+      from: latest.status,
+      to: 'queued',
+    });
+  }
+  const fresh = getJob(jobId) as DevJob;
+  recordEvent(jobId, 'retry', '任务已重新排队', { attempt: fresh.attempt });
+  return fresh;
+}
+
+/** Statuses a web delete must never touch: a worker or finalizer still owns them. */
+const DELETE_BLOCKED_STATUSES: readonly DevJobStatus[] = [
+  'provisioning',
+  'running',
+  'testing',
+  'merging',
+  'restarting',
+  'verifying',
+  'pushing',
+  'rolling_back',
+  'push_failed',
+  'rollback_failed',
+  'deploy_interrupted',
+];
+
+/**
+ * Delete a job that no worker owns. Queued/clarifying rows are allowed because
+ * nothing has started; executing and unreconciled deploy rows are refused.
+ */
+export function deleteJob(jobId: number): DevJob {
+  const job = getJob(jobId);
+  if (!job) throw errors.notFound('开发任务不存在');
+  if (DELETE_BLOCKED_STATUSES.includes(job.status)) {
+    throw errors.conflict('开发任务仍在执行或等待人工处理，不能删除', { status: job.status });
+  }
+  const placeholders = DELETE_BLOCKED_STATUSES.map(() => '?').join(', ');
+  const result = run(
+    `DELETE FROM dev_jobs WHERE id = ? AND status NOT IN (${placeholders})`,
+    jobId,
+    ...DELETE_BLOCKED_STATUSES,
+  );
+  if (result.changes !== 1) {
+    const latest = getJob(jobId);
+    if (!latest) throw errors.notFound('开发任务不存在');
+    throw errors.conflict('开发任务状态已变化，请刷新后重试', { status: latest.status });
+  }
+  return job;
 }
 
 /* ------------------------------------------------------------ clarification */
@@ -448,10 +597,15 @@ export function updatePlanningFields(
     clarifyRound?: number;
     clarifyExpiresAt?: string | null;
     title?: string;
+    requestText?: string;
   },
 ): void {
   const sets: string[] = [];
   const params: (string | number | null)[] = [];
+  if (patch.requestText !== undefined) {
+    sets.push('request_text = ?');
+    params.push(patch.requestText);
+  }
   if (patch.brief !== undefined) {
     sets.push('brief_json = ?');
     params.push(briefJson(patch.brief));
@@ -477,6 +631,30 @@ export function updatePlanningFields(
   params.push(nowIso());
   params.push(jobId);
   run(`UPDATE dev_jobs SET ${sets.join(', ')} WHERE id = ?`, ...params);
+}
+
+export interface UpdateDevJobContentInput {
+  title?: string;
+  requestText?: string;
+  brief?: DevBrief | null;
+  risk?: string | null;
+}
+
+/** Admin edit of descriptive fields; status/execution columns stay untouched. */
+export function updateJobContent(jobId: number, patch: UpdateDevJobContentInput): DevJob {
+  const job = getJob(jobId);
+  if (!job) throw errors.notFound('开发任务不存在');
+  if (
+    patch.title === undefined &&
+    patch.requestText === undefined &&
+    patch.brief === undefined &&
+    patch.risk === undefined
+  ) {
+    return job;
+  }
+  updatePlanningFields(jobId, patch);
+  recordEvent(jobId, 'updated', '任务内容已从管理后台更新');
+  return getJob(jobId) as DevJob;
 }
 
 /* ------------------------------------------------------- Slice 2A execution */

@@ -33,6 +33,9 @@ const BackupPage = lazy(() =>
 const SettingsPage = lazy(() =>
   import('./pages/Settings.tsx').then((module) => ({ default: module.SettingsPage })),
 );
+const DevTasksPage = lazy(() =>
+  import('./pages/DevTasks.tsx').then((module) => ({ default: module.DevTasksPage })),
+);
 
 type BootState =
   | { phase: 'loading' }
@@ -46,6 +49,7 @@ function routeTitle(path: string): string {
   if (path === '/library') return '追剧库';
   if (path.startsWith('/dramas/')) return '剧集详情';
   if (path === '/tasks') return '任务';
+  if (path === '/dev-tasks') return '开发任务';
   if (path === '/sources') return '来源';
   if (path === '/inventory') return '媒体库';
   if (path === '/backup') return '备份';
@@ -62,6 +66,7 @@ function RouteContent({ path }: { path: string }) {
     return <NotFoundPage />;
   }
   if (path === '/tasks') return <TasksPage />;
+  if (path === '/dev-tasks') return <DevTasksPage />;
   if (path === '/sources') return <SourcesPage />;
   if (path === '/inventory') return <InventoryPage />;
   if (path === '/backup') return <BackupPage />;

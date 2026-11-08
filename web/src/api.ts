@@ -19,12 +19,15 @@ import type {
   CoverageHint,
   CoverageRecomputeResponse,
   DevBriefDTO,
+  DevJobCreatePayload,
   DevJobDetailResponse,
   DevJobDTO,
   DevJobEventDTO,
   DevJobListResponse,
+  DevJobLogsResponse,
   DevJobQuestionDTO,
   DevJobStatus,
+  DevJobUpdatePayload,
   DiagnosticsDTO,
   DramaCreatePayload,
   DramaDTO,
@@ -1231,8 +1234,29 @@ function normaliseDevJob(value: unknown): DevJobDTO | null {
   };
 }
 
+function normaliseDevLogs(value: unknown, jobId: number): DevJobLogsResponse {
+  const record = asRecord(value);
+  const rawLines = asArray(record.lines)
+    .map((line) => (typeof line === 'string' ? line : ''))
+    .filter((line) => line !== '');
+  const text = asString(record.text) ?? rawLines.join('\n');
+  const lines = rawLines.length > 0 ? rawLines : text === '' ? [] : text.split(/\r?\n/);
+  return {
+    jobId: asNumber(record.jobId) ?? jobId,
+    files: asArray(record.files)
+      .map((file) => (typeof file === 'string' ? file : ''))
+      .filter((file) => file !== ''),
+    lines,
+    text,
+    empty: asBoolean(record.empty) ?? lines.length === 0,
+    truncated: asBoolean(record.truncated) ?? false,
+    updatedAt: asNullableString(record.updatedAt),
+  };
+}
+
 interface ListDevJobsQuery {
   status?: string;
+  q?: string;
   limit?: number;
   offset?: number;
 }
@@ -1240,7 +1264,12 @@ interface ListDevJobsQuery {
 async function listDevJobs(query: ListDevJobsQuery = {}): Promise<DevJobListResponse> {
   const data = await request<unknown>(
     'GET',
-    `/api/dev/jobs${buildQuery({ status: query.status, limit: query.limit, offset: query.offset })}`,
+    `/api/dev/jobs${buildQuery({
+      status: query.status,
+      q: query.q,
+      limit: query.limit,
+      offset: query.offset,
+    })}`,
   );
   const record = asRecord(data);
   const jobs = asArray(record.jobs)
@@ -1270,6 +1299,50 @@ async function cancelDevJob(id: number): Promise<DevJobDTO> {
   const job = normaliseDevJob(asRecord(data).job ?? data);
   if (!job) throw new ApiError(0, 'bad_response', '取消开发任务的响应格式异常');
   return job;
+}
+
+async function createDevJob(payload: DevJobCreatePayload): Promise<DevJobDTO> {
+  const data = await request<unknown>('POST', '/api/dev/jobs', payload);
+  const job = normaliseDevJob(asRecord(data).job ?? data);
+  if (!job) throw new ApiError(0, 'bad_response', '创建开发任务的响应格式异常');
+  return job;
+}
+
+async function updateDevJob(id: number, payload: DevJobUpdatePayload): Promise<DevJobDTO> {
+  const data = await request<unknown>('PATCH', `/api/dev/jobs/${id}`, payload);
+  const job = normaliseDevJob(asRecord(data).job ?? data);
+  if (!job) throw new ApiError(0, 'bad_response', '更新开发任务的响应格式异常');
+  return job;
+}
+
+async function deleteDevJob(id: number): Promise<void> {
+  await request<unknown>('DELETE', `/api/dev/jobs/${id}`);
+}
+
+async function pauseDevJob(id: number): Promise<DevJobDTO> {
+  const data = await request<unknown>('POST', `/api/dev/jobs/${id}/pause`);
+  const job = normaliseDevJob(asRecord(data).job ?? data);
+  if (!job) throw new ApiError(0, 'bad_response', '暂停开发任务的响应格式异常');
+  return job;
+}
+
+async function retryDevJob(id: number): Promise<DevJobDTO> {
+  const data = await request<unknown>('POST', `/api/dev/jobs/${id}/retry`);
+  const job = normaliseDevJob(asRecord(data).job ?? data);
+  if (!job) throw new ApiError(0, 'bad_response', '重试开发任务的响应格式异常');
+  return job;
+}
+
+async function getDevJobStatus(id: number): Promise<DevJobDTO> {
+  const data = await request<unknown>('GET', `/api/dev/jobs/${id}/status`);
+  const job = normaliseDevJob(asRecord(data).job ?? data);
+  if (!job) throw new ApiError(0, 'bad_response', '开发任务状态响应格式异常');
+  return job;
+}
+
+async function getDevJobLogs(id: number): Promise<DevJobLogsResponse> {
+  const data = await request<unknown>('GET', `/api/dev/jobs/${id}/logs`);
+  return normaliseDevLogs(data, id);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1383,6 +1456,13 @@ export const api = {
   // dev agent
   listDevJobs,
   getDevJob,
+  getDevJobStatus,
+  getDevJobLogs,
+  createDevJob,
+  updateDevJob,
+  deleteDevJob,
+  pauseDevJob,
+  retryDevJob,
   cancelDevJob,
 } as const;
 
