@@ -10,7 +10,7 @@
 
 import { normalizeCommandText, stripMentions } from './commands.ts';
 
-export type DevCommandAction = 'brief' | 'answer' | 'status' | 'cancel' | 'help';
+export type DevCommandAction = 'brief' | 'answer' | 'status' | 'cancel' | 'help' | 'retry';
 
 export interface ParsedDevCommand {
   action: DevCommandAction;
@@ -29,15 +29,17 @@ export interface ParseDevCommandOptions {
 
 export const DEV_HELP_TEXT = [
   '开发助手',
-  '· /dev <需求>：提交功能或修复需求',
+  '· /dev <需求>：提交功能或修复需求（助手会按推荐默认直接开工，无需回答问卷）',
   '· /dev 状态：查看当前任务',
+  '· /dev 重试：暂停或历史澄清任务按推荐默认重新入队',
   '· /dev 停止：取消当前任务',
   '· /dev 帮助：显示本说明',
 ].join('\n');
 
 const DEV_SLASH = /^\/dev(?:\s+(.*))?$/iu;
 /** Tolerate `/dev状态`, `/dev帮助` without a space (but never `/devops`). */
-const DEV_SLASH_TIGHT = /^\/dev(状态|进度|帮助|说明|停止|取消|status|help|cancel|stop)$/iu;
+const DEV_SLASH_TIGHT =
+  /^\/dev(状态|进度|帮助|说明|停止|取消|重试|继续|retry|resume|status|help|cancel|stop)$/iu;
 const DEV_WORD = /^(开发|修复)\s*(.*)$/u;
 const DEV_CANCEL_WORD = /^取消\s*开发$/u;
 
@@ -51,6 +53,10 @@ function isCancelToken(value: string): boolean {
 
 function isHelpToken(value: string): boolean {
   return /^(?:帮助|说明|help)$/iu.test(value);
+}
+
+function isRetryToken(value: string): boolean {
+  return /^(?:重试|继续|retry|resume)$/iu.test(value);
 }
 
 function base(action: DevCommandAction, text: string, normalizedText: string): ParsedDevCommand {
@@ -78,6 +84,7 @@ export function parseDevCommand(
     const token = tight[1] ?? '';
     if (isStatusToken(token)) return base('status', '', normalized);
     if (isCancelToken(token)) return base('cancel', '', normalized);
+    if (isRetryToken(token)) return base('retry', '', normalized);
     return base('help', '', normalized);
   }
 
@@ -88,6 +95,7 @@ export function parseDevCommand(
     if (isStatusToken(rest)) return base('status', '', normalized);
     if (isCancelToken(rest)) return base('cancel', '', normalized);
     if (isHelpToken(rest)) return base('help', '', normalized);
+    if (isRetryToken(rest)) return base('retry', '', normalized);
     if (options.hasPendingClarification === true) {
       return base('answer', rest, normalized);
     }

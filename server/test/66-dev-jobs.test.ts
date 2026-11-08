@@ -43,6 +43,7 @@ import {
   type DevJobStatus,
 } from '../src/services/dev/types.ts';
 import {
+  appendQuestions,
   createJob,
   findActiveJob,
   findBlockingDevJob,
@@ -237,6 +238,9 @@ test('状态机：只允许 plan §2 的迁移，非法迁移拒绝', async () =
     assert.equal(canTransitionDevJob('merging', 'restarting'), true);
     assert.equal(canTransitionDevJob('verifying', 'rolling_back'), true);
     assert.equal(canTransitionDevJob('interrupted', 'queued'), true);
+    // Deliberate recovery path for `/dev 重试`.
+    assert.equal(canTransitionDevJob('paused', 'queued'), true);
+    assert.equal(canTransitionDevJob('paused', 'clarifying'), true);
     assert.equal(canTransitionDevJob('received', 'provisioning'), false);
     assert.equal(canTransitionDevJob('queued', 'succeeded'), false);
     assert.equal(canTransitionDevJob('succeeded', 'running'), false);
@@ -298,13 +302,23 @@ test('/dev 停止取消当前任务；无任务时给出明确回复', async () 
   }
 });
 
-test('澄清只允许原群主回答；其他 owner 的回答被忽略并提示等待', async () => {
+test('历史 clarifying 只允许原群主回答；其他 owner 被忽略，原群主答完后入队', async () => {
   const scene = await createScene({ owners: [OWNER, 'owner-2'], content: unclearJson() });
   try {
-    await scene.dispatch('/dev 加导出');
-    const job = latestJob();
-    const jobId = Number(job?.id);
-    assert.equal(job?.status, 'clarifying');
+    // New intake no longer creates clarifying jobs; seed a legacy row directly.
+    const { job: seeded } = createJob({
+      groupOpenId: DEV_GROUP,
+      requesterOpenid: OWNER,
+      requesterRole: 'owner',
+      sourceMessageId: 'legacy-owner-only',
+      title: '历史澄清任务',
+      requestText: '加导出',
+      status: 'clarifying',
+      clarifyRound: 1,
+      clarifyExpiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+    });
+    const jobId = seeded.id;
+    appendQuestions(jobId, ['验收标准是什么？']);
     assert.equal(listQuestions(jobId).filter((q) => q.answer === null).length, 1);
 
     const other = await scene.dispatch('/dev 我的回答', { memberOpenId: 'owner-2' });
@@ -312,11 +326,11 @@ test('澄清只允许原群主回答；其他 owner 的回答被忽略并提示�
     assert.equal(listQuestions(jobId).filter((q) => q.answer === null).length, 1);
     assert.equal(latestJob()?.status, 'clarifying');
 
-    // Original owner answers; the fake LLM then reports clear.
-    setQqLlmFetchForTests(createFakeLlm(clearJson()));
+    // Original owner answers; unusable analysis still finalizes with defaults.
     const answered = await scene.dispatch('/dev 需要集成测试');
-    assert.match(answered.replies.join('\n'), /已加入开发队列/);
+    assert.match(answered.replies.join('\n'), /已按推荐默认进入开发队列/);
     assert.equal(latestJob()?.status, 'queued');
+    assert.equal(latestJob()?.error, null);
     const questions = listQuestions(jobId);
     assert.equal(questions.filter((q) => q.answer === null).length, 0);
     assert.equal(questions[0]?.answer, '需要集成测试');

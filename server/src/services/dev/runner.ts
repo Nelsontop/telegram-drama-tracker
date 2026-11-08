@@ -74,6 +74,8 @@ export interface DevAgentOutcome {
   timedOut?: boolean;
   /** bwrap could not create the sandbox (host without userns, missing binary). */
   sandboxUnavailable?: boolean;
+  /** Real bwrap reason when `sandboxUnavailable` is set. */
+  sandboxReason?: string | null;
 }
 
 export type DevAgentRunner = (request: DevAgentRequest) => Promise<DevAgentOutcome>;
@@ -593,7 +595,10 @@ export async function runDevJob(
     }
     if (outcome.timedOut) return markTimedOut('agent');
     if (outcome.sandboxUnavailable) {
-      return fail(`沙箱不可用：${outcome.error ?? 'sandbox_unavailable'}`, 'sandbox');
+      return fail(
+        `沙箱不可用：${outcome.sandboxReason ?? outcome.error ?? 'sandbox_unavailable'}`,
+        'sandbox',
+      );
     }
     return fail(outcome.error ?? 'agent 执行失败', 'agent');
   }
@@ -738,7 +743,7 @@ export async function runDevJob(
     }
     const finalJob = getJob(jobId);
     // Branch is preserved; the owner must retry or merge by hand.
-    if (finalJob) notify(finalJob, 'failed', `自动合并未执行：${detail}`);
+    if (finalJob) notify(finalJob, 'failed', `自动上线未执行：${detail}`);
     return finish('blocked', null, detail, true, false);
   };
 
@@ -778,16 +783,16 @@ export async function runDevJob(
   });
   if (!decision.merge) {
     if (decision.code === 'phase_c_required') {
-      recordEvent(jobId, 'phase_c_required', '自动合并需要 Phase C，保留分支', {
+      recordEvent(jobId, 'phase_c_required', '当前设置不允许这类改动自动上线，已保留分支', {
         phase: decision.phase,
         reasons: decision.reasons,
       });
     } else if (decision.code === 'branch_only') {
-      recordEvent(jobId, 'branch_only', '受保护路径，自动合并只到 Phase C 仍禁止', {
+      recordEvent(jobId, 'branch_only', '受保护路径不允许自动上线，已保留分支', {
         reasons: decision.reasons,
       });
     } else {
-      recordEvent(jobId, 'auto_merge_disabled', '自动合并未开启，仅保留分支');
+      recordEvent(jobId, 'auto_merge_disabled', '未开启自动上线，仅保留分支');
     }
     return branchReady();
   }

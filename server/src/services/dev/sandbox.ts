@@ -87,9 +87,32 @@ const RESERVED_ENV = new Set([
 
 const MAX_LOG_TAIL_BYTES = 16 * 1024;
 
-/** bwrap setup failures (shown before the sandboxed command runs). */
+/**
+ * bwrap setup failures that mean the *host* cannot create a sandbox.
+ *
+ * Deliberately does NOT match every `bwrap:` line: ordinary runtime errors
+ * such as `bwrap: Can't chdir to …` or `bwrap: Can't execvp …` are not a
+ * missing sandbox capability and must not be reported as
+ * `sandbox_unavailable` (they used to be swallowed into that bucket).
+ */
 const BWRAP_FAILURE_PATTERN =
-  /bwrap:|No permissions to creating new namespace|Creating new namespace failed|Operation not permitted|Failed to unshare|setting up uid map|setting up gid map|Can't mount proc|Unable to create namespace/i;
+  /No permissions to creating new namespace|Creating new namespace failed|Operation not permitted|Failed to unshare|setting up uid map|setting up gid map|Can't mount proc|Unable to create namespace/i;
+
+/** Last real stderr line, so the job explains *why* bwrap failed. */
+function bwrapFailureReason(
+  stderr: string,
+  spawnError: string | null,
+  exitCode: number | null,
+): string | null {
+  if (spawnError) return spawnError;
+  const lines = stderr
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== '');
+  const last = lines.at(-1);
+  if (last) return last.slice(0, 400);
+  return exitCode === null ? null : `bwrap exit ${exitCode}`;
+}
 
 /* --------------------------------------------------------------------- input */
 
@@ -231,6 +254,14 @@ export async function buildBwrapArgs(input: BuildBwrapArgsInput): Promise<string
     '--unshare-ipc',
   ];
 
+  // Ephemeral /tmp and a minimal /dev + /proc must come BEFORE any bind whose
+  // target (or source) lives under /tmp. bwrap applies mounts in argv order, so
+  // a later `--tmpfs /tmp` would shadow a job dir created at
+  // /tmp/drama-tracker-dev/<id>/repo and `--chdir` would fail (production has
+  // no TMPDIR, so job dirs live in /tmp). bwrap creates the bind parents inside
+  // the fresh tmpfs itself; the host directories are not required.
+  args.push('--tmpfs', '/tmp', '--dev', '/dev', '--proc', '/proc');
+
   // System trees (read-only, only what exists).
   for (const dir of SYSTEM_RO_DIRS) {
     if (await exists(dir)) args.push('--ro-bind', dir, dir);
@@ -278,8 +309,7 @@ export async function buildBwrapArgs(input: BuildBwrapArgsInput): Promise<string
     args.push('--bind', resolved, resolved);
   }
 
-  // Ephemeral /tmp and a minimal /dev + /proc.
-  args.push('--tmpfs', '/tmp', '--dev', '/dev', '--proc', '/proc');
+  // Ephemeral /tmp + minimal /dev/proc are pushed before every bind (see top).
 
   // Environment: cleared, then a fixed whitelist. HOME/XDG/TMP always point
   // into jobHome so the agent cannot see or write user state.
@@ -349,6 +379,8 @@ export interface RunInSandboxResult {
   spawnError: string | null;
   /** True when bwrap itself could not create the sandbox (ENOENT/EPERM/…). */
   sandboxUnavailable: boolean;
+  /** Real bwrap reason when the sandbox could not be created. */
+  sandboxReason?: string | null;
   /** Best-effort tail of stdout+stderr (bounded). */
   outputTail: string;
 }
@@ -406,6 +438,7 @@ export async function runInSandbox(input: RunInSandboxInput): Promise<RunInSandb
       logPath,
       spawnError: (error as Error).message,
       sandboxUnavailable: false,
+      sandboxReason: null,
       outputTail: '',
     };
   }
@@ -449,6 +482,7 @@ export async function runInSandbox(input: RunInSandboxInput): Promise<RunInSandb
         logPath,
         spawnError: message,
         sandboxUnavailable: true,
+        sandboxReason: message,
         outputTail: '',
       });
       return;
@@ -498,6 +532,9 @@ export async function runInSandbox(input: RunInSandboxInput): Promise<RunInSandb
         spawnError !== null
           ? /ENOENT|EACCES|EPERM|bwrap 可执行文件不存在/.test(spawnError)
           : exitCode !== 0 && BWRAP_FAILURE_PATTERN.test(stderr);
+      const sandboxReason = sandboxUnavailable
+        ? bwrapFailureReason(stderr, spawnError, exitCode)
+        : null;
       log.write(
         `\n# exit=${exitCode === null ? 'null' : exitCode}` +
           `${exitSignal ? ` signal=${exitSignal}` : ''}` +
@@ -516,6 +553,7 @@ export async function runInSandbox(input: RunInSandboxInput): Promise<RunInSandb
         logPath,
         spawnError,
         sandboxUnavailable,
+        sandboxReason,
         outputTail: `${stdout}${stderr}`,
       });
     };

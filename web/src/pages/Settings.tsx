@@ -1422,7 +1422,7 @@ function DevAgentCard() {
       qqDevGroupAllowlist: splitAllowlist(form.groupAllowlistText),
       qqDevOwnerOpenIds: splitAllowlist(form.ownerAllowlistText),
       qqDevAutoMergeEnabled: form.autoMergeEnabled,
-      // Phase C is meaningless without auto merge; never persist it standalone.
+      // “大改动与迁移也自动上线”依赖“自动上线”总开关；总开关关闭时强制不保存。
       qqDevPhaseCEnabled: form.autoMergeEnabled && form.phaseCEnabled,
       qqDevMaxRuntimeMinutes: maxRuntimeMinutes,
       qqDevDailyLimit: dailyLimit,
@@ -1559,11 +1559,11 @@ function DevAgentCard() {
           <div className="row row-static">
             <span className="row-main">
               <span className="row-title">
-                自动合并
+                自动上线
                 <InfoTip
-                  label="自动合并后果"
+                  label="自动上线说明"
                   tone="warning"
-                  tip="开启后通过的改动会 ff 合并到 main、重启服务并 push main；失败时自动回滚。"
+                  tip="开启后，验收通过的改动会自动合并到 main、重启服务并 push；失败自动回滚。"
                 />
               </span>
             </span>
@@ -1576,18 +1576,18 @@ function DevAgentCard() {
                   phaseCEnabled: autoMergeEnabled ? form.phaseCEnabled : false,
                 })
               }
-              label="自动合并"
+              label="自动上线"
             />
           </div>
 
           <div className="row row-static">
             <span className="row-main">
               <span className="row-title">
-                Phase C
+                大改动与迁移也自动上线
                 <InfoTip
-                  label="Phase C 后果"
+                  label="大改动上线说明"
                   tone="warning"
-                  tip="允许 M/L、additive 迁移与前端构建产物自动上线；受保护路径仍只出分支。"
+                  tip="允许 L 级改动、数据库迁移和前端产物自动上线；QQ/开发/认证/设置、依赖等受保护路径仍只出分支。"
                 />
               </span>
             </span>
@@ -1595,7 +1595,7 @@ function DevAgentCard() {
               checked={form.phaseCEnabled}
               disabled={!form.autoMergeEnabled}
               onChange={(phaseCEnabled) => setForm({ ...form, phaseCEnabled })}
-              label="Phase C"
+              label="大改动与迁移也自动上线"
             />
           </div>
 

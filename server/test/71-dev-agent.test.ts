@@ -633,6 +633,38 @@ test('agent：fake opencode 非零退出 → 结构化失败，错误不含真�
   }
 });
 
+test('agent：沙箱失败时 sandboxReason 带 bwrap 真实原因，而非笼统文案', async () => {
+  const fixture = await createAgentFixture('#!/bin/sh\nexit 0\n');
+  try {
+    const bwrapReason =
+      "bwrap: Can't chdir to /tmp/drama-tracker-dev/1/repo: No such file or directory";
+    const { deps } = agentDeps(fixture, {
+      detectSandbox: async () => ({ available: true, code: null, reason: null }),
+      runSandbox: async () => ({
+        ok: false,
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        cancelled: false,
+        durationMs: 1,
+        logPath: path.join(fixture.logDir, 'agent.log'),
+        spawnError: null,
+        sandboxUnavailable: true,
+        sandboxReason: bwrapReason,
+        outputTail: bwrapReason,
+      }),
+    });
+    const result = await createDevAgentRunner(deps)(makeRequest(fixture));
+    assert.equal(result.ok, false);
+    assert.equal(result.error, 'sandbox_unavailable');
+    assert.equal(result.sandboxUnavailable, true);
+    assert.equal(result.sandboxReason, bwrapReason);
+    assert.equal(result.detail, bwrapReason);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
 test('agent：未配置模型凭据时直接失败，不启动代理/沙箱', async () => {
   let started = false;
   const runner = createDevAgentRunner({

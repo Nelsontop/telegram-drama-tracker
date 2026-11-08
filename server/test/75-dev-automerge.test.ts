@@ -495,7 +495,7 @@ test('预检：live 工作区脏 → blocked，保留分支且不合并', async 
     assert.match(getJob(jobId)?.error ?? '', /live 工作区不干净/);
     assert.equal(git.mergeRefs.length, 0);
     assert.deepEqual(deps.launches, []);
-    assert.ok(deps.notices.some((line) => /自动合并未执行/.test(line)));
+    assert.ok(deps.notices.some((line) => /自动上线未执行/.test(line)));
   } finally {
     await scene.close();
   }

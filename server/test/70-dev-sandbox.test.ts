@@ -37,8 +37,8 @@ interface Fixture {
   logs: string;
 }
 
-async function createFixture(): Promise<Fixture> {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'dev-sandbox-'));
+async function createFixture(parent: string = os.tmpdir()): Promise<Fixture> {
+  const root = await mkdtemp(path.join(parent, 'dev-sandbox-'));
   const live = path.join(root, 'live');
   const jobRepo = path.join(root, 'job', 'repo');
   const jobHome = path.join(root, 'job', 'home');
@@ -211,7 +211,97 @@ test('sandbox：bwrap argv 使用隔离命名空间但不隔离网络，且不�
   }
 });
 
-/* --------------------------------------------------------------- isolation */
+test('sandbox：bwrap argv 中 --tmpfs /tmp 先于所有 /tmp 下的 bind（生产无 TMPDIR）', async () => {
+  // Explicit /tmp paths: the assertion must not depend on this process's TMPDIR.
+  const jobRepo = '/tmp/drama-tracker-dev/123/repo';
+  const jobHome = '/tmp/drama-tracker-dev/123/home';
+  const args = await buildBwrapArgs({
+    jobRepo,
+    jobHome,
+    nodeModules: '/tmp/drama-tracker-dev/123/node_modules',
+    command: '/bin/true',
+  });
+
+  const tmpfsAt = args.indexOf('--tmpfs');
+  assert.ok(tmpfsAt >= 0, `缺少 --tmpfs：${args.join(' ')}`);
+  assert.equal(args[tmpfsAt + 1], '/tmp');
+  const devAt = args.indexOf('--dev');
+  const procAt = args.indexOf('--proc');
+  assert.ok(devAt >= 0 && procAt >= 0, '--dev/--proc 必须存在');
+
+  const bindFlags = new Set(['--bind', '--ro-bind', '--dev-bind', '--bind-try', '--ro-bind-try']);
+  const binds: Array<{ index: number; flag: string; dest: string }> = [];
+  for (let index = 0; index < args.length; index += 1) {
+    const flag = args[index] ?? '';
+    if (!bindFlags.has(flag)) continue;
+    binds.push({ index, flag, dest: args[index + 2] ?? '' });
+  }
+  const underTmp = binds.filter((bind) => bind.dest.startsWith('/tmp/'));
+  assert.ok(underTmp.length >= 3, `应至少有 repo/home/node_modules 三个 /tmp bind：${args.join(' ')}`);
+  for (const bind of underTmp) {
+    assert.ok(
+      tmpfsAt < bind.index,
+      `--tmpfs /tmp 必须先于 ${bind.flag} ${bind.dest}（下标 ${tmpfsAt} vs ${bind.index}）`,
+    );
+  }
+  // All binds must come after the pseudo-filesystem setup, not just the /tmp ones.
+  for (const bind of binds) {
+    assert.ok(tmpfsAt < bind.index, `--tmpfs 必须先于 ${bind.flag} ${bind.dest}`);
+    assert.ok(devAt < bind.index, `--dev 必须先于 ${bind.flag} ${bind.dest}`);
+    assert.ok(procAt < bind.index, `--proc 必须先于 ${bind.flag} ${bind.dest}`);
+  }
+});
+
+test('sandbox：bwrap 的 chdir/execvp 报错不归类为 sandbox_unavailable', async () => {
+  const fixture = await createFixture();
+  try {
+    const cases = [
+      "bwrap: Can't chdir to /tmp/drama-tracker-dev/1/repo: No such file or directory",
+      "bwrap: Can't execvp /home/example/.opencode/bin/opencode: No such file or directory",
+    ];
+    for (const stderr of cases) {
+      const fakeBwrap = path.join(fixture.root, `bin-${Math.random().toString(36).slice(2)}`, 'bwrap');
+      await mkdir(path.dirname(fakeBwrap), { recursive: true });
+      await writeFile(fakeBwrap, `#!/bin/sh\necho "${stderr}" >&2\nexit 1\n`, {
+        encoding: 'utf8',
+        mode: 0o755,
+      });
+      const result = await runInSandbox({ ...baseInput(fixture, 'true'), bwrapBin: fakeBwrap });
+      assert.equal(result.ok, false);
+      assert.equal(result.exitCode, 1);
+      assert.equal(
+        result.sandboxUnavailable,
+        false,
+        `普通 bwrap 运行错误不得判成沙箱不可用：${stderr}`,
+      );
+      assert.equal(result.sandboxReason ?? null, null);
+      const log = await readFile(result.logPath, 'utf8');
+      assert.match(log, /Can't (chdir|execvp)/);
+      assert.equal(log.includes('sandbox_unavailable'), false);
+    }
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('sandbox：真实 userns 失败仍归类 sandbox_unavailable 并保留 bwrap 原因', async () => {
+  const fixture = await createFixture();
+  try {
+    const stderr = 'bwrap: No permissions to creating new namespace, likely because the kernel does not allow non-privileged user namespaces';
+    const fakeBwrap = path.join(fixture.root, 'bin-userns', 'bwrap');
+    await mkdir(path.dirname(fakeBwrap), { recursive: true });
+    await writeFile(fakeBwrap, `#!/bin/sh\necho "${stderr}" >&2\nexit 1\n`, {
+      encoding: 'utf8',
+      mode: 0o755,
+    });
+    const result = await runInSandbox({ ...baseInput(fixture, 'true'), bwrapBin: fakeBwrap });
+    assert.equal(result.ok, false);
+    assert.equal(result.sandboxUnavailable, true);
+    assert.match(String(result.sandboxReason), /No permissions to creating new namespace/);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
 
 test(
   'sandbox：真实 bwrap 下 live data/logs、gh、ssh、opencode 状态均不可读',
@@ -273,6 +363,35 @@ test('sandbox：jobRepo 可写、node_modules 只读、jobHome 可写', { skip }
     await rm(fixture.root, { recursive: true, force: true });
   }
 });
+
+test(
+  'sandbox：job 目录位于 /tmp 时可启动、pwd 与写入（与进程 TMPDIR 无关）',
+  { skip },
+  async () => {
+    // Production has no TMPDIR and creates job dirs under /tmp. Force that
+    // layout explicitly so the test still covers it when TMPDIR is set.
+    const fixture = await createFixture('/tmp');
+    try {
+      const script = [
+        'pwd',
+        `echo tmp-order-ok > "${fixture.jobRepo}/tmp-out.txt"`,
+        'test -s "$PWD/tmp-out.txt" && echo TMP_WRITE=ok',
+      ].join('; ');
+      const result = await runInSandbox(baseInput(fixture, script));
+      assert.equal(result.ok, true, JSON.stringify(result));
+      assert.equal(result.sandboxUnavailable, false);
+      const log = await readFile(result.logPath, 'utf8');
+      assert.match(log, new RegExp(fixture.jobRepo.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+      assert.match(log, /TMP_WRITE=ok/);
+      assert.equal(
+        await readFile(path.join(fixture.jobRepo, 'tmp-out.txt'), 'utf8'),
+        'tmp-order-ok\n',
+      );
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  },
+);
 
 test('sandbox：清空环境变量，只有白名单（HOME 指向 jobHome）', { skip }, async () => {
   const fixture = await createFixture();

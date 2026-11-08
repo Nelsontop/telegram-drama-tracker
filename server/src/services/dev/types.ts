@@ -144,7 +144,9 @@ export const DEV_JOB_TRANSITIONS: Record<DevJobStatus, readonly DevJobStatus[]> 
   cancelled: [],
   timed_out: [],
   failed: [],
-  paused: [],
+  // Deliberate recovery path: a paused job (analysis failure / clarify timeout)
+  // may be re-analyzed with `/dev 重试` and re-enter clarification or the queue.
+  paused: ['clarifying', 'queued'],
   rolled_back: [],
   rollback_failed: [],
 };

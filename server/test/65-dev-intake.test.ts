@@ -34,7 +34,7 @@ import {
   type QqTransport,
   type QqTransportStatus,
 } from '../src/services/qq/transport.ts';
-import { findClarifyingJob, listQuestions } from '../src/services/dev/jobs.ts';
+import { findClarifyingJob, listEvents, listQuestions, createJob, appendQuestions, answerQuestion } from '../src/services/dev/jobs.ts';
 
 const DEV_GROUP = 'group-dev';
 const OWNER = 'owner-1';
@@ -92,17 +92,39 @@ type LlmScript =
   | { kind: 'content'; content: string }
   | { kind: 'http'; status: number };
 
+interface FakeLlmRequest {
+  maxTokens: number | null;
+  system: string;
+  user: string;
+}
+
 interface FakeLlm {
   calls: number;
+  requests: FakeLlmRequest[];
   push(script: LlmScript): void;
   fetchImpl: QqLlmFetch;
 }
 
 function createFakeLlm(): FakeLlm {
   const scripts: LlmScript[] = [];
+  const requests: FakeLlmRequest[] = [];
   let calls = 0;
-  const fetchImpl: QqLlmFetch = async () => {
+  const fetchImpl: QqLlmFetch = async (_url, init) => {
     calls += 1;
+    try {
+      const body = JSON.parse(init.body) as {
+        max_tokens?: number;
+        messages?: Array<{ role?: string; content?: string }>;
+      };
+      const messages = Array.isArray(body.messages) ? body.messages : [];
+      requests.push({
+        maxTokens: typeof body.max_tokens === 'number' ? body.max_tokens : null,
+        system: String(messages.find((item) => item.role === 'system')?.content ?? ''),
+        user: String(messages.find((item) => item.role === 'user')?.content ?? ''),
+      });
+    } catch {
+      requests.push({ maxTokens: null, system: '', user: '' });
+    }
     const script = scripts.shift() ?? { kind: 'http', status: 500 };
     if (script.kind === 'http') {
       return { ok: false, status: script.status, text: async () => '{"error":"upstream"}' };
@@ -118,6 +140,7 @@ function createFakeLlm(): FakeLlm {
     get calls() {
       return calls;
     },
+    requests,
     push: (script) => scripts.push(script),
     fetchImpl,
   };
@@ -238,6 +261,42 @@ function jobCount(): number {
 
 function latestJob(): Record<string, unknown> | undefined {
   return get<Record<string, unknown>>('SELECT * FROM dev_jobs ORDER BY id DESC LIMIT 1');
+}
+
+/**
+ * Legacy rows created before the defaults policy: new intake never creates
+ * `clarifying` jobs, but already-stored ones must keep answering and finalize.
+ */
+function seedClarifyingJob(expiresAt?: string): number {
+  const { job } = createJob({
+    groupOpenId: DEV_GROUP,
+    requesterOpenid: OWNER,
+    requesterRole: 'owner',
+    sourceMessageId: `legacy-clarify-${++messageCounter}`,
+    title: '历史澄清任务',
+    requestText: '加导出',
+    status: 'clarifying',
+    clarifyRound: 1,
+    clarifyExpiresAt: expiresAt ?? new Date(Date.now() + 10 * 60_000).toISOString(),
+  });
+  appendQuestions(job.id, ['验收标准是什么？']);
+  return job.id;
+}
+
+function seedPausedJob(): number {
+  const { job } = createJob({
+    groupOpenId: DEV_GROUP,
+    requesterOpenid: OWNER,
+    requesterRole: 'owner',
+    sourceMessageId: `legacy-paused-${++messageCounter}`,
+    title: '暂停任务',
+    requestText: '加导出',
+    status: 'paused',
+  });
+  const question = appendQuestions(job.id, ['验收标准是什么？'])[0];
+  if (question) answerQuestion(job.id, question.sortOrder, '要有集成测试');
+  run("UPDATE dev_jobs SET error = 'analysis_unavailable' WHERE id = ?", job.id);
+  return job.id;
 }
 
 /* ------------------------------------------------------- prefix boundaries */
@@ -395,84 +454,89 @@ test('LLM clear：创建 queued 任务并保存六段 brief', async () => {
   }
 });
 
-test('LLM 不清晰：clarifying + 最多 3 个问题', async () => {
+test('新需求 clear=false + questions：直接 queued，brief 用推荐默认，不落任何问题', async () => {
   const scene = await createScene({ llmEnabled: true });
   try {
     scene.llm.push({
       kind: 'content',
-      content: unclearJson(['验收标准？', '范围外是什么？', '影响哪些接口？', '第四个问题？', '第五个？']),
+      content: unclearJson(['验收标准？', '范围外是什么？', '影响哪些接口？', '第四个问题？']),
     });
+    // The one fill-defaults retry still leaves fields empty → server fallback.
+    scene.llm.push({ kind: 'content', content: unclearJson(['还需要什么？']) });
     const result = await scene.dispatch('/dev 加导出');
-    assert.match(result.replies.join('\n'), /需要确认/);
+    assert.match(result.replies.join('\n'), /已按推荐默认进入开发队列/);
+    assert.match(result.replies.join('\n'), /任务 #\d+/);
+    assert.doesNotMatch(result.replies.join('\n'), /需要确认|回复格式/);
+    assert.equal(scene.llm.calls, 2, '一次定稿请求 + 一次补默认重试');
+    assert.match(scene.llm.requests[0]?.system ?? '', /不要再向用户提问/);
+    assert.match(scene.llm.requests[1]?.user ?? '', /推荐默认值/);
+
     const job = latestJob();
     assert.ok(job);
-    assert.equal(job.status, 'clarifying');
-    assert.equal(job.clarify_round, 1);
-    assert.ok(job.clarify_expires_at);
-    const jobId = Number(job.id);
-    assert.equal(listQuestions(jobId).length, 3, '单轮问题上限 3');
+    assert.equal(job.status, 'queued');
+    assert.equal(job.clarify_round, 0);
+    assert.equal(job.clarify_expires_at, null);
+    const brief = JSON.parse(String(job.brief_json)) as Record<string, string>;
+    for (const key of ['goal', 'current', 'expected', 'acceptance', 'outOfScope', 'risk']) {
+      assert.ok(brief[key] && brief[key].length > 0, `brief.${key} 必须非空`);
+    }
+    assert.equal(listQuestions(Number(job.id)).length, 0, '不得写入 dev_job_questions');
   } finally {
     await scene.close();
   }
 });
 
-test('澄清 2 轮仍不清晰 → paused；开发/修复前缀不能回答问题', async () => {
+test('历史 clarifying：回答完成后按推荐默认入队，不再追加问题；开发/修复不能回答', async () => {
   const scene = await createScene({ llmEnabled: true });
   try {
-    scene.llm.push({ kind: 'content', content: unclearJson(['验收标准是什么？']) });
-    const first = await scene.dispatch('/dev 加导出');
-    assert.match(first.replies.join('\n'), /第 1\/2 轮/);
+    const jobId = seedClarifyingJob();
 
     // 开发/修复 前缀不回答，任务仍在等待原问题。
     const wrongPrefix = await scene.dispatch('开发 增加测试');
     assert.equal(wrongPrefix.kind, 'dev');
     assert.match(wrongPrefix.replies.join('\n'), /已有开发任务/);
-    const job = latestJob();
-    const jobId = Number(job?.id);
     assert.equal(listQuestions(jobId).filter((q) => q.answer === null).length, 1);
 
-    // 第一轮回答 → 第二轮问题。
-    scene.llm.push({ kind: 'content', content: unclearJson(['范围外是什么？']) });
-    const second = await scene.dispatch('/dev 要有导出接口集成测试');
-    assert.match(second.replies.join('\n'), /第 2\/2 轮/);
-    assert.equal(Number(latestJob()?.clarify_round), 2);
-
-    // 第二轮回答后仍不清晰 → paused。
+    // Once all answers are in, unusable analysis finalizes with defaults.
     scene.llm.push({ kind: 'content', content: unclearJson(['还需要什么？']) });
-    const third = await scene.dispatch('/dev 只做后端，不改前端');
-    assert.match(third.replies.join('\n'), /已暂停/);
-    assert.equal(latestJob()?.status, 'paused');
+    scene.llm.push({ kind: 'content', content: 'not-json' });
+    const answered = await scene.dispatch('/dev 要有导出接口集成测试');
+    assert.match(answered.replies.join('\n'), /已按推荐默认进入开发队列/);
+    assert.doesNotMatch(answered.replies.join('\n'), /需要确认|第 2\/2 轮/);
+
+    const job = latestJob();
+    assert.equal(job?.status, 'queued');
+    assert.equal(job?.clarify_round, 1, '不再推进轮次');
+    const questions = listQuestions(jobId);
+    assert.equal(questions.length, 1, '不得追加新一轮问题');
+    assert.equal(questions.filter((q) => q.answer === null).length, 0);
+    assert.equal(questions[0]?.answer, '要有导出接口集成测试');
   } finally {
     await scene.close();
   }
 });
 
-test('澄清 30 分钟超时：下一次 dev 指令将任务置为 paused', async () => {
+test('历史 clarifying 30 分钟超时：下一次 dev 指令将任务置为 paused', async () => {
   const scene = await createScene({ llmEnabled: true });
   try {
-    scene.llm.push({ kind: 'content', content: unclearJson(['验收标准？']) });
-    await scene.dispatch('/dev 加导出');
-    const job = latestJob();
-    const jobId = Number(job?.id);
-    run(
-      'UPDATE dev_jobs SET clarify_expires_at = ? WHERE id = ?',
-      new Date(Date.now() - 60_000).toISOString(),
-      jobId,
-    );
+    const jobId = seedClarifyingJob(new Date(Date.now() - 60_000).toISOString());
     const status = await scene.dispatch('/dev 状态');
     assert.match(status.replies.join('\n'), /paused/);
     assert.equal(latestJob()?.status, 'paused');
+    assert.equal(latestJob()?.error, 'clarify_timeout');
     assert.equal(findClarifyingJob(DEV_GROUP), null);
+    assert.equal(Number(latestJob()?.id), jobId);
   } finally {
     await scene.close();
   }
 });
 
-test('LLM 未启用 / 调用失败：不建 job，固定提示启用 LLM', async () => {
+test('LLM 未启用 / 调用失败：不建 job，按原因给出可操作提示', async () => {
   const disabled = await createScene({ llmEnabled: false });
   try {
     const result = await disabled.dispatch('/dev 加导出');
-    assert.equal(result.replies.join('\n'), '开发需求分析未启用或不可用，请先在设置中启用 LLM 后重试');
+    assert.match(result.replies.join('\n'), /LLM 未启用或未配置 API Key/);
+    assert.match(result.replies.join('\n'), /设置 → QQ 机器人 → 自然语言指令（LLM）/);
     assert.equal(jobCount(), 0);
   } finally {
     await disabled.close();
@@ -482,10 +546,199 @@ test('LLM 未启用 / 调用失败：不建 job，固定提示启用 LLM', async
   try {
     failing.llm.push({ kind: 'http', status: 500 });
     const result = await failing.dispatch('/dev 加导出');
-    assert.equal(result.replies.join('\n'), '开发需求分析未启用或不可用，请先在设置中启用 LLM 后重试');
+    assert.match(result.replies.join('\n'), /LLM 接口返回 500/);
+    assert.doesNotMatch(result.replies.join('\n'), /未启用/);
+    assert.equal(failing.llm.calls, 1, 'HTTP 失败不触发格式纠正重试');
     assert.equal(jobCount(), 0);
   } finally {
     await failing.close();
+  }
+});
+
+/* ------------------------------------------------- truncated JSON recovery */
+
+const TRUNCATED_JSON = '{"clear":true,"missing":["验收';
+
+test('LLM 首次输出截断：一次纠正重试后入队，maxTokens=100000', async () => {
+  const scene = await createScene({ llmEnabled: true });
+  try {
+    scene.llm.push({ kind: 'content', content: TRUNCATED_JSON });
+    scene.llm.push({ kind: 'content', content: clearJson() });
+    const result = await scene.dispatch('/dev 给任务列表加导出按钮');
+    assert.match(result.replies.join('\n'), /已加入开发队列/);
+    assert.equal(latestJob()?.status, 'queued');
+    assert.equal(scene.llm.calls, 2, '截断后必须只补一次纠正请求');
+    assert.equal(scene.llm.requests.length, 2);
+    assert.equal(scene.llm.requests[0]?.maxTokens, 100000);
+    assert.equal(scene.llm.requests[1]?.maxTokens, 100000, '纠正重试沿用 100000');
+    assert.match(scene.llm.requests[1]?.user ?? '', /原始需求/);
+    assert.match(scene.llm.requests[1]?.user ?? '', /上一次输出不是合法 JSON/);
+    assert.equal(scene.llm.requests[1]?.system, scene.llm.requests[0]?.system);
+  } finally {
+    await scene.close();
+  }
+});
+
+test('多对象/包裹文字：取第一个完整 JSON，不触发纠正重试', async () => {
+  const scene = await createScene({ llmEnabled: true });
+  try {
+    scene.llm.push({
+      kind: 'content',
+      content: `分析如下（JSON 代码块）：\n\`\`\`json\n${clearJson()}\n\`\`\`\n第二个对象：${unclearJson(['忽略此问题'])}`,
+    });
+    const result = await scene.dispatch('/dev 给任务列表加导出按钮');
+    assert.match(result.replies.join('\n'), /已加入开发队列/);
+    assert.equal(latestJob()?.status, 'queued');
+    assert.equal(scene.llm.calls, 1, '第一个完整对象即可解析，不应重试');
+  } finally {
+    await scene.close();
+  }
+});
+
+test('两次输出都不可解析：服务端安全默认 brief 仍然入队', async () => {
+  const scene = await createScene({ llmEnabled: true });
+  try {
+    const secondRaw = '这不是 JSON，也没有花括号';
+    scene.llm.push({ kind: 'content', content: TRUNCATED_JSON });
+    scene.llm.push({ kind: 'content', content: secondRaw });
+    const result = await scene.dispatch('/dev 加导出');
+    assert.equal(scene.llm.calls, 2, '首次分析 1 次 + 补默认重试 1 次');
+    assert.match(result.replies.join('\n'), /已按推荐默认进入开发队列/);
+    assert.doesNotMatch(result.replies.join('\n'), /\/dev 重试|已暂停/);
+
+    const job = latestJob();
+    assert.equal(job?.status, 'queued');
+    assert.equal(job?.error, null);
+    assert.equal(job?.clarify_round, 0);
+    const brief = JSON.parse(String(job?.brief_json)) as Record<string, string>;
+    assert.equal(brief.goal, '加导出');
+    assert.equal(brief.current, '按仓库现状实现');
+    assert.equal(brief.expected, '按需求完成改动，不破坏现有行为');
+    assert.equal(brief.acceptance, 'npx tsc -p tsconfig.json --noEmit 与相关测试通过');
+    assert.equal(brief.outOfScope, '不改未提及的模块、不新增依赖、不做破坏性数据库变更');
+    assert.match(brief.risk, /需求信息不完整，系统按推荐默认执行/);
+    assert.match(String(job?.risk), /需求信息不完整/);
+    assert.equal(listQuestions(Number(job?.id)).length, 0);
+
+    const fallback = listEvents(Number(job?.id)).find((event) => event.kind === 'analysis_defaults');
+    assert.ok(fallback, '必须有 analysis_defaults 事件');
+    const data = fallback.data as Record<string, unknown>;
+    assert.equal(data.rawPreview, secondRaw);
+    assert.equal(data.contentLength, secondRaw.length);
+    assert.equal(typeof data.error, 'string');
+  } finally {
+    await scene.close();
+  }
+});
+
+test('/dev 重试：暂停任务复用已存问答，按推荐默认重新入队', async () => {
+  const scene = await createScene({ llmEnabled: true });
+  try {
+    const jobId = seedPausedJob();
+
+    scene.llm.push({ kind: 'content', content: TRUNCATED_JSON });
+    scene.llm.push({ kind: 'content', content: 'not-json' });
+    const retried = await scene.dispatch('/dev 重试');
+    assert.equal(scene.llm.calls, 2, '重试同样只做一次补默认重试');
+    assert.match(retried.replies.join('\n'), /已按推荐默认进入开发队列/);
+    assert.match(scene.llm.requests[0]?.user ?? '', /已有问答/);
+    assert.match(scene.llm.requests[0]?.user ?? '', /要有集成测试/);
+
+    const job = latestJob();
+    assert.equal(job?.id, jobId);
+    assert.equal(job?.status, 'queued');
+    assert.equal(job?.error, null);
+    const brief = JSON.parse(String(job?.brief_json)) as Record<string, string>;
+    assert.equal(brief.goal, '加导出');
+    assert.match(brief.risk, /需求信息不完整/);
+    assert.equal(listQuestions(jobId).every((question) => question.answer !== null), true);
+
+    const retryEvent = listEvents(jobId).filter((event) => event.kind === 'analysis_retry').at(-1);
+    assert.ok(retryEvent, '重试入队必须记录 analysis_retry');
+    const data = retryEvent.data as Record<string, unknown>;
+    assert.equal(data.usedDefaults, true);
+  } finally {
+    await scene.close();
+  }
+});
+
+test('/dev 重试：历史 clarifying 任务忽略未答问题，按推荐默认重新入队', async () => {
+  const scene = await createScene({ llmEnabled: true });
+  try {
+    const jobId = seedClarifyingJob();
+    assert.equal(listQuestions(jobId).filter((question) => question.answer === null).length, 1);
+
+    scene.llm.push({ kind: 'content', content: TRUNCATED_JSON });
+    scene.llm.push({ kind: 'content', content: 'not-json' });
+    const retried = await scene.dispatch('/dev 重试');
+    assert.equal(scene.llm.calls, 2, '重试同样只做一次补默认重试');
+    assert.match(retried.replies.join('\n'), /已按推荐默认进入开发队列/);
+    // Only answered QA is context; the unanswered legacy question is ignored.
+    assert.doesNotMatch(scene.llm.requests[0]?.user ?? '', /已有问答/);
+
+    const job = latestJob();
+    assert.equal(job?.id, jobId, '必须复用同一条任务，不新建');
+    assert.equal(job?.status, 'queued');
+    assert.equal(job?.error, null);
+    assert.equal(job?.clarify_expires_at, null);
+    const brief = JSON.parse(String(job?.brief_json)) as Record<string, string>;
+    assert.equal(brief.goal, '加导出');
+    assert.match(brief.risk, /需求信息不完整/);
+
+    const questions = listQuestions(jobId);
+    assert.equal(questions.length, 1, '不得追加新问题');
+    assert.equal(questions[0]?.answer, null, '未答问题保持原样，不被消费');
+
+    const retryEvent = listEvents(jobId).filter((event) => event.kind === 'analysis_retry').at(-1);
+    assert.ok(retryEvent, '重试入队必须记录 analysis_retry');
+    assert.equal((retryEvent.data as Record<string, unknown>).usedDefaults, true);
+  } finally {
+    await scene.close();
+  }
+});
+
+test('/dev 重试：其他群的活跃任务仍然阻断恢复', async () => {
+  const scene = await createScene({
+    llmEnabled: true,
+    groups: [DEV_GROUP, 'group-other'],
+    owners: [OWNER, 'owner-other'],
+  });
+  try {
+    seedClarifyingJob();
+    const blocker = createJob({
+      groupOpenId: 'group-other',
+      requesterOpenid: 'owner-other',
+      requesterRole: 'owner',
+      sourceMessageId: `other-active-${++messageCounter}`,
+      title: '其他群任务',
+      requestText: '其他需求',
+      status: 'queued',
+    }).job;
+
+    const result = await scene.dispatch('/dev 重试');
+    assert.match(result.replies.join('\n'), new RegExp(`已有开发任务 #${blocker.id}`));
+    assert.equal(scene.llm.calls, 0, '被其他活跃任务阻断时不得调用 LLM');
+    assert.equal(latestJob()?.id, blocker.id);
+    assert.equal(latestJob()?.status, 'queued');
+  } finally {
+    await scene.close();
+  }
+});
+
+test('/dev 重试 变体解析；无任务时给出固定提示', async () => {
+  for (const text of ['/dev 重试', '/dev 继续', '/dev重试', '/dev retry', '/dev resume']) {
+    const parsed = parseDevCommand(text);
+    assert.equal(parsed?.action, 'retry', `${text} 应解析为 retry`);
+  }
+
+  const scene = await createScene({ llmEnabled: true });
+  try {
+    const result = await scene.dispatch('/dev 重试');
+    assert.equal(result.kind, 'dev');
+    assert.match(result.replies.join('\n'), /没有可重试的开发任务/);
+    assert.equal(scene.llm.calls, 0, '无暂停任务不得调用 LLM');
+  } finally {
+    await scene.close();
   }
 });
 

@@ -482,11 +482,13 @@ export function createDevAgentRunner(
         return baseResult({ ok: false, timedOut: true, error: 'agent_timeout', exitCode: run.exitCode });
       }
       if (run.sandboxUnavailable) {
+        const reason = run.sandboxReason ?? 'bwrap 无法建立沙箱';
         return baseResult({
           ok: false,
           error: 'sandbox_unavailable',
           sandboxUnavailable: true,
-          sandboxReason: 'bwrap 无法建立沙箱',
+          sandboxReason: sanitizeAgentError(reason, secrets),
+          detail: sanitizeAgentError(reason, secrets),
           exitCode: run.exitCode,
         });
       }
