@@ -9,7 +9,6 @@ import {
   AsyncSection,
   Button,
   Card,
-  CodeBlock,
   ConfirmDialog,
   EmptyState,
   ErrorState,
@@ -26,6 +25,7 @@ import {
   Toolbar,
 } from '../components/Ui.tsx';
 import { Icon } from '../components/Icons.tsx';
+import { LogTerminal } from '../components/LogTerminal.tsx';
 
 type StatusFilter = 'all' | 'queued' | 'running' | 'paused' | 'succeeded' | 'failed';
 
@@ -485,6 +485,21 @@ function DevLogSheet({ job, onClose }: { job: DevJobDTO | null; onClose: () => v
     [job?.id],
   );
 
+  // Keep the last good payload mounted while a refresh is in flight, so the
+  // terminal keeps its scroll position instead of remounting at the top.
+  const [snapshot, setSnapshot] = useState<{ jobId: number; data: DevJobLogsResponse } | null>(null);
+  useEffect(() => {
+    if (!job) {
+      setSnapshot(null);
+      return;
+    }
+    if (logs.data && logs.data.jobId === job.id) {
+      setSnapshot({ jobId: job.id, data: logs.data });
+    }
+  }, [job, logs.data]);
+
+  const view = job && snapshot?.jobId === job.id ? snapshot.data : null;
+
   return (
     <Sheet
       open={job !== null}
@@ -500,15 +515,15 @@ function DevLogSheet({ job, onClose }: { job: DevJobDTO | null; onClose: () => v
       {job ? (
         <div className="task-item-meta">
           <Pill meta={devJobStatusMeta(job.status)} />
-          {logs.data?.updatedAt ? <span>日志更新于 {formatDateTime(logs.data.updatedAt)}</span> : null}
-          {logs.data?.truncated ? <span>仅显示末尾内容</span> : null}
+          {view?.updatedAt ? <span>日志更新于 {formatDateTime(view.updatedAt)}</span> : null}
+          {view?.truncated ? <span>仅显示末尾内容</span> : null}
         </div>
       ) : null}
-      <AsyncSection loading={logs.loading} error={logs.error} onRetry={logs.reload}>
-        {!logs.data || logs.data.empty ? (
+      <AsyncSection loading={logs.loading && view === null} error={logs.error} onRetry={logs.reload}>
+        {!view || view.empty ? (
           <EmptyState icon="tasks" title="暂无日志" />
         ) : (
-          <CodeBlock>{logs.data.text}</CodeBlock>
+          <LogTerminal text={view.text} />
         )}
       </AsyncSection>
     </Sheet>

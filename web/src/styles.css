@@ -1415,6 +1415,76 @@ a.stat:hover {
 }
 
 /* ------------------------------------------------------------------ */
+/* dev task log terminal                                              */
+/* ------------------------------------------------------------------ */
+
+.log-terminal-wrap {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+}
+
+.log-terminal {
+  width: 100%;
+  max-width: 100%;
+  height: clamp(220px, 52dvh, 540px);
+  overflow: auto;
+  border-radius: var(--radius-md);
+  background: #0b0e14;
+  color: #d7dae0;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+  tab-size: 2;
+  color-scheme: dark;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+.log-line {
+  display: flex;
+  align-items: stretch;
+  width: max-content;
+  min-width: 100%;
+  min-height: 1.55em;
+}
+
+.log-gutter {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  flex: 0 0 auto;
+  min-width: 4.5ch;
+  padding: 0 10px 0 12px;
+  text-align: right;
+  color: #5c6370;
+  background: #0b0e14;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+
+.log-text {
+  display: block;
+  flex: 0 0 auto;
+  padding-right: 16px;
+  white-space: pre;
+}
+
+.log-jump {
+  position: absolute;
+  right: 14px;
+  bottom: 12px;
+  color: #e9ecef;
+  background: rgba(38, 44, 57, 0.94);
+  border-color: rgba(255, 255, 255, 0.16);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+}
+
+.log-jump:hover {
+  background: rgba(52, 60, 76, 0.96);
+}
+
+/* ------------------------------------------------------------------ */
 /* sheet                                                              */
 /* ------------------------------------------------------------------ */
 
