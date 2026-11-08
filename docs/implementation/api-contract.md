@@ -461,13 +461,21 @@ finalizer 负责），预检失败落 `blocked`/`superseded`，finalizer 启动�
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/dev/jobs?status=&limit=&offset=` | `{jobs: DevJob[], total}`；`status` 为状态枚举，`limit` 1–200 |
+| GET | `/api/dev/jobs?status=&q=&limit=&offset=` | `{jobs: DevJob[], total}`；`status` 为状态枚举，`q` 对 title/request_text 做子串匹配，`limit` 1–200 |
+| POST | `/api/dev/jobs` | `201 {job}`；body `{title, requestText, brief?, risk?}`，无 QQ 来源，状态置 `queued` |
 | GET | `/api/dev/jobs/:id` | `{job, questions, events}`；不存在 404 |
+| PATCH | `/api/dev/jobs/:id` | `200 {job}`；仅更新 `title/requestText/brief/risk`，至少一个字段 |
+| DELETE | `/api/dev/jobs/:id` | `204`；执行中/待人工收尾状态 `409` |
+| POST | `/api/dev/jobs/:id/pause` | `202 {job}`；仅 `running → paused`，其它状态 `409` |
+| POST | `/api/dev/jobs/:id/retry` | `202 {job}`；仅 `failed/paused → queued`，attempt+1；重复点击第二次 `409` |
+| GET | `/api/dev/jobs/:id/status` | `{job}`；前端固定轮询用 |
+| GET | `/api/dev/jobs/:id/logs` | `{jobId, files, lines, text, empty, truncated, updatedAt}`；只读 per-job 日志目录，无日志时 `empty:true`，已知密钥模式脱敏 |
 | POST | `/api/dev/jobs/:id/cancel` | `202 {job}`；终态 `409` |
 
 `DevJob` 为 camelCase wire 形状（`server/src/services/dev/types.ts`），包含
 `status/clarifyRound/clarifyExpiresAt/brief/risk/createdAt/...`。QQ 取消 `/dev 停止`
-与网页取消共用 `cancelJob`。
+与网页取消共用 `cancelJob`。暂停/重试使用条件 UPDATE 做幂等保护：并发或重复请求
+只有一次能改变状态，第二次返回 `409`。
 
 ### 10.7 Slice 2A 执行器（只出分支）
 
@@ -768,3 +776,14 @@ Finalizer 加固（`scripts/dev-finalizer.mjs`）：
   `取消` 仅对 `DEV_ACTIVE_STATUSES` 显示，调 `POST /api/dev/jobs/:id/cancel`。
 - 旧后端缺少 dev 字段或 dev 路由时：表单回落默认值（关闭、空数组、60/3/1/30/2），
   任务区显示“开发任务暂不可用”，页面不崩。
+
+### 10.12 独立“开发任务”菜单页（任务 #4）
+
+- 路由 `/dev-tasks`，登录后的“管理”导航组显示；未登录用户看不到菜单，直接访问
+  SPA 路由会落到登录页，所有 `/api/dev/jobs*` 请求仍由全局会话钩子返回 `401`。
+- 页面提供列表、状态筛选、`q` 搜索、分页（20/页）、新建/编辑（标题 + 需求描述）、
+  删除二次确认、暂停/重试、5 秒轮询刷新和日志 Sheet。
+- 按钮可用性与服务端一致：`running` 才能暂停；`failed/paused` 才能重试；执行中或
+  待人工收尾的任务禁用删除。禁用按钮通过 `title` 说明原因。
+- 日志 Sheet 覆盖加载、刷新、空态与错误态；仅调用 `GET /api/dev/jobs/:id/logs`，
+  不在前端拼接任何文件路径。

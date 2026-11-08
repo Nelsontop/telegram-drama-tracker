@@ -89,6 +89,38 @@ export function dramaStatusMeta(value?: string | null): StatusMeta {
   return pick(DRAMA_STATUS, value);
 }
 
+const DEV_JOB_STATES: Record<string, StatusMeta> = {
+  received: { label: '已收到', tone: 'blue' },
+  clarifying: { label: '待澄清', tone: 'orange' },
+  queued: { label: '待运行', tone: 'blue' },
+  provisioning: { label: '准备中', tone: 'blue' },
+  running: { label: '运行中', tone: 'blue' },
+  testing: { label: '验收中', tone: 'blue' },
+  merging: { label: '合并中', tone: 'orange' },
+  restarting: { label: '重启中', tone: 'orange' },
+  verifying: { label: '校验中', tone: 'orange' },
+  pushing: { label: '推送中', tone: 'orange' },
+  succeeded: { label: '成功', tone: 'green' },
+  branch_ready: { label: '分支就绪', tone: 'green' },
+  push_failed: { label: '推送失败', tone: 'red' },
+  deploy_failed: { label: '部署失败', tone: 'red' },
+  blocked: { label: '已阻塞', tone: 'orange' },
+  superseded: { label: '已过期', tone: 'gray' },
+  cancelled: { label: '已取消', tone: 'gray' },
+  timed_out: { label: '已超时', tone: 'orange' },
+  failed: { label: '失败', tone: 'red' },
+  paused: { label: '已暂停', tone: 'orange' },
+  rolling_back: { label: '回滚中', tone: 'orange' },
+  rolled_back: { label: '已回滚', tone: 'orange' },
+  rollback_failed: { label: '回滚失败', tone: 'red' },
+  interrupted: { label: '已中断', tone: 'orange' },
+  deploy_interrupted: { label: '部署中断', tone: 'red' },
+};
+
+export function devJobStatusMeta(value?: string | null): StatusMeta {
+  return pick(DEV_JOB_STATES, value);
+}
+
 const BACKUP_STATES: Record<string, StatusMeta> = {
   completed: { label: '已完成', tone: 'green' },
   verified: { label: '已校验', tone: 'green' },

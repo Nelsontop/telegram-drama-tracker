@@ -1002,6 +1002,30 @@ export interface DevJobDetailResponse {
   events: DevJobEventDTO[];
 }
 
+export interface DevJobLogsResponse {
+  jobId: number;
+  files: string[];
+  lines: string[];
+  text: string;
+  empty: boolean;
+  truncated: boolean;
+  updatedAt: string | null;
+}
+
+export interface DevJobCreatePayload {
+  title: string;
+  requestText: string;
+  brief?: DevBriefDTO | null;
+  risk?: string | null;
+}
+
+export interface DevJobUpdatePayload {
+  title?: string;
+  requestText?: string;
+  brief?: DevBriefDTO | null;
+  risk?: string | null;
+}
+
 /* ------------------------------------------------------------------ */
 /* generic helpers                                                    */
 /* ------------------------------------------------------------------ */
