@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, toApiError, type ApiError } from '../api.ts';
 import { formatDateTime, formatRelative } from '../format.ts';
-import { useAsyncData, useDebouncedValue, useFlash } from '../hooks.ts';
+import { useDebouncedValue, useFlash } from '../hooks.ts';
 import { devJobStatusMeta } from '../labels.ts';
 import { useEnumSearchParam, useSearchParam } from '../router.tsx';
-import type { DevJobDTO, DevJobLogsResponse } from '../types.ts';
+import type { DevJobDTO, DevJobLogsResponse, DevJobStatus } from '../types.ts';
 import {
   AsyncSection,
   Button,
@@ -16,12 +16,14 @@ import {
   FlashBar,
   InfoTip,
   ListSkeleton,
+  Notice,
   PageHeader,
   Pill,
   SegmentedControl,
   Sheet,
   TextArea,
   TextInput,
+  Toggle,
   Toolbar,
 } from '../components/Ui.tsx';
 import { Icon } from '../components/Icons.tsx';
@@ -32,6 +34,23 @@ type StatusFilter = 'all' | 'queued' | 'running' | 'paused' | 'succeeded' | 'fai
 const STATUS_FILTERS = ['all', 'queued', 'running', 'paused', 'succeeded', 'failed'] as const;
 const PAGE_SIZE = 20;
 const POLL_MS = 5000;
+const LOG_POLL_MS = 3000;
+
+/** Mirrors server `DEV_TERMINAL_STATUSES`; everything else defaults to live polling. */
+const TERMINAL_JOB_STATUSES: ReadonlySet<DevJobStatus> = new Set<DevJobStatus>([
+  'succeeded',
+  'push_failed',
+  'deploy_failed',
+  'branch_ready',
+  'blocked',
+  'superseded',
+  'cancelled',
+  'timed_out',
+  'failed',
+  'paused',
+  'rolled_back',
+  'rollback_failed',
+]);
 
 /** Statuses a worker/finalizer still owns; deleting them is refused by the API. */
 const DELETE_BLOCKED = new Set([
@@ -480,23 +499,81 @@ function DevJobRow({
 }
 
 function DevLogSheet({ job, onClose }: { job: DevJobDTO | null; onClose: () => void }) {
-  const logs = useAsyncData<DevJobLogsResponse | null>(
-    () => (job ? api.getDevJobLogs(job.id) : Promise.resolve(null)),
-    [job?.id],
+  const jobId = job?.id ?? null;
+  // Keep the last good payload mounted while a refresh is in flight or after a
+  // failed poll, so the terminal keeps its scroll position instead of blanking.
+  const [snapshot, setSnapshot] = useState<{ jobId: number; data: DevJobLogsResponse } | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState<ApiError | null>(null);
+  const [autoRefresh, setAutoRefresh] = useState(false);
+  const activeJobRef = useRef<number | null>(null);
+  const requestSeqRef = useRef(0);
+
+  const poll = useCallback(
+    async (mode: 'initial' | 'manual' | 'auto') => {
+      const id = jobId;
+      if (id === null) return;
+      const seq = ++requestSeqRef.current;
+      if (mode === 'initial') setLoading(true);
+      if (mode === 'manual') setRefreshing(true);
+      try {
+        const data = await api.getDevJobLogs(id);
+        if (activeJobRef.current !== id || seq !== requestSeqRef.current) return;
+        setSnapshot((prev) => {
+          if (
+            prev &&
+            prev.jobId === id &&
+            prev.data.updatedAt === data.updatedAt &&
+            prev.data.text === data.text
+          ) {
+            return prev;
+          }
+          return { jobId: id, data };
+        });
+        setError(null);
+      } catch (reason) {
+        if (activeJobRef.current !== id || seq !== requestSeqRef.current) return;
+        setError(toApiError(reason));
+      } finally {
+        if (activeJobRef.current === id && seq === requestSeqRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      }
+    },
+    [jobId],
   );
 
-  // Keep the last good payload mounted while a refresh is in flight, so the
-  // terminal keeps its scroll position instead of remounting at the top.
-  const [snapshot, setSnapshot] = useState<{ jobId: number; data: DevJobLogsResponse } | null>(null);
   useEffect(() => {
-    if (!job) {
+    activeJobRef.current = jobId;
+    if (jobId === null) {
       setSnapshot(null);
+      setError(null);
+      setLoading(false);
+      setRefreshing(false);
+      setAutoRefresh(false);
       return;
     }
-    if (logs.data && logs.data.jobId === job.id) {
-      setSnapshot({ jobId: job.id, data: logs.data });
-    }
-  }, [job, logs.data]);
+    setSnapshot(null);
+    setError(null);
+    setAutoRefresh(job !== null && !TERMINAL_JOB_STATUSES.has(job.status));
+    void poll('initial');
+    return () => {
+      if (activeJobRef.current === jobId) activeJobRef.current = null;
+    };
+  }, [jobId, job?.status, poll]);
+
+  // Poll only while the sheet is open and the toggle is on; closing the sheet
+  // flips `jobId` to null and this cleanup clears the interval.
+  useEffect(() => {
+    if (jobId === null || !autoRefresh) return;
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      void poll('auto');
+    }, LOG_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [jobId, autoRefresh, poll]);
 
   const view = job && snapshot?.jobId === job.id ? snapshot.data : null;
 
@@ -507,9 +584,24 @@ function DevLogSheet({ job, onClose }: { job: DevJobDTO | null; onClose: () => v
       title={`开发任务 #${job?.id ?? ''} 日志`}
       wide
       footer={
-        <Button variant="secondary" icon="refresh" loading={logs.loading} onClick={logs.reload}>
-          刷新日志
-        </Button>
+        <>
+          <span className="log-auto-refresh">
+            <span className="muted">自动刷新</span>
+            <Toggle
+              checked={autoRefresh}
+              onChange={setAutoRefresh}
+              label="自动刷新日志"
+            />
+          </span>
+          <Button
+            variant="secondary"
+            icon="refresh"
+            loading={refreshing}
+            onClick={() => void poll('manual')}
+          >
+            刷新日志
+          </Button>
+        </>
       }
     >
       {job ? (
@@ -519,7 +611,14 @@ function DevLogSheet({ job, onClose }: { job: DevJobDTO | null; onClose: () => v
           {view?.truncated ? <span>仅显示末尾内容</span> : null}
         </div>
       ) : null}
-      <AsyncSection loading={logs.loading && view === null} error={logs.error} onRetry={logs.reload}>
+      {view && error ? (
+        <Notice tone="error">{`日志刷新失败：${error.message}`}</Notice>
+      ) : null}
+      <AsyncSection
+        loading={loading && view === null}
+        error={view === null ? error : null}
+        onRetry={() => void poll('initial')}
+      >
         {!view || view.empty ? (
           <EmptyState icon="tasks" title="暂无日志" />
         ) : (

@@ -1484,6 +1484,13 @@ a.stat:hover {
   background: rgba(52, 60, 76, 0.96);
 }
 
+.log-auto-refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-right: auto;
+}
+
 /* ------------------------------------------------------------------ */
 /* sheet                                                              */
 /* ------------------------------------------------------------------ */
