@@ -1292,6 +1292,21 @@ function devStatusMeta(status?: string | null): { label: string; tone: Tone } {
   return DEV_JOB_STATUS_META[status ?? ''] ?? { label: status ?? '未知', tone: 'gray' };
 }
 
+/**
+ * The intake model writes a free-form risk sentence ("低：只改前端…"). The list
+ * only needs the severity level; the full text stays in the task brief.
+ */
+function devRiskMeta(risk?: string | null): { label: string; tone: Tone } | null {
+  const text = risk?.trim();
+  if (!text) return null;
+  if (text.startsWith('高') || /^high\b/i.test(text)) return { label: '高风险', tone: 'red' };
+  if (text.startsWith('中') || /^(medium|mid)\b/i.test(text)) {
+    return { label: '中风险', tone: 'orange' };
+  }
+  if (text.startsWith('低') || /^low\b/i.test(text)) return { label: '低风险', tone: 'green' };
+  return { label: '风险', tone: 'gray' };
+}
+
 const DEV_BRIEF_FIELDS: ReadonlyArray<{ key: keyof DevBriefDTO; label: string }> = [
   { key: 'goal', label: '目标' },
   { key: 'current', label: '现状' },
@@ -1647,8 +1662,8 @@ function DevAgentCard() {
         </div>
       ) : null}
 
-      <div className="qq-section">
-        <p className="qq-section-title">最近任务</p>
+      <div className="dev-jobs">
+        <p className="dev-jobs-title">最近任务</p>
         {jobs.loading ? (
           <ListSkeleton rows={2} />
         ) : jobs.error ? (
@@ -1663,46 +1678,56 @@ function DevAgentCard() {
         ) : recentJobs.length === 0 ? (
           <EmptyState icon="sparkle" title="还没有开发任务" />
         ) : (
-          <div className="qq-command-list">
-            {recentJobs.map((job) => (
-              <div className="qq-command" key={job.id}>
-                <div className="qq-command-head">
-                  <span className="qq-command-time">#{job.id}</span>
-                  <span className="qq-command-badges">
-                    <Pill meta={devStatusMeta(job.status)} dot={false} />
-                    {job.risk ? (
-                      <Pill
-                        meta={{ label: job.risk, tone: job.risk === 'high' ? 'red' : 'gray' }}
-                        dot={false}
-                      />
+          <div className="dev-jobs-list" role="list">
+            {recentJobs.map((job) => {
+              const risk = devRiskMeta(job.risk);
+              const active = DEV_ACTIVE_STATUSES.has(job.status);
+              return (
+                <div className="dev-job" key={job.id} role="listitem">
+                  <button
+                    type="button"
+                    className="dev-job-open"
+                    aria-label={`查看开发任务 #${job.id}`}
+                    onClick={() => void openDetail(job.id)}
+                  >
+                    <span className="dev-job-head">
+                      <span className="dev-job-id">#{job.id}</span>
+                      <span className="dev-job-badges">
+                        <Pill meta={devStatusMeta(job.status)} dot={false} />
+                        {risk ? <Pill meta={risk} dot={false} /> : null}
+                      </span>
+                    </span>
+                    <span className="dev-job-title">
+                      {job.title || job.requestText || `任务 #${job.id}`}
+                    </span>
+                    <span className="dev-job-meta">
+                      {job.branch ? (
+                        <span className="mono dev-job-branch">{job.branch}</span>
+                      ) : null}
+                      <span>更新 {formatRelative(job.updatedAt || job.createdAt)}</span>
+                    </span>
+                  </button>
+                  <div className="dev-job-side">
+                    {active ? (
+                      <Button
+                        size="sm"
+                        variant="destructive"
+                        className="dev-job-cancel"
+                        loading={cancelling === job.id}
+                        disabled={cancelling !== null}
+                        aria-label={`取消开发任务 #${job.id}`}
+                        onClick={() => setCancelTarget(job)}
+                      >
+                        取消
+                      </Button>
                     ) : null}
-                  </span>
+                    <span className="dev-job-chevron" aria-hidden="true">
+                      <Icon name="chevronRight" size={17} />
+                    </span>
+                  </div>
                 </div>
-                <p className="qq-command-text">
-                  {job.title || job.requestText || `任务 #${job.id}`}
-                </p>
-                <div className="qq-command-meta">
-                  {job.branch ? <span className="mono">{job.branch}</span> : null}
-                  <span>更新 {formatRelative(job.updatedAt || job.createdAt)}</span>
-                </div>
-                <div className="qq-test-actions">
-                  <Button size="sm" variant="secondary" onClick={() => void openDetail(job.id)}>
-                    查看
-                  </Button>
-                  {DEV_ACTIVE_STATUSES.has(job.status) ? (
-                    <Button
-                      size="sm"
-                      variant="destructive"
-                      loading={cancelling === job.id}
-                      disabled={cancelling !== null}
-                      onClick={() => setCancelTarget(job)}
-                    >
-                      取消
-                    </Button>
-                  ) : null}
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
