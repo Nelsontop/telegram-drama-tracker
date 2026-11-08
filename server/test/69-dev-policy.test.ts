@@ -154,6 +154,105 @@ test('policy：删表/删列/DELETE FROM/TRUNCATE 被拒绝', () => {
   }
 });
 
+/** One-file diff with a real `diff --git` header so lines are file-attributed. */
+function fileDiff(
+  filePath: string,
+  added: string[],
+  status: 'added' | 'modified' = 'modified',
+): Parameters<typeof evaluateDiff>[0] {
+  return {
+    files: [{ path: filePath, status }],
+    diffText: [
+      `diff --git a/${filePath} b/${filePath}`,
+      `--- ${status === 'added' ? '/dev/null' : `a/${filePath}`}`,
+      `+++ b/${filePath}`,
+      `@@ -0,0 +1,${added.length} @@`,
+      ...added.map((line) => `+${line}`),
+    ].join('\n'),
+  };
+}
+
+test('policy：应用代码带 WHERE 的 DELETE 放行，无 WHERE 的 DELETE 拒绝', () => {
+  const targeted = evaluateDiff(
+    fileDiff('server/src/services/jobs-cleanup.ts', [
+      "await del('DELETE FROM dev_jobs WHERE id = ? AND status NOT IN (?, ?)', id, 'queued', 'running');",
+    ]),
+  );
+  assert.equal(targeted.ok, true, JSON.stringify(targeted));
+  assert.equal(targeted.violations.includes('destructive_sql'), false);
+
+  // The exact incident path (`services/dev` is protected → branch-only, but OK).
+  const incident = evaluateDiff(
+    fileDiff('server/src/services/dev/jobs.ts', [
+      "run('DELETE FROM dev_jobs WHERE id = ? AND status NOT IN (?, ?, ?)', id, 'queued', 'running', 'testing');",
+    ]),
+  );
+  assert.equal(incident.ok, true, JSON.stringify(incident));
+  assert.equal(incident.branchOnly, true);
+
+  const unscoped = evaluateDiff(
+    fileDiff('server/src/services/jobs-cleanup.ts', ['await del("DELETE FROM dev_jobs;");']),
+  );
+  assert.equal(unscoped.ok, false, JSON.stringify(unscoped));
+  assert.ok(unscoped.violations.includes('destructive_sql'));
+});
+
+test('policy：迁移/.sql/scripts 下带 WHERE 的 DELETE 仍拒绝', () => {
+  const cases = [
+    fileDiff('server/src/db/migrations/027_x.sql', ['DELETE FROM dev_jobs WHERE id = 1;']),
+    fileDiff('ops/cleanup.sql', ['DELETE FROM dev_jobs WHERE id = 1;']),
+    fileDiff('scripts/cleanup.mjs', ["await db.run('DELETE FROM dev_jobs WHERE id = 1');"]),
+  ];
+  for (const input of cases) {
+    const result = evaluateDiff(input);
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.ok(result.violations.includes('destructive_sql'), JSON.stringify(result.violations));
+  }
+});
+
+test('policy：应用代码里 DROP/TRUNCATE/ALTER DROP 仍无条件拒绝', () => {
+  for (const line of [
+    'DROP TABLE dev_jobs;',
+    'TRUNCATE TABLE dev_jobs;',
+    'ALTER TABLE dev_jobs DROP COLUMN error;',
+  ]) {
+    const result = evaluateDiff(fileDiff('server/src/services/jobs-cleanup.ts', [line]));
+    assert.equal(result.ok, false, line);
+    assert.ok(result.violations.includes('destructive_sql'), line);
+  }
+});
+
+test('policy：测试夹具的 sk-/gho_ 豁免，应用代码仍拒绝；占位符任意文件放行', () => {
+  const testFile = 'server/test/77-dev-jobs-web.test.ts';
+  const appFile = 'server/src/services/dev/jobs-web.ts';
+  const fakeKeyLine = 'apiKey: sk-abcdef1234567890';
+
+  const inTest = evaluateDiff(fileDiff(testFile, [fakeKeyLine]));
+  assert.equal(inTest.ok, true, JSON.stringify(inTest));
+
+  const appToken = evaluateDiff(fileDiff(appFile, [fakeKeyLine]));
+  assert.equal(appToken.ok, false, JSON.stringify(appToken));
+  assert.ok(appToken.violations.includes('secret_leak'));
+  assert.ok(appToken.reasons.every((reason) => !reason.includes('abcdef1234567890')));
+
+  const ghoInTest = evaluateDiff(fileDiff(testFile, ['const token = "gho_abcdefgh12345678";']));
+  assert.equal(ghoInTest.ok, true, JSON.stringify(ghoInTest));
+
+  const placeholder = evaluateDiff(fileDiff(appFile, ['const key = "sk-example-1234567890";']));
+  assert.equal(placeholder.ok, true, JSON.stringify(placeholder));
+
+  // Always-blocked secrets are not exempt in test files.
+  for (const line of [
+    'const key = "-----BEGIN RSA PRIVATE KEY-----";',
+    'APP_SESSION_SECRET=abcdefgh12345678',
+  ]) {
+    const result = evaluateDiff(fileDiff(testFile, [line]));
+    assert.equal(result.ok, false, line);
+    assert.ok(result.violations.includes('secret_leak'), line);
+    assert.ok(result.reasons.every((reason) => !reason.includes('abcdefgh')));
+  }
+});
+
 function addedMigration(sql: string[]): Parameters<typeof evaluateDiff>[0] {
   return {
     files: [{ path: 'server/src/db/migrations/027_new.sql', status: 'added' }],

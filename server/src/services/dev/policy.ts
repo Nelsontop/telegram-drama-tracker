@@ -88,12 +88,38 @@ const DEPENDENCY_SECTIONS =
 const NON_DEPENDENCY_KEYS =
   /^(?:name|version|private|type|description|license|author|main|module|exports|bin|files|engines|scripts|allowScripts|packageManager|workspaces|repository|bugs|homepage|keywords)$/;
 
-const DESTRUCTIVE_SQL: readonly RegExp[] = [
+/**
+ * Statements that are destructive anywhere, regardless of file scope. Scope
+ * only softens `DELETE FROM`: scripts/migrations may never delete, while
+ * runtime code may issue a *targeted* delete that carries a `WHERE` on the
+ * same line (e.g. `DELETE FROM dev_jobs WHERE id = ? AND status NOT IN (…)`).
+ */
+const DESTRUCTIVE_SQL_ALWAYS: readonly RegExp[] = [
   /\bDROP\s+(?:TABLE|COLUMN|INDEX|VIEW|TRIGGER)\b/i,
-  /\bDELETE\s+FROM\b/i,
   /\bTRUNCATE\s+TABLE\b/i,
   /\bALTER\s+TABLE\b[^;]*\bDROP\b/i,
 ];
+
+const DELETE_FROM = /\bDELETE\s+FROM\b/i;
+const WHERE_CLAUSE = /\bWHERE\b/i;
+
+/**
+ * Data scripts and migrations are held to the strict rule: any `DELETE FROM`
+ * is rejected, with or without `WHERE` (they run against production data).
+ */
+function isScriptScope(filePath: string): boolean {
+  return (
+    filePath.startsWith('server/src/db/migrations/') ||
+    filePath.startsWith('scripts/') ||
+    filePath.endsWith('.sql')
+  );
+}
+
+function isDestructiveSqlLine(line: string, strict: boolean): boolean {
+  if (DESTRUCTIVE_SQL_ALWAYS.some((pattern) => pattern.test(line))) return true;
+  if (!DELETE_FROM.test(line)) return false;
+  return strict || !WHERE_CLAUSE.test(line);
+}
 
 /**
  * Additive migrations may only create tables/indexes or append columns. Any
@@ -109,15 +135,42 @@ const SAFE_MIGRATION_STATEMENTS: readonly RegExp[] = [
 const MIGRATION_DENIED_KEYWORDS =
   /\b(?:DROP|RENAME|DELETE|TRUNCATE|PRAGMA|ATTACH|DETACH|VACUUM|REINDEX|UPDATE|INSERT|REPLACE)\b/i;
 
-const SECRET_PATTERNS: readonly RegExp[] = [
-  /(?:^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{8,}/,
-  /\bgho_[A-Za-z0-9]{8,}/,
+/**
+ * Secrets that are rejected in every file, including test fixtures: private
+ * keys and the real credential env names.
+ */
+const SECRET_PATTERNS_ALWAYS: readonly RegExp[] = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
   /\bAPP_SESSION_SECRET\s*[:=]\s*['"]?[^\s'"]{8,}/,
   /\bQQ_LLM_API_KEY\s*[:=]\s*['"]?[^\s'"]{8,}/,
   /\bQQ_(?:BOT_)?(?:APP_)?SECRET\s*[:=]\s*['"]?[^\s'"]{8,}/,
   /\b(?:api[_-]?key|client[_-]?secret|access[_-]?token)\s*[:=]\s*['"][A-Za-z0-9_./+-]{24,}['"]/i,
 ];
+
+/**
+ * Token-shaped secrets. Test files legitimately need fake keys, so these are
+ * skipped for test paths. Outside tests, `sk-` values that are obvious
+ * placeholders are still allowed.
+ */
+const GHO_TOKEN = /\bgho_[A-Za-z0-9]{8,}/;
+const SK_TOKEN = /(?:^|[^A-Za-z0-9_-])(sk-[A-Za-z0-9_-]{8,})/g;
+const SECRET_PLACEHOLDER = /example|dummy|fake|placeholder|redacted|your[_-]/i;
+
+/** `server/test/**` or `*.test.[cm]?ts` — fixtures may contain fake tokens. */
+function isTestPath(filePath: string): boolean {
+  return /(?:^|\/)test\//.test(filePath) || /\.test\.[cm]?ts$/.test(filePath);
+}
+
+function hasTestExemptSecret(line: string): boolean {
+  if (GHO_TOKEN.test(line)) return true;
+  SK_TOKEN.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = SK_TOKEN.exec(line)) !== null) {
+    const value = match[1] ?? '';
+    if (!SECRET_PLACEHOLDER.test(value)) return true;
+  }
+  return false;
+}
 
 const FORBIDDEN_PATH_PATTERNS: readonly RegExp[] = [
   /(?:^|\/)\.env(?:\.|$)/,
@@ -261,6 +314,51 @@ function addedLinesForFile(diffText: string, filePath: string): string[] {
   return added;
 }
 
+/**
+ * Added lines grouped by the `diff --git` target path, plus lines that precede
+ * any file header. Policy needs the file to decide whether a `DELETE FROM` is
+ * targeted app code or an unscoped data script; unattributed lines fail closed.
+ */
+function attributeAddedLines(diffText: string): {
+  byFile: Map<string, string[]>;
+  unattributed: string[];
+} {
+  const byFile = new Map<string, string[]>();
+  const unattributed: string[] = [];
+  let current: string | null = null;
+  for (const raw of diffText.split('\n')) {
+    if (raw.startsWith('diff --git ')) {
+      const match = /^diff --git a\/(.+) b\/(.+)$/.exec(raw);
+      current = match?.[2] ? normalizeRepoPath(match[2]) : null;
+      continue;
+    }
+    if (
+      raw.startsWith('+++ ') ||
+      raw.startsWith('--- ') ||
+      raw.startsWith('@@') ||
+      raw.startsWith('index ') ||
+      raw.startsWith('new file mode') ||
+      raw.startsWith('deleted file mode') ||
+      raw.startsWith('similarity index') ||
+      raw.startsWith('rename from ') ||
+      raw.startsWith('rename to ') ||
+      raw.startsWith('\\ No newline')
+    ) {
+      continue;
+    }
+    if (!raw.startsWith('+')) continue;
+    const text = raw.slice(1);
+    if (current === null) {
+      unattributed.push(text);
+      continue;
+    }
+    const lines = byFile.get(current) ?? [];
+    lines.push(text);
+    byFile.set(current, lines);
+  }
+  return { byFile, unattributed };
+}
+
 /** Strip SQL comments, then split on `;` (SQLite has no nested statements here). */
 function sqlStatements(text: string): string[] {
   const cleaned = text
@@ -362,18 +460,42 @@ export function evaluateDiff(input: EvaluateDiffInput): EvaluateDiffResult {
   }
 
   /* --------------------------------------------------------- destructive SQL */
-  const destructive = changed.filter(
-    (line) => line.kind === 'added' && DESTRUCTIVE_SQL.some((pattern) => pattern.test(line.text)),
-  );
-  if (destructive.length > 0) {
+  // Added lines are attributed per file: app code may delete with `WHERE`,
+  // scripts/migrations may not delete at all. Unattributed lines fail closed
+  // (strict when any touched file is script/migration scope).
+  const attribution = attributeAddedLines(input.diffText);
+  const entryPaths = new Set(entries.map((entry) => entry.repoPath));
+  const unattributedLines = [...attribution.unattributed];
+  for (const [filePath, added] of attribution.byFile) {
+    if (!entryPaths.has(filePath)) unattributedLines.push(...added);
+  }
+  const strictScope = entries.some((entry) => isScriptScope(entry.repoPath));
+  const destructive =
+    entries.some((entry) =>
+      (attribution.byFile.get(entry.repoPath) ?? []).some((line) =>
+        isDestructiveSqlLine(line, isScriptScope(entry.repoPath)),
+      ),
+    ) || unattributedLines.some((line) => isDestructiveSqlLine(line, strictScope));
+  if (destructive) {
     addViolation('destructive_sql', '禁止删表/删列/删除数据');
   }
 
   /* ---------------------------------------------------------------- secrets */
-  const leaked = changed.filter(
-    (line) => line.kind === 'added' && SECRET_PATTERNS.some((pattern) => pattern.test(line.text)),
+  const addedLines = changed
+    .filter((line) => line.kind === 'added')
+    .map((line) => line.text);
+  const alwaysLeaked = addedLines.some((line) =>
+    SECRET_PATTERNS_ALWAYS.some((pattern) => pattern.test(line)),
   );
-  if (leaked.length > 0) {
+  // Token-shaped secrets are exempt only inside test files; a placeholder
+  // `sk-…` value is exempt anywhere. Unattributed lines are checked strictly.
+  const tokenLeaked =
+    entries.some(
+      (entry) =>
+        !isTestPath(entry.repoPath) &&
+        (attribution.byFile.get(entry.repoPath) ?? []).some((line) => hasTestExemptSecret(line)),
+    ) || unattributedLines.some((line) => hasTestExemptSecret(line));
+  if (alwaysLeaked || tokenLeaked) {
     // Never echo the matched text: it may itself be the secret.
     addViolation('secret_leak', '检测到疑似密钥/凭据，禁止提交');
   }

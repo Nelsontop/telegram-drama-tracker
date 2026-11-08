@@ -22,6 +22,7 @@ import {
 } from '../src/services/dev/agent-config.ts';
 import {
   AGENT_OBJECTIVE_MAX,
+  AGENT_POLICY_LINE,
   buildOpencodeInvocation,
   createDevAgentRunner,
   sanitizeAgentError,
@@ -383,6 +384,35 @@ test('agent：objective 超长时截断到 4000 字符以内', () => {
   });
   assert.ok(invocation.objective.length <= AGENT_OBJECTIVE_MAX);
   assert.ok(invocation.message.length <= AGENT_OBJECTIVE_MAX);
+});
+
+test('agent：objective 恒定包含策略自检，超长 goal 也不会截掉策略行', () => {
+  const short = buildOpencodeInvocation({
+    repoDir: '/job/repo',
+    configDir: '/job/config',
+    job: { id: 7, title: '修复覆盖统计' },
+    goal: '修正覆盖率统计',
+    briefPath: '/job/home/brief.md',
+  });
+  assert.match(short.objective, /不删表/);
+  assert.match(short.objective, /package\.json/);
+  assert.match(short.objective, /测试夹具用占位符/);
+  assert.match(short.objective, /带 WHERE 的 DELETE/);
+  assert.match(short.objective, /受保护路径/);
+  assert.ok(short.objective.endsWith(AGENT_POLICY_LINE));
+
+  const long = buildOpencodeInvocation({
+    repoDir: '/job/repo',
+    configDir: '/job/config',
+    job: { id: 9, title: '长目标' },
+    goal: 'x'.repeat(20_000),
+    briefPath: '/job/home/brief.md',
+  });
+  assert.ok(long.objective.length <= AGENT_OBJECTIVE_MAX, String(long.objective.length));
+  assert.ok(long.message.length <= AGENT_OBJECTIVE_MAX);
+  assert.ok(long.objective.endsWith(AGENT_POLICY_LINE), '策略行必须保留在尾部');
+  assert.match(long.objective, /带 WHERE 的 DELETE/);
+  assert.equal(long.objective.includes('x'.repeat(20_000)), false);
 });
 
 /* -------------------------------------------------------------- fake agent */
@@ -804,5 +834,40 @@ test('runner：运行中取消会通过 AbortSignal 中止 agent', async () => {
   } finally {
     await t.app.close();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+/* ---------------------------------------------------------- repair round */
+
+test('agent：repair 模式跳过 /goal、复用 --session 并带上策略原因', { skip: sandboxSkip }, async () => {
+  const fixture = await createAgentFixture(
+    [
+      '#!/bin/sh',
+      'echo "ARGS:$@"',
+      COMMIT_SCRIPT,
+      'echo \'{"sessionID":"ses_fake_2"}\'',
+      'exit 0',
+      '',
+    ].join('\n'),
+  );
+  try {
+    const { deps, state } = agentDeps(fixture);
+    const runner = createDevAgentRunner(deps);
+    const result = await runner(
+      makeRequest(fixture, {
+        repair: { sessionId: 'ses_prev_1', reasons: ['禁止删表/删列/删除数据'] },
+      }),
+    );
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.mode, 'fallback');
+    assert.equal(result.sessionId, 'ses_prev_1');
+    assert.equal(state.proxyClosed, true);
+
+    const log = await readFile(path.join(fixture.logDir, 'agent.log'), 'utf8');
+    assert.match(log, /--session ses_prev_1/);
+    assert.equal(log.includes('/goal '), false, 'repair 轮不得再走 /goal');
+    assert.match(log, /策略拒绝：禁止删表\/删列\/删除数据/);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
   }
 });

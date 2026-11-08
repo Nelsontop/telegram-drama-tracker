@@ -52,6 +52,13 @@ export const AGENT_GOAL_PREFIX = '/goal ';
 /** Plain-prompt rounds after a failed/incomplete `/goal` attempt (total, including the first). */
 export const AGENT_MAX_FALLBACK_ROUNDS = 5;
 
+/**
+ * Always the last objective line, never truncated. Mirrors the enforceable diff
+ * policy so the agent is not rejected for something it was never told.
+ */
+export const AGENT_POLICY_LINE =
+  '自检：不删表/不改已有迁移/不改 package.json/不写真实密钥（测试夹具用占位符）/运行时代码只允许带 WHERE 的 DELETE；受保护路径（services/dev、services/qq、auth、settings、迁移、依赖）只出分支。';
+
 /* --------------------------------------------------------------- invocation */
 
 export interface OpencodeInvocationInput {
@@ -76,15 +83,25 @@ export interface OpencodeInvocation {
 }
 
 function renderObjective(input: OpencodeInvocationInput, withGoalPrefix: boolean): string {
-  const parts = [
+  const budget = withGoalPrefix ? AGENT_OBJECTIVE_MAX - AGENT_GOAL_PREFIX.length : AGENT_OBJECTIVE_MAX;
+  const header = [
     `任务 #${input.job.id}：${input.job.title}`,
     input.briefPath ? `完整简报：${input.briefPath}` : '',
     `仓库根目录：${input.repoDir}（只允许在此目录内工作）`,
     '先阅读 AGENTS.md 并遵守；完成后在当前分支提交 commit，保持工作区干净；不要 push，不要重启服务。',
-    input.goal,
-  ].filter((part) => part !== '');
-  const budget = withGoalPrefix ? AGENT_OBJECTIVE_MAX - AGENT_GOAL_PREFIX.length : AGENT_OBJECTIVE_MAX;
-  return parts.join('\n').slice(0, budget);
+  ]
+    .filter((part) => part !== '')
+    .join('\n');
+  // The policy line is pinned to the tail: reserve its space first, then spend
+  // the remainder on the header and the (possibly huge) goal.
+  const headerRoom = Math.max(0, budget - AGENT_POLICY_LINE.length - 1);
+  const headerText = header.length > headerRoom ? header.slice(0, headerRoom) : header;
+  const usedWithoutGoal = headerText.length + 1 + AGENT_POLICY_LINE.length;
+  const goalRoom = Math.max(0, budget - usedWithoutGoal - 1);
+  const goalText = input.goal ? input.goal.slice(0, goalRoom) : '';
+  return [headerText, goalText, AGENT_POLICY_LINE]
+    .filter((part) => part !== '')
+    .join('\n');
 }
 
 /** Build the exact first-round `opencode run` argv. Pure so tests can pin it. */
@@ -426,7 +443,7 @@ export function createDevAgentRunner(
     let logPath: string | null = null;
     let configPath: string | null = null;
     let proxyBaseUrl: string | null = null;
-    let sessionId: string | null = null;
+    let sessionId: string | null = request.repair?.sessionId ?? null;
     let rounds = 0;
     let goalExitCode: number | null = null;
     let goalRecognized: boolean | null = null;
@@ -545,7 +562,9 @@ export function createDevAgentRunner(
       });
 
       /* ------------------------------------------------------------ /goal */
-      if (!request.signal?.aborted) {
+      // A repair round must continue the existing session with the policy
+      // violations, so it skips `/goal` and goes straight to the judge loop.
+      if (!request.repair && !request.signal?.aborted) {
         rounds += 1;
         const goalRun = await runRound(goalInvocation.args, sandboxEnv);
         goalExitCode = goalRun.exitCode;
@@ -571,8 +590,11 @@ export function createDevAgentRunner(
       }
 
       /* ------------------------------------------------------- judge loop */
-      let lastReason: string | null = null;
-      let roundsLeft = maxRounds;
+      let lastReason: string | null = request.repair
+        ? `策略拒绝：${request.repair.reasons.join('；')}`
+        : null;
+      // One repair round only: the runner re-evaluates the diff afterwards.
+      let roundsLeft = request.repair ? 1 : maxRounds;
       while (roundsLeft > 0) {
         if (request.signal?.aborted) {
           return baseResult({ ok: false, cancelled: true, error: 'agent_cancelled', mode: 'fallback' });

@@ -36,7 +36,7 @@ import {
   updateExecutionFields,
 } from './jobs.ts';
 import { notifyDevJob, type DevNotifier, type DevTerminalNotice } from './notify.ts';
-import { evaluateDiff } from './policy.ts';
+import { evaluateDiff, type EvaluateDiffResult } from './policy.ts';
 import {
   runVerification,
   selectVerification,
@@ -62,6 +62,11 @@ export interface DevAgentRequest {
   baseSha?: string | null;
   /** Aborted when the job times out or is cancelled (Slice 2B kills the group). */
   signal?: AbortSignal;
+  /**
+   * Optional single repair round: the diff policy rejected the previous
+   * commit, so the driver must continue the same session with these reasons.
+   */
+  repair?: { sessionId?: string | null; reasons: string[] };
 }
 
 export interface DevAgentOutcome {
@@ -509,6 +514,7 @@ export async function runDevJob(
     return fail(`克隆失败：${clone.error?.message ?? '未知错误'}`, 'clone');
   }
   const branch = clone.branch;
+  const baseSha = clone.baseSha;
   updateExecutionFields(jobId, { branch, baseSha: clone.baseSha });
   recordEvent(jobId, 'clone', `独立 clone 完成（base ${clone.baseSha.slice(0, 12)}）`, {
     branch,
@@ -534,60 +540,74 @@ export async function runDevJob(
   recordEvent(jobId, 'running', '启动注入式 agent runner', { agent: agent.name || 'anonymous' });
 
   /* ----------------------------------------------------------------- agent */
-  const remaining =
-    (Date.parse(deadlineAt) || clock().getTime()) - clock().getTime();
-  const agentAbort = new AbortController();
-  // A real sandboxed agent can run for minutes; polling the job row lets an
-  // owner cancel kill the process group immediately instead of after it exits,
-  // and keeps the lease fresh so a 60-minute run is not reclaimed as lost.
-  const cancelWatch = setInterval(() => {
-    try {
-      const fresh = getJob(jobId);
-      if (!fresh) {
-        agentAbort.abort();
-        return;
-      }
-      if (fresh.status === 'cancelled' || isDevJobTerminal(fresh.status)) {
-        agentAbort.abort();
-        return;
-      }
-      heartbeatJob(jobId, owner, leaseMs, clock());
-    } catch {
-      /* keep polling; the next checkpoint will surface errors */
-    }
-  }, 1_000);
-  cancelWatch.unref?.();
-  let raced: { timedOut: boolean; outcome: DevAgentOutcome | null };
-  try {
-    raced = await raceAgent(
-      agent({
-        jobId,
-        branch,
-        repoDir,
-        briefPath,
-        logDir,
-        timeoutMs: Math.max(1_000, remaining),
-        job: getJob(jobId) ?? initial,
-        baseSha: clone.baseSha,
-        signal: agentAbort.signal,
-      }),
-      Math.max(1_000, remaining),
-      () => agentAbort.abort(),
+  /**
+   * One agent round against the remaining wall clock. Polling the job row lets
+   * an owner cancel kill the process group immediately instead of after it
+   * exits, and keeps the lease fresh so a 60-minute run is not reclaimed.
+   */
+  const runAgentRound = async (repair?: {
+    sessionId?: string | null;
+    reasons: string[];
+  }): Promise<{ timedOut: boolean; outcome: DevAgentOutcome | null }> => {
+    const remaining = Math.max(
+      1_000,
+      (Date.parse(deadlineAt) || clock().getTime()) - clock().getTime(),
     );
-  } finally {
-    clearInterval(cancelWatch);
-  }
+    const agentAbort = new AbortController();
+    const cancelWatch = setInterval(() => {
+      try {
+        const fresh = getJob(jobId);
+        if (!fresh) {
+          agentAbort.abort();
+          return;
+        }
+        if (fresh.status === 'cancelled' || isDevJobTerminal(fresh.status)) {
+          agentAbort.abort();
+          return;
+        }
+        heartbeatJob(jobId, owner, leaseMs, clock());
+      } catch {
+        /* keep polling; the next checkpoint will surface errors */
+      }
+    }, 1_000);
+    cancelWatch.unref?.();
+    try {
+      return await raceAgent(
+        agent({
+          jobId,
+          branch,
+          repoDir,
+          briefPath,
+          logDir,
+          timeoutMs: remaining,
+          job: getJob(jobId) ?? initial,
+          baseSha: clone.baseSha,
+          signal: agentAbort.signal,
+          ...(repair ? { repair } : {}),
+        }),
+        remaining,
+        () => agentAbort.abort(),
+      );
+    } finally {
+      clearInterval(cancelWatch);
+    }
+  };
+
+  const applyOutcome = (result: DevAgentOutcome): void => {
+    if (result.sessionId || result.pid) {
+      updateExecutionFields(jobId, {
+        opencodeSessionId: result.sessionId ?? null,
+        opencodePid: result.pid ?? null,
+      });
+    }
+  };
+
+  let raced = await runAgentRound();
   if (raced.timedOut) {
-    agentAbort.abort();
     return markTimedOut('agent');
   }
-  const outcome = raced.outcome as DevAgentOutcome;
-  if (outcome.sessionId || outcome.pid) {
-    updateExecutionFields(jobId, {
-      opencodeSessionId: outcome.sessionId ?? null,
-      opencodePid: outcome.pid ?? null,
-    });
-  }
+  let outcome = raced.outcome as DevAgentOutcome;
+  applyOutcome(outcome);
   if (!outcome.ok) {
     // A cancel/timeout may have landed while the runner was between rounds.
     if (outcome.cancelled || getJob(jobId)?.status === 'cancelled') {
@@ -607,36 +627,107 @@ export async function runDevJob(
   if (stop) return stopped(stop);
 
   /* --------------------------------------------------------- commit / clean */
-  const head = await g.headSha(repoDir);
-  if (!head) return fail('无法读取分支 HEAD', 'head');
-  const commits = await g.commitCount(repoDir, clone.baseSha);
-  if (commits <= 0) return fail('agent 未产生新提交', 'commit');
-  const clean = await g.isClean(repoDir);
-  if (!clean) return fail('agent 工作区仍有未提交改动', 'clean');
-
-  let files: git.DevDiffFile[];
-  let diff: string;
-  try {
-    files = await g.diffFiles(repoDir, clone.baseSha);
-    diff = await g.diffText(repoDir, clone.baseSha);
-  } catch (error) {
-    // Fail closed: a swallowed git error must never become an empty diff that
-    // the policy would allow.
-    return fail(`读取 diff 失败：${(error as Error).message}`, 'diff');
+  interface DiffSnapshot {
+    head: string;
+    files: git.DevDiffFile[];
+    diff: string;
+    policy: EvaluateDiffResult;
   }
-  if (files.length === 0) {
-    return fail('diff 文件列表为空，拒绝继续', 'diff');
-  }
+  type SnapshotResult =
+    | { ok: true; snapshot: DiffSnapshot }
+    | { ok: false; stage: string; detail: string };
 
-  /* ----------------------------------------------------------------- policy */
-  const policy = evaluateDiff({ files, diffText: diff, baseRef: clone.baseSha });
-  if (!policy.ok) {
+  /** Read HEAD/commit/clean/diff and evaluate policy; never terminalizes by itself. */
+  const readSnapshot = async (): Promise<SnapshotResult> => {
+    const snapshotHead = await g.headSha(repoDir);
+    if (!snapshotHead) return { ok: false, stage: 'head', detail: '无法读取分支 HEAD' };
+    const commits = await g.commitCount(repoDir, baseSha);
+    if (commits <= 0) return { ok: false, stage: 'commit', detail: 'agent 未产生新提交' };
+    const clean = await g.isClean(repoDir);
+    if (!clean) {
+      return { ok: false, stage: 'clean', detail: 'agent 工作区仍有未提交改动' };
+    }
+    let snapshotFiles: git.DevDiffFile[];
+    let snapshotDiff: string;
+    try {
+      snapshotFiles = await g.diffFiles(repoDir, baseSha);
+      snapshotDiff = await g.diffText(repoDir, baseSha);
+    } catch (error) {
+      // Fail closed: a swallowed git error must never become an empty diff that
+      // the policy would allow.
+      return { ok: false, stage: 'diff', detail: `读取 diff 失败：${(error as Error).message}` };
+    }
+    if (snapshotFiles.length === 0) {
+      return { ok: false, stage: 'diff', detail: 'diff 文件列表为空，拒绝继续' };
+    }
+    return {
+      ok: true,
+      snapshot: {
+        head: snapshotHead,
+        files: snapshotFiles,
+        diff: snapshotDiff,
+        policy: evaluateDiff({
+          files: snapshotFiles,
+          diffText: snapshotDiff,
+          baseRef: baseSha,
+        }),
+      },
+    };
+  };
+
+  const first = await readSnapshot();
+  if (!first.ok) return fail(first.detail, first.stage);
+  let current = first.snapshot;
+
+  /* ------------------------------------------- policy (+ single repair round) */
+  if (!current.policy.ok) {
     recordEvent(jobId, 'policy_violation', 'diff 策略拒绝', {
-      violations: policy.violations,
-      reasons: policy.reasons,
+      violations: current.policy.violations,
+      reasons: current.policy.reasons,
     });
-    return fail(`策略拒绝：${policy.violations.join(', ')}`, 'policy');
+    const sessionId = getJob(jobId)?.opencodeSessionId ?? outcome.sessionId ?? null;
+    if (!sessionId) {
+      return fail(`策略拒绝：${current.policy.violations.join(', ')}`, 'policy');
+    }
+    recordEvent(jobId, 'policy_repair', '策略拒绝，带违规原因让 agent 自修一轮', {
+      violations: current.policy.violations,
+      reasons: current.policy.reasons,
+    });
+    stop = checkpoint('policy-repair');
+    if (stop) return stopped(stop);
+
+    raced = await runAgentRound({
+      sessionId,
+      reasons:
+        current.policy.reasons.length > 0 ? current.policy.reasons : current.policy.violations,
+    });
+    if (raced.timedOut) return markTimedOut('policy-repair');
+    outcome = raced.outcome as DevAgentOutcome;
+    applyOutcome(outcome);
+    if (outcome.cancelled || getJob(jobId)?.status === 'cancelled') {
+      return stopped({ status: 'cancelled', detail: '任务已取消' });
+    }
+    if (outcome.timedOut) return markTimedOut('policy-repair');
+
+    // Repair must never bypass policy: re-read git state and re-evaluate.
+    const second = await readSnapshot();
+    if (!second.ok) {
+      return fail(
+        `策略拒绝：${current.policy.violations.join(', ')}（自修后${second.detail}）`,
+        'policy',
+      );
+    }
+    current = second.snapshot;
+    if (!current.policy.ok) {
+      recordEvent(jobId, 'policy_violation', '自修后仍违反 diff 策略', {
+        violations: current.policy.violations,
+        reasons: current.policy.reasons,
+      });
+      return fail(`策略拒绝：${current.policy.violations.join(', ')}`, 'policy');
+    }
   }
+
+  const { head, files, diff, policy } = current;
   if (policy.branchOnly) {
     recordEvent(jobId, 'branch_only', '受保护路径，仅保留分支', {
       reasons: policy.reasons,

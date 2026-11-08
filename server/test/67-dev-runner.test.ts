@@ -26,6 +26,7 @@ import { devTerminalMessage, notifyDevJob } from '../src/services/dev/notify.ts'
 import {
   disabledAgentRunner,
   runDevJob,
+  type DevAgentRequest,
   type DevAgentRunner,
   type DevGit,
   type DevRunnerDeps,
@@ -365,6 +366,137 @@ test('runner：policy 失败 → failed，且不进入验收/推送', async () =
     assert.equal(git.pushCalls, 0);
     assert.deepEqual(seen, []);
     assert.ok(listEvents(jobId).some((event) => event.kind === 'policy_violation'));
+  } finally {
+    await scene.close();
+  }
+});
+
+test('runner：策略失败且有 session → 恰好自修一轮，通过后继续验收与推送', async () => {
+  const scene = await createScene();
+  try {
+    const jobId = queueJob(seedCommand());
+    const git = createFakeGit({ files: [{ path: '.env', status: 'added' }] });
+    const calls: DevAgentRequest[] = [];
+    const agentRunner: DevAgentRunner = async (request) => {
+      calls.push(request);
+      if (calls.length === 1) return { ok: true, sessionId: 'ses-repair-1' };
+      // 自修轮：把违规文件换成正常源码改动
+      git.state.files = [{ path: 'server/src/services/coverage.ts', status: 'modified' }];
+      git.state.diff = [
+        'diff --git a/server/src/services/coverage.ts b/server/src/services/coverage.ts',
+        '+const x = 2;',
+        '',
+      ].join('\n');
+      return { ok: true, sessionId: 'ses-repair-1' };
+    };
+    const seen: string[] = [];
+    const result = await runDevJob(
+      jobId,
+      scene.deps({ git, agentRunner, verifyRunner: passingVerifyRunner(seen) }),
+    );
+
+    assert.equal(result.status, 'branch_ready', result.error ?? '');
+    assert.equal(result.ok, true);
+    assert.equal(calls.length, 2, '只允许一次自修');
+    assert.equal(calls[1]?.repair?.sessionId, 'ses-repair-1');
+    assert.ok((calls[1]?.repair?.reasons.length ?? 0) > 0, '自修必须携带违规原因');
+    assert.ok(calls[1]?.signal, '自修轮必须带 AbortSignal');
+    assert.deepEqual(seen, ['node-test', 'tsc']);
+    assert.equal(git.pushCalls, 1);
+    const kinds = listEvents(jobId).map((event) => event.kind);
+    assert.ok(kinds.includes('policy_repair'), kinds.join(','));
+  } finally {
+    await scene.close();
+  }
+});
+
+test('runner：自修后仍违规 → failed，错误以策略拒绝开头，不进入验收/推送', async () => {
+  const scene = await createScene();
+  try {
+    const jobId = queueJob(seedCommand());
+    const git = createFakeGit({ files: [{ path: '.env', status: 'added' }] });
+    const calls: DevAgentRequest[] = [];
+    const agentRunner: DevAgentRunner = async (request) => {
+      calls.push(request);
+      return { ok: true, sessionId: 'ses-repair-2' };
+    };
+    const seen: string[] = [];
+    const result = await runDevJob(
+      jobId,
+      scene.deps({ git, agentRunner, verifyRunner: passingVerifyRunner(seen) }),
+    );
+
+    assert.equal(result.status, 'failed');
+    assert.match(getJob(jobId)?.error ?? '', /^策略拒绝/);
+    assert.equal(calls.length, 2);
+    assert.equal(git.pushCalls, 0);
+    assert.deepEqual(seen, []);
+    const kinds = listEvents(jobId).map((event) => event.kind);
+    assert.equal(kinds.includes('testing'), false, '不允进入验收');
+  } finally {
+    await scene.close();
+  }
+});
+
+test('runner：策略失败且无 session → 不重试，直接 failed', async () => {
+  const scene = await createScene();
+  try {
+    const jobId = queueJob(seedCommand());
+    const git = createFakeGit({ files: [{ path: '.env', status: 'added' }] });
+    const calls: DevAgentRequest[] = [];
+    const agentRunner: DevAgentRunner = async (request) => {
+      calls.push(request);
+      return { ok: true };
+    };
+    const result = await runDevJob(jobId, scene.deps({ git, agentRunner }));
+    assert.equal(result.status, 'failed');
+    assert.match(getJob(jobId)?.error ?? '', /^策略拒绝/);
+    assert.equal(calls.length, 1);
+    assert.equal(git.pushCalls, 0);
+    const kinds = listEvents(jobId).map((event) => event.kind);
+    assert.equal(kinds.includes('policy_repair'), false);
+  } finally {
+    await scene.close();
+  }
+});
+
+test('runner：自修期间取消 → cancelled，不继续验收/推送', async () => {
+  const scene = await createScene();
+  try {
+    const jobId = queueJob(seedCommand());
+    const git = createFakeGit({ files: [{ path: '.env', status: 'added' }] });
+    let calls = 0;
+    let secondStartedResolve: (() => void) | null = null;
+    const secondStarted = new Promise<void>((resolve) => {
+      secondStartedResolve = resolve;
+    });
+    const agentRunner: DevAgentRunner = async (request) => {
+      calls += 1;
+      if (calls === 1) return { ok: true, sessionId: 'ses-cancel-1' };
+      secondStartedResolve?.();
+      await new Promise<void>((resolve) => {
+        if (!request.signal) {
+          resolve();
+          return;
+        }
+        request.signal.addEventListener('abort', () => resolve(), { once: true });
+      });
+      return { ok: false, cancelled: true, error: 'agent_cancelled' };
+    };
+    const seen: string[] = [];
+    const promise = runDevJob(
+      jobId,
+      scene.deps({ git, agentRunner, verifyRunner: passingVerifyRunner(seen) }),
+    );
+    await secondStarted;
+    cancelJob(jobId, 'cancelled_by_owner');
+    const result = await promise;
+
+    assert.equal(result.status, 'cancelled');
+    assert.equal(getJob(jobId)?.status, 'cancelled');
+    assert.equal(calls, 2);
+    assert.equal(git.pushCalls, 0);
+    assert.deepEqual(seen, []);
   } finally {
     await scene.close();
   }
