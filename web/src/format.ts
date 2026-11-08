@@ -48,6 +48,22 @@ export function formatRelative(value?: string | null): string {
   return formatDateTime(value);
 }
 
+/** Compact elapsed-time label (`3m12s`, `1h05m`, `2d3h`); null is unknown. */
+export function formatDuration(ms?: number | null): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) return '未知';
+  const secondsTotal = ms > 0 ? Math.max(1, Math.round(ms / 1000)) : 0;
+  if (secondsTotal < 60) return `${secondsTotal}s`;
+  const minutes = Math.floor(secondsTotal / 60);
+  const seconds = secondsTotal % 60;
+  if (minutes < 60) return seconds === 0 ? `${minutes}m` : `${minutes}m${seconds}s`;
+  const hours = Math.floor(minutes / 60);
+  const restMinutes = minutes % 60;
+  if (hours < 24) return restMinutes === 0 ? `${hours}h` : `${hours}h${restMinutes}m`;
+  const days = Math.floor(hours / 24);
+  const restHours = hours % 24;
+  return restHours === 0 ? `${days}d` : `${days}d${restHours}h`;
+}
+
 export function formatBytes(value?: number | null): string {
   if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
   if (value < 1024) return `${value} B`;

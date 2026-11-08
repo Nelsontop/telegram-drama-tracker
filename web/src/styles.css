@@ -3740,6 +3740,10 @@ button.episode-cell:disabled {
   color: var(--text-3);
 }
 
+.dev-stage-timings {
+  font-variant-numeric: tabular-nums;
+}
+
 .task-item-progress {
   display: flex;
   flex-direction: column;

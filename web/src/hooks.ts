@@ -92,6 +92,18 @@ export function useDebouncedValue<T>(value: T, delayMs = 300): T {
   return debounced;
 }
 
+/** Re-renders on an interval while `active`, for live elapsed-time labels. */
+export function useNow(active: boolean, intervalMs = 1000): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    setNow(Date.now());
+    if (!active) return;
+    const timer = window.setInterval(() => setNow(Date.now()), intervalMs);
+    return () => window.clearInterval(timer);
+  }, [active, intervalMs]);
+  return now;
+}
+
 /** Returns true after the component has mounted (for client-only affordances). */
 export function useMounted(): boolean {
   const [mounted, setMounted] = useState(false);

@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, toApiError, type ApiError } from '../api.ts';
-import { formatDateTime, formatRelative } from '../format.ts';
-import { useDebouncedValue, useFlash } from '../hooks.ts';
+import { devJobTiming, devJobTotalMs, isDevJobTerminal } from '../devTiming.ts';
+import { formatDateTime, formatDuration, formatRelative } from '../format.ts';
+import { useDebouncedValue, useFlash, useNow } from '../hooks.ts';
 import { devJobStatusMeta } from '../labels.ts';
 import { useEnumSearchParam, useSearchParam } from '../router.tsx';
-import type { DevJobDTO, DevJobLogsResponse, DevJobStatus } from '../types.ts';
+import type { DevJobDTO, DevJobDetailResponse, DevJobLogsResponse } from '../types.ts';
 import {
   AsyncSection,
   Button,
@@ -35,22 +36,6 @@ const STATUS_FILTERS = ['all', 'queued', 'running', 'paused', 'succeeded', 'fail
 const PAGE_SIZE = 20;
 const POLL_MS = 5000;
 const LOG_POLL_MS = 3000;
-
-/** Mirrors server `DEV_TERMINAL_STATUSES`; everything else defaults to live polling. */
-const TERMINAL_JOB_STATUSES: ReadonlySet<DevJobStatus> = new Set<DevJobStatus>([
-  'succeeded',
-  'push_failed',
-  'deploy_failed',
-  'branch_ready',
-  'blocked',
-  'superseded',
-  'cancelled',
-  'timed_out',
-  'failed',
-  'paused',
-  'rolled_back',
-  'rollback_failed',
-]);
 
 /** Statuses a worker/finalizer still owns; deleting them is refused by the API. */
 const DELETE_BLOCKED = new Set([
@@ -93,6 +78,8 @@ export function DevTasksPage() {
   const [deleteTarget, setDeleteTarget] = useState<DevJobDTO | null>(null);
   const [logTarget, setLogTarget] = useState<DevJobDTO | null>(null);
   const { flash, showFlash } = useFlash();
+  // Tick only while a visible job is live so finished rows stay static.
+  const now = useNow(jobs.some((job) => !isDevJobTerminal(job.status)));
 
   useEffect(() => {
     setPage(0);
@@ -322,6 +309,7 @@ export function DevTasksPage() {
               <DevJobRow
                 key={job.id}
                 job={job}
+                now={now}
                 busy={actionId === job.id}
                 onEdit={() => openEdit(job)}
                 onPause={() => void runAction(job, 'pause')}
@@ -411,6 +399,7 @@ export function DevTasksPage() {
 
 function DevJobRow({
   job,
+  now,
   busy,
   onEdit,
   onPause,
@@ -419,6 +408,7 @@ function DevJobRow({
   onLogs,
 }: {
   job: DevJobDTO;
+  now: number;
   busy: boolean;
   onEdit: () => void;
   onPause: () => void;
@@ -430,6 +420,7 @@ function DevJobRow({
   const canPause = job.status === 'running';
   const canRetry = job.status === 'failed' || job.status === 'paused';
   const canDelete = !DELETE_BLOCKED.has(job.status);
+  const totalMs = devJobTotalMs(job, [], now);
 
   return (
     <article className="task-item">
@@ -437,6 +428,7 @@ function DevJobRow({
         <span className="task-item-episode">#{job.id}</span>
         <Pill meta={meta} />
         <span className="muted">尝试 {job.attempt}</span>
+        <span className="muted">耗时 {formatDuration(totalMs)}</span>
       </div>
       <div className="task-item-title">{job.title || job.requestText || `任务 #${job.id}`}</div>
       <p className="task-item-meta wrap-anywhere">
@@ -503,12 +495,15 @@ function DevLogSheet({ job, onClose }: { job: DevJobDTO | null; onClose: () => v
   // Keep the last good payload mounted while a refresh is in flight or after a
   // failed poll, so the terminal keeps its scroll position instead of blanking.
   const [snapshot, setSnapshot] = useState<{ jobId: number; data: DevJobLogsResponse } | null>(null);
+  const [detail, setDetail] = useState<DevJobDetailResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
   const [autoRefresh, setAutoRefresh] = useState(false);
   const activeJobRef = useRef<number | null>(null);
   const requestSeqRef = useRef(0);
+  const detailSeqRef = useRef(0);
+  const now = useNow(jobId !== null && job !== null && !isDevJobTerminal(job.status));
 
   const poll = useCallback(
     async (mode: 'initial' | 'manual' | 'auto') => {
@@ -545,10 +540,26 @@ function DevLogSheet({ job, onClose }: { job: DevJobDTO | null; onClose: () => v
     [jobId],
   );
 
+  /** Stage boundaries come from the existing detail payload, fetched once per open. */
+  const loadDetail = useCallback(async () => {
+    const id = jobId;
+    if (id === null) return;
+    const seq = ++detailSeqRef.current;
+    try {
+      const data = await api.getDevJob(id);
+      if (activeJobRef.current !== id || seq !== detailSeqRef.current) return;
+      setDetail(data);
+    } catch {
+      // Logs still render; missing stage data falls back to unknown.
+    }
+  }, [jobId]);
+
   useEffect(() => {
     activeJobRef.current = jobId;
+    detailSeqRef.current += 1;
     if (jobId === null) {
       setSnapshot(null);
+      setDetail(null);
       setError(null);
       setLoading(false);
       setRefreshing(false);
@@ -556,13 +567,15 @@ function DevLogSheet({ job, onClose }: { job: DevJobDTO | null; onClose: () => v
       return;
     }
     setSnapshot(null);
+    setDetail(null);
     setError(null);
-    setAutoRefresh(job !== null && !TERMINAL_JOB_STATUSES.has(job.status));
+    setAutoRefresh(job !== null && !isDevJobTerminal(job.status));
     void poll('initial');
+    void loadDetail();
     return () => {
       if (activeJobRef.current === jobId) activeJobRef.current = null;
     };
-  }, [jobId, job?.status, poll]);
+  }, [jobId, job?.status, poll, loadDetail]);
 
   // Poll only while the sheet is open and the toggle is on; closing the sheet
   // flips `jobId` to null and this cleanup clears the interval.
@@ -576,6 +589,9 @@ function DevLogSheet({ job, onClose }: { job: DevJobDTO | null; onClose: () => v
   }, [jobId, autoRefresh, poll]);
 
   const view = job && snapshot?.jobId === job.id ? snapshot.data : null;
+  const timing = job
+    ? devJobTiming(job, detail?.job.id === job.id ? detail.events : [], now)
+    : null;
 
   return (
     <Sheet
@@ -597,7 +613,10 @@ function DevLogSheet({ job, onClose }: { job: DevJobDTO | null; onClose: () => v
             variant="secondary"
             icon="refresh"
             loading={refreshing}
-            onClick={() => void poll('manual')}
+            onClick={() => {
+              void poll('manual');
+              void loadDetail();
+            }}
           >
             刷新日志
           </Button>
@@ -609,6 +628,16 @@ function DevLogSheet({ job, onClose }: { job: DevJobDTO | null; onClose: () => v
           <Pill meta={devJobStatusMeta(job.status)} />
           {view?.updatedAt ? <span>日志更新于 {formatDateTime(view.updatedAt)}</span> : null}
           {view?.truncated ? <span>仅显示末尾内容</span> : null}
+        </div>
+      ) : null}
+      {timing ? (
+        <div className="task-item-meta dev-stage-timings">
+          <span>总耗时 {formatDuration(timing.totalMs)}</span>
+          {timing.stages.map((stage) => (
+            <span key={stage.key}>
+              {stage.label} {formatDuration(stage.durationMs)}
+            </span>
+          ))}
         </div>
       ) : null}
       {view && error ? (
