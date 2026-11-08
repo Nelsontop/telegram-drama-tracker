@@ -5,6 +5,10 @@
  * (`launchFinalizer`). The DB is a real controlled test app, so transitions,
  * the global merge lease and the evidence columns are asserted for real.
  *
+ * Preflight resync: when `origin/main` advanced since the job's base, the
+ * executor merges main into the job branch, re-applies the diff policy,
+ * re-runs verification against the new base and only then fast-forwards main.
+ *
  * The executor never restarts the service or pushes `main`; those belong to the
  * finalizer (asserted by "no such call exists" + launch options).
  */
@@ -47,6 +51,9 @@ import {
 const BASE_SHA = 'a'.repeat(40);
 const HEAD_SHA = 'b'.repeat(40);
 const ADVANCED_SHA = 'c'.repeat(40);
+const ADVANCED2_SHA = 'd'.repeat(40);
+const RESYNCED_SHA = 'e'.repeat(40);
+const RESYNCED2_SHA = 'f'.repeat(40);
 
 interface FakeGitState {
   baseSha: string;
@@ -63,12 +70,25 @@ interface FakeGitState {
   knownMigrations: string[] | null;
   mergeOk: boolean;
   resetOk: boolean;
+  /** Preflight resync: merge --no-ff origin/main succeeds or hits conflicts. */
+  mergeNoFfOk: boolean;
+  conflictFiles: string[];
+  /** Successive resync merge tips (each resync consumes one). */
+  mergeNoFfQueue?: string[];
+  /** When true, a branch push makes FETCH_HEAD follow the new head. */
+  pushFollowsHead?: boolean;
+  /** Per-call overrides; each preflight loop consumes one entry. */
+  liveHeadQueue?: string[];
+  remoteMainQueue?: string[];
 }
 
 interface FakeGit extends DevGit {
   state: FakeGitState;
   calls: string[];
   mergeRefs: string[];
+  mergeNoFfRefs: string[];
+  mergeAbortCalls: number;
+  diffBases: string[];
   resetShas: string[];
   pushCalls: number;
 }
@@ -89,6 +109,8 @@ function createFakeGit(overrides: Partial<FakeGitState> = {}): FakeGit {
     knownMigrations: ['026_qq_dev_jobs.sql'],
     mergeOk: true,
     resetOk: true,
+    mergeNoFfOk: true,
+    conflictFiles: [],
     ...overrides,
   };
   const ok = (): GitOperationResult => ({ ok: true, error: null });
@@ -96,6 +118,9 @@ function createFakeGit(overrides: Partial<FakeGitState> = {}): FakeGit {
     state,
     calls: [],
     mergeRefs: [],
+    mergeNoFfRefs: [],
+    mergeAbortCalls: 0,
+    diffBases: [],
     resetShas: [],
     pushCalls: 0,
     async resolveRepoInfo() {
@@ -119,7 +144,8 @@ function createFakeGit(overrides: Partial<FakeGitState> = {}): FakeGit {
     async isClean() {
       return state.cleanWorktree;
     },
-    async diffFiles() {
+    async diffFiles(_cwd, baseRef) {
+      fake.diffBases.push(baseRef);
       return state.files;
     },
     async diffText() {
@@ -130,6 +156,7 @@ function createFakeGit(overrides: Partial<FakeGitState> = {}): FakeGit {
     },
     async pushBranch(_cwd, branch) {
       fake.pushCalls += 1;
+      if (state.pushOk && state.pushFollowsHead) state.branchTip = state.headSha;
       return state.pushOk
         ? { ok: true, branch, error: null }
         : {
@@ -152,13 +179,17 @@ function createFakeGit(overrides: Partial<FakeGitState> = {}): FakeGit {
     },
     async revParse(_cwd, ref) {
       fake.calls.push(`rev-parse:${ref}`);
-      if (ref === 'HEAD') return state.liveHead;
+      if (ref === 'HEAD') {
+        const queued = state.liveHeadQueue?.shift();
+        return queued ?? state.liveHead;
+      }
       if (ref === 'FETCH_HEAD') return state.branchTip;
       return null;
     },
     async remoteHead() {
       fake.calls.push('remote-head');
-      return state.remoteMain;
+      const queued = state.remoteMainQueue?.shift();
+      return queued ?? state.remoteMain;
     },
     async lsTreeFiles() {
       fake.calls.push('ls-tree');
@@ -178,6 +209,28 @@ function createFakeGit(overrides: Partial<FakeGitState> = {}): FakeGit {
           },
         };
       }
+      return ok();
+    },
+    async mergeNoFf(_cwd, ref) {
+      fake.calls.push(`merge-no-ff:${ref}`);
+      fake.mergeNoFfRefs.push(ref);
+      if (!state.mergeNoFfOk) {
+        return {
+          ok: false,
+          error: {
+            code: 'command_failed',
+            message: 'Automatic merge failed; fix conflicts and then commit the result.',
+            stderrTail: 'CONFLICT (content): Merge conflict',
+            exitCode: 1,
+          },
+          conflictFiles: state.conflictFiles,
+        };
+      }
+      state.headSha = state.mergeNoFfQueue?.shift() ?? RESYNCED_SHA;
+      return { ok: true, error: null, conflictFiles: [] };
+    },
+    async mergeAbort() {
+      fake.mergeAbortCalls += 1;
       return ok();
     },
     async resetHard(_cwd, sha) {
@@ -501,20 +554,306 @@ test('预检：live 工作区脏 → blocked，保留分支且不合并', async 
   }
 });
 
-test('预检：origin/main 已前进 → superseded，不合并', async () => {
+test('预检：origin/main 已前进 → 自动把主线合入任务分支，复验通过后 ff 合并', async () => {
+  const scene = await createScene();
+  try {
+    updateSettings({ qqDevAutoMergeEnabled: true });
+    const jobId = queueJob();
+    const git = createFakeGit({
+      // Preflight reads live/origin main once per loop iteration.
+      remoteMainQueue: [ADVANCED_SHA, ADVANCED_SHA],
+      liveHeadQueue: [BASE_SHA, ADVANCED_SHA],
+      pushFollowsHead: true,
+    });
+    let planCalls = 0;
+    let verifyCalls = 0;
+    const deps = scene.deps(git, {
+      selectPlan: () => {
+        planCalls += 1;
+        return planFor('M');
+      },
+      runVerify: async (input) => {
+        verifyCalls += 1;
+        return {
+          ok: true,
+          level: input.plan.level,
+          commands: [],
+          failures: [],
+          logDir: input.logDir,
+          plan: input.plan,
+        };
+      },
+    });
+    const result = await runDevJob(jobId, deps);
+
+    assert.equal(result.status, 'restarting');
+    assert.equal(result.merged, true);
+    assert.equal(result.ok, true);
+    // Branch was replayed onto origin/main with a real merge commit.
+    assert.deepEqual(git.mergeNoFfRefs, ['origin/main']);
+    assert.equal(git.mergeAbortCalls, 0);
+    // Initial push + push of the resynced tip.
+    assert.equal(git.pushCalls, 2);
+    // Diff was re-read against the new base, plan and verification re-ran.
+    assert.deepEqual(git.diffBases, [BASE_SHA, ADVANCED_SHA]);
+    assert.equal(planCalls, 2);
+    assert.equal(verifyCalls, 2);
+
+    const job = getJob(jobId);
+    assert.equal(job?.status, 'restarting');
+    assert.equal(job?.baseSha, ADVANCED_SHA);
+    assert.equal(job?.headSha, RESYNCED_SHA);
+    assert.equal(job?.mergeSha, RESYNCED_SHA);
+    assert.equal(job?.prevMainSha, ADVANCED_SHA);
+
+    const kinds = kindsFor(jobId);
+    assert.ok(kinds.includes('resync_start'));
+    assert.ok(kinds.includes('resync_merge'));
+    assert.ok(kinds.includes('resync_verify'));
+    assert.ok(kinds.includes('merging'));
+    assert.ok(kinds.includes('restarting'));
+    assert.equal(kinds.includes('superseded'), false);
+    assert.ok(kinds.indexOf('resync_start') < kinds.indexOf('resync_verify'));
+    assert.ok(kinds.indexOf('resync_verify') < kinds.indexOf('merging'));
+
+    // Resync happened while the job stayed in `testing`: exactly one entry into
+    // `testing`, and no resync-related transition of its own.
+    const transitions = listEvents(jobId)
+      .filter((event) => event.kind === 'transition')
+      .map((event) => event.message);
+    assert.equal(transitions.filter((line) => /→ testing$/.test(line)).length, 1);
+    assert.ok(transitions.some((line) => /testing → merging$/.test(line)));
+
+    const startEvent = listEvents(jobId).find((event) => event.kind === 'resync_start');
+    const startData = startEvent?.data as {
+      round: number;
+      maxAttempts: number;
+      beforeBase: string;
+      beforeHead: string;
+      remoteMain: string;
+    };
+    assert.equal(startData.round, 1);
+    assert.equal(startData.maxAttempts, 2);
+    assert.equal(startData.beforeBase, BASE_SHA);
+    assert.equal(startData.beforeHead, HEAD_SHA);
+    assert.equal(startData.remoteMain, ADVANCED_SHA);
+    const verifyEvent = listEvents(jobId).find((event) => event.kind === 'resync_verify');
+    const verifyData = verifyEvent?.data as {
+      beforeBase: string;
+      afterBase: string;
+      beforeHead: string;
+      afterHead: string;
+    };
+    assert.equal(verifyData.beforeBase, BASE_SHA);
+    assert.equal(verifyData.afterBase, ADVANCED_SHA);
+    assert.equal(verifyData.beforeHead, HEAD_SHA);
+    assert.equal(verifyData.afterHead, RESYNCED_SHA);
+
+    // The ff merge and the finalizer run against the new base.
+    assert.deepEqual(git.mergeRefs, ['FETCH_HEAD']);
+    assert.equal(deps.launches.length, 1);
+    assert.equal(deps.launches[0]?.prevSha, ADVANCED_SHA);
+    assert.equal(deps.launches[0]?.mergeSha, RESYNCED_SHA);
+  } finally {
+    await scene.close();
+  }
+});
+
+test('预检 resync 冲突 → blocked（保留分支、不 push 冲突、不合并）', async () => {
+  const scene = await createScene();
+  try {
+    updateSettings({ qqDevAutoMergeEnabled: true });
+    const jobId = queueJob();
+    const git = createFakeGit({
+      remoteMainQueue: [ADVANCED_SHA],
+      liveHeadQueue: [BASE_SHA],
+      mergeNoFfOk: false,
+      conflictFiles: ['server/src/services/coverage.ts'],
+    });
+    const deps = scene.deps(git);
+    const result = await runDevJob(jobId, deps);
+
+    assert.equal(result.status, 'blocked');
+    assert.equal(result.merged, false);
+    assert.equal(getJob(jobId)?.status, 'blocked');
+    assert.match(getJob(jobId)?.error ?? '', /resync_conflict/);
+    assert.match(getJob(jobId)?.error ?? '', /server\/src\/services\/coverage\.ts/);
+    assert.equal(git.mergeAbortCalls, 1, '冲突后必须 merge --abort 恢复分支');
+    assert.equal(git.mergeRefs.length, 0);
+    assert.deepEqual(deps.launches, []);
+    // Only the original, already verified tip was ever pushed.
+    assert.equal(git.pushCalls, 1);
+    const kinds = kindsFor(jobId);
+    assert.ok(kinds.includes('resync_conflict'));
+    assert.equal(kinds.includes('superseded'), false);
+    assert.equal(kinds.includes('merging'), false);
+    assert.ok(deps.notices.some((line) => /自动上线未执行/.test(line)));
+  } finally {
+    await scene.close();
+  }
+});
+
+test('预检 resync 合并非冲突失败 → blocked（不误报冲突、不合并）', async () => {
+  const scene = await createScene();
+  try {
+    updateSettings({ qqDevAutoMergeEnabled: true });
+    const jobId = queueJob();
+    const git = createFakeGit({
+      remoteMainQueue: [ADVANCED_SHA],
+      liveHeadQueue: [BASE_SHA],
+      mergeNoFfOk: false,
+      conflictFiles: [],
+    });
+    const deps = scene.deps(git);
+    const result = await runDevJob(jobId, deps);
+
+    assert.equal(result.status, 'blocked');
+    assert.match(getJob(jobId)?.error ?? '', /resync_merge_failed/);
+    assert.doesNotMatch(getJob(jobId)?.error ?? '', /resync_conflict/);
+    assert.equal(git.mergeRefs.length, 0);
+    assert.deepEqual(deps.launches, []);
+    assert.equal(git.pushCalls, 1);
+    assert.ok(kindsFor(jobId).includes('resync_merge_failed'));
+  } finally {
+    await scene.close();
+  }
+});
+
+test('预检 resync 后复验失败 → failed，不合并', async () => {
+  const scene = await createScene();
+  try {
+    updateSettings({ qqDevAutoMergeEnabled: true });
+    const jobId = queueJob();
+    const git = createFakeGit({
+      remoteMainQueue: [ADVANCED_SHA, ADVANCED_SHA],
+      liveHeadQueue: [BASE_SHA, ADVANCED_SHA],
+      pushFollowsHead: true,
+    });
+    let verifyCalls = 0;
+    const deps = scene.deps(git, {
+      runVerify: async (input) => {
+        verifyCalls += 1;
+        const ok = verifyCalls === 1;
+        return {
+          ok,
+          level: input.plan.level,
+          commands: [],
+          failures: ok ? [] : ['npm test:exit_1'],
+          logDir: input.logDir,
+          plan: input.plan,
+        };
+      },
+    });
+    const result = await runDevJob(jobId, deps);
+
+    assert.equal(result.status, 'failed');
+    assert.equal(result.merged, false);
+    assert.equal(getJob(jobId)?.status, 'failed');
+    assert.match(getJob(jobId)?.error ?? '', /resync_verify_failed/);
+    assert.match(getJob(jobId)?.error ?? '', /npm test:exit_1/);
+    assert.equal(verifyCalls, 2);
+    assert.equal(git.mergeNoFfRefs.length, 1);
+    assert.equal(git.mergeRefs.length, 0);
+    assert.deepEqual(deps.launches, []);
+    // A failing reverified tip is never pushed.
+    assert.equal(git.pushCalls, 1);
+    assert.ok(kindsFor(jobId).includes('resync_verify_failed'));
+    assert.equal(kindsFor(jobId).includes('merging'), false);
+  } finally {
+    await scene.close();
+  }
+});
+
+test('预检 resync 后 origin/main 再次前进：未达上限继续 resync，达上限 superseded', async () => {
+  const scene = await createScene();
+  try {
+    updateSettings({ qqDevAutoMergeEnabled: true });
+
+    const loopingJob = queueJob();
+    const loopingGit = createFakeGit({
+      remoteMainQueue: [ADVANCED_SHA, ADVANCED2_SHA, ADVANCED2_SHA],
+      liveHeadQueue: [BASE_SHA, ADVANCED_SHA, ADVANCED2_SHA],
+      mergeNoFfQueue: [RESYNCED_SHA, RESYNCED2_SHA],
+      pushFollowsHead: true,
+    });
+    const looping = await runDevJob(loopingJob, scene.deps(loopingGit));
+    assert.equal(looping.status, 'restarting');
+    assert.equal(looping.merged, true);
+    assert.equal(loopingGit.mergeNoFfRefs.length, 2);
+    assert.equal(loopingGit.pushCalls, 3);
+    assert.equal(
+      kindsFor(loopingJob).filter((kind) => kind === 'resync_start').length,
+      2,
+    );
+    const loopingFinal = getJob(loopingJob);
+    assert.equal(loopingFinal?.baseSha, ADVANCED2_SHA);
+    assert.equal(loopingFinal?.headSha, RESYNCED2_SHA);
+
+    const cappedJob = queueJob();
+    const cappedGit = createFakeGit({
+      remoteMainQueue: [ADVANCED_SHA, ADVANCED2_SHA, ADVANCED_SHA],
+      liveHeadQueue: [BASE_SHA, ADVANCED_SHA, ADVANCED2_SHA],
+      mergeNoFfQueue: [RESYNCED_SHA, RESYNCED2_SHA],
+      pushFollowsHead: true,
+    });
+    const cappedDeps = scene.deps(cappedGit);
+    const capped = await runDevJob(cappedJob, cappedDeps);
+    assert.equal(capped.status, 'superseded');
+    assert.equal(getJob(cappedJob)?.status, 'superseded');
+    assert.match(getJob(cappedJob)?.error ?? '', /仍前进/);
+    assert.equal(cappedGit.mergeNoFfRefs.length, 2);
+    assert.equal(cappedGit.mergeRefs.length, 0);
+    assert.deepEqual(cappedDeps.launches, []);
+    assert.ok(kindsFor(cappedJob).includes('superseded'));
+  } finally {
+    await scene.close();
+  }
+});
+
+test('预检 resync 上限可注入：maxResyncAttempts=0 时 origin/main 前进直接 superseded', async () => {
   const scene = await createScene();
   try {
     updateSettings({ qqDevAutoMergeEnabled: true });
     const jobId = queueJob();
     const git = createFakeGit({ remoteMain: ADVANCED_SHA });
-    const deps = scene.deps(git);
+    const deps = scene.deps(git, { maxResyncAttempts: 0 });
     const result = await runDevJob(jobId, deps);
 
     assert.equal(result.status, 'superseded');
-    assert.equal(getJob(jobId)?.status, 'superseded');
-    assert.equal(git.mergeRefs.length, 0);
-    assert.deepEqual(deps.launches, []);
+    assert.equal(git.mergeNoFfRefs.length, 0);
+    assert.equal(git.pushCalls, 1);
+    assert.equal(kindsFor(jobId).includes('resync_start'), false);
     assert.ok(kindsFor(jobId).includes('superseded'));
+  } finally {
+    await scene.close();
+  }
+});
+
+test('自动上线关闭或 branchOnly 时：origin/main 前进仍只到 branch_ready，不进入 resync', async () => {
+  const scene = await createScene();
+  try {
+    // autoMerge=false.
+    const disabledJob = queueJob();
+    const disabledGit = createFakeGit({ remoteMain: ADVANCED_SHA });
+    const disabledResult = await runDevJob(disabledJob, scene.deps(disabledGit));
+    assert.equal(disabledResult.status, 'branch_ready');
+    assert.equal(disabledGit.mergeNoFfRefs.length, 0);
+    assert.equal(kindsFor(disabledJob).includes('resync_start'), false);
+    assert.ok(kindsFor(disabledJob).includes('auto_merge_disabled'));
+
+    // autoMerge=true but a protected path makes the job branch-only.
+    updateSettings({ qqDevAutoMergeEnabled: true });
+    const branchOnlyJob = queueJob();
+    const branchOnlyGit = createFakeGit({
+      remoteMain: ADVANCED_SHA,
+      files: [{ path: 'server/src/services/qq/workflow.ts', status: 'modified' }],
+      diff: 'diff --git a/server/src/services/qq/workflow.ts b/server/src/services/qq/workflow.ts\n+const x = 1;\n',
+    });
+    const branchOnlyResult = await runDevJob(branchOnlyJob, scene.deps(branchOnlyGit));
+    assert.equal(branchOnlyResult.status, 'branch_ready');
+    assert.equal(branchOnlyGit.mergeNoFfRefs.length, 0);
+    assert.equal(kindsFor(branchOnlyJob).includes('resync_start'), false);
+    assert.ok(kindsFor(branchOnlyJob).includes('branch_only'));
   } finally {
     await scene.close();
   }
