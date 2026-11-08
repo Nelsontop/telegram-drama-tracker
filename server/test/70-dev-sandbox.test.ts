@@ -9,8 +9,9 @@
  */
 
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rmdir, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -108,6 +109,65 @@ test('sandbox：assertSafeBindSource 显式拒绝 live 仓库、运行数据与�
     path.join(os.tmpdir(), 'drama-tracker-dev', '1', 'repo'),
   ]) {
     assert.doesNotThrow(() => assertSafeBindSource(allowed, home), `不应拒绝 ${allowed}`);
+  }
+});
+
+test('sandbox：软链到 live node_modules 允许，软链到 live 其他目录仍拒绝', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dev-sandbox-symlink-'));
+  // A symlink only resolves when its target exists; a fresh checkout has no
+  // runtime dirs yet, so create the missing ones and remove them again.
+  const createdTargets: string[] = [];
+  try {
+    for (const dir of LIVE_REPO_PROTECTED_DIRS) {
+      const target = path.join(LIVE_REPO_ROOT, dir);
+      if (existsSync(target)) continue;
+      await mkdir(target, { recursive: true });
+      createdTargets.push(target);
+    }
+    // Same shape as an acceptance clone: `verify/node_modules -> <live>/node_modules`.
+    const allowed = [
+      { name: 'node_modules', target: path.join(LIVE_REPO_ROOT, 'node_modules') },
+      {
+        name: 'node_modules-fastify',
+        target: path.join(LIVE_REPO_ROOT, 'node_modules', 'fastify'),
+      },
+    ];
+    for (const { name, target } of allowed) {
+      const link = path.join(root, name);
+      await symlink(target, link);
+      assert.doesNotThrow(
+        () => assertSafeBindSource(link),
+        `软链到依赖树不应被拒绝：${link} -> ${target}`,
+      );
+    }
+
+    const rejected = [
+      { name: 'server', target: path.join(LIVE_REPO_ROOT, 'server') },
+      { name: 'root', target: LIVE_REPO_ROOT },
+      ...LIVE_REPO_PROTECTED_DIRS.map((dir) => ({
+        name: dir,
+        target: path.join(LIVE_REPO_ROOT, dir),
+      })),
+    ];
+    for (const { name, target } of rejected) {
+      const link = path.join(root, `reject-${name}`);
+      await symlink(target, link);
+      assert.throws(
+        () => assertSafeBindSource(link),
+        /沙箱拒绝绑定/,
+        `软链到 ${target} 必须被拒绝：${link}`,
+      );
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    // Only drop the dirs this test created, and only if they are still empty.
+    for (const created of createdTargets.reverse()) {
+      try {
+        await rmdir(created);
+      } catch {
+        /* not empty: leave it alone */
+      }
+    }
   }
 });
 

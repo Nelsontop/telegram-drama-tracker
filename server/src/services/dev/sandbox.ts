@@ -195,8 +195,14 @@ export function assertSafeBindSource(source: string, home = os.homedir()): void 
   // The shared dependency tree is the one live-repo subtree the plan explicitly
   // mounts read-only (agent tests need it). Everything else in the live repo is
   // rejected below.
+  //
+  // `some`, not `every`: a verification clone may expose the dependencies via
+  // `verify/node_modules -> <live>/node_modules`. In that case `resolved` lives
+  // in the clone while `real` is the live tree, so only one candidate matches —
+  // and that is still safe, because the path exposes nothing but the dependency
+  // tree. A symlink that resolves outside it keeps failing the checks below.
   const liveNodeModules = path.join(LIVE_REPO_ROOT, 'node_modules');
-  const isLiveNodeModules = candidates.every((candidate) => isInside(liveNodeModules, candidate));
+  const isLiveNodeModules = candidates.some((candidate) => isInside(liveNodeModules, candidate));
   if (!isLiveNodeModules) {
     for (const candidate of candidates) {
       if (isInside(LIVE_REPO_ROOT, candidate)) {
