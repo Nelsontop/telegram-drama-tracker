@@ -2035,3 +2035,9 @@ remote + 临时 SQLite；健康服务器读取 repo `health.json` 与 `git rev-p
 - 修复 B（`394f032`）：resync —— 先把 `origin/main` 以 `--no-ff` 合入任务分支；冲突则 `resync_conflict` → `blocked` 保留分支；以新主线为 base 重算 diff/策略/验收计划，复验通过后推送新 tip 并 ff 合并 main；最多 2 轮，仍前进才 `superseded`。
 - 事件：`resync_start` / `resync_merge` / `resync_conflict` / `resync_merge_failed` / `resync_verify` / `resync_verify_failed`。
 - 证据：`artifacts/lead-acceptance/2026-11-08-worker-pump*`、`2026-11-08-dev-resync*`。
+
+## 2026-11-08 修验收基座：软链 node_modules 被误拒
+
+- 缺陷：验收 clone 的 `node_modules` 是软链（`<job>/verify/node_modules -> <live>/node_modules`），`assertSafeBindSource` 用 `candidates.every(...)` 判断是否在 `LIVE_REPO_ROOT/node_modules` 内，软链下原路径与 realpath 分居两侧，恒为 false → 被判定“绑定 live 仓库”，任何 L 级全量验收都会失败（任务 #8 首次暴露）。
+- 修复（`1a2cfe7`）：判定改为 `candidates.some(...)`；其余拒绝分支（live 仓库本体、server/、data/、logs/、artifacts/、凭据目录、根目录）不变；新增软链允许/拒绝用例。
+- 证据：`artifacts/lead-acceptance/2026-11-08-verify-node-modules/`、`2026-11-08-dev-resync-watch/`。
