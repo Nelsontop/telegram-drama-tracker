@@ -119,6 +119,10 @@ export interface DevGit {
   remoteHead?(cwd: string, remote: string, branch: string): Promise<string | null>;
   lsTreeFiles?(cwd: string, ref: string, dir: string): Promise<string[] | null>;
   mergeFfOnly?(cwd: string, ref: string): Promise<git.GitOperationResult>;
+  /** Preflight resync: merge origin/main into the job branch (keeps a merge commit). */
+  mergeNoFf?(cwd: string, ref: string): Promise<git.MergeNoFfResult>;
+  /** Preflight resync: abort a conflicted merge and restore the branch tip. */
+  mergeAbort?(cwd: string): Promise<git.GitOperationResult>;
   resetHard?(cwd: string, sha: string): Promise<git.GitOperationResult>;
 }
 
@@ -138,6 +142,8 @@ export const realDevGit: DevGit = {
   remoteHead: (cwd, remote, branch) => git.remoteHead(cwd, remote, branch),
   lsTreeFiles: (cwd, ref, dir) => git.lsTreeFiles(cwd, ref, dir),
   mergeFfOnly: (cwd, ref) => git.mergeFfOnly(cwd, ref),
+  mergeNoFf: (cwd, ref) => git.mergeNoFf(cwd, ref),
+  mergeAbort: (cwd) => git.mergeAbort(cwd),
   resetHard: (cwd, sha) => git.resetHard(cwd, sha),
 };
 
@@ -271,6 +277,11 @@ export interface DevRunnerDeps {
   launchFinalizer?: (options: LaunchFinalizerOptions) => Promise<LaunchFinalizerResult>;
   /** Global merge lease duration. */
   mergeLockMs?: number;
+  /**
+   * Preflight resync bound: how many times `origin/main` may advance and be
+   * re-merged + re-verified before the job is superseded. Defaults to 2.
+   */
+  maxResyncAttempts?: number;
 }
 
 export interface RunDevJobResult {
@@ -284,6 +295,7 @@ export interface RunDevJobResult {
 
 const DEFAULT_LEASE_MS = 5 * 60 * 1000;
 const DEFAULT_MERGE_LOCK_MS = 10 * 60 * 1000;
+const DEFAULT_MAX_RESYNC = 2;
 const MAX_COMMIT_ATTEMPTS = 2;
 
 /** Shared dependency tree used by the verification clone (host-side tests). */
@@ -514,7 +526,7 @@ export async function runDevJob(
     return fail(`克隆失败：${clone.error?.message ?? '未知错误'}`, 'clone');
   }
   const branch = clone.branch;
-  const baseSha = clone.baseSha;
+  let baseSha = clone.baseSha;
   updateExecutionFields(jobId, { branch, baseSha: clone.baseSha });
   recordEvent(jobId, 'clone', `独立 clone 完成（base ${clone.baseSha.slice(0, 12)}）`, {
     branch,
@@ -727,7 +739,7 @@ export async function runDevJob(
     }
   }
 
-  const { head, files, diff, policy } = current;
+  let { head, files, diff, policy } = current;
   if (policy.branchOnly) {
     recordEvent(jobId, 'branch_only', '受保护路径，仅保留分支', {
       reasons: policy.reasons,
@@ -739,7 +751,53 @@ export async function runDevJob(
   });
 
   /* ----------------------------------------------------------------- verify */
-  const plan = planFor(files.map((file) => file.path));
+  /** Verification-backed clone at `headShaValue`; reused by the resync path. */
+  const verifyAt = async (input: {
+    headShaValue: string;
+    snapshotFiles: git.DevDiffFile[];
+    plan: VerificationPlan;
+    stage: string;
+  }): Promise<
+    | { ok: true; result: RunVerificationResult }
+    | { ok: false; stage: string; detail: string }
+  > => {
+    const verifyClone = await g.cloneLocalBranch({
+      sourceDir: repoDir,
+      dir: verifyDir,
+      branch,
+      expectedSha: input.headShaValue,
+    });
+    if (!verifyClone.ok) {
+      return {
+        ok: false,
+        stage: `${input.stage}-clone`,
+        detail: `验收 clone 失败：${verifyClone.error?.message ?? '未知错误'}`,
+      };
+    }
+    // The clone does not contain node_modules. Link the shared tree so S/M/L
+    // verification commands can run; a missing link surfaces as a normal test
+    // failure instead of a silent pass.
+    try {
+      await symlink(sharedNodeModules(), path.join(verifyDir, 'node_modules'), 'dir');
+      recordEvent(jobId, 'verify_node_modules', '验收 clone 已链接共享 node_modules');
+    } catch (error) {
+      recordEvent(jobId, 'verify_node_modules_missing', '无法链接共享 node_modules', {
+        error: (error as Error).message,
+      });
+    }
+    const result = await verifyRun({
+      cwd: verifyDir,
+      files: input.snapshotFiles.map((file) => file.path),
+      logDir,
+      runner: deps.verifyRunner,
+      plan: input.plan,
+      timeoutMs: Math.max(60_000, Date.parse(deadlineAt) - clock().getTime()),
+    });
+    updateExecutionFields(jobId, { logPath: result.logDir });
+    return { ok: true, result };
+  };
+
+  let plan = planFor(files.map((file) => file.path));
   stop = checkpoint('before-verify');
   if (stop) return stopped(stop);
 
@@ -755,36 +813,14 @@ export async function runDevJob(
     commands: plan.commands.map((command) => `${command.command} ${command.args.join(' ')}`),
   });
 
-  const verifyClone = await g.cloneLocalBranch({
-    sourceDir: repoDir,
-    dir: verifyDir,
-    branch,
-    expectedSha: head,
-  });
-  if (!verifyClone.ok) {
-    return fail(`验收 clone 失败：${verifyClone.error?.message ?? '未知错误'}`, 'verify-clone');
-  }
-  // The clone does not contain node_modules. Link the shared tree so S/M/L
-  // verification commands can run; a missing link surfaces as a normal test
-  // failure instead of a silent pass.
-  try {
-    await symlink(sharedNodeModules(), path.join(verifyDir, 'node_modules'), 'dir');
-    recordEvent(jobId, 'verify_node_modules', '验收 clone 已链接共享 node_modules');
-  } catch (error) {
-    recordEvent(jobId, 'verify_node_modules_missing', '无法链接共享 node_modules', {
-      error: (error as Error).message,
-    });
-  }
-
-  const verification = await verifyRun({
-    cwd: verifyDir,
-    files: files.map((file) => file.path),
-    logDir,
-    runner: deps.verifyRunner,
+  const firstVerify = await verifyAt({
+    headShaValue: head,
+    snapshotFiles: files,
     plan,
-    timeoutMs: Math.max(60_000, Date.parse(deadlineAt) - clock().getTime()),
+    stage: 'verify',
   });
-  updateExecutionFields(jobId, { logPath: verification.logDir });
+  if (!firstVerify.ok) return fail(firstVerify.detail, firstVerify.stage);
+  let verification = firstVerify.result;
   if (!verification.ok) {
     return fail(`验收失败：${verification.failures.join(', ')}`, 'verify');
   }
@@ -803,7 +839,7 @@ export async function runDevJob(
     return fail(`推送分支失败：${pushed.error?.message ?? '未知错误'}`, 'push');
   }
 
-  updateExecutionFields(jobId, { branch, baseSha: clone.baseSha, headSha: head, error: null });
+  updateExecutionFields(jobId, { branch, baseSha, headSha: head, error: null });
   recordEvent(jobId, 'push', `已推送分支（head ${head.slice(0, 12)}）`, {
     branch,
     headSha: head,
@@ -822,8 +858,8 @@ export async function runDevJob(
     return finish('branch_ready', 'branch_ready', null, true, false);
   };
 
-  const blockMerge = (code: string, detail: string): RunDevJobResult => {
-    recordEvent(jobId, code, detail);
+  const blockMerge = (code: string, detail: string, data?: unknown): RunDevJobResult => {
+    recordEvent(jobId, code, detail, data);
     const fresh = getJob(jobId);
     if (fresh && !isDevJobTerminal(fresh.status)) {
       try {
@@ -914,6 +950,8 @@ export async function runDevJob(
         g.lsTreeFiles ??
         ((cwd: string, ref: string, dir: string) => git.lsTreeFiles(cwd, ref, dir)),
       mergeFfOnly: g.mergeFfOnly ?? ((cwd: string, ref: string) => git.mergeFfOnly(cwd, ref)),
+      mergeNoFf: g.mergeNoFf ?? ((cwd: string, ref: string) => git.mergeNoFf(cwd, ref)),
+      mergeAbort: g.mergeAbort ?? ((cwd: string) => git.mergeAbort(cwd)),
       resetHard: g.resetHard ?? ((cwd: string, sha: string) => git.resetHard(cwd, sha)),
     };
     const target = (
@@ -932,22 +970,217 @@ export async function runDevJob(
       return blockMerge('live_dirty', 'live 工作区不干净，保留分支待人工处理');
     }
 
-    const fetchedMain = await g.fetchOrigin(liveRoot, 'main');
-    if (!fetchedMain.ok) {
-      return blockMerge('fetch_failed', '拉取 origin/main 失败，无法确认合并基线');
-    }
-    const liveHead = await mg.revParse(liveRoot, 'HEAD');
-    const remoteMain = await mg.remoteHead(liveRoot, 'origin', 'main');
-    if (!liveHead || !remoteMain) {
-      return blockMerge('live_state_unknown', '无法读取 live/origin main sha');
-    }
-    if (remoteMain !== clone.baseSha) {
-      return supersede(
-        `origin/main 已前进（${remoteMain.slice(0, 12)}），任务基线 ${clone.baseSha.slice(0, 12)}`,
+    const maxResync = Math.max(0, deps.maxResyncAttempts ?? DEFAULT_MAX_RESYNC);
+    let resyncRounds = 0;
+
+    /**
+     * Replay the job branch onto the advanced `origin/main` inside the job
+     * clone, then re-apply the diff policy and re-run verification against the
+     * new base before the branch may be merged into `main`.
+     *
+     * Returns a terminal result when the resync must stop, or null when the
+     * caller should re-check `origin/main` and continue the preflight.
+     */
+    const resyncOntoMain = async (newMain: string): Promise<RunDevJobResult | null> => {
+      resyncRounds += 1;
+      const round = resyncRounds;
+      const beforeBase = baseSha;
+      const beforeHead = head;
+      recordEvent(
+        jobId,
+        'resync_start',
+        `origin/main 已前进（${newMain.slice(0, 12)}），先把主线合入任务分支`,
+        { round, maxAttempts: maxResync, beforeBase, beforeHead, remoteMain: newMain },
       );
-    }
-    if (liveHead !== remoteMain) {
-      return blockMerge('live_head_mismatch', 'live HEAD 与 origin/main 不一致');
+
+      const fetched = await g.fetchOrigin(repoDir, 'main');
+      if (!fetched.ok) {
+        return blockMerge(
+          'resync_fetch_failed',
+          `resync 拉取 origin/main 失败：${fetched.error?.message ?? '未知错误'}`,
+          { round, remoteMain: newMain },
+        );
+      }
+
+      const resyncMerge = await mg.mergeNoFf(repoDir, 'origin/main');
+      if (!resyncMerge.ok) {
+        // Restore the branch tip; the conflicted state is never pushed.
+        const aborted = await mg.mergeAbort(repoDir);
+        const conflicts = resyncMerge.conflictFiles ?? [];
+        if (conflicts.length === 0) {
+          // Not a content conflict (dirty clone, missing identity, …): nothing
+          // was merged, so keep the already verified branch tip untouched.
+          return blockMerge(
+            'resync_merge_failed',
+            `resync_merge_failed：合并 origin/main 失败：${resyncMerge.error?.message ?? '未知错误'}`,
+            {
+              round,
+              remoteMain: newMain,
+              stderr: resyncMerge.error?.stderrTail ?? '',
+              abortOk: aborted.ok,
+            },
+          );
+        }
+        return blockMerge(
+          'resync_conflict',
+          `resync_conflict：主线合入任务分支冲突（冲突文件：${conflicts.join(', ')}）${
+            aborted.ok ? '' : '；merge --abort 失败，需人工处理'
+          }`,
+          { round, remoteMain: newMain, files: conflicts, abortOk: aborted.ok },
+        );
+      }
+
+      const mergedHead = await g.headSha(repoDir);
+      if (!mergedHead) {
+        return fail('resync 后无法读取分支 HEAD', 'resync-head');
+      }
+      baseSha = newMain;
+      updateExecutionFields(jobId, { baseSha: newMain });
+      recordEvent(jobId, 'resync_merge', `已将 origin/main（${newMain.slice(0, 12)}）合入任务分支`, {
+        round,
+        beforeBase,
+        afterBase: newMain,
+        beforeHead,
+        afterHead: mergedHead,
+        remoteMain: newMain,
+      });
+
+      // The diff is now relative to the new base, so the policy must be
+      // re-evaluated from scratch. No repair round here: resync either produces
+      // a clean, policy-passing, verified tip or the job fails with the branch
+      // preserved.
+      const resynced = await readSnapshot();
+      if (!resynced.ok) {
+        return fail(`resync 后${resynced.detail}`, 'resync');
+      }
+      head = resynced.snapshot.head;
+      files = resynced.snapshot.files;
+      diff = resynced.snapshot.diff;
+      policy = resynced.snapshot.policy;
+      recordEvent(jobId, 'diff', `resync 后改动 ${files.length} 个文件`, {
+        round,
+        files: files.map((file) => file.path),
+        branchOnly: policy.branchOnly,
+      });
+      if (!policy.ok) {
+        recordEvent(jobId, 'policy_violation', 'resync 后仍违反 diff 策略', {
+          round,
+          violations: policy.violations,
+          reasons: policy.reasons,
+        });
+        return fail(
+          `策略拒绝：${policy.violations.join(', ')}（resync 后，分支保留）`,
+          'resync-policy',
+        );
+      }
+
+      plan = planFor(files.map((file) => file.path));
+      updateExecutionFields(jobId, { verifyLevel: plan.level, logPath: logDir });
+      recordEvent(jobId, 'testing', `resync 后重新验收 ${plan.level}：${plan.reason}`, {
+        round,
+        level: plan.level,
+        tests: plan.testFiles,
+        commands: plan.commands.map((command) => `${command.command} ${command.args.join(' ')}`),
+      });
+
+      stop = checkpoint('resync-verify');
+      if (stop) return stopped(stop);
+      const reverified = await verifyAt({
+        headShaValue: head,
+        snapshotFiles: files,
+        plan,
+        stage: 'resync-verify',
+      });
+      if (!reverified.ok) {
+        return fail(`resync_verify_failed：${reverified.detail}`, reverified.stage);
+      }
+      verification = reverified.result;
+      if (!verification.ok) {
+        recordEvent(jobId, 'resync_verify_failed', '主线合入后复验失败，已保留分支', {
+          round,
+          headSha: head,
+          failures: verification.failures,
+          commands: verification.commands.map((command) => command.name),
+          logDir: verification.logDir,
+        });
+        return fail(
+          `resync_verify_failed：验收失败：${verification.failures.join(', ')}`,
+          'resync-verify',
+        );
+      }
+
+      stop = checkpoint('resync-push');
+      if (stop) return stopped(stop);
+      const resyncPush = await g.pushBranch(repoDir, branch);
+      if (!resyncPush.ok) {
+        return fail(
+          `resync 后推送分支失败：${resyncPush.error?.message ?? '未知错误'}`,
+          'resync-push',
+        );
+      }
+      updateExecutionFields(jobId, { branch, baseSha, headSha: head, error: null });
+      recordEvent(
+        jobId,
+        'resync_verify',
+        `主线已合入并复验通过，分支已更新（head ${head.slice(0, 12)}）`,
+        {
+          round,
+          beforeBase,
+          afterBase: baseSha,
+          beforeHead,
+          afterHead: head,
+          level: verification.level,
+          logDir: verification.logDir,
+        },
+      );
+
+      // Verification level / file list may have changed with the new base, so
+      // the auto-merge gate is recomputed; a now-disallowed merge keeps the
+      // freshly pushed branch and stops here instead of merging.
+      const nextDecision = decideAutoMerge({
+        settings,
+        level: verification.level,
+        branchOnly: policy.branchOnly,
+        files: files.map((file) => file.path),
+        reasons: policy.reasons,
+      });
+      if (!nextDecision.merge) {
+        recordEvent(
+          jobId,
+          nextDecision.code ?? 'auto_merge_disabled',
+          'resync 后当前设置不允许自动上线，已保留分支',
+          { round, phase: nextDecision.phase, reasons: nextDecision.reasons },
+        );
+        return branchReady();
+      }
+      return null;
+    };
+
+    for (;;) {
+      const fetchedMain = await g.fetchOrigin(liveRoot, 'main');
+      if (!fetchedMain.ok) {
+        return blockMerge('fetch_failed', '拉取 origin/main 失败，无法确认合并基线');
+      }
+      const liveHead = await mg.revParse(liveRoot, 'HEAD');
+      const remoteMain = await mg.remoteHead(liveRoot, 'origin', 'main');
+      if (!liveHead || !remoteMain) {
+        return blockMerge('live_state_unknown', '无法读取 live/origin main sha');
+      }
+      if (remoteMain !== baseSha) {
+        if (resyncRounds >= maxResync) {
+          return supersede(
+            `origin/main 在 resync ${resyncRounds} 次后仍前进（${remoteMain.slice(0, 12)}），` +
+              `任务基线 ${baseSha.slice(0, 12)}`,
+          );
+        }
+        const resynced = await resyncOntoMain(remoteMain);
+        if (resynced) return resynced;
+        continue;
+      }
+      if (liveHead !== remoteMain) {
+        return blockMerge('live_head_mismatch', 'live HEAD 与 origin/main 不一致');
+      }
+      break;
     }
 
     const branchFetch = await g.fetchOrigin(liveRoot, branch);
@@ -979,14 +1212,14 @@ export async function runDevJob(
       }
     }
 
-    updateExecutionFields(jobId, { prevMainSha: clone.baseSha, mergeSha: head });
+    updateExecutionFields(jobId, { prevMainSha: baseSha, mergeSha: head });
     try {
       transition(jobId, 'merging');
     } catch (error) {
       return fail(`无法进入合并状态：${(error as Error).message}`, 'merging');
     }
     recordEvent(jobId, 'merging', `开始快进合并 ${branch}`, {
-      prevMainSha: clone.baseSha,
+      prevMainSha: baseSha,
       mergeSha: head,
     });
 
@@ -1011,14 +1244,14 @@ export async function runDevJob(
       job: { id: jobId },
       repoRoot: target.repoRoot,
       dbPath: target.dbPath,
-      prevSha: clone.baseSha,
+      prevSha: baseSha,
       mergeSha: head,
       service: target.service,
       port: target.port,
       expectedSchema: target.expectedSchema,
     });
     if (!launched.ok) {
-      const reset = await mg.resetHard(liveRoot, clone.baseSha);
+      const reset = await mg.resetHard(liveRoot, baseSha);
       const detail = [
         `finalizer 启动失败：${launched.error ?? 'unknown'}`,
         reset.ok ? '已回滚 live HEAD，服务仍运行旧代码' : '回滚 live HEAD 失败，需人工处理',
@@ -1036,7 +1269,7 @@ export async function runDevJob(
     recordEvent(jobId, 'restarting', `已启动 finalizer（${launched.unit || 'unknown'}）`, {
       unit: launched.unit,
       mergeSha: head,
-      prevMainSha: clone.baseSha,
+      prevMainSha: baseSha,
     });
     // Ownership hands over to the out-of-process finalizer here. Clearing the
     // executor lease is mandatory: otherwise the worker's lease reclaim would

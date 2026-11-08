@@ -557,6 +557,71 @@ export async function mergeFfOnly(
   };
 }
 
+export interface MergeNoFfResult extends GitOperationResult {
+  /** Paths with unmerged entries when the merge hit a conflict. */
+  conflictFiles: string[];
+}
+
+/** Unmerged paths after a conflicted merge; empty when none can be read. */
+export async function unmergedFiles(
+  cwd: string,
+  exec: GitExec = defaultGitExec,
+): Promise<string[]> {
+  const result = await run(exec, ['diff', '--name-only', '--diff-filter=U', '-z'], { cwd });
+  if (!result.ok) return [];
+  return result.stdout
+    .split('\0')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry !== '');
+}
+
+/**
+ * `git merge --no-ff <ref>` inside the job clone: keeps a real merge commit so
+ * replaying the job branch onto a newer main stays auditable. Never resolves
+ * conflicts; callers must `mergeAbort` and keep the branch untouched.
+ */
+export async function mergeNoFf(
+  cwd: string,
+  ref: string,
+  exec: GitExec = defaultGitExec,
+): Promise<MergeNoFfResult> {
+  if (ref === '' || ref.startsWith('-')) {
+    return {
+      ok: false,
+      error: {
+        code: 'invalid_output',
+        message: '合并引用不合法',
+        stderrTail: '',
+        exitCode: null,
+      },
+      conflictFiles: [],
+    };
+  }
+  const result = await run(exec, ['merge', '--no-ff', '--no-edit', ref], {
+    cwd,
+    timeoutMs: 180_000,
+  });
+  if (result.ok) return { ok: true, error: null, conflictFiles: [] };
+  const conflictFiles = await unmergedFiles(cwd, exec);
+  return {
+    ok: false,
+    error: toGitError(result, '合并 origin/main 失败'),
+    conflictFiles,
+  };
+}
+
+/** `git merge --abort`: restores the branch to its pre-merge tip. */
+export async function mergeAbort(
+  cwd: string,
+  exec: GitExec = defaultGitExec,
+): Promise<GitOperationResult> {
+  const result = await run(exec, ['merge', '--abort'], { cwd, timeoutMs: 60_000 });
+  return {
+    ok: result.ok,
+    error: result.ok ? null : toGitError(result, '中止合并失败'),
+  };
+}
+
 /** `git reset --hard <sha>` used only to undo a not-yet-started live merge. */
 export async function resetHard(
   cwd: string,
