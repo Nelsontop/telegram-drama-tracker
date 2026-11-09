@@ -79,6 +79,20 @@ export interface PublishResult {
 
 const LINK_FALLBACK_ERRORS = new Set(['EXDEV', 'EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EACCES']);
 
+/**
+ * Test seam: runs after the copy hash verifies and before the media-header probe.
+ * Production default is `null`; tests must reset it in a `finally`.
+ */
+export interface ArchiveHooks {
+  afterVerifyCopy?: (ctx: { tempPath: string; opId: string }) => void | Promise<void>;
+}
+
+let archiveHooksForTests: ArchiveHooks | null = null;
+
+export function setArchiveHooksForTests(hooks: ArchiveHooks | null): void {
+  archiveHooksForTests = hooks;
+}
+
 function errnoCode(error: unknown): string {
   return String((error as NodeJS.ErrnoException).code ?? 'unknown');
 }
@@ -673,11 +687,35 @@ export async function archiveTask(
       archiveOpId: opId,
     };
   }
+  const hooks = archiveHooksForTests;
+  if (hooks?.afterVerifyCopy) {
+    await hooks.afterVerifyCopy({ tempPath: tempAbs, opId });
+  }
   const mediaProbe = await probeMediaFile(tempAbs, input.relativeTargetPath);
   if (!mediaProbe.ok) {
     progress.fail();
     updateArchiveOperation(opId, { state: 'failed' });
     await safeUnlink(tempAbs);
+    if (mediaProbe.unreadable) {
+      // The copied temp vanished or is not stat-able. That is not evidence the
+      // media is invalid: keep the verified staged file and retry the archive
+      // without a second download.
+      const reason = `归档临时文件不可读：${mediaProbe.reason}`;
+      recordEvent({
+        category: 'archive',
+        severity: 'error',
+        refType: 'task',
+        refId: task.id,
+        message: reason,
+        data: { archiveOpId: opId },
+      });
+      return {
+        kind: 'retry_scheduled',
+        errorCode: 'archive_temp_missing',
+        errorMessage: reason,
+        archiveOpId: opId,
+      };
+    }
     return {
       kind: 'needs_review',
       errorCode: 'media_invalid',

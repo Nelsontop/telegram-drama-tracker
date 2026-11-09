@@ -29,6 +29,12 @@ export interface MediaProbe {
   extensionFamily: MediaExtensionFamily;
   /** Header container contradicts the file extension. */
   mismatch: boolean;
+  /**
+   * The path itself could not be stat'ed (ENOENT/EACCES/...). This is an
+   * infrastructure problem, never evidence that the media is invalid: callers
+   * must retry instead of parking the task for manual review.
+   */
+  unreadable: boolean;
   reason: string | null;
 }
 
@@ -103,13 +109,15 @@ export async function probeMediaFile(
   let size: number;
   try {
     size = (await stat(filePath)).size;
-  } catch {
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
     return {
       ok: false,
       container: 'unknown',
       extensionFamily: null,
       mismatch: false,
-      reason: '文件不存在或不可读',
+      unreadable: true,
+      reason: `文件不存在或不可读（${code ?? (error as Error).message}）`,
     };
   }
   const header = await readHeader(filePath);
@@ -130,6 +138,7 @@ export function probeMediaBytes(
       container,
       extensionFamily,
       mismatch,
+      unreadable: false,
       reason: `文件过小（${size} 字节），低于媒体阈值 ${MIN_MEDIA_BYTES}`,
     };
   }
@@ -139,6 +148,7 @@ export function probeMediaBytes(
       container,
       extensionFamily,
       mismatch: false,
+      unreadable: false,
       reason: '无法识别媒体头（非 MP4 ftyp / MKV EBML）',
     };
   }
@@ -148,8 +158,9 @@ export function probeMediaBytes(
       container,
       extensionFamily,
       mismatch: true,
+      unreadable: false,
       reason: `媒体容器 ${container} 与扩展名 ${extensionOf(fileName)} 不一致`,
     };
   }
-  return { ok: true, container, extensionFamily, mismatch: false, reason: null };
+  return { ok: true, container, extensionFamily, mismatch: false, unreadable: false, reason: null };
 }

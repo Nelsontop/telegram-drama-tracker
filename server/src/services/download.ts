@@ -46,6 +46,39 @@ export function activeLeaseRenewTimersForTests(): number {
   return activeLeaseRenewTimers;
 }
 
+interface LeaseKeepAlive {
+  stop(): void;
+}
+
+/**
+ * Single lease keep-alive for a claimed task. It spans the whole
+ * download → verify → archive lifecycle: the archive copy plus a full SHA-256
+ * of a multi-GB file routinely outlives the 60s lease, and a reclaim during
+ * that window deletes the archive temp file out from under the still-running
+ * worker. A lost lease (real process death) still expires because nothing
+ * renews it; `requeueExpiredLeases` remains the recovery path.
+ */
+function startLeaseKeepAlive(taskId: number, generation: number, leaseMs: number): LeaseKeepAlive {
+  let stopped = false;
+  const timer = setInterval(() => {
+    try {
+      queue.renewLease(taskId, generation, leaseMs);
+    } catch {
+      /* lease will be reclaimed if it truly expires */
+    }
+  }, leaseRenewIntervalOverrideMs ?? LEASE_RENEW_MS);
+  timer.unref?.();
+  activeLeaseRenewTimers += 1;
+  return {
+    stop(): void {
+      if (stopped) return;
+      stopped = true;
+      clearInterval(timer);
+      activeLeaseRenewTimers -= 1;
+    },
+  };
+}
+
 export interface CandidateRow {
   id: number;
   subscription_id: number;
@@ -381,6 +414,17 @@ async function findReusableStagedAttempt(
 
 export async function processTask(task: TaskRow, options: ProcessOptions): Promise<void> {
   const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
+  // One keep-alive for the entire lifecycle, stopped on every exit path.
+  const keepAlive = startLeaseKeepAlive(task.id, task.generation, leaseMs);
+  try {
+    await processTaskInner(task, options);
+  } finally {
+    keepAlive.stop();
+  }
+}
+
+async function processTaskInner(task: TaskRow, options: ProcessOptions): Promise<void> {
+  const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
   const settings = getSettings();
   const attemptNo = Math.max(1, task.attempts);
   const stagingDir = path.join(settings.downloadsDir, `task-${task.id}`, `attempt-${attemptNo}`);
@@ -446,18 +490,6 @@ export async function processTask(task: TaskRow, options: ProcessOptions): Promi
     const controller = new AbortController();
     let lastProgressWrite = 0;
     let lastLeaseRenew = Date.now();
-    // Independent of progress: fires even when the adapter reports nothing.
-    // A renewal failure must not crash the process from a timer callback; the
-    // lease-expiry recovery path is the existing fallback for a lost lease.
-    const leaseTimer = setInterval(() => {
-      try {
-        queue.renewLease(task.id, task.generation, leaseMs);
-      } catch {
-        /* lease will be reclaimed if it truly expires */
-      }
-    }, leaseRenewIntervalOverrideMs ?? LEASE_RENEW_MS);
-    leaseTimer.unref?.();
-    activeLeaseRenewTimers += 1;
 
     const onProgress = (bytes: number, totalBytes: number | null): void => {
       const nowMs = Date.now();
@@ -497,10 +529,6 @@ export async function processTask(task: TaskRow, options: ProcessOptions): Promi
       }
       await finalizeFailure(task, attempt.id, stagedFile, classifyDownloadError(error));
       return;
-    } finally {
-      // Every download exit (success / failure / cancel / throw) stops renewal.
-      clearInterval(leaseTimer);
-      activeLeaseRenewTimers -= 1;
     }
   }
 
@@ -539,6 +567,16 @@ export async function processTask(task: TaskRow, options: ProcessOptions): Promi
   }
   const mediaProbe = await probeMediaFile(stagedFile, candidate.attachment_name);
   if (!mediaProbe.ok || mediaProbe.mismatch) {
+    if (mediaProbe.unreadable) {
+      // A vanished/unreadable staging path is not invalid media; retry instead
+      // of parking the task in needs_review(media_invalid).
+      await finalizeFailure(verifying, attempt.id, stagedFile, {
+        kind: 'retry',
+        code: 'staging_unreadable',
+        message: `暂存文件不可读：${mediaProbe.reason}`,
+      });
+      return;
+    }
     // Extension/header mismatch and unrecognised media are ambiguous: keep the
     // task for a human. A known container that merely fails the size threshold
     // is retried from scratch.
@@ -660,81 +698,104 @@ export async function resumeStagedTask(
   }
   const claimed = queue.claimWaitingTask(task.id, 'waiting_storage', 'archiving', options.owner, leaseMs, (options.now ?? (() => new Date()))());
   if (!claimed) return null;
-  const withFlag = queue.transitionTask(claimed, {
-    resultUnknown: true,
-    errorCode: null,
-    errorMessage: null,
-    archivePhase: 'copying',
-    archiveProgressBytes: 0,
-    archiveTotalBytes: attempt.bytes,
-  });
-  const archiving = withFlag ?? claimed;
+  const keepAlive = startLeaseKeepAlive(claimed.id, claimed.generation, leaseMs);
   try {
-    const size = (await stat(attempt.staged_path)).size;
-    const sha = await sha256File(attempt.staged_path);
-    if (size !== attempt.bytes || sha !== attempt.sha256) {
-      queue.finishAttempt(attempt.id, {
-        state: 'failed',
-        errorCode: 'staging_corrupted',
-        errorMessage: '恢复归档时暂存文件校验失败',
+    const withFlag = queue.transitionTask(claimed, {
+      resultUnknown: true,
+      errorCode: null,
+      errorMessage: null,
+      archivePhase: 'copying',
+      archiveProgressBytes: 0,
+      archiveTotalBytes: attempt.bytes,
+    });
+    const archiving = withFlag ?? claimed;
+    try {
+      const size = (await stat(attempt.staged_path)).size;
+      const sha = await sha256File(attempt.staged_path);
+      if (size !== attempt.bytes || sha !== attempt.sha256) {
+        queue.finishAttempt(attempt.id, {
+          state: 'failed',
+          errorCode: 'staging_corrupted',
+          errorMessage: '恢复归档时暂存文件校验失败',
+        });
+        await cleanupStaging(attempt.staged_path);
+        const requeued = queue.transitionTask(archiving, {
+          state: 'queued',
+          leaseOwner: null,
+          leaseExpiresAt: null,
+          resultUnknown: false,
+          errorCode: 'staging_corrupted',
+          errorMessage: '暂存文件校验失败，重新下载',
+        });
+        return requeued ? { taskId: task.id, finalState: 'queued' } : null;
+      }
+      const outcome = await archiveTask(
+        {
+          task: archiving,
+          episodeId: task.episode_id as number,
+          relativeTargetPath: task.target_path,
+          stagedPath: attempt.staged_path,
+          expectedSize: size,
+          expectedSha256: sha,
+          quality: task.target_quality,
+        },
+        { now: options.now },
+      );
+      await applyArchiveOutcome(archiving, outcome, {
+        attemptId: attempt.id,
+        stagedPath: attempt.staged_path,
+        leaseMs,
       });
-      await cleanupStaging(attempt.staged_path);
-      const requeued = queue.transitionTask(archiving, {
-        state: 'queued',
+      return { taskId: task.id, finalState: currentTaskRow(task.id)?.state ?? null };
+    } catch (error) {
+      recordEvent({
+        category: 'task',
+        severity: 'error',
+        refType: 'task',
+        refId: task.id,
+        message: `恢复归档失败: ${(error as Error).message}`,
+      });
+      queue.transitionTask(archiving, {
+        state: 'waiting_storage',
+        errorCode: 'storage_unavailable',
+        errorMessage: `恢复归档失败: ${(error as Error).message}`,
         leaseOwner: null,
         leaseExpiresAt: null,
         resultUnknown: false,
-        errorCode: 'staging_corrupted',
-        errorMessage: '暂存文件校验失败，重新下载',
       });
-      return requeued ? { taskId: task.id, finalState: 'queued' } : null;
+      queue.clearTaskArchiveProgress(archiving.id, archiving.generation);
+      return null;
     }
-    const outcome = await archiveTask(
-      {
-        task: archiving,
-        episodeId: task.episode_id as number,
-        relativeTargetPath: task.target_path,
-        stagedPath: attempt.staged_path,
-        expectedSize: size,
-        expectedSha256: sha,
-        quality: task.target_quality,
-      },
-      { now: options.now },
-    );
-    await applyArchiveOutcome(archiving, outcome, {
-      attemptId: attempt.id,
-      stagedPath: attempt.staged_path,
-      leaseMs,
-    });
-    return { taskId: task.id, finalState: currentTaskRow(task.id)?.state ?? null };
-  } catch (error) {
-    recordEvent({
-      category: 'task',
-      severity: 'error',
-      refType: 'task',
-      refId: task.id,
-      message: `恢复归档失败: ${(error as Error).message}`,
-    });
-    queue.transitionTask(archiving, {
-      state: 'waiting_storage',
-      errorCode: 'storage_unavailable',
-      errorMessage: `恢复归档失败: ${(error as Error).message}`,
-      leaseOwner: null,
-      leaseExpiresAt: null,
-      resultUnknown: false,
-    });
-    queue.clearTaskArchiveProgress(archiving.id, archiving.generation);
-    return null;
+  } finally {
+    keepAlive.stop();
   }
 }
 
-async function applyArchiveOutcome(
+export async function applyArchiveOutcome(
   task: TaskRow,
   outcome: ArchiveOutcome,
   input: { attemptId: number | null; stagedPath: string; leaseMs: number },
 ): Promise<void> {
   const current = currentTaskRow(task.id);
   if (!current) return;
+  // A lease reclaim may have requeued/handed the task to a new owner while the
+  // archive was still running. The stale outcome must not overwrite that state,
+  // bump the attempt or delete the staged file the retry depends on.
+  if (current.generation !== task.generation || current.state !== 'archiving') {
+    recordEvent({
+      category: 'recovery',
+      refType: 'task',
+      refId: task.id,
+      message: `任务 #${task.id} 归档结果已丢弃：任务已被重新排队/接管`,
+      data: {
+        outcome: outcome.kind,
+        staleGeneration: task.generation,
+        currentGeneration: current.generation,
+        currentState: current.state,
+      },
+    });
+    return;
+  }
   switch (outcome.kind) {
     case 'completed': {
       if (input.attemptId) {
