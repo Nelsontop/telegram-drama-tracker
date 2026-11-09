@@ -2041,3 +2041,76 @@ remote + 临时 SQLite；健康服务器读取 repo `health.json` 与 `git rev-p
 - 缺陷：验收 clone 的 `node_modules` 是软链（`<job>/verify/node_modules -> <live>/node_modules`），`assertSafeBindSource` 用 `candidates.every(...)` 判断是否在 `LIVE_REPO_ROOT/node_modules` 内，软链下原路径与 realpath 分居两侧，恒为 false → 被判定“绑定 live 仓库”，任何 L 级全量验收都会失败（任务 #8 首次暴露）。
 - 修复（`1a2cfe7`）：判定改为 `candidates.some(...)`；其余拒绝分支（live 仓库本体、server/、data/、logs/、artifacts/、凭据目录、根目录）不变；新增软链允许/拒绝用例。
 - 证据：`artifacts/lead-acceptance/2026-11-08-verify-node-modules/`、`2026-11-08-dev-resync-watch/`。
+
+## 2026-11-09 下载失败任务重新扫描/手动下载可重下（任务 #106 根因）
+
+- 契约：`docs/implementation/failed-task-redownload-plan.md` §2–§3。
+- 分类（`services/task-queue.ts`）：`isScanRetryableTask`（`failed` / `needs_review+media_invalid`）、
+  `isRevivableTask`（再加 `cancelled`）；`hasLiveTask` / `hasLiveMovieTask` 不再把可重排终态当 live。
+- 扫描（`services/scheduler.ts`）：`computeMissingEpisodes(..., { manual, onRetried })` 先处理可重排任务
+  （manual 立即 `retryTask`，自动按 10m/1h/6h 退避重建并清空 `error_code/error_message`）；手动扫描事件
+  与 `ManualScanResult` 增加 `tasksRetried` / `retriedTaskIds`。
+- 建任务（`services/task-queue.ts`）：`createTask({ reviveTerminal })` 原地复活同一行（attempts+1、三类
+  重试预算与 scheduler_rebuilds 清零、total_bytes/归档进度/lease 清空、原 `generated` 失效）；候选或目标
+  变化时 best-effort 删除 `<downloadsDir>/task-<id>`；默认（不传）仍是 duplicate，live 任务绝不被重置。
+- 调用方：剧集手动下载、`POST /api/candidates/:id/download`、电影手动下载（含强制小体积路径）传
+  `reviveTerminal:true`；调度器与每日对账不传。
+- 前端：`types.ts`/`api.ts` 增加 `tasksRetried`/`retriedTaskIds`；`DramaDetail` 扫描成功提示「重新排队 N 个任务」，
+  `buildScanHint` 在重排后不再返回「没有可补的缺集」。
+- 实现说明（与契约文字的差异）：契约 §2.1 括注「cancelled 保持 live（现有语义不变）」与现有 SQL
+  （`state NOT IN ('failed','cancelled')`）冲突；按「现有语义不变」实现为 cancelled 仍不算 live，
+  同时扫描不会复活它（只处理 `isScanRetryableTask`），行为与契约测试 6 一致。
+- 测试：新增 `server/test/78-review-redownload.test.ts`（11 例，含 needs_review → 手动扫描 → 真实 mock 下载
+  → `completed` + `media_files` 行的端到端证明，以及不同幂等键同目标的复活路径）。
+- 验证（M 级，runId `20261109T084805Z`，证据 `artifacts/e2e/failed-task-redownload/20261109T084805Z/`）：
+  - `node --test --test-concurrency=1`（78 + 04/05/07/13/20/32/34/36/38/39/40/44/49/54）→ `118/118 pass, 0 fail`
+    （`tests.log`；逐文件 `per-file-summary.log`：78=11、04=13、05=11、07=5、13=2、20=11、32=10、34=7、
+    36=3、38=5、39=7、40=6、44=5、49=5、54=17，均 0 fail）。
+  - `npx tsc -p tsconfig.json --noEmit` → exit 0（`tsc.log`）。
+  - `npm run build:web` → 成功，14 files / 0 stale removed（`build-web.log`）。该命令同时重写了 `public/`
+    产物（工作区里 DevTasks/styles 的改动为其它会话既有未提交工作，非本切片修改）。
+- 未覆盖：未跑全量 `npm test`（AGENTS §7 M 级）；未在真实生产库/Telegram 上执行（生产 DB 只读，且本切片
+  未跑真实接入 E2E）；电影手动重下与强制小体积路径复用同一 `createTask(reviveTerminal)` 契约，
+  78 号文件未对电影接口单独断言。
+
+## 2026-11-09 归档阶段租约保活（`media_invalid/文件不存在或不可读` 根因，任务 #106/#110）
+
+- 契约：`docs/implementation/archive-lease-race-plan.md` §2.1–§2.4 / §3。
+- 根因：60s 租约只在 `verifying→archiving` 设置且归档阶段不续租；多 GB 复制 + 全量 SHA-256
+  超过 60s 后，1s tick 的 `reclaimExpiredLeases` 把仍在归档的任务当掉线：删掉 archive intent temp
+  并改回 `retry_scheduled`。旧 worker 的 fd 仍能读完（`verifyCopy` 通过），随后
+  `probeMediaFile(tempAbs)` 按路径 stat → ENOENT → `needs_review(media_invalid)`，再用同一
+  generation 覆盖掉 `retry_scheduled`。
+- 租约保活（`services/download.ts`）：新增单一 `startLeaseKeepAlive`（timer + `activeLeaseRenewTimers`，
+  `unref`，默认 10s，`setLeaseRenewIntervalForTests` 可缩短；续租失败静默）。`processTask` 认领后启动、
+  外层 `finally` 停止并删除下载分支内的旧 timer（不再双计时器）；`resumeStagedTask` 在 claim 成功后
+  启动、`finally` 停止，覆盖 `waiting_storage` 恢复归档这条同样会超时的路径。进程真死时不续租，
+  `requeueExpiredLeases` 的恢复语义不变。
+- 旧结果丢弃（`services/download.ts`）：`applyArchiveOutcome` 重新读取 current 后，若
+  `generation` 变了或 `state !== 'archiving'`，不写状态、不改 attempt、不删暂存，仅记一条
+  `recovery` info 事件「归档结果已丢弃：任务已被重新排队/接管」。
+- 不可读 ≠ 媒体非法（`lib/media.ts` / `services/archive.ts` / `services/download.ts`）：
+  `MediaProbe.unreadable`（仅 stat 失败为 true），reason 带 errno（如 `文件不存在或不可读（ENOENT）`）；
+  `archiveTask` 在 `!ok && unreadable` 时返回 `retry_scheduled/archive_temp_missing`（temp 清理、op
+  `failed`、写 archive error 事件、**staged 保留**），其它 `!ok` 仍是 `needs_review(media_invalid)`；
+  `processTask` 对 staged 的 probe 遇到 `unreadable` 落 `retry/staging_unreadable`，不进 `needs_review`。
+- 测试缝合（`services/archive.ts`）：`setArchiveHooksForTests({ afterVerifyCopy })`，位置在
+  `verifyCopy` 成功之后、`probeMediaFile` 之前；生产默认 `null`，测试 `finally` 重置。
+- 测试：新增 `server/test/79-archive-lease-race.test.ts`（6 例）：归档期 200ms 租约 + 600ms 挂起，
+  期间 `requeueExpiredLeases(new Date())` 返回 0、任务仍 `archiving`、无 recovery 事件；放行后
+  `completed`、media_files 有行、暂存清理、timer=0（把续租间隔临时改为 10,000,000ms 复跑，该断言在
+  未提交的临时改动下失败 `1 !== 0`，证明用例确实覆盖保活）；verify 后 temp 被 unlink →
+  `retry_scheduled/archive_temp_missing` 且 staged 哈希不变；`probeMediaFile` 缺失路径
+  `unreadable=true` + `ENOENT`；同 generation 但已 `retry_scheduled` 时旧 `needs_review` 结果被丢弃
+  （状态/attempt/暂存均不变）；普通流程回归无 timer 泄漏；#110 端到端：`needs_review(media_invalid)`
+  + 保留 staged + 手动扫描 → `tasksRetried=1` → full tick `completed`，adapter download 调用数 0
+  （源 fixture 已删除，重下必失败），证明两处修复可组合。
+- 验证（M 级，runId `20261109T090413Z`，证据 `artifacts/e2e/archive-lease-race/20261109T090413Z/`）：
+  - `node --test --test-concurrency=1`（79 + 78 + 04/06/07/13/31/34/39/49/70）→ `90/90 pass, 0 fail`
+    （`tests.log`；逐文件 `per-file-summary.log`：79=6、78=11、04=13、06=15、07=5、13=2、31=1、
+    34=7、39=7、49=5、70=18，均 0 fail；对应 `per-file-*.log`）。
+  - `npx tsc -p tsconfig.json --noEmit` → exit 0（`tsc.log`）。
+- 未覆盖：未跑全量 `npm test`（AGENTS §7 M 级）；未用真实生产库/Telegram 跑真实接入 E2E
+  （`data/app.db` 只读、未起服务）；`resumeStagedTask` 的保活由 06/07 恢复用例间接覆盖，未单独构造
+  >60s 的 `waiting_storage` 恢复场景；未改 task-queue/scheduler/routes/web/schema。
+- 补充验收（runId `20261109T091703Z`，证据 `artifacts/e2e/archive-lease-race/20261109T091703Z/`）：新增电影手动复活（automated 失败任务同 id/queued/预算清零）、`hasLiveTask` 对 media_invalid 的豁免（不同幂等键+不冲突目标仍可建任务）、copy 后真非法媒体仍 `needs_review(media_invalid)` 三例；78=`13/0`、79=`7/0`（合计 `20/20 pass`），`tsc` exit 0。
