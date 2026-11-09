@@ -151,6 +151,12 @@ const paths = {
     </>
   ),
   play: <path d="M8 5.2v13.6L19 12z" />,
+  pause: (
+    <>
+      <rect x="7" y="5" width="3.4" height="14" rx="1" fill="currentColor" stroke="none" />
+      <rect x="13.6" y="5" width="3.4" height="14" rx="1" fill="currentColor" stroke="none" />
+    </>
+  ),
   logout: (
     <>
       <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />

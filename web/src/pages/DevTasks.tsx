@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { api, toApiError, type ApiError } from '../api.ts';
 import { devJobTiming, devJobTotalMs, isDevJobTerminal } from '../devTiming.ts';
 import { formatDateTime, formatDuration, formatRelative } from '../format.ts';
@@ -15,19 +15,17 @@ import {
   ErrorState,
   Field,
   FlashBar,
-  InfoTip,
-  ListSkeleton,
   Notice,
   PageHeader,
   Pill,
   SegmentedControl,
   Sheet,
+  Spinner,
   TextArea,
   TextInput,
   Toggle,
-  Toolbar,
 } from '../components/Ui.tsx';
-import { Icon } from '../components/Icons.tsx';
+import { Icon, type IconName } from '../components/Icons.tsx';
 import { LogTerminal } from '../components/LogTerminal.tsx';
 
 type StatusFilter = 'all' | 'queued' | 'running' | 'paused' | 'succeeded' | 'failed';
@@ -36,6 +34,8 @@ const STATUS_FILTERS = ['all', 'queued', 'running', 'paused', 'succeeded', 'fail
 const PAGE_SIZE = 20;
 const POLL_MS = 5000;
 const LOG_POLL_MS = 3000;
+const TABLE_COLUMNS = 8;
+const SKELETON_ROWS = 4;
 
 /** Statuses a worker/finalizer still owns; deleting them is refused by the API. */
 const DELETE_BLOCKED = new Set([
@@ -59,6 +59,15 @@ interface JobForm {
 
 const EMPTY_FORM: JobForm = { title: '', requestText: '' };
 
+/** `HH:MM:SS` for the table footer; deterministic regardless of locale. */
+function formatClock(value: string | null): string {
+  if (!value) return '—';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '—';
+  const pad = (part: number): string => String(part).padStart(2, '0');
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
 export function DevTasksPage() {
   const [status, setStatus] = useEnumSearchParam<StatusFilter>('status', STATUS_FILTERS, 'all');
   const [query, setQuery] = useSearchParam('q');
@@ -77,6 +86,8 @@ export function DevTasksPage() {
   const [actionId, setActionId] = useState<number | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DevJobDTO | null>(null);
   const [logTarget, setLogTarget] = useState<DevJobDTO | null>(null);
+  // Single-menu invariant lives here: rows only know whether *their* menu is open.
+  const [menuFor, setMenuFor] = useState<number | null>(null);
   const { flash, showFlash } = useFlash();
   // Tick only while a visible job is live so finished rows stay static.
   const now = useNow(jobs.some((job) => !isDevJobTerminal(job.status)));
@@ -125,6 +136,9 @@ export function DevTasksPage() {
   useEffect(() => {
     if (page > maxPage) setPage(maxPage);
   }, [page, maxPage]);
+
+  const openMenu = useCallback((jobId: number) => setMenuFor(jobId), []);
+  const closeMenu = useCallback(() => setMenuFor(null), []);
 
   const openCreate = () => {
     setEditing(null);
@@ -210,24 +224,14 @@ export function DevTasksPage() {
     { value: 'failed' as const, label: '失败' },
   ];
 
+  const hasFilter = query.trim() !== '' || status !== 'all';
+
   return (
     <>
       <PageHeader
-        title={
-          <>
-            开发任务
-            <InfoTip
-              label="开发任务说明"
-              tip="任务由后台执行器消费；暂停只对运行中任务开放，重试会把失败或已暂停的任务重新排队。"
-            />
-          </>
-        }
+        title="开发任务"
         actions={
           <>
-            <span className="live-badge live-polling">
-              <span className="live-dot" aria-hidden="true" />
-              5 秒刷新
-            </span>
             <Button variant="plain" icon="refresh" onClick={() => void load(false)}>
               刷新
             </Button>
@@ -240,109 +244,125 @@ export function DevTasksPage() {
 
       <FlashBar flash={flash} />
 
-      <Toolbar>
-        <SegmentedControl
-          options={filterOptions}
-          value={status}
-          onChange={setStatus}
-          ariaLabel="按状态筛选开发任务"
-        />
-        <div className="search-field">
-          <Icon name="search" size={17} />
-          <input
-            className="search-input"
-            type="search"
-            value={query}
-            placeholder="搜索标题或需求"
-            aria-label="搜索开发任务"
-            onChange={(event) => setQuery(event.target.value)}
+      <Card padded={false} className="dev-table-card">
+        <div className="dev-table-toolbar">
+          <SegmentedControl
+            options={filterOptions}
+            value={status}
+            onChange={setStatus}
+            ariaLabel="按状态筛选开发任务"
           />
-          {query ? (
-            <button
-              type="button"
-              className="search-clear"
-              aria-label="清除搜索"
-              onClick={() => setQuery('')}
-            >
-              <Icon name="close" size={14} />
-            </button>
-          ) : null}
-        </div>
-      </Toolbar>
-
-      {loading ? (
-        <Card>
-          <ListSkeleton rows={4} />
-        </Card>
-      ) : error ? (
-        <Card>
-          <ErrorState error={error} onRetry={() => void load(false)} />
-        </Card>
-      ) : jobs.length === 0 ? (
-        <Card>
-          <EmptyState
-            icon="sparkle"
-            title={query || status !== 'all' ? '没有符合条件的开发任务' : '还没有开发任务'}
-            action={
-              query || status !== 'all' ? (
-                <Button
-                  variant="secondary"
-                  onClick={() => {
-                    setStatus('all');
-                    setQuery('');
-                  }}
-                >
-                  清除筛选
-                </Button>
-              ) : (
-                <Button variant="primary" icon="plus" onClick={openCreate}>
-                  新建任务
-                </Button>
-              )
-            }
-          />
-        </Card>
-      ) : (
-        <Card padded={false}>
-          <div className="task-groups">
-            {jobs.map((job) => (
-              <DevJobRow
-                key={job.id}
-                job={job}
-                now={now}
-                busy={actionId === job.id}
-                onEdit={() => openEdit(job)}
-                onPause={() => void runAction(job, 'pause')}
-                onRetry={() => void runAction(job, 'retry')}
-                onDelete={() => setDeleteTarget(job)}
-                onLogs={() => setLogTarget(job)}
-              />
-            ))}
+          <div className="search-field">
+            <Icon name="search" size={17} />
+            <input
+              className="search-input"
+              type="search"
+              value={query}
+              placeholder="搜索标题或需求"
+              aria-label="搜索开发任务"
+              onChange={(event) => setQuery(event.target.value)}
+            />
+            {query ? (
+              <button
+                type="button"
+                className="search-clear"
+                aria-label="清除搜索"
+                onClick={() => setQuery('')}
+              >
+                <Icon name="close" size={14} />
+              </button>
+            ) : null}
           </div>
-        </Card>
-      )}
-
-      <div className="task-toolbar">
-        <span className="muted">
-          {lastUpdated ? `最近刷新 ${formatRelative(lastUpdated)}` : `共 ${total} 条`}
-        </span>
-        <div className="task-item-actions">
-          <Button size="sm" variant="secondary" disabled={page <= 0} onClick={() => setPage(page - 1)}>
-            上一页
-          </Button>
-          <span className="muted">
-            第 {Math.min(page + 1, maxPage + 1)} / {maxPage + 1} 页 · 共 {total} 条
-          </span>
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={page >= maxPage}
-            onClick={() => setPage(page + 1)}
-          >
-            下一页
-          </Button>
         </div>
-      </div>
+
+        {error ? (
+          <div className="dev-table-state">
+            <ErrorState error={error} onRetry={() => void load(false)} />
+          </div>
+        ) : !loading && jobs.length === 0 ? (
+          <div className="dev-table-state">
+            <EmptyState
+              icon="sparkle"
+              title={hasFilter ? '没有符合条件的开发任务' : '还没有开发任务'}
+              action={
+                hasFilter ? (
+                  <Button
+                    variant="secondary"
+                    onClick={() => {
+                      setStatus('all');
+                      setQuery('');
+                    }}
+                  >
+                    清除筛选
+                  </Button>
+                ) : (
+                  <Button variant="primary" icon="plus" onClick={openCreate}>
+                    新建任务
+                  </Button>
+                )
+              }
+            />
+          </div>
+        ) : (
+          <div className="dev-table-scroll">
+            <table className="dev-table" aria-label="开发任务列表">
+              <DevTableHead />
+              <tbody>
+                {loading
+                  ? Array.from({ length: SKELETON_ROWS }, (_, index) => (
+                      <tr className="dev-row dev-row-skeleton" key={index}>
+                        <td className="dev-cell dev-cell-skeleton" colSpan={TABLE_COLUMNS}>
+                          <span
+                            className="skeleton skeleton-line"
+                            style={{ width: `${72 - index * 11}%` }}
+                          />
+                        </td>
+                      </tr>
+                    ))
+                  : jobs.map((job) => (
+                      <DevJobRow
+                        key={job.id}
+                        job={job}
+                        now={now}
+                        busy={actionId === job.id}
+                        menuOpen={menuFor === job.id}
+                        onOpenMenu={openMenu}
+                        onCloseMenu={closeMenu}
+                        onEdit={() => openEdit(job)}
+                        onPause={() => void runAction(job, 'pause')}
+                        onRetry={() => void runAction(job, 'retry')}
+                        onDelete={() => setDeleteTarget(job)}
+                        onLogs={() => setLogTarget(job)}
+                      />
+                    ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        <div className="dev-table-foot">
+          <span className="dev-table-count">
+            共 {total} 条
+            {lastUpdated ? ` · 最近刷新 ${formatClock(lastUpdated)}` : null}
+          </span>
+          <div className="dev-table-pager">
+            <Button size="sm" variant="secondary" disabled={page <= 0} onClick={() => setPage(page - 1)}>
+              上一页
+            </Button>
+            <span className="dev-table-page">
+              第 {Math.min(page + 1, maxPage + 1)} / {maxPage + 1} 页
+            </span>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={page >= maxPage}
+              onClick={() => setPage(page + 1)}
+            >
+              下一页
+            </Button>
+          </div>
+        </div>
+      </Card>
 
       <Sheet
         open={formOpen}
@@ -397,10 +417,46 @@ export function DevTasksPage() {
   );
 }
 
+function DevTableHead() {
+  return (
+    <thead>
+      <tr>
+        <th scope="col" className="dev-col-id">
+          ID
+        </th>
+        <th scope="col" className="dev-col-task">
+          任务
+        </th>
+        <th scope="col" className="dev-col-status">
+          状态
+        </th>
+        <th scope="col" className="dev-col-branch">
+          分支
+        </th>
+        <th scope="col" className="dev-col-duration">
+          耗时
+        </th>
+        <th scope="col" className="dev-col-verify">
+          验收
+        </th>
+        <th scope="col" className="dev-col-updated">
+          更新
+        </th>
+        <th scope="col" className="dev-col-actions">
+          操作
+        </th>
+      </tr>
+    </thead>
+  );
+}
+
 function DevJobRow({
   job,
   now,
   busy,
+  menuOpen,
+  onOpenMenu,
+  onCloseMenu,
   onEdit,
   onPause,
   onRetry,
@@ -410,6 +466,9 @@ function DevJobRow({
   job: DevJobDTO;
   now: number;
   busy: boolean;
+  menuOpen: boolean;
+  onOpenMenu: (jobId: number) => void;
+  onCloseMenu: () => void;
   onEdit: () => void;
   onPause: () => void;
   onRetry: () => void;
@@ -417,76 +476,220 @@ function DevJobRow({
   onLogs: () => void;
 }) {
   const meta = devJobStatusMeta(job.status);
-  const canPause = job.status === 'running';
-  const canRetry = job.status === 'failed' || job.status === 'paused';
-  const canDelete = !DELETE_BLOCKED.has(job.status);
+  const requestText = job.requestText.trim();
+  const title = job.title.trim() || requestText || `任务 #${job.id}`;
+  const summary = title === requestText ? '' : requestText;
   const totalMs = devJobTotalMs(job, [], now);
 
   return (
-    <article className="task-item">
-      <div className="task-item-head">
-        <span className="task-item-episode">#{job.id}</span>
-        <Pill meta={meta} />
-        <span className="muted">尝试 {job.attempt}</span>
-        <span className="muted">耗时 {formatDuration(totalMs)}</span>
-      </div>
-      <div className="task-item-title">{job.title || job.requestText || `任务 #${job.id}`}</div>
-      <p className="task-item-meta wrap-anywhere">
-        {job.requestText ? <span>{job.requestText}</span> : null}
-      </p>
-      <div className="task-item-meta">
-        {job.branch ? <span className="mono">{job.branch}</span> : null}
-        {job.verifyLevel ? <span>验收 {job.verifyLevel}</span> : null}
-        <span>更新于 {formatRelative(job.updatedAt || job.createdAt)}</span>
-        {job.heartbeatAt ? <span>心跳 {formatRelative(job.heartbeatAt)}</span> : null}
-      </div>
-      {job.error ? (
-        <p className="task-item-error">
-          <Icon name="alert" size={14} />
-          <span>{job.error}</span>
-        </p>
+    <tr className="dev-row">
+      <td className="dev-cell dev-cell-id mono">#{job.id}</td>
+      <td className="dev-cell dev-cell-task">
+        <div className="dev-task-title" title={title}>
+          {title}
+        </div>
+        {summary ? (
+          <div className="dev-task-sub" title={requestText}>
+            {summary}
+          </div>
+        ) : null}
+        {job.error ? (
+          <div className="dev-task-error" title={job.error}>
+            <Icon name="alert" size={13} />
+            <span>{job.error}</span>
+          </div>
+        ) : null}
+      </td>
+      <td className="dev-cell dev-cell-status">
+        <div className="dev-status-stack">
+          <Pill meta={meta} />
+          <span className="dev-attempt">
+            <span className="dev-attempt-label">尝试</span>
+            {job.attempt}
+          </span>
+        </div>
+      </td>
+      <td className="dev-cell dev-cell-branch mono" title={job.branch ?? undefined}>
+        {job.branch || '—'}
+      </td>
+      <td className="dev-cell dev-cell-duration">
+        <span className="dev-fact-label">耗时</span>
+        {formatDuration(totalMs)}
+      </td>
+      <td className="dev-cell dev-cell-verify">
+        <span className="dev-fact-label">验收</span>
+        {job.verifyLevel || '—'}
+      </td>
+      <td className="dev-cell dev-cell-updated">
+        <span className="dev-fact-label">更新</span>
+        {formatRelative(job.updatedAt || job.createdAt)}
+      </td>
+      <td className="dev-cell dev-cell-actions">
+        <DevRowActions
+          job={job}
+          busy={busy}
+          menuOpen={menuOpen}
+          onOpenMenu={onOpenMenu}
+          onCloseMenu={onCloseMenu}
+          onEdit={onEdit}
+          onPause={onPause}
+          onRetry={onRetry}
+          onDelete={onDelete}
+          onLogs={onLogs}
+        />
+      </td>
+    </tr>
+  );
+}
+
+/**
+ * Row actions: the primary "日志" button stays visible, everything else lives in
+ * a menu that owns its keyboard contract (focus first item, Escape returns focus
+ * to the trigger, click outside closes). The open menu id lives in the page so
+ * only one menu can be open at a time.
+ */
+function DevRowActions({
+  job,
+  busy,
+  menuOpen,
+  onOpenMenu,
+  onCloseMenu,
+  onEdit,
+  onPause,
+  onRetry,
+  onDelete,
+  onLogs,
+}: {
+  job: DevJobDTO;
+  busy: boolean;
+  menuOpen: boolean;
+  onOpenMenu: (jobId: number) => void;
+  onCloseMenu: () => void;
+  onEdit: () => void;
+  onPause: () => void;
+  onRetry: () => void;
+  onDelete: () => void;
+  onLogs: () => void;
+}) {
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const menuId = `dev-actions-${job.id}`;
+  const canPause = job.status === 'running';
+  const canRetry = job.status === 'failed' || job.status === 'paused';
+  const canDelete = !DELETE_BLOCKED.has(job.status);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const menu = menuRef.current;
+    menu?.querySelector<HTMLElement>('[role="menuitem"]:not([disabled])')?.focus();
+
+    const handlePointer = (event: MouseEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (menu?.contains(target) || triggerRef.current?.contains(target)) return;
+      onCloseMenu();
+    };
+    const handleKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      onCloseMenu();
+      triggerRef.current?.focus();
+    };
+    document.addEventListener('mousedown', handlePointer);
+    document.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('mousedown', handlePointer);
+      document.removeEventListener('keydown', handleKey);
+    };
+  }, [menuOpen, onCloseMenu]);
+
+  const moveFocus = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+    const items = Array.from(
+      menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])') ?? [],
+    );
+    if (items.length === 0) return;
+    event.preventDefault();
+    const index = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (event.key === 'Home') {
+      items[0]?.focus();
+      return;
+    }
+    if (event.key === 'End') {
+      items[items.length - 1]?.focus();
+      return;
+    }
+    const step = event.key === 'ArrowDown' ? 1 : -1;
+    const next = index === -1 ? (step === 1 ? 0 : items.length - 1) : (index + step + items.length) % items.length;
+    items[next]?.focus();
+  };
+
+  const run = (action: () => void) => () => {
+    onCloseMenu();
+    action();
+  };
+
+  return (
+    <div className="dev-actions">
+      <Button size="sm" variant="secondary" onClick={onLogs}>
+        日志
+      </Button>
+      <button
+        ref={triggerRef}
+        type="button"
+        className="btn btn-plain btn-sm btn-icon-only dev-menu-trigger"
+        aria-label={`任务 #${job.id} 更多操作`}
+        aria-haspopup="menu"
+        aria-expanded={menuOpen}
+        aria-controls={menuOpen ? menuId : undefined}
+        disabled={busy}
+        onClick={() => (menuOpen ? onCloseMenu() : onOpenMenu(job.id))}
+      >
+        {busy ? <Spinner size="sm" /> : <Icon name="more" size={18} />}
+      </button>
+      {menuOpen ? (
+        <div
+          ref={menuRef}
+          id={menuId}
+          className="dev-menu"
+          role="menu"
+          aria-label={`任务 #${job.id} 操作`}
+          onKeyDown={moveFocus}
+        >
+          <DevMenuItem icon="edit" label="编辑" onClick={run(onEdit)} />
+          {canPause ? <DevMenuItem icon="pause" label="暂停" onClick={run(onPause)} /> : null}
+          {canRetry ? <DevMenuItem icon="refresh" label="重试" onClick={run(onRetry)} /> : null}
+          {canDelete ? (
+            <DevMenuItem icon="trash" label="删除" danger onClick={run(onDelete)} />
+          ) : null}
+        </div>
       ) : null}
-      <div className="task-item-actions">
-        <Button size="sm" variant="plain" onClick={onEdit}>
-          编辑
-        </Button>
-        <Button
-          size="sm"
-          variant="plain"
-          loading={busy}
-          disabled={!canPause}
-          title={canPause ? undefined : '仅运行中的任务可以暂停'}
-          onClick={onPause}
-        >
-          暂停
-        </Button>
-        <Button
-          size="sm"
-          variant="secondary"
-          icon="refresh"
-          loading={busy}
-          disabled={!canRetry}
-          title={canRetry ? undefined : '仅失败或已暂停的任务可以重试'}
-          onClick={onRetry}
-        >
-          重试
-        </Button>
-        <Button size="sm" variant="plain" onClick={onLogs}>
-          日志
-        </Button>
-        <Button
-          size="sm"
-          variant="plain"
-          icon="trash"
-          loading={busy}
-          disabled={!canDelete}
-          title={canDelete ? undefined : '任务仍在执行或等待人工处理，不能删除'}
-          onClick={onDelete}
-        >
-          删除
-        </Button>
-      </div>
-    </article>
+    </div>
+  );
+}
+
+function DevMenuItem({
+  icon,
+  label,
+  danger = false,
+  onClick,
+}: {
+  icon: IconName;
+  label: string;
+  danger?: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      tabIndex={-1}
+      className={['dev-menu-item', danger ? 'dev-menu-item-danger' : ''].filter(Boolean).join(' ')}
+      onClick={onClick}
+    >
+      <Icon name={icon} size={16} />
+      {label}
+    </button>
   );
 }
 
