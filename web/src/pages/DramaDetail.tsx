@@ -496,13 +496,15 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
       } else {
         const parts = [`扫描 ${result.scan.scanned} 条消息`];
         if (result.scan.ingested > 0) parts.push(`新增资源 ${result.scan.ingested}`);
-        parts.push(
-          result.scan.tasksCreated > 0
-            ? `已创建手动任务 ${result.scan.tasksCreated} 个`
-            : dateMode
-              ? '没有可补的缺期'
-              : '没有可补的缺集',
-        );
+        if (result.scan.tasksCreated > 0) {
+          parts.push(`已创建手动任务 ${result.scan.tasksCreated} 个`);
+        }
+        if (result.scan.tasksRetried > 0) {
+          parts.push(`重新排队 ${result.scan.tasksRetried} 个任务`);
+        }
+        if (result.scan.tasksCreated === 0 && result.scan.tasksRetried === 0) {
+          parts.push(dateMode ? '没有可补的缺期' : '没有可补的缺集');
+        }
         showFlash('success', parts.join('，'));
       }
       if (result.sizeBlocked && result.sizeBlocked.length > 0) {

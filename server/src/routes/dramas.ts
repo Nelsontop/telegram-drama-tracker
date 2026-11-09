@@ -71,7 +71,13 @@ import {
   type ManualMetadataInput,
 } from '../services/metadata/index.ts';
 import { enqueueDramaMetadata, runMetadataSerial } from '../services/metadata/queue.ts';
-import { createTask, getTaskByIdempotencyKey, taskToDto } from '../services/task-queue.ts';
+import {
+  createTask,
+  getTaskByIdempotencyKey,
+  isRevivableTask,
+  taskToDto,
+  type TaskState,
+} from '../services/task-queue.ts';
 import { AppError, errors } from '../lib/errors.ts';
 import { readFile } from 'node:fs/promises';
 import {
@@ -176,6 +182,9 @@ function buildScanHint(scan: ManualScanResult, dateMode = false): ScanHint | nul
       suggestion: '前往「来源管理」对该频道执行「诊断」，确认频道可访问、适配器版本匹配后重试',
     };
   }
+  // A manual scan that re-queued failed tasks did do something: never answer
+  // "没有可补的缺集".
+  if (scan.tasksRetried > 0) return null;
   // task-36: movie mode has no episodes — explain single-resource state instead of
   // "缺集".
   if (scan.mediaType === 'movie') {
@@ -699,10 +708,11 @@ export function register(app: FastifyInstance): void {
       }
 
       // Idempotency first: a repeated force request must return the same task
-      // (200) instead of colliding with the "active task" guard below.
+      // (200) instead of colliding with the "active task" guard below. A
+      // terminal row is revivable on purpose (manual re-download).
       const idempotencyKey = `movie:${dramaId}:${candidate.id}`;
       const existing = getTaskByIdempotencyKey(idempotencyKey);
-      if (existing) {
+      if (existing && !isRevivableTask(existing)) {
         void reply.code(200);
         return {
           taskId: existing.id,
@@ -713,12 +723,11 @@ export function register(app: FastifyInstance): void {
         };
       }
 
-      const liveTask = get<{ id: number }>(
-        `SELECT id FROM download_tasks
-          WHERE drama_id = ? AND state NOT IN ('failed', 'cancelled')
-          ORDER BY id ASC LIMIT 1`,
+      const liveTask = all<{ id: number; state: TaskState; error_code: string | null }>(
+        `SELECT id, state, error_code FROM download_tasks
+          WHERE drama_id = ? ORDER BY id ASC LIMIT 20`,
         dramaId,
-      );
+      ).find((row) => row.state !== 'cancelled' && !isRevivableTask(row));
       if (liveTask) throw errors.conflict('该电影已有进行中的下载任务');
 
       const anchor = ensureEpisode(dramaId, 1, 1);
@@ -731,6 +740,7 @@ export function register(app: FastifyInstance): void {
         targetPath,
         targetQuality: candidate.quality,
         automated: false,
+        reviveTerminal: true,
       });
       void reply.code(result.duplicate ? 200 : 201);
       return {
@@ -957,6 +967,9 @@ export function register(app: FastifyInstance): void {
           targetQuality: candidate.quality,
           segmentIndex: drama.media_type === 'variety' ? candidate.segment_index ?? null : null,
           automated: false,
+          // Manual click: a failed / cancelled / media-invalid task is re-queued
+          // in place instead of answering "已有任务".
+          reviveTerminal: true,
         });
         return { candidate, result };
       });

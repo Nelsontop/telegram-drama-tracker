@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { rmSync } from 'node:fs';
 import { rm, stat } from 'node:fs/promises';
 import { all, get, run } from '../db/index.ts';
 import { publishEvent, recordEvent } from '../events.ts';
@@ -77,6 +78,33 @@ export const RETRYABLE_TASK_STATES: TaskState[] = [
   'needs_review',
   'awaiting_manual',
 ];
+
+/**
+ * `needs_review` reason codes that only mean "this download/archive attempt
+ * failed": the staging bytes are gone or useless, so a fresh attempt is safe.
+ * Every other review code (archive_conflict, publish_unsupported,
+ * episode_missing, web_changed) needs a human or an adapter fix first.
+ */
+const SCAN_RETRYABLE_REVIEW_CODES: readonly string[] = ['media_invalid'];
+
+/**
+ * Terminal tasks the automatic scan may re-queue on its own (with the existing
+ * backoff/retirement policy). Deliberately excludes `cancelled` (an explicit
+ * user decision) and the non-media review codes.
+ */
+export function isScanRetryableTask(task: Pick<TaskRow, 'state' | 'error_code'>): boolean {
+  if (task.state === 'failed') return true;
+  if (task.state !== 'needs_review') return false;
+  return task.error_code !== null && SCAN_RETRYABLE_REVIEW_CODES.includes(task.error_code);
+}
+
+/**
+ * Terminal tasks an explicit user action (manual download / manual scan) may
+ * revive in place: `failed`, `cancelled` and `needs_review(media_invalid)`.
+ */
+export function isRevivableTask(task: Pick<TaskRow, 'state' | 'error_code'>): boolean {
+  return task.state === 'cancelled' || isScanRetryableTask(task);
+}
 
 export interface TaskRow {
   id: number;
@@ -335,6 +363,13 @@ export interface CreateTaskInput {
   automated?: boolean;
   state?: TaskState;
   maxAttempts?: number;
+  /**
+   * Explicit user action (manual download): revive an existing terminal row
+   * (`failed` / `cancelled` / `needs_review(media_invalid)`) in place instead of
+   * answering `duplicate`. Default `false` keeps the historical idempotency
+   * semantics so automatic callers never reset a live or terminal task.
+   */
+  reviveTerminal?: boolean;
 }
 
 export interface CreateTaskResult {
@@ -342,19 +377,112 @@ export interface CreateTaskResult {
   duplicate: boolean;
 }
 
+/**
+ * Re-queue one terminal row for a fresh download (contract
+ * failed-task-redownload §2.3). Mirrors `retryTask()`'s reset set and adds the
+ * target/archive/lease resets a new resource needs; `automated` is preserved.
+ * Conditional on state+generation so a race loses instead of overwriting.
+ */
+function reviveTerminalTask(task: TaskRow, input: CreateTaskInput): TaskRow | null {
+  const candidateId = input.candidateId === undefined ? task.candidate_id : input.candidateId;
+  const episodeId = input.episodeId === undefined ? task.episode_id : input.episodeId;
+  const dramaId = input.dramaId === undefined ? task.drama_id : input.dramaId;
+  const targetQuality =
+    input.targetQuality === undefined ? task.target_quality : input.targetQuality;
+  const segmentIndex = input.segmentIndex === undefined ? task.segment_index : input.segmentIndex;
+  // A different candidate or target must not reuse bytes verified for the old
+  // resource (`findReusableStagedAttempt`). Same target keeps the staging so an
+  // archive-only retry does not re-download GBs.
+  if (candidateId !== task.candidate_id || input.targetPath !== task.target_path) {
+    try {
+      rmSync(path.join(getSettings().downloadsDir, `task-${task.id}`), {
+        recursive: true,
+        force: true,
+      });
+    } catch {
+      /* best effort: a read-only volume must never fail the manual download */
+    }
+  }
+  const result = run(
+    `UPDATE download_tasks
+        SET state = 'queued', attempts = attempts + 1, next_retry_at = NULL,
+            progress_bytes = 0, total_bytes = NULL, result_unknown = 0,
+            error_code = NULL, error_message = NULL,
+            network_retries = 0, recovery_retries = 0, hard_failures = 0,
+            scheduler_rebuilds = 0,
+            archive_phase = NULL, archive_progress_bytes = 0, archive_total_bytes = NULL,
+            lease_owner = NULL, lease_expires_at = NULL,
+            candidate_id = ?, episode_id = ?, drama_id = ?, target_path = ?,
+            target_quality = ?, segment_index = ?,
+            generation = generation + 1, updated_at = ?
+      WHERE id = ? AND state = ? AND generation = ?`,
+    candidateId,
+    episodeId,
+    dramaId,
+    input.targetPath,
+    targetQuality,
+    segmentIndex,
+    nowIso(),
+    task.id,
+    task.state,
+    task.generation,
+  );
+  if (result.changes !== 1) return null;
+  const row = getTaskRow(task.id);
+  recordEvent({
+    category: 'task',
+    refType: 'task',
+    refId: task.id,
+    message: `任务 #${task.id} 已重新排队（重新下载，原状态 ${task.state}` +
+      `${task.error_code ? `/${task.error_code}` : ''}）`,
+    data: {
+      from: task.state,
+      errorCode: task.error_code,
+      candidateId,
+      automated: task.automated === 1,
+    },
+  });
+  return row;
+}
+
 export function createTask(input: CreateTaskInput): CreateTaskResult {
+  const reviveTerminal = input.reviveTerminal === true;
   const existing = getTaskByIdempotencyKey(input.idempotencyKey);
-  if (existing) return { task: taskToDto(existing), duplicate: true };
+  if (existing) {
+    if (reviveTerminal && isRevivableTask(existing)) {
+      const revived = reviveTerminalTask(existing, input);
+      if (revived) return { task: taskToDto(revived), duplicate: false };
+      return { task: taskToDto(getTaskRow(existing.id) ?? existing), duplicate: true };
+    }
+    return { task: taskToDto(existing), duplicate: true };
+  }
   // Cross-key guard: a manual and an automated task may use different
   // idempotency keys for the same target file. Never download a target twice
   // while an earlier live task still exists (VS05 scenario 2).
-  const sameTarget = get<TaskRow>(
-    `SELECT * FROM download_tasks
-     WHERE target_path = ? AND state NOT IN ('failed', 'cancelled')
-     ORDER BY id ASC LIMIT 1`,
-    input.targetPath,
-  );
-  if (sameTarget) return { task: taskToDto(sameTarget), duplicate: true };
+  if (reviveTerminal) {
+    // A revival must be able to reach a terminal row for the same target; a live
+    // row still wins, so a target is never downloaded twice.
+    const sameTargetRows = all<TaskRow>(
+      `SELECT * FROM download_tasks WHERE target_path = ? ORDER BY id ASC LIMIT 20`,
+      input.targetPath,
+    );
+    const live = sameTargetRows.find((row) => !isRevivableTask(row));
+    if (live) return { task: taskToDto(live), duplicate: true };
+    const revivable = sameTargetRows[sameTargetRows.length - 1];
+    if (revivable) {
+      const revived = reviveTerminalTask(revivable, input);
+      if (revived) return { task: taskToDto(revived), duplicate: false };
+      return { task: taskToDto(getTaskRow(revivable.id) ?? revivable), duplicate: true };
+    }
+  } else {
+    const sameTarget = get<TaskRow>(
+      `SELECT * FROM download_tasks
+       WHERE target_path = ? AND state NOT IN ('failed', 'cancelled')
+       ORDER BY id ASC LIMIT 1`,
+      input.targetPath,
+    );
+    if (sameTarget) return { task: taskToDto(sameTarget), duplicate: true };
+  }
   const created = nowIso();
   const maxAttempts = input.maxAttempts ?? getSettings().maxTaskAttempts;
   const result = run(

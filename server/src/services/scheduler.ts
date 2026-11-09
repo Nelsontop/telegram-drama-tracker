@@ -5,7 +5,15 @@ import { recordEvent } from '../events.ts';
 import { nowIso } from '../lib/util.ts';
 import { getAdapter } from '../runtime.ts';
 import { isAdapterError, type WebAdapter, type WebMessage } from '../adapters/types.ts';
-import { createTask, isMaintenanceActive, transitionTask, type TaskDTO, type TaskRow } from './task-queue.ts';
+import {
+  createTask,
+  isMaintenanceActive,
+  isScanRetryableTask,
+  retryTask,
+  transitionTask,
+  type TaskDTO,
+  type TaskRow,
+} from './task-queue.ts';
 import {
   computeCoverage,
   dateEpisodeKey,
@@ -1096,7 +1104,15 @@ export function seedDiscoveredMessages(
   // sync first so the aired boundary is derived from them (the messages may be
   // far older than the current head).
   const sync = syncAiredCompletion(drama.id);
-  const missing = computeMissingEpisodes(subscription, drama, sync.boundary.boundary, now);
+  // Size-floor acceptance is an operator action: retryable terminal tasks are
+  // re-queued immediately instead of waiting for the hourly backoff.
+  const missing = computeMissingEpisodes(
+    subscription,
+    drama,
+    sync.boundary.boundary,
+    now,
+    { manual: true },
+  );
   // QQ watch tasks are manual (matches the normal immediate-scan behaviour).
   const queued = enqueueMissingTasks(subscription, drama, missing, false);
   recordEvent({
@@ -1151,6 +1167,9 @@ interface RunSubscriptionOutcome {
   matchedCandidates: number;
   tasksCreated: number;
   taskIds: number[];
+  /** Retryable terminal tasks re-queued in place by this scan (`manual` only). */
+  tasksRetried: number;
+  retriedTaskIds: number[];
   upcomingCount: number;
   airedBoundary: number;
   cancelledUpcoming: number;
@@ -1418,6 +1437,8 @@ async function runSubscription(
       matchedCandidates,
       tasksCreated: queued.created,
       taskIds: queued.taskIds,
+      tasksRetried: 0,
+      retriedTaskIds: [],
       upcomingCount: 0,
       airedBoundary: 0,
       cancelledUpcoming: 0,
@@ -1447,7 +1468,13 @@ async function runSubscription(
     airedBoundary,
     airedBoundarySource: sync.boundary.source,
   });
-  const missing = computeMissingEpisodes(subscription, drama, airedBoundary, now);
+  // Retryable terminal tasks re-queued in place by this scan (manual only).
+  const retriedTaskIds: number[] = [];
+  const missing = computeMissingEpisodes(subscription, drama, airedBoundary, now, {
+    manual: options.manual === true,
+    onRetried: (taskId) => retriedTaskIds.push(taskId),
+  });
+  const tasksRetried = retriedTaskIds.length;
   // While the catch-up is still running nothing may be queued (plan §3); the
   // finishing tick queues every discovered gap in one batch. An explicit
   // `queueMissing:false` keeps suppressing tasks even on that finishing tick.
@@ -1499,14 +1526,16 @@ async function runSubscription(
 
   const matchedCandidates = countMatchedCandidates(subscription.id);
   const scanPrefix = options.manual ? '手动' : '订阅';
+  const retriedNote =
+    tasksRetried > 0 ? `，重新排队 ${tasksRetried} 个失败任务` : '';
   const catchUpMessage = catchUpActive
     ? catchUpFinished
-      ? `${scanPrefix} #${subscription.id} 初始回补完成：累计 ${catchUpPagesTotal} 页，匹配候选 ${matchedCandidates} 个，一次性创建 ${tasksCreated} 个任务${catchUpCapReached ? '（更早历史按小时继续回补）' : ''}`
-      : `${scanPrefix} #${subscription.id} 初始回补中：本轮 ${pages} 页，累计 ${catchUpPagesTotal} 页，剩余 ${catchUpRemainingAfter} 页，暂不建任务`
+      ? `${scanPrefix} #${subscription.id} 初始回补完成：累计 ${catchUpPagesTotal} 页，匹配候选 ${matchedCandidates} 个，一次性创建 ${tasksCreated} 个任务${catchUpCapReached ? '（更早历史按小时继续回补）' : ''}${retriedNote}`
+      : `${scanPrefix} #${subscription.id} 初始回补中：本轮 ${pages} 页，累计 ${catchUpPagesTotal} 页，剩余 ${catchUpRemainingAfter} 页，暂不建任务${retriedNote}`
     : null;
   const scanMessage = dateMode
-    ? `${seedPrefix}${scanPrefix} #${subscription.id} 扫描完成：${pages} 页 / ${scanMessages.length} 条消息，匹配候选 ${matchedCandidates} 个，已知 ${coverage.total} 期，缺 ${coverage.missingTotal} 期，${options.manual ? `手动任务 ${tasksCreated} 个` : `可自动下载 ${tasksCreated} 期`}${fromLatestNote}`
-    : `${seedPrefix}${scanPrefix} #${subscription.id} 扫描完成：${pages} 页 / ${scanMessages.length} 条消息，匹配候选 ${matchedCandidates} 个，已播边界 ${airedBoundary}，覆盖率缺集 ${coverage.missingTotal} 个，未播出 ${coverage.upcomingCount} 个，${options.manual ? `手动任务 ${tasksCreated} 个` : `可自动下载 ${tasksCreated} 个`}${cancelledUpcoming > 0 ? `，取消越界自动任务 ${cancelledUpcoming} 个` : ''}${fromLatestNote}`;
+    ? `${seedPrefix}${scanPrefix} #${subscription.id} 扫描完成：${pages} 页 / ${scanMessages.length} 条消息，匹配候选 ${matchedCandidates} 个，已知 ${coverage.total} 期，缺 ${coverage.missingTotal} 期，${options.manual ? `手动任务 ${tasksCreated} 个` : `可自动下载 ${tasksCreated} 期`}${retriedNote}${fromLatestNote}`
+    : `${seedPrefix}${scanPrefix} #${subscription.id} 扫描完成：${pages} 页 / ${scanMessages.length} 条消息，匹配候选 ${matchedCandidates} 个，已播边界 ${airedBoundary}，覆盖率缺集 ${coverage.missingTotal} 个，未播出 ${coverage.upcomingCount} 个，${options.manual ? `手动任务 ${tasksCreated} 个` : `可自动下载 ${tasksCreated} 个`}${cancelledUpcoming > 0 ? `，取消越界自动任务 ${cancelledUpcoming} 个` : ''}${retriedNote}${fromLatestNote}`;
   recordEvent({
     category: 'scheduler',
     refType: 'subscription',
@@ -1529,6 +1558,8 @@ async function runSubscription(
       upcoming: coverage.upcoming,
       cancelledUpcoming,
       matchedCandidates,
+      tasksRetried,
+      retriedTaskIds,
       fromLatest,
       initialCatchupRemaining: catchUpRemainingAfter,
       initialCatchupFinished: catchUpFinished,
@@ -1542,6 +1573,8 @@ async function runSubscription(
     matchedCandidates,
     tasksCreated,
     taskIds: queued.taskIds,
+    tasksRetried,
+    retriedTaskIds,
     upcomingCount: coverage.upcomingCount,
     airedBoundary,
     cancelledUpcoming,
@@ -1965,7 +1998,9 @@ function retireExhaustedTask(task: TaskRow, now: Date): boolean {
  * candidate is intentionally left in manual handling.
  */
 function rebuildFailedTaskOrEscalate(task: TaskRow, now: Date): void {
-  if (task.state !== 'failed') return;
+  // `failed` and `needs_review(media_invalid)` are safe to rebuild: the staged
+  // bytes are gone/useless. Other review codes stay out of the automatic loop.
+  if (!isScanRetryableTask(task)) return;
   const rebuilds = task.scheduler_rebuilds ?? 0;
   if (rebuilds >= SCHEDULER_REBUILD_HARD_CAP) {
     if (retireExhaustedTask(task, now)) return;
@@ -2000,7 +2035,9 @@ function rebuildFailedTaskOrEscalate(task: TaskRow, now: Date): void {
     state: 'retry_scheduled',
     nextRetryAt,
     // A rebuild gets a fresh per-attempt failure budget; the rebuild counter is
-    // the outer hard cap.
+    // the outer hard cap. The previous attempt's error no longer applies.
+    errorCode: null,
+    errorMessage: null,
     hardFailures: 0,
     networkRetries: 0,
     recoveryRetries: 0,
@@ -2035,11 +2072,22 @@ function rebuildFailedTaskOrEscalate(task: TaskRow, now: Date): void {
  * A `failed` task no longer suppresses the episode: it is re-queued with
  * backoff (or escalated to `awaiting_manual`) instead of being skipped forever.
  */
+export interface MissingEpisodeScanOptions {
+  /**
+   * Explicit user scan: a retryable terminal task is re-queued immediately
+   * (no backoff, no new row). Scheduled scans keep the backoff/retirement policy.
+   */
+  manual?: boolean;
+  /** Called with the task id of every retryable task this scan re-queued. */
+  onRetried?: (taskId: number) => void;
+}
+
 export function computeMissingEpisodes(
   subscription: SubscriptionRow,
   drama: DramaRow,
   airedBoundary: number,
   now: Date = new Date(),
+  options: MissingEpisodeScanOptions = {},
 ): MissingEpisode[] {
   const rows = all<CandidateRow>(
     `SELECT * FROM candidates
@@ -2168,6 +2216,18 @@ export function computeMissingEpisodes(
         'SELECT * FROM download_tasks WHERE idempotency_key = ?',
         idempotencyKey,
       );
+      // A failed / media-invalid terminal task is not live: the scan may own the
+      // episode again. An explicit user scan re-queues it right away; a scheduled
+      // scan follows the 10m/1h/6h rebuild backoff (and retirement at the cap).
+      if (existingTask && isScanRetryableTask(existingTask)) {
+        if (options.manual === true) {
+          const retried = retryTask(existingTask.id);
+          if (retried.ok) options.onRetried?.(existingTask.id);
+        } else {
+          rebuildFailedTaskOrEscalate(existingTask, now);
+        }
+        continue;
+      }
       // Legacy cleanup (plan §3.2): `hasLiveTask` counts `awaiting_manual` as live,
       // so an exhausted legacy task would keep the episode tracked forever. Retire
       // it once its rebuild budget is spent; a human-confirmed candidate keeps the
@@ -2251,19 +2311,22 @@ function hasLiveTask(
   episode: number,
   segment = 1,
 ): boolean {
-  const row = get<{ id: number }>(
-    `SELECT t.id FROM download_tasks t
+  // A local terminal state (`failed`, `needs_review(media_invalid)`) does not own
+  // the episode: the scan re-queues it with backoff (`isScanRetryableTask`).
+  // `cancelled` and the other review codes stay exactly as before.
+  const rows = all<Pick<TaskRow, 'id' | 'state' | 'error_code'>>(
+    `SELECT t.id, t.state, t.error_code FROM download_tasks t
      JOIN episodes e ON e.id = t.episode_id
      WHERE t.drama_id = ? AND e.season_number = ? AND e.episode_number = ?
        AND COALESCE(t.segment_index, 1) = ?
-       AND t.state NOT IN ('failed', 'cancelled')
-     LIMIT 1`,
+     ORDER BY t.id ASC
+     LIMIT 20`,
     dramaId,
     season,
     episode,
     normalizeSegmentIndex(segment),
   );
-  return row !== undefined;
+  return rows.some((row) => row.state !== 'cancelled' && !isScanRetryableTask(row));
 }
 
 function enqueueMissingTasks(
@@ -2417,13 +2480,14 @@ function hasMovieMedia(dramaId: number): boolean {
 }
 
 function hasLiveMovieTask(dramaId: number): boolean {
-  const row = get<{ id: number }>(
-    `SELECT id FROM download_tasks
-     WHERE drama_id = ? AND state NOT IN ('failed', 'cancelled')
-     LIMIT 1`,
+  // Same rule as `hasLiveTask`: a media-invalid/failed movie task may be revived
+  // by the manual movie endpoint, so it must not look "live" forever.
+  const rows = all<Pick<TaskRow, 'id' | 'state' | 'error_code'>>(
+    `SELECT id, state, error_code FROM download_tasks
+      WHERE drama_id = ? ORDER BY id ASC LIMIT 20`,
     dramaId,
   );
-  return row !== undefined;
+  return rows.some((row) => row.state !== 'cancelled' && !isScanRetryableTask(row));
 }
 
 /**
@@ -2526,6 +2590,8 @@ export function startMovieDownload(
     targetPath,
     targetQuality: candidate.quality,
     automated: options.automated === true,
+    // A manual click may revive a media-invalid/failed/cancelled movie task.
+    reviveTerminal: options.automated !== true,
   });
   return {
     ok: true,
@@ -3270,6 +3336,9 @@ export interface ManualScanResult {
   matchedCandidates: number;
   tasksCreated: number;
   taskIds: number[];
+  /** Retryable terminal tasks re-queued in place (manual scan; never new rows). */
+  tasksRetried: number;
+  retriedTaskIds: number[];
   /** Episodes beyond the aired boundary (unaired); never queued as tasks. */
   upcomingCount: number;
   /** Aired boundary used by this scan (`0` = nothing aired yet). */
@@ -3434,6 +3503,8 @@ export async function scanSubscriptionNow(
     matchedCandidates: outcome.matchedCandidates,
     tasksCreated: outcome.tasksCreated,
     taskIds: outcome.taskIds,
+    tasksRetried: outcome.tasksRetried,
+    retriedTaskIds: outcome.retriedTaskIds,
     upcomingCount: outcome.upcomingCount,
     airedBoundary: outcome.airedBoundary,
     cancelledUpcoming: outcome.cancelledUpcoming,

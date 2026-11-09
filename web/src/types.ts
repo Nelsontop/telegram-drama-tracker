@@ -634,6 +634,9 @@ export interface ManualScanResult {
   ingested: number;
   tasksCreated: number;
   taskIds: number[];
+  /** Retryable terminal tasks re-queued in place by this scan. */
+  tasksRetried: number;
+  retriedTaskIds: number[];
 }
 
 /** Resource rejected by the minimum-size floor; downloading it needs an explicit override. */

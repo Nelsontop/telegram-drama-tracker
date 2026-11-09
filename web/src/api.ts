@@ -646,6 +646,8 @@ async function scanDrama(id: number, queueMissing = true): Promise<ManualScanRes
       ingested: Number(scan.ingested ?? 0),
       tasksCreated: Number(scan.tasksCreated ?? 0),
       taskIds: Array.isArray(scan.taskIds) ? (scan.taskIds as number[]) : [],
+      tasksRetried: Number(scan.tasksRetried ?? 0),
+      retriedTaskIds: Array.isArray(scan.retriedTaskIds) ? (scan.retriedTaskIds as number[]) : [],
     },
     subscription: {
       id: Number(subscription.id ?? 0),

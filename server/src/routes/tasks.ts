@@ -159,6 +159,8 @@ export function register(app: FastifyInstance): void {
       targetQuality: quality ?? candidate.quality,
       segmentIndex: drama.media_type === 'variety' ? candidate.segment_index ?? null : null,
       automated: false,
+      // Manual candidate download: revive a terminal row for the same candidate.
+      reviveTerminal: true,
     });
     void reply.code(result.duplicate ? 200 : 201);
     return result.duplicate ? { task: result.task, duplicate: true } : { task: result.task };
