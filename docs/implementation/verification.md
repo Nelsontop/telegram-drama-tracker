@@ -2114,3 +2114,25 @@ remote + 临时 SQLite；健康服务器读取 repo `health.json` 与 `git rev-p
   （`data/app.db` 只读、未起服务）；`resumeStagedTask` 的保活由 06/07 恢复用例间接覆盖，未单独构造
   >60s 的 `waiting_storage` 恢复场景；未改 task-queue/scheduler/routes/web/schema。
 - 补充验收（runId `20261109T091703Z`，证据 `artifacts/e2e/archive-lease-race/20261109T091703Z/`）：新增电影手动复活（automated 失败任务同 id/queued/预算清零）、`hasLiveTask` 对 media_invalid 的豁免（不同幂等键+不冲突目标仍可建任务）、copy 后真非法媒体仍 `needs_review(media_invalid)` 三例；78=`13/0`、79=`7/0`（合计 `20/20 pass`），`tsc` exit 0。
+
+## 2026-11-09 元数据每日自动重抓（定时器）
+
+- 契约/决策：`docs/implementation/metadata-backfill-plan.md`（第二次修订）。用户决策：**所有剧集每天重抓一次**
+  （含 `metadata_provider='manual'`），不再以「缺封面」为触发条件；手动值被覆盖时沿用既有审计「覆盖了手动值」。
+- 实现：新增 `services/metadata/backfill.ts`（`refreshDueDramaMetadata`，env 见契约 §3.1）；
+  `workers/metadata-worker.ts` 在原 `metadata-maintenance` handler 内加 10 分钟节流扫描，只入队不 await 网络；
+  到期判定复用 `metadata_fetched_at`（NULL 或 ≥24h），入队强制 `force: true` 绕过 30 天 provider 成功缓存，
+  否则每日重抓会读缓存、抓不到总集数变化（《嫁金钗》33 → 30）。
+- 失败路径：provider 失败仍更新 `metadata_fetched_at`，24h 后再试；`autoEnrich=false` /
+  `METADATA_BACKFILL_ENABLED=0` / 备份恢复维护中直接跳过；无 schema/迁移/路由/前端改动。
+- 测试：新增 `server/test/80-metadata-backfill.test.ts`（11 例），覆盖过期命中、24h 双向、force 证据
+  （预置 30 天缓存 33 集 + provider 返回 30 → DB 写 30 且 provider 被调用）、manual 覆盖审计、已有封面仍重抓、
+  三道闸门、batch、provider 失败、事件格式、综艺/电影、env 隔离与夹取。
+- 验证（M 级，实现者 runId `20261109T120835Z`，证据 `artifacts/e2e/metadata-backfill/20261109T120835Z/`；
+  独立验收 runId `20261109T121010Z`，证据 `artifacts/lead-acceptance/metadata-backfill/20261109T121010Z/`）：
+  - `node --test server/test/80-metadata-backfill.test.ts` → `11/11 pass, 0 fail`；
+    `METADATA_BACKFILL_BATCH=1 METADATA_BACKFILL_RETRY_HOURS=1` 复跑 → `11/11 pass, 0 fail`；
+  - 8 个元数据测试文件（22/23/24/26/27/29/30/61）→ `57/57 pass, 0 fail`；
+  - `npx tsc -p tsconfig.json --noEmit` → exit 0。
+- 未覆盖：未跑全量 `npm test`（§7 M 级）；未在真实 provider/生产库上验证每日 force 的限流与熔断表现
+  （测试全部 fake provider）；worker 的 10 分钟节流与 tick 接线无直接单元测试（独立验收用临时探针验证）。
