@@ -16,8 +16,6 @@ import {
 import * as queue from './task-queue.ts';
 import type { TaskRow } from './task-queue.ts';
 import {
-  candidateRelativeTargetPath,
-  ensureEpisode,
   findDrama,
   findSource,
   resumeStagedTask,
@@ -26,12 +24,10 @@ import {
 } from './download.ts';
 import {
   buildMatchContext,
-  hasArchivedEpisode,
   ingestCandidateMessages,
-  pickMovieCandidate,
-  unitTaskIdempotencyKey,
   type SubscriptionRow,
 } from './scheduler.ts';
+import { requestMovie, requestUnits } from './queueing.ts';
 import { queryMultiSegmentUnits } from './coverage.ts';
 import { matchMessage } from './matcher.ts';
 
@@ -718,15 +714,6 @@ async function scanRecentMessages(
   return collected;
 }
 
-/**
- * `awaiting_manual` is intentionally treated as "already handled by a human":
- * reconciliation must not keep re-creating tasks for it. `failed` / `cancelled`
- * are not live, so a real gap can still be turned into a task.
- */
-function isTrackedTask(state: string): boolean {
-  return state !== 'failed' && state !== 'cancelled' && state !== 'awaiting_manual';
-}
-
 function candidateKey(
   subscriptionId: number,
   messageKey: string,
@@ -792,6 +779,11 @@ function reconcileSubscriptionWindow(
     drama.media_type === 'variety' ? queryMultiSegmentUnits(drama.id) : new Set<string>();
   const seen = new Set<string>();
   let movieHandled = false;
+  // Gap accounting: a unit is a gap unless a task (or the archive) already owns
+  // it. `requestUnits`/`requestMovie` own the liveness rule; these reasons are
+  // the only ones that mean "already handled, do not alert".
+  const notAGap = (reason: string | undefined): boolean =>
+    reason === 'live_task' || reason === 'already_archived' || reason === 'rejected_candidate';
 
   for (const message of messages) {
     for (const attachment of message.attachments) {
@@ -827,32 +819,25 @@ function reconcileSubscriptionWindow(
 
       if (isMovie) {
         if (movieHandled) continue;
-        if (hasArchivedEpisode(drama.id, 1, 1)) continue;
         movieHandled = true;
-        const idempotencyKey = `subscription:${subscription.id}:movie`;
-        const existing = queue.getTaskByIdempotencyKey(idempotencyKey);
-        if (existing && isTrackedTask(existing.state)) continue;
+        const outcome = requestMovie(subscription, drama, {
+          mode: 'scheduled',
+          automated: true,
+          now,
+          candidateId: candidate?.id ?? null,
+        });
+        const entry = outcome.units[0];
+        if (notAGap(entry?.reason)) continue;
         recordGap({
           subscriptionId: subscription.id,
           sourceId,
           dramaId: drama.id,
           season: null,
           episode: null,
-          taskId: existing?.id ?? null,
+          taskId: entry?.existingTaskId ?? null,
         });
         summary.gaps += 1;
-        if (!candidate) continue;
-        const anchor = ensureEpisode(drama.id, 1, 1);
-        const result = queue.createTask({
-          idempotencyKey,
-          candidateId: candidate.id,
-          episodeId: anchor.id,
-          dramaId: drama.id,
-          targetPath: candidateRelativeTargetPath(candidate, drama, 1, 1),
-          targetQuality: candidate.quality,
-          automated: true,
-        });
-        if (!result.duplicate) summary.tasksCreated += 1;
+        summary.tasksCreated += outcome.created;
         continue;
       }
 
@@ -864,38 +849,40 @@ function reconcileSubscriptionWindow(
       if (seen.has(seenKey)) continue;
       seen.add(seenKey);
       if (subscription.start_episode !== null && episode < subscription.start_episode) continue;
-      // Deliberately no `drama.total_episodes` gate: reconciliation treats the
-      // source as the authority (review §0), not metadata totals.
-      if (hasArchivedEpisode(drama.id, season, episode)) continue;
-
-      const idempotencyKey = unitTaskIdempotencyKey(subscription.id, {
-        season,
-        episode,
-        segment,
-      });
-      const existing = queue.getTaskByIdempotencyKey(idempotencyKey);
-      if (existing && isTrackedTask(existing.state)) continue;
+      // Deliberately no `drama.total_episodes` gate and no aired boundary:
+      // reconciliation treats the source as the authority (review §0).
+      const outcome = requestUnits(
+        subscription,
+        drama,
+        [
+          {
+            season,
+            episode,
+            segment,
+            candidateId: candidate?.id ?? null,
+          },
+        ],
+        {
+          mode: 'scheduled',
+          automated: true,
+          now,
+          // Reconciliation records gaps; it must not rebuild or retire tasks
+          // (that is the scan's policy and keeps its own backoff clock).
+          retry: 'none',
+        },
+      );
+      const entry = outcome.units[0];
+      if (notAGap(entry?.reason)) continue;
       recordGap({
         subscriptionId: subscription.id,
         sourceId,
         dramaId: drama.id,
         season,
         episode,
-        taskId: existing?.id ?? null,
+        taskId: entry?.existingTaskId ?? null,
       });
       summary.gaps += 1;
-      if (!candidate) continue;
-      const episodeRow = ensureEpisode(drama.id, season, episode);
-      const result = queue.createTask({
-        idempotencyKey,
-        candidateId: candidate.id,
-        episodeId: episodeRow.id,
-        dramaId: drama.id,
-        targetPath: candidateRelativeTargetPath(candidate, drama, season, episode),
-        targetQuality: candidate.quality,
-        automated: true,
-      });
-      if (!result.duplicate) summary.tasksCreated += 1;
+      summary.tasksCreated += outcome.created;
     }
   }
 }

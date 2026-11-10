@@ -1,19 +1,9 @@
-import { rmSync } from 'node:fs';
-import path from 'node:path';
 import { all, get, run, transaction } from '../db/index.ts';
 import { recordEvent } from '../events.ts';
 import { nowIso } from '../lib/util.ts';
 import { getAdapter } from '../runtime.ts';
 import { isAdapterError, type WebAdapter, type WebMessage } from '../adapters/types.ts';
-import {
-  createTask,
-  isMaintenanceActive,
-  isScanRetryableTask,
-  retryTask,
-  transitionTask,
-  type TaskDTO,
-  type TaskRow,
-} from './task-queue.ts';
+import { isMaintenanceActive, type TaskDTO, type TaskRow } from './task-queue.ts';
 import {
   computeCoverage,
   dateEpisodeKey,
@@ -31,9 +21,7 @@ import {
   subscriptionKeywords,
 } from './catalog.ts';
 import {
-  compareCandidatesByPreference,
   matchMessage,
-  normalizeQuality,
   parseSegment,
   qualityRank,
   segmentGroupKey,
@@ -42,17 +30,38 @@ import {
   type MatchRules,
   type Quality,
 } from './matcher.ts';
-import { getSettings, minDownloadSizeBytes } from './settings.ts';
+import { minDownloadSizeBytes } from './settings.ts';
 import { normalizeSegmentIndex } from './archive.ts';
 import {
-  candidateRelativeTargetPath,
-  ensureEpisode,
   findDrama,
   findSource,
   type CandidateRow,
   type DramaRow,
   type SourceRow,
 } from './download.ts';
+import {
+  hasLiveTask,
+  hasMedia,
+  missingUnits,
+  pickBestCandidate,
+  pickMovieCandidate,
+  rebuildFailedTaskOrEscalate,
+  requestMovie,
+  requestUnits,
+  type MissingEpisode,
+  type RetirementInfo,
+} from './queueing.ts';
+
+// Re-exported for existing importers (routes, reconcile, tests). The module that
+// owns these decisions is `./queueing.ts`; nothing here re-implements them.
+export {
+  RETIRED_CANDIDATE_REASON,
+  SCHEDULER_REBUILD_BACKOFF_MS,
+  SCHEDULER_REBUILD_HARD_CAP,
+  pickBestCandidate,
+  pickMovieCandidate,
+  unitTaskIdempotencyKey,
+} from './queueing.ts';
 
 /**
  * Subscription scheduler (contract §5 "调度", VS05).
@@ -97,16 +106,7 @@ export interface SubscriptionRow {
   updated_at: string;
 }
 
-export interface MissingEpisode {
-  season: number;
-  episode: number;
-  /** `YYYY-MM-DD` for a date-named variety unit; `null` for a 期号/集号 gap. */
-  airDate?: string | null;
-  /** 上/下 part (`1`/`2`); `null` = whole 期 / not a date unit. */
-  part?: number | null;
-  /** Split-期 segment (1..99). Absent = 1 (single/legacy resource). */
-  segment?: number;
-}
+export type { MissingEpisode } from './queueing.ts';
 
 /** Target episode of a fallback subscription. */
 interface FallbackEpisodeTarget {
@@ -1106,15 +1106,16 @@ export function seedDiscoveredMessages(
   const sync = syncAiredCompletion(drama.id);
   // Size-floor acceptance is an operator action: retryable terminal tasks are
   // re-queued immediately instead of waiting for the hourly backoff.
-  const missing = computeMissingEpisodes(
-    subscription,
-    drama,
-    sync.boundary.boundary,
+  const units = missingUnits(subscription, drama, sync.boundary.boundary, now);
+  // QQ watch tasks are manual (matches the normal immediate-scan behaviour):
+  // `automated=false` tasks, retryable terminal rows re-queued right away.
+  const queued = requestUnits(subscription, drama, units, {
+    mode: 'scheduled',
     now,
-    { manual: true },
-  );
-  // QQ watch tasks are manual (matches the normal immediate-scan behaviour).
-  const queued = enqueueMissingTasks(subscription, drama, missing, false);
+    automated: false,
+    airedBoundary: sync.boundary.boundary,
+    retry: 'immediate',
+  });
   recordEvent({
     category: 'scheduler',
     refType: 'subscription',
@@ -1396,10 +1397,17 @@ async function runSubscription(
       startEpisode: null,
       mediaType: 'movie',
     });
-    const queued =
+    const queued: { created: number; taskIds: number[] } =
       options.queueMissing === false
         ? { created: 0, taskIds: [] }
-        : enqueueMovieTask(subscription, drama, options.manual !== true);
+        : requestMovie(subscription, drama, {
+            // A scan (manual or scheduled) owns the historical
+            // `subscription:{id}:movie` key; only the explicit click keys on
+            // the candidate.
+            mode: 'scheduled',
+            automated: options.manual !== true,
+            now,
+          });
     run(
       `UPDATE subscriptions
           SET last_scan_at = ?, next_run_at = ?, updated_at = ?
@@ -1470,18 +1478,22 @@ async function runSubscription(
   });
   // Retryable terminal tasks re-queued in place by this scan (manual only).
   const retriedTaskIds: number[] = [];
-  const missing = computeMissingEpisodes(subscription, drama, airedBoundary, now, {
-    manual: options.manual === true,
-    onRetried: (taskId) => retriedTaskIds.push(taskId),
-  });
-  const tasksRetried = retriedTaskIds.length;
+  const units = missingUnits(subscription, drama, airedBoundary, now);
   // While the catch-up is still running nothing may be queued (plan §3); the
   // finishing tick queues every discovered gap in one batch. An explicit
-  // `queueMissing:false` keeps suppressing tasks even on that finishing tick.
-  const queued =
-    (catchUpContinues || options.queueMissing === false)
-      ? { created: 0, taskIds: [] }
-      : enqueueMissingTasks(subscription, drama, missing, options.manual !== true);
+  // `queueMissing:false` keeps suppressing tasks even on that finishing tick —
+  // the retry/retirement policy still runs (it is not a queue write).
+  const queued = requestUnits(subscription, drama, units, {
+    mode: 'scheduled',
+    now,
+    automated: options.manual !== true,
+    airedBoundary,
+    retry: options.manual === true ? 'immediate' : 'backoff',
+    create: !catchUpContinues && options.queueMissing !== false,
+    onRetried: (taskId) => retriedTaskIds.push(taskId),
+    onRetired: advanceFallbackAfterRetire,
+  });
+  const tasksRetried = retriedTaskIds.length;
   const tasksCreated = queued.created;
   if (catchUpActive) {
     persistInitialCatchupRemaining(subscription.id, catchUpFinished ? 0 : catchUpRemainingAfter);
@@ -1546,7 +1558,21 @@ async function runSubscription(
       ingested,
       crossIngested: cross.ingested,
       missing: coverage.missing,
-      downloadable: missing,
+      // Units that were gap candidates for this scan (queued or skipped): the
+      // retry/retire/duplicate/live rows are excluded, mirroring the historical
+      // `computeMissingEpisodes` return value the event used to report.
+      downloadable: units.filter((_unit, index) => {
+        const entry = queued.units[index];
+        if (entry === undefined) return true;
+        if (entry.status === 'retried' || entry.status === 'retired' || entry.status === 'duplicate') {
+          return false;
+        }
+        return (
+          entry.reason !== 'live_task' &&
+          entry.reason !== 'already_archived' &&
+          entry.reason !== 'rejected_candidate'
+        );
+      }),
       ...(dateMode
         ? { dateMode: true, observedDates: coverage.observedDates, missingDates: coverage.missingDates }
         : {}),
@@ -1647,24 +1673,6 @@ function cancelUpcomingAutomatedTasks(dramaId: number, airedBoundary: number): n
     });
   }
   return cancelled;
-}
-
-/**
- * Package 1 (robustness review 风险 2): failed tasks must not permanently block
- * automatic rebuilding. Each rebuild is scheduled with exponential backoff; once
- * the budget is exhausted the task leaves the automatic loop and becomes
- * `awaiting_manual` (distinct from `needs_review`, which stays archive-conflict).
- */
-export const SCHEDULER_REBUILD_BACKOFF_MS = [10 * 60_000, 60 * 60_000, 6 * 60 * 60_000] as const;
-export const SCHEDULER_REBUILD_HARD_CAP = SCHEDULER_REBUILD_BACKOFF_MS.length;
-
-function taskEpisodeRef(task: TaskRow): { season: number | null; episode: number | null } {
-  if (task.episode_id === null) return { season: null, episode: null };
-  const row = get<{ season_number: number; episode_number: number }>(
-    'SELECT season_number, episode_number FROM episodes WHERE id = ?',
-    task.episode_id,
-  );
-  return { season: row?.season_number ?? null, episode: row?.episode_number ?? null };
 }
 
 const FALLBACK_EVENT_CATEGORY = 'episode.fallback';
@@ -1917,143 +1925,21 @@ function sweepDisabledFallbackTasks(now: Date): void {
       ORDER BY t.id ASC
       LIMIT 20`,
   );
-  for (const task of rows) rebuildFailedTaskOrEscalate(task, now);
-}
-
-/** Candidate reason written when an exhausted task's auto candidate is retired. */
-export const RETIRED_CANDIDATE_REASON = '自动重试 3 次仍失败，已停用该候选（等待新的候选/来源）';
-
-/**
- * Retire a task whose scheduler rebuild budget is exhausted.
- *
- * User policy (2026-10-29): an automatically-managed task that failed more than
- * `SCHEDULER_REBUILD_HARD_CAP` times is deleted so it can never block the
- * episode forever, and the candidate that fed it is disabled so the next scan
- * does not immediately rebuild the same bad attachment.
- *
- * Human decisions win: a candidate the operator confirmed (`review_state` other
- * than `auto`) is never disabled and the task keeps the `awaiting_manual` path.
- * Returns `true` when the task was retired.
- */
-function retireExhaustedTask(task: TaskRow, now: Date): boolean {
-  const candidate =
-    task.candidate_id === null
-      ? undefined
-      : get<CandidateRow>('SELECT * FROM candidates WHERE id = ?', task.candidate_id);
-  if (candidate && candidate.review_state !== 'auto') return false;
-  const ref = taskEpisodeRef(task);
-  const rebuilds = task.scheduler_rebuilds ?? 0;
-  const deleted = transaction(() => {
-    if (candidate) {
-      run(
-        `UPDATE candidates
-            SET verdict = 'excluded', review_state = 'rejected', reason = ?, updated_at = ?
-          WHERE id = ? AND review_state = 'auto'`,
-        RETIRED_CANDIDATE_REASON,
-        now.toISOString(),
-        candidate.id,
-      );
-    }
-    return run('DELETE FROM download_tasks WHERE id = ? AND state = ?', task.id, task.state);
-  });
-  if (deleted.changes !== 1) return false;
-  // The staging directory belongs to the task; its removal is best-effort (an
-  // operator may have mounted it read-only) and must never fail the scan.
-  try {
-    rmSync(path.join(getSettings().downloadsDir, `task-${task.id}`), {
-      recursive: true,
-      force: true,
-    });
-  } catch {
-    /* best effort */
-  }
-  recordEvent({
-    category: 'task.retired',
-    severity: 'warning',
-    refType: 'task',
-    refId: task.id,
-    message: candidate
-      ? `任务 #${task.id} 自动重试 ${rebuilds} 次仍失败，已自动删除并停用候选（等待新的候选/来源）`
-      : `任务 #${task.id} 自动重试 ${rebuilds} 次仍失败，已自动删除（无候选，等待新的候选/来源）`,
-    data: {
-      taskId: task.id,
-      dramaId: task.drama_id,
-      season: ref.season,
-      episode: ref.episode,
-      rebuilds,
-      candidateId: candidate?.id ?? null,
-      candidateRetired: candidate !== undefined,
-    },
-  });
-  // Per-episode fallback (migration 015): a retired TV episode is retried from
-  // other configured sources; the primary subscription stays untouched.
-  ensureFallbackSubscriptions(task, candidate, ref, now);
-  return true;
+  for (const task of rows) rebuildFailedTaskOrEscalate(task, now, advanceFallbackAfterRetire);
 }
 
 /**
- * Re-queue one `failed` task with backoff, or escalate it to `awaiting_manual`
- * once the rebuild budget is exhausted. An exhausted task with an auto candidate
- * is retired instead (see `retireExhaustedTask`); one with a human-confirmed
- * candidate is intentionally left in manual handling.
+ * Retirement side effect that stays in the scheduler: a retired episode is
+ * retried from other configured sources (`queueing` never knows about fallback
+ * subscriptions). One hook shared by every retirement call site.
  */
-function rebuildFailedTaskOrEscalate(task: TaskRow, now: Date): void {
-  // `failed` and `needs_review(media_invalid)` are safe to rebuild: the staged
-  // bytes are gone/useless. Other review codes stay out of the automatic loop.
-  if (!isScanRetryableTask(task)) return;
-  const rebuilds = task.scheduler_rebuilds ?? 0;
-  if (rebuilds >= SCHEDULER_REBUILD_HARD_CAP) {
-    if (retireExhaustedTask(task, now)) return;
-    const ref = taskEpisodeRef(task);
-    const row = transitionTask(task, {
-      state: 'awaiting_manual',
-      nextRetryAt: null,
-      leaseOwner: null,
-      leaseExpiresAt: null,
-    });
-    if (!row) return;
-    recordEvent({
-      category: 'task.awaiting_manual',
-      severity: 'warning',
-      refType: 'task',
-      refId: task.id,
-      message: `任务 #${task.id} 自动重建次数用尽（${rebuilds} 次），转人工处理`,
-      data: {
-        taskId: task.id,
-        dramaId: task.drama_id,
-        season: ref.season,
-        episode: ref.episode,
-        attempts: row.attempts,
-        rebuilds,
-      },
-    });
-    return;
-  }
-  const delayMs = SCHEDULER_REBUILD_BACKOFF_MS[rebuilds] as number;
-  const nextRetryAt = new Date(now.getTime() + delayMs).toISOString();
-  const row = transitionTask(task, {
-    state: 'retry_scheduled',
-    nextRetryAt,
-    // A rebuild gets a fresh per-attempt failure budget; the rebuild counter is
-    // the outer hard cap. The previous attempt's error no longer applies.
-    errorCode: null,
-    errorMessage: null,
-    hardFailures: 0,
-    networkRetries: 0,
-    recoveryRetries: 0,
-    schedulerRebuilds: rebuilds + 1,
-    leaseOwner: null,
-    leaseExpiresAt: null,
-  });
-  if (!row) return;
-  recordEvent({
-    category: 'scheduler',
-    severity: 'warning',
-    refType: 'task',
-    refId: task.id,
-    message: `任务 #${task.id} 失败后自动重建（第 ${rebuilds + 1}/${SCHEDULER_REBUILD_HARD_CAP} 次），计划于 ${nextRetryAt} 重试`,
-    data: { taskId: task.id, rebuilds: rebuilds + 1 },
-  });
+function advanceFallbackAfterRetire(info: RetirementInfo): void {
+  ensureFallbackSubscriptions(
+    info.task,
+    info.candidate,
+    { season: info.season, episode: info.episode },
+    info.now,
+  );
 }
 
 /**
@@ -2082,6 +1968,15 @@ export interface MissingEpisodeScanOptions {
   onRetried?: (taskId: number) => void;
 }
 
+/**
+ * @deprecated Use `missingUnits()` (read-only gaps) plus `requestUnits()` (task
+ * policy) from `./queueing.ts`. Kept as a thin compatibility wrapper because the
+ * test suite and diagnostics still read the "downloadable gaps" list.
+ *
+ * Historical contract: units that are already archived, already owned by a live
+ * task, or re-queued/retired by the retry policy are NOT reported. Only the
+ * units that would need a new task are returned.
+ */
 export function computeMissingEpisodes(
   subscription: SubscriptionRow,
   drama: DramaRow,
@@ -2089,380 +1984,15 @@ export function computeMissingEpisodes(
   now: Date = new Date(),
   options: MissingEpisodeScanOptions = {},
 ): MissingEpisode[] {
-  const rows = all<CandidateRow>(
-    `SELECT * FROM candidates
-     WHERE subscription_id = ?
-       AND episode_number IS NOT NULL
-       AND (verdict = 'matched' OR review_state = 'confirmed')
-     ORDER BY season_number ASC, episode_number ASC`,
-    subscription.id,
-  );
-  // A fallback subscription exists only for the episodes recorded on it: any
-  // other candidate it happens to ingest must never become a task.
-  const fallbackTargets =
-    subscription.kind === 'fallback'
-      ? new Set(parseFallbackEpisodes(subscription.id).map(fallbackTargetKey))
-      : null;
-
-  // Archived segments of every unit of this drama in one grouped query. Merge
-  // products are NOT segment rows (plan §11.3); their coverage is read below.
-  const archivedByUnit = new Map<string, Set<number>>();
-  for (const row of all<{ season_number: number; episode_number: number; segment: number }>(
-    `SELECT e.season_number AS season_number,
-            e.episode_number AS episode_number,
-            COALESCE(m.segment_index, 1) AS segment
-       FROM media_files m
-       JOIN episodes e ON e.id = m.episode_id
-      WHERE m.drama_id = ? AND m.verify_state <> 'missing'
-        AND m.merged_at IS NULL
-      GROUP BY e.season_number, e.episode_number, COALESCE(m.segment_index, 1)`,
-    drama.id,
-  )) {
-    const key = `${Number(row.season_number)}x${Number(row.episode_number)}`;
-    let bucket = archivedByUnit.get(key);
-    if (bucket === undefined) {
-      bucket = new Set<number>();
-      archivedByUnit.set(key, bucket);
-    }
-    bucket.add(Number(row.segment));
-  }
-
-  // Merged coverage: a usable merge product covers segments `1..mergedCount`.
-  const mergedByUnit = new Map<string, number>();
-  for (const row of all<{
-    season_number: number;
-    episode_number: number;
-    merged_count: number;
-  }>(
-    `SELECT e.season_number AS season_number,
-            e.episode_number AS episode_number,
-            MAX(m.merged_segment_count) AS merged_count
-       FROM media_files m
-       JOIN episodes e ON e.id = m.episode_id
-      WHERE m.drama_id = ? AND m.verify_state <> 'missing'
-        AND m.merged_at IS NOT NULL AND m.merged_segment_count IS NOT NULL
-      GROUP BY e.season_number, e.episode_number`,
-    drama.id,
-  )) {
-    const count = Number(row.merged_count);
-    if (!Number.isFinite(count) || count <= 0) continue;
-    mergedByUnit.set(
-      `${Number(row.season_number)}x${Number(row.episode_number)}`,
-      Math.trunc(count),
-    );
-  }
-
-  interface CandidateUnit {
-    season: number;
-    episode: number;
-    airDate: string | null;
-    part: number | null;
-    isDateUnit: boolean;
-    segments: Set<number>;
-  }
-  const units = new Map<string, CandidateUnit>();
-  for (const candidate of rows) {
-    const season = candidate.season_number ?? 1;
-    const episode = candidate.episode_number as number;
-    // Date-named variety units (synthetic episode key) are counted by 期: they
-    // skip the 集-number window/boundary/total checks entirely (plan §4).
-    // Defence in depth: only a variety drama may use date identity, so legacy /
-    // externally written `air_date` rows on a tv/movie drama stay normal episodes.
-    const isDateUnit = drama.media_type === 'variety' && candidate.air_date !== null;
-    const key = `${season}x${episode}`;
-    let unit = units.get(key);
-    if (unit === undefined) {
-      unit = {
-        season,
-        episode,
-        airDate: isDateUnit ? candidate.air_date : null,
-        part: isDateUnit ? (candidate.part ?? null) : null,
-        isDateUnit,
-        segments: new Set<number>(),
-      };
-      units.set(key, unit);
-    }
-    // Fallback targets are explicit episodes only; they keep the historical
-    // one-task-per-episode behaviour (segment 1, no multi-segment fan-out).
-    unit.segments.add(
-      fallbackTargets ? 1 : normalizeSegmentIndex(candidate.segment_index),
-    );
-  }
-
-  const missing: MissingEpisode[] = [];
-  for (const [unitKeyValue, unit] of units) {
-    // A fallback subscription targets explicit episodes only; date units are not
-    // part of that per-episode flow.
-    if (fallbackTargets && (unit.isDateUnit || !fallbackTargets.has(unitKeyValue))) continue;
-    if (!unit.isDateUnit) {
-      if (subscription.start_episode !== null && unit.episode < subscription.start_episode) continue;
-      // Unaired episodes must never be queued (task-21 v2).
-      if (unit.episode > airedBoundary) continue;
-      if (drama.total_episodes !== null && unit.episode > drama.total_episodes) continue;
-    }
-    const archived = archivedByUnit.get(unitKeyValue) ?? new Set<number>();
-    const mergedCount = mergedByUnit.get(unitKeyValue) ?? 0;
-    const segments = [...unit.segments].sort((left, right) => left - right);
-    for (const segment of segments) {
-      if (archived.has(segment) || segment <= mergedCount) continue;
-      const idempotencyKey = unitTaskIdempotencyKey(subscription.id, {
-        season: unit.season,
-        episode: unit.episode,
-        airDate: unit.airDate,
-        part: unit.part,
-        segment,
-      });
-      const existingTask = get<TaskRow>(
-        'SELECT * FROM download_tasks WHERE idempotency_key = ?',
-        idempotencyKey,
-      );
-      // A failed / media-invalid terminal task is not live: the scan may own the
-      // episode again. An explicit user scan re-queues it right away; a scheduled
-      // scan follows the 10m/1h/6h rebuild backoff (and retirement at the cap).
-      if (existingTask && isScanRetryableTask(existingTask)) {
-        if (options.manual === true) {
-          const retried = retryTask(existingTask.id);
-          if (retried.ok) options.onRetried?.(existingTask.id);
-        } else {
-          rebuildFailedTaskOrEscalate(existingTask, now);
-        }
-        continue;
-      }
-      // Legacy cleanup (plan §3.2): `hasLiveTask` counts `awaiting_manual` as live,
-      // so an exhausted legacy task would keep the episode tracked forever. Retire
-      // it once its rebuild budget is spent; a human-confirmed candidate keeps the
-      // task in manual handling.
-      if (
-        existingTask?.state === 'awaiting_manual' &&
-        (existingTask.scheduler_rebuilds ?? 0) >= SCHEDULER_REBUILD_HARD_CAP
-      ) {
-        retireExhaustedTask(existingTask, now);
-        // Never queue in the scan that retired (or preserved) the task.
-        continue;
-      }
-      if (hasLiveTask(drama.id, unit.season, unit.episode, segment)) continue;
-      if (existingTask) {
-        // `failed` is retryable now; every other state (queued/downloading/...)
-        // already represents a tracked episode.
-        rebuildFailedTaskOrEscalate(existingTask, now);
-        continue;
-      }
-      // Keep the historical `{season, episode}` shape for 期号/集号 gaps; date
-      // units additionally carry their air date and 上/下 part. Segment 1 omits
-      // the field so single-file callers keep the old object shape.
-      const base: MissingEpisode = unit.isDateUnit
-        ? { season: unit.season, episode: unit.episode, airDate: unit.airDate, part: unit.part }
-        : { season: unit.season, episode: unit.episode };
-      missing.push(segment >= 2 ? { ...base, segment } : base);
-    }
-  }
-  return missing;
-}
-
-/**
- * Unit idempotency key shared by the scheduler, manual download and reconcile
- * (plan §5.2). Segment 1 keeps the historical key; segment >= 2 appends
- * `:seg{N}` so every segment of the same 期 gets its own task.
- */
-export function unitTaskIdempotencyKey(
-  subscriptionId: number,
-  item: {
-    season: number;
-    episode: number;
-    airDate?: string | null;
-    part?: number | null;
-    segment?: number | null;
-  },
-): string {
-  const segment = normalizeSegmentIndex(item.segment);
-  const segmentSuffix = segment >= 2 ? `:seg${segment}` : '';
-  if (item.airDate !== null && item.airDate !== undefined) {
-    return `subscription:${subscriptionId}:date:${item.airDate}:${item.part ?? 0}${segmentSuffix}`;
-  }
-  return `subscription:${subscriptionId}:episode:${item.season}x${item.episode}${segmentSuffix}`;
-}
-
-function hasMedia(
-  dramaId: number,
-  season: number,
-  episode: number,
-  segment = 1,
-): boolean {
-  const normalized = normalizeSegmentIndex(segment);
-  const row = get<{ n: number }>(
-    `SELECT COUNT(*) AS n FROM media_files m
-     JOIN episodes e ON e.id = m.episode_id
-     WHERE m.drama_id = ? AND e.season_number = ? AND e.episode_number = ?
-       AND m.verify_state <> 'missing'
-       AND (COALESCE(m.segment_index, 1) = ?
-            OR (? = 1 AND m.merged_at IS NOT NULL))`,
-    dramaId,
-    season,
-    episode,
-    normalized,
-    normalized,
-  );
-  return Number(row?.n ?? 0) > 0;
-}
-
-function hasLiveTask(
-  dramaId: number,
-  season: number,
-  episode: number,
-  segment = 1,
-): boolean {
-  // A local terminal state (`failed`, `needs_review(media_invalid)`) does not own
-  // the episode: the scan re-queues it with backoff (`isScanRetryableTask`).
-  // `cancelled` and the other review codes stay exactly as before.
-  const rows = all<Pick<TaskRow, 'id' | 'state' | 'error_code'>>(
-    `SELECT t.id, t.state, t.error_code FROM download_tasks t
-     JOIN episodes e ON e.id = t.episode_id
-     WHERE t.drama_id = ? AND e.season_number = ? AND e.episode_number = ?
-       AND COALESCE(t.segment_index, 1) = ?
-     ORDER BY t.id ASC
-     LIMIT 20`,
-    dramaId,
-    season,
-    episode,
-    normalizeSegmentIndex(segment),
-  );
-  return rows.some((row) => row.state !== 'cancelled' && !isScanRetryableTask(row));
-}
-
-function enqueueMissingTasks(
-  subscription: SubscriptionRow,
-  drama: DramaRow,
-  missing: MissingEpisode[],
-  automated = true,
-): { created: number; taskIds: number[] } {
-  let created = 0;
-  const taskIds: number[] = [];
-  for (const item of missing) {
-    const candidate = pickBestCandidate(subscription.id, item);
-    if (!candidate) continue;
-    const airDate = item.airDate ?? null;
-    const part = item.part ?? null;
-    const segment = item.segment ?? 1;
-    // Date units keep the synthetic season/episode as the task anchor; the date
-    // itself is written onto the episode row and drives the media name.
-    const episode = ensureEpisode(drama.id, item.season, item.episode, airDate, part);
-    const targetPath = candidateRelativeTargetPath(candidate, drama, item.season, item.episode, {
-      airDate,
-      part,
-      segment,
-    });
-    const result = createTask({
-      idempotencyKey: unitTaskIdempotencyKey(subscription.id, {
-        season: item.season,
-        episode: item.episode,
-        airDate,
-        part,
-        segment,
-      }),
-      candidateId: candidate.id,
-      episodeId: episode.id,
-      dramaId: drama.id,
-      targetPath,
-      targetQuality: candidate.quality,
-      // TV/movie rows stay segment-free (no multi-file semantics); variety
-      // persists the segment (1 for single-file units too).
-      segmentIndex: drama.media_type === 'variety' ? segment : null,
-      automated,
-    });
-    if (!result.duplicate) {
-      created += 1;
-      taskIds.push(result.task.id);
-    }
-  }
-  return { created, taskIds };
-}
-
-/** Quality preference of a subscription (`null` = no preference at all). */
-function subscriptionQualityPref(subscriptionId: number): Quality | null {
-  const row = get<{ quality_pref: string | null }>(
-    'SELECT quality_pref FROM subscriptions WHERE id = ?',
-    subscriptionId,
-  );
-  const raw = row?.quality_pref ?? null;
-  return raw === null ? null : (normalizeQuality(raw) ?? null);
-}
-
-/** True while the subscription temporarily bypasses the global size floor. */
-function subscriptionAllowsSmallFiles(subscriptionId: number): boolean {
-  const row = get<{ allow_small_files: number }>(
-    'SELECT allow_small_files FROM subscriptions WHERE id = ?',
-    subscriptionId,
-  );
-  return Number(row?.allow_small_files ?? 0) === 1;
-}
-
-/**
- * Best candidate for one episode. Ordering (see `compareCandidatesByPreference`):
- * preferred quality → downgrade chain (2160p → 1080p → 720p → 480p) → upgrades →
- * unlabelled; ties go to the **largest file**, then the newest post.
- *
- * The window is deliberately wide (100 rows): ranking happens in JS because the
- * preference order is not expressible as a simple SQL sort, and a small LIMIT
- * would silently hide the 4K post behind newer 1080p ones.
- */
-export function pickBestCandidate(
-  subscriptionId: number,
-  item: MissingEpisode,
-): CandidateRow | null {
-  const segment = normalizeSegmentIndex(item.segment);
-  const rows = all<CandidateRow>(
-    `SELECT * FROM candidates
-     WHERE subscription_id = ? AND season_number = ? AND episode_number = ?
-       AND COALESCE(segment_index, 1) = ?
-       AND (verdict = 'matched' OR review_state = 'confirmed')
-     ORDER BY updated_at DESC
-     LIMIT 100`,
-    subscriptionId,
-    item.season,
-    item.episode,
-    segment,
-  );
-  if (rows.length === 0) return null;
-  const pref = subscriptionQualityPref(subscriptionId);
-  const minBytes = subscriptionAllowsSmallFiles(subscriptionId) ? 0 : minDownloadSizeBytes();
-  const eligible = rows.filter(
-    (row) => minBytes <= 0 || row.size_bytes === null || row.size_bytes >= minBytes,
-  );
-  if (eligible.length === 0) return null;
-  return eligible.sort((a, b) =>
-    compareCandidatesByPreference(
-      { quality: a.quality, sizeBytes: a.size_bytes, updatedAt: a.updated_at },
-      { quality: b.quality, sizeBytes: b.size_bytes, updatedAt: b.updated_at },
-      pref,
-    ),
-  )[0] as CandidateRow;
-}
-
-/* ---------------------------------------------------------------- movie mode */
-
-/** Best matched/confirmed movie candidate of a subscription (no episode number). */
-export function pickMovieCandidate(subscriptionId: number): CandidateRow | null {
-  const rows = all<CandidateRow>(
-    `SELECT * FROM candidates
-     WHERE subscription_id = ? AND (verdict = 'matched' OR review_state = 'confirmed')
-     ORDER BY updated_at DESC
-     LIMIT 100`,
-    subscriptionId,
-  );
-  if (rows.length === 0) return null;
-  const pref = subscriptionQualityPref(subscriptionId);
-  const minBytes = subscriptionAllowsSmallFiles(subscriptionId) ? 0 : minDownloadSizeBytes();
-  const eligible = rows.filter(
-    (row) => minBytes <= 0 || row.size_bytes === null || row.size_bytes >= minBytes,
-  );
-  if (eligible.length === 0) return null;
-  return eligible.sort((left, right) =>
-    compareCandidatesByPreference(
-      { quality: left.quality, sizeBytes: left.size_bytes, updatedAt: left.updated_at },
-      { quality: right.quality, sizeBytes: right.size_bytes, updatedAt: right.updated_at },
-      pref,
-    ),
-  )[0] as CandidateRow;
+  const units = missingUnits(subscription, drama, airedBoundary, now);
+  const outcome = requestUnits(subscription, drama, units, {
+    mode: 'scheduled',
+    now,
+    create: false,
+    retry: options.manual === true ? 'immediate' : 'backoff',
+    ...(options.onRetried === undefined ? {} : { onRetried: options.onRetried }),
+  });
+  return units.filter((_unit, index) => outcome.units[index]?.status === 'skipped');
 }
 
 /** Best movie candidate for a drama (manual download endpoint support). */
@@ -2472,48 +2002,6 @@ export function findMovieCandidateForDrama(dramaId: number): CandidateRow | null
     dramaId,
   );
   return subscription ? pickMovieCandidate(subscription.id) : null;
-}
-
-function hasMovieMedia(dramaId: number): boolean {
-  const row = get<{ n: number }>('SELECT COUNT(*) AS n FROM media_files WHERE drama_id = ?', dramaId);
-  return Number(row?.n ?? 0) > 0;
-}
-
-function hasLiveMovieTask(dramaId: number): boolean {
-  // Same rule as `hasLiveTask`: a media-invalid/failed movie task may be revived
-  // by the manual movie endpoint, so it must not look "live" forever.
-  const rows = all<Pick<TaskRow, 'id' | 'state' | 'error_code'>>(
-    `SELECT id, state, error_code FROM download_tasks
-      WHERE drama_id = ? ORDER BY id ASC LIMIT 20`,
-    dramaId,
-  );
-  return rows.some((row) => row.state !== 'cancelled' && !isScanRetryableTask(row));
-}
-
-/**
- * task-36: exactly one idempotent task per subscription (`subscription:{id}:movie`).
- * Skipped when the movie is already archived or a live task exists.
- */
-function enqueueMovieTask(
-  subscription: SubscriptionRow,
-  drama: DramaRow,
-  automated: boolean,
-): { created: number; taskIds: number[] } {
-  if (hasMovieMedia(drama.id) || hasLiveMovieTask(drama.id)) return { created: 0, taskIds: [] };
-  const candidate = pickMovieCandidate(subscription.id);
-  if (!candidate) return { created: 0, taskIds: [] };
-  const anchor = ensureEpisode(drama.id, 1, 1);
-  const targetPath = candidateRelativeTargetPath(candidate, drama, 1, 1);
-  const result = createTask({
-    idempotencyKey: `subscription:${subscription.id}:movie`,
-    candidateId: candidate.id,
-    episodeId: anchor.id,
-    dramaId: drama.id,
-    targetPath,
-    targetQuality: candidate.quality,
-    automated,
-  });
-  return result.duplicate ? { created: 0, taskIds: [] } : { created: 1, taskIds: [result.task.id] };
 }
 
 export type MovieDownloadErrorCode =
@@ -2534,8 +2022,10 @@ export interface MovieDownloadResult {
 }
 
 /**
- * task-36 manual movie download: one-click create (or reuse) the single resource
- * task. The movie file is anchored to the internal S01E01 episode row because
+ * task-36 manual/automated movie download: one-click create (or reuse) the single
+ * resource task. The decision itself lives in `requestMovie()`; this wrapper only
+ * maps the outcome back to the historical `MovieDownloadResult` codes/messages.
+ * The movie file is anchored to the internal S01E01 episode row because
  * `media_files.episode_id` is NOT NULL (UI hides episode semantics for movies).
  */
 export function startMovieDownload(
@@ -2555,51 +2045,44 @@ export function startMovieDownload(
   if (!subscription) {
     return { ok: false, code: 'no_subscription', message: '请先保存该剧的订阅规则（来源与匹配规则）' };
   }
-  if (hasMovieMedia(dramaId)) {
-    return { ok: false, code: 'already_have', message: '该电影已入库，无需重复下载' };
-  }
-  if (hasLiveMovieTask(dramaId)) {
-    const existing = get<{ id: number }>(
-      `SELECT id FROM download_tasks WHERE drama_id = ? AND state NOT IN ('failed', 'cancelled') ORDER BY id ASC LIMIT 1`,
-      dramaId,
-    );
-    return {
-      ok: false,
-      code: 'active_task',
-      message: '该电影已有进行中的下载任务',
-      ...(existing ? { taskId: existing.id } : {}),
-    };
-  }
-  const candidate = pickMovieCandidate(subscription.id);
-  if (!candidate) {
+  const automated = options.automated === true;
+  const outcome = requestMovie(subscription, drama, {
+    mode: automated ? 'scheduled' : 'manual',
+    automated,
+  });
+  const entry = outcome.units[0];
+  if (entry === undefined) {
     return {
       ok: false,
       code: 'no_candidate',
       message: '未找到可下载的电影资源：请先在详情页「扫描电影资源」或稍后重试',
     };
   }
-  const anchor = ensureEpisode(drama.id, 1, 1);
-  const targetPath = candidateRelativeTargetPath(candidate, drama, 1, 1);
-  const result = createTask({
-    idempotencyKey: options.automated === true
-      ? `subscription:${subscription.id}:movie`
-      : `movie:${dramaId}:${candidate.id}`,
-    candidateId: candidate.id,
-    episodeId: anchor.id,
-    dramaId,
-    targetPath,
-    targetQuality: candidate.quality,
-    automated: options.automated === true,
-    // A manual click may revive a media-invalid/failed/cancelled movie task.
-    reviveTerminal: options.automated !== true,
-  });
+  if (entry.reason === 'already_archived') {
+    return { ok: false, code: 'already_have', message: '该电影已入库，无需重复下载' };
+  }
+  if (entry.reason === 'live_task') {
+    return {
+      ok: false,
+      code: 'active_task',
+      message: '该电影已有进行中的下载任务',
+      ...(entry.existingTaskId === null ? {} : { taskId: entry.existingTaskId }),
+    };
+  }
+  if (entry.status === 'blocked') {
+    return {
+      ok: false,
+      code: 'no_candidate',
+      message: '未找到可下载的电影资源：请先在详情页「扫描电影资源」或稍后重试',
+    };
+  }
+  const created = entry.status === 'created';
   return {
     ok: true,
-    message: result.duplicate ? '该电影已有下载任务' : '已创建电影下载任务，开始下载',
-    taskId: result.task.id,
-    created: !result.duplicate,
-    targetPath,
-    task: result.task,
+    message: created ? '已创建电影下载任务，开始下载' : '该电影已有下载任务',
+    ...(entry.taskId === null ? {} : { taskId: entry.taskId }),
+    created,
+    ...(entry.task === null ? {} : { targetPath: entry.task.targetPath, task: entry.task }),
   };
 }
 
