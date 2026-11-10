@@ -14,39 +14,28 @@ import { recordEvent } from '../../events.ts';
 import { nowIso } from '../../lib/util.ts';
 import type { QqIncomingMessage } from './transport.ts';
 import { getQqTransport } from './transport.ts';
-import { getSettings, minDownloadSizeBytes } from '../settings.ts';
-import { enqueueDramaMetadata } from '../metadata/queue.ts';
+import { getSettings } from '../settings.ts';
 import {
   computeDramaCoverage,
   getSubscriptionForDrama,
   saveSubscription,
-  updateDrama,
   type DramaDTO,
   type SubscriptionDTO,
 } from '../catalog.ts';
 import { formatAirDateLabel, resolveDramaVarietyFormat } from '../coverage.ts';
 import {
-  getBackfillPages,
   getInitialCatchupRemaining,
   requestImmediateScan,
-  scanSubscriptionNow,
   seedDiscoveredMessages,
   seedSubscriptionBackfill,
-  type ManualScanResult,
 } from '../scheduler.ts';
 import type { WebMessage } from '../../adapters/types.ts';
 import type { Quality } from '../matcher.ts';
 import {
-  bindSourceForDrama,
   bindToSource,
-  scanMovieResourceHints,
-  type BindCandidate,
-  type BindInput,
   type BindResult,
-  type MovieResourceHint,
-  type SizeBlockedMatch,
 } from './bind.ts';
-import { createDramaForTitle, getDramaById, normalizeDramaTitle, resolveDramaTitle } from './resolve.ts';
+import { createDramaForTitle, getDramaById, resolveDramaTitle } from './resolve.ts';
 import {
   loadPendingQuestion,
   savePendingQuestion,
@@ -55,6 +44,26 @@ import {
   type PendingQuestion,
   type SizeAcceptArgs,
 } from './pending.ts';
+import {
+  bindInputForDrama,
+  candidateStats,
+  countArchivedMedia,
+  enqueueMetadataForNewDrama,
+  executeWatchPlan,
+  oldestNumericMessageKey,
+  otherDramaTitles,
+  persistSearchAliases,
+  planWatch,
+  readDramaMediaType,
+  scanSafely,
+  seedMessagesFromBind,
+  subscriptionInputFrom,
+  waitForMetadataBeforeBind,
+  type DramaMediaType,
+  type WatchExecuteOptions,
+  type WatchExecutionContext,
+  type WatchPlan,
+} from './watch-plan.ts';
 import {
   normalizeCommandText,
   parseQqCommand,
@@ -150,22 +159,6 @@ function activeBackoffMs(): number {
   return envMs('QQ_ACTIVE_BACKOFF_MS', ACTIVE_BACKOFF_MS_DEFAULT);
 }
 
-/** Plain-language quality label for user-visible replies (no p/i jargon). */
-function qualityLabel(quality: string | null | undefined): string {
-  switch (quality) {
-    case '2160p':
-      return '4K';
-    case '1080p':
-      return '1080P';
-    case '720p':
-      return '720P';
-    case '480p':
-      return '480P';
-    default:
-      return '实际可用';
-  }
-}
-
 /* ------------------------------- task-19: existing-drama status-aware reply */
 
 /** Task states that mean "something is already happening; do not start another". */
@@ -204,15 +197,8 @@ function latestDramaTask(dramaId: number): DramaTaskSummary | null {
 }
 
 /**
- * "已入库" count: complete units only (plan §6.2). A split-期 with only some
- * segments archived must not be reported as downloaded; `computeDramaCoverage`
- * already applies the expected-segment rule (and date-mode 期 counting).
+ * Read the facts a status-aware reply is allowed to mention (contract §5.4).
  */
-function countArchivedMedia(dramaId: number): number {
-  return computeDramaCoverage(dramaId).have;
-}
-
-/** Read the facts a status-aware reply is allowed to mention (contract §5.4). */
 function buildDramaReplyFacts(
   dramaId: number,
   subscription: SubscriptionDTO,
@@ -1047,345 +1033,7 @@ export function setCommandTaskIdsForTests(commandId: number, taskIds: number[]):
   updateCommand(commandId, { taskIds });
 }
 
-function otherDramaTitles(excludeId: number): string[] {
-  const rows = all<{ id: number; title: string; alias: string | null }>(
-    `SELECT d.id AS id, d.title AS title, a.alias AS alias
-       FROM dramas d
-       LEFT JOIN drama_aliases a ON a.drama_id = d.id
-      WHERE d.id != ?
-      ORDER BY d.id ASC, a.sort_order ASC`,
-    excludeId,
-  );
-  const titles: string[] = [];
-  for (const row of rows) {
-    titles.push(row.title);
-    if (typeof row.alias === 'string' && row.alias !== '') titles.push(row.alias);
-  }
-  return titles.slice(0, 20);
-}
-
-function subscriptionInputFrom(
-  sub: SubscriptionDTO,
-  overrides: Partial<SubscriptionDTO> = {},
-): {
-  sourceId: number;
-  include: string[];
-  exclude: string[];
-  qualityPref: SubscriptionDTO['qualityPref'];
-  startEpisode: number | null;
-  scheduleIntervalSeconds: number;
-  timezone: string;
-  enabled: boolean;
-  allowSmallFiles: boolean;
-} {
-  return {
-    sourceId: overrides.sourceId ?? sub.sourceId,
-    include: overrides.include ?? sub.include,
-    exclude: overrides.exclude ?? sub.exclude,
-    qualityPref:
-      overrides.qualityPref !== undefined ? overrides.qualityPref : sub.qualityPref,
-    startEpisode: overrides.startEpisode !== undefined ? overrides.startEpisode : sub.startEpisode,
-    scheduleIntervalSeconds:
-      overrides.scheduleIntervalSeconds ?? sub.scheduleIntervalSeconds,
-    timezone: overrides.timezone ?? sub.timezone,
-    enabled: overrides.enabled ?? sub.enabled,
-    allowSmallFiles: overrides.allowSmallFiles ?? sub.allowSmallFiles,
-  };
-}
-
-interface CandidateStats {
-  matched: number;
-  needsReview: number;
-  episodes: number;
-}
-
-function candidateStats(subscriptionId: number): CandidateStats {
-  const matched = get<{ n: number }>(
-    "SELECT COUNT(DISTINCT COALESCE(season_number, 1) || 'x' || episode_number) AS n FROM candidates WHERE subscription_id = ? AND verdict = 'matched' AND episode_number IS NOT NULL",
-    subscriptionId,
-  );
-  const needsReview = get<{ n: number }>(
-    "SELECT COUNT(*) AS n FROM candidates WHERE subscription_id = ? AND verdict = 'needs_review'",
-    subscriptionId,
-  );
-  return {
-    matched: Number(matched?.n ?? 0),
-    needsReview: Number(needsReview?.n ?? 0),
-    episodes: Number(matched?.n ?? 0),
-  };
-}
-
-const QQ_WATCH_BACKFILL_PAGES_DEFAULT = 5;
-const QQ_WATCH_BACKFILL_PAGES_MAX = 20;
-
-/**
- * How many older pages a QQ watch may read on its *first* catch-up. Read at
- * call time so tests can tune it; a stale/blank value keeps the default.
- */
-function qqWatchBackfillPages(): number {
-  const raw = process.env.QQ_WATCH_BACKFILL_PAGES;
-  if (raw === undefined || raw.trim() === '') return QQ_WATCH_BACKFILL_PAGES_DEFAULT;
-  const value = Number(raw);
-  if (!Number.isFinite(value)) return QQ_WATCH_BACKFILL_PAGES_DEFAULT;
-  return Math.min(QQ_WATCH_BACKFILL_PAGES_MAX, Math.max(0, Math.trunc(value)));
-}
-
-/**
- * Seed messages of a search-first bind (slice 4). Only *search* hits qualify: a
- * bind that needed the legacy 2-page history fallback means the keyword search
- * found nothing, so the first-creation catch-up stays in charge (user decision).
- */
-function seedMessagesFromBind(bind: BindResult): WebMessage[] {
-  if (bind.usedFallbackScan) return [];
-  return bind.matchedMessages;
-}
-
-/** Drama alias cap (mirrors the catalog/QQ title limits). */
-const MAX_DRAMA_ALIASES = 20;
-
-/**
- * Persist the translation keywords that actually produced a search hit as drama
- * aliases. The scheduler re-runs the VS03 matcher, whose title gate only accepts
- * `dramas.title` + `drama_aliases`; without this a translated-only post
- * (`Old Drama 第1集`) would be excluded when the seed is ingested and on every
- * later scan. Only real search hits may write aliases — the legacy history
- * fallback must not inject translated names into the library.
- */
-function persistSearchAliases(drama: DramaDTO, bind: BindResult): DramaDTO {
-  if (bind.usedFallbackScan) return drama;
-  const translationKeywords = Array.isArray(bind.translation?.keywords)
-    ? bind.translation.keywords
-    : [];
-  if (translationKeywords.length === 0) return drama;
-  const matchedKeys = new Set(
-    bind.matchedKeywords
-      .map((keyword) => normalizeDramaTitle(keyword))
-      .filter((key) => key !== ''),
-  );
-  const seen = new Set(
-    [drama.title, ...drama.aliases]
-      .map((alias) => normalizeDramaTitle(alias))
-      .filter((key) => key !== ''),
-  );
-  const additions: string[] = [];
-  for (const raw of translationKeywords) {
-    const keyword = String(raw ?? '').trim();
-    const key = normalizeDramaTitle(keyword);
-    if (keyword === '' || key === '') continue;
-    // Only keywords the search actually matched may become aliases.
-    if (!matchedKeys.has(key)) continue;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    additions.push(keyword);
-  }
-  if (additions.length === 0) return drama;
-
-  const aliases = [...drama.aliases, ...additions].slice(0, MAX_DRAMA_ALIASES);
-  if (aliases.length === drama.aliases.length) return drama;
-  const updated = updateDrama(drama.id, { aliases });
-  recordEvent({
-    category: 'qq',
-    refType: 'drama',
-    refId: drama.id,
-    message: '已补充剧集搜索别名',
-    data: { aliases: additions, matchedKeywords: bind.matchedKeywords },
-  });
-  return updated;
-}
-
-/**
- * Oldest numeric Telegram message id in the seed, or `null` when every key is
- * non-numeric (mock/fixture data). The hourly backfill continues from *older*
- * than this position instead of re-sweeping from the channel head.
- */
-function oldestNumericMessageKey(messages: WebMessage[]): string | null {
-  let oldest: number | null = null;
-  for (const message of messages) {
-    const raw = String(message.messageKey ?? '').trim();
-    if (!/^\d+$/.test(raw)) continue;
-    const value = Number(raw);
-    if (!Number.isSafeInteger(value)) continue;
-    if (oldest === null || value < oldest) oldest = value;
-  }
-  return oldest === null ? null : String(oldest);
-}
-
-async function scanSafely(
-  subscriptionId: number,
-  options: { queueMissing?: boolean; backfillPages?: number; seedMessages?: WebMessage[] } = {},
-): Promise<{ scan: ManualScanResult | null; error: string | null }> {
-  try {
-    // task-12: read the newest page here. The source cursor belongs to the
-    // scheduled old-history sweep and may already point *older* than the messages
-    // bind just matched; reusing it would leave the subscription with 0 tasks.
-    // A first-creation catch-up is in progress: only confirm the head here (no
-    // backfill pages), the scheduler ticks sweep the older history in batches.
-    const firstCatchUp = getBackfillPages(subscriptionId) === 0;
-    const seed = options.seedMessages ?? [];
-    const scan = await scanSubscriptionNow(subscriptionId, {
-      queueMissing: options.queueMissing ?? true,
-      fromLatest: true,
-      backfillPages: options.backfillPages ?? (firstCatchUp ? qqWatchBackfillPages() : 1),
-      // Search hits seed this scan: they are ingested and queued immediately,
-      // and the 100-page catch-up is skipped (slice 4).
-      ...(seed.length > 0 ? { seedMessages: seed } : {}),
-    });
-    return { scan, error: null };
-  } catch (error) {
-    return { scan: null, error: errorSummary(error) };
-  }
-}
-
 /* ------------------------------------------------------------ watch flow */
-
-/* ------------------------------------------------------ media type / metadata */
-
-const DEFAULT_METADATA_BIND_WAIT_MS = 8_000;
-const MAX_METADATA_BIND_WAIT_MS = 60_000;
-
-type DramaMediaType = 'tv' | 'variety' | 'movie' | 'unknown';
-
-/**
- * Metadata enrichment for a newly created drama, mirroring the web
- * `POST /api/dramas` path. Returns the queue promise so the watch flow can wait a
- * bounded time for the movie/tv classification; synchronous failures (queue
- * module unavailable/misconfigured) resolve to `null` instead of throwing.
- */
-function enqueueMetadataForNewDrama(dramaId: number): Promise<unknown> | null {
-  try {
-    return enqueueDramaMetadata(dramaId).catch(() => undefined);
-  } catch {
-    /* background enrichment must never affect the reply path */
-    return null;
-  }
-}
-
-/** Bounded metadata wait; overridable for tests (QQ_METADATA_WAIT_MS). */
-function metadataBindWaitMs(): number {
-  const raw = process.env.QQ_METADATA_WAIT_MS;
-  // `Number('')` is 0 — an unset/blank variable must fall back to the default.
-  if (raw === undefined || raw.trim() === '') return DEFAULT_METADATA_BIND_WAIT_MS;
-  const value = Number(raw);
-  if (!Number.isFinite(value) || value < 0) return DEFAULT_METADATA_BIND_WAIT_MS;
-  return Math.min(MAX_METADATA_BIND_WAIT_MS, Math.trunc(value));
-}
-
-/**
- * Wait at most `QQ_METADATA_WAIT_MS` (default 8s) for metadata before binding.
- * A timeout, provider failure or disabled queue simply continues immediately.
- */
-async function waitForMetadataBeforeBind(promise: Promise<unknown> | null): Promise<void> {
-  if (!promise) return;
-  const waitMs = metadataBindWaitMs();
-  if (waitMs <= 0) return;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  try {
-    await Promise.race([
-      promise.catch(() => undefined),
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, waitMs);
-        timer.unref?.();
-      }),
-    ]);
-  } finally {
-    if (timer !== null) clearTimeout(timer);
-  }
-}
-
-/** Read `dramas.media_type` (read-only); absent/legacy values mean unknown. */
-function readDramaMediaType(dramaId: number): DramaMediaType {
-  const row = get<{ media_type: string | null }>(
-    'SELECT media_type FROM dramas WHERE id = ?',
-    dramaId,
-  );
-  const value = row?.media_type;
-  return value === 'movie'
-    ? 'movie'
-    : value === 'variety'
-      ? 'variety'
-      : value === 'tv'
-        ? 'tv'
-        : 'unknown';
-}
-
-function mediaTypeLabel(mediaType: 'tv' | 'variety' | 'movie'): string {
-  if (mediaType === 'movie') return '电影';
-  if (mediaType === 'variety') return '综艺节目';
-  return '电视剧';
-}
-
-/**
- * Persist an auto-detected media type only while the drama is still `unknown`
- * (CAS: a concurrent/user-set tv/movie is never overwritten). Audited so the
- * inference can be reviewed later.
- */
-function backfillInferredMediaType(
-  dramaId: number,
-  inferred: 'tv' | 'variety' | 'movie',
-  bind: BindResult,
-): boolean {
-  try {
-    const updated = run(
-      `UPDATE dramas SET media_type = ?, updated_at = ? WHERE id = ? AND media_type = 'unknown'`,
-      inferred,
-      nowIso(),
-      dramaId,
-    );
-    if (updated.changes === 0) return false;
-    recordEvent({
-      category: 'metadata',
-      refType: 'drama',
-      refId: dramaId,
-      message: `根据来源资源自动识别媒体类型：${mediaTypeLabel(inferred)}`,
-      data: {
-        dramaId,
-        inferred,
-        sourceTitle: bind.sourceTitle,
-        examples: bind.movieHints.flatMap((hint) => hint.examples).slice(0, 3),
-      },
-    });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function bindInputForDrama(
-  drama: { id: number; title: string; aliases: string[]; totalEpisodes: number | null },
-  mediaType: DramaMediaType,
-  settings: ReturnType<typeof getSettings>,
-): BindInput {
-  return {
-    dramaTitle: drama.title,
-    aliases: drama.aliases,
-    totalEpisodes: drama.totalEpisodes,
-    defaultSourceId: settings.qqDefaultSourceId,
-    preferredQuality: settings.qqDefaultQuality as Quality,
-    otherDramaTitles: otherDramaTitles(drama.id),
-    mediaType,
-  };
-}
-
-function bindInputForNewTitle(
-  title: string,
-  mediaType: DramaMediaType,
-  settings: ReturnType<typeof getSettings>,
-): BindInput {
-  return {
-    dramaTitle: title,
-    aliases: [],
-    totalEpisodes: null,
-    defaultSourceId: settings.qqDefaultSourceId,
-    preferredQuality: settings.qqDefaultQuality as Quality,
-    otherDramaTitles: [],
-    mediaType,
-  };
-}
-
-/** Which rule set produced a bind hit (`unknown` when nothing was inferred). */
-function bindMediaType(bind: BindResult): DramaMediaType {
-  return bind.inferredMediaType ?? 'unknown';
-}
 
 /**
  * Re-run search-first discovery against an existing subscription's source. Used
@@ -1408,99 +1056,7 @@ async function searchSeedForExistingSource(
   }
 }
 
-/**
- * No-resource reply. ADR 0004: a watch that finds 0 resources must not create a
- * drama/subscription/task, so the wording says "没找到" instead of "已经记下".
- */
-function buildNoMatchLines(
-  title: string,
-  scannedCount: number,
-  failedCount: number,
-  movieHintCount: number,
-): string[] {
-  const lines: string[] = [];
-  if (scannedCount > 0) {
-    lines.push(
-      `没找到《${title}》。我看了现有的 ${scannedCount} 个频道，暂时没找到它；可能是频道还没收录，或剧名不太一样，补充频道后再发「想看 ${title}」试试。`,
-    );
-  } else {
-    lines.push(
-      `没找到《${title}》：还没有可用的频道。请先在网页端「来源管理」添加频道，然后再发「想看 ${title}」。`,
-    );
-  }
-  if (failedCount > 0) {
-    lines.push(`其中 ${failedCount} 个频道暂时打不开，稍后我会再试。`);
-  }
-  if (movieHintCount > 0) {
-    lines.push(
-      `另外发现有 ${movieHintCount} 个没有集号的电影文件。如果《${title}》是电影，请在网页端把它的类型改成「电影」后再发一次。`,
-    );
-  }
-  return lines;
-}
-
-/* --------------------------------------- multi-source auto-pick (slice B) */
-
-/**
- * A near-tie bind (`ambiguous`) is no longer a question: `bind.candidates` is
- * already ordered by matched episodes desc → quality desc → source id asc
- * (`resultFromCandidates`), which is the user-confirmed "coverage first" rule.
- * Promote the first hit to a regular `bound` result; `candidates` keeps the
- * full ordered list for the audit trail.
- */
-function autoPickSource(bind: BindResult): BindResult {
-  const top = bind.candidates[0];
-  if (bind.status !== 'ambiguous' || top === undefined) return bind;
-  return {
-    ...bind,
-    status: 'bound',
-    sourceId: top.sourceId,
-    sourceTitle: top.sourceTitle,
-    matchedEpisodes: top.matchedEpisodes,
-    matched: top.matched,
-    sizeBlocked: top.sizeBlocked,
-    sizeBlockedMessages: top.sizeBlockedMessages,
-    bestQuality: top.bestQuality,
-    qualityFallback: top.qualityFallback,
-    matchedMessages: top.matchedMessages,
-    matchedKeywords: top.matchedKeywords,
-    search: top.search,
-    usedFallbackScan: top.usedFallbackScan,
-    candidates: bind.candidates,
-  };
-}
-
 /* ------------------------------------------- size-floor acceptance (slice C) */
-
-/** Bounded pending payload: 95 posts are fine, thousands are not. */
-const MAX_SIZE_ACCEPT_MESSAGES = 500;
-
-/** Plain JSON copy of the discovery messages (no adapter objects/functions). */
-function serializeSizeBlockedMessages(messages: WebMessage[]): WebMessage[] {
-  const seen = new Set<string>();
-  const result: WebMessage[] = [];
-  for (const message of messages) {
-    if (typeof message?.messageKey !== 'string' || seen.has(message.messageKey)) continue;
-    seen.add(message.messageKey);
-    result.push({
-      messageKey: message.messageKey,
-      link: message.link ?? null,
-      text: String(message.text ?? ''),
-      postedAt: String(message.postedAt ?? ''),
-      attachments: (message.attachments ?? []).map((attachment) => ({
-        attachmentKey: String(attachment.attachmentKey ?? ''),
-        fileName: String(attachment.fileName ?? ''),
-        sizeBytes:
-          typeof attachment.sizeBytes === 'number' && Number.isFinite(attachment.sizeBytes)
-            ? attachment.sizeBytes
-            : null,
-        mimeType: attachment.mimeType ?? null,
-      })),
-    });
-    if (result.length >= MAX_SIZE_ACCEPT_MESSAGES) break;
-  }
-  return result;
-}
 
 /** Latest size-floor question of the group, answerable for 30 minutes. */
 function findPendingSizeAccept(groupOpenId: string): QqCommandRow | null {
@@ -1526,60 +1082,6 @@ function sizeAcceptAction(raw: string): 'accept' | 'decline' | null {
   const compact = value.replace(SIZE_REPLY_EDGE_PUNCT, '').trim();
   if (SIZE_ACCEPT_EXACT.test(compact)) return 'accept';
   return null;
-}
-
-/** Source offering the most below-floor episodes (ties keep the earlier source). */
-function pickSizeBlockedCandidate(bind: BindResult): BindCandidate | null {
-  let best: BindCandidate | null = null;
-  for (const candidate of bind.candidates) {
-    if (candidate.sizeBlocked.length === 0) continue;
-    if (best === null || candidate.sizeBlocked.length > best.sizeBlocked.length) {
-      best = candidate;
-    }
-  }
-  return best;
-}
-
-function megabytesLabel(bytes: number): number {
-  return Math.max(1, Math.round(bytes / (1024 * 1024)));
-}
-
-function buildSizeFloorPrompt(
-  title: string,
-  episodes: SizeBlockedMatch[],
-  sizeFloorBytes: number,
-): string {
-  const sizes = episodes
-    .map((episode) => episode.sizeBytes)
-    .filter((size) => Number.isFinite(size) && size > 0);
-  const minMb = megabytesLabel(sizes.length > 0 ? Math.min(...sizes) : 0);
-  const maxMb = megabytesLabel(sizes.length > 0 ? Math.max(...sizes) : 0);
-  const floorMb = megabytesLabel(sizeFloorBytes);
-  return `《${title}》找到了 ${episodes.length} 集，但每集约 ${minMb}–${maxMb} MB，低于当前 ${floorMb}MB 下载下限。接受这些小文件并开始下载吗？回复「接受」或「取消」。`;
-}
-
-/** Ask before creating anything: no subscription until the user accepts. */
-async function promptSizeAccept(
-  ctx: CommandContext,
-  title: string,
-  candidate: BindCandidate,
-  dramaId: number | null = null,
-): Promise<void> {
-  const args: SizeAcceptArgs = {
-    kind: 'size_accept',
-    title,
-    sourceId: candidate.sourceId,
-    sourceTitle: candidate.sourceTitle,
-    sizeFloorBytes: minDownloadSizeBytes(),
-    dramaId,
-    episodes: candidate.sizeBlocked.map((episode) => ({ ...episode })),
-    messages: serializeSizeBlockedMessages(candidate.sizeBlockedMessages),
-  };
-  await reply(ctx, buildSizeFloorPrompt(title, args.episodes, args.sizeFloorBytes));
-  updateCommand(ctx.command.id, {
-    state: 'awaiting_size_accept',
-    pending: args,
-  });
 }
 
 /**
@@ -1700,88 +1202,33 @@ async function handleWatch(
  * after at least one source matched a resource; 0 hits stay zero-side-effect.
  */
 async function startWatchForNewTitle(ctx: CommandContext, title: string): Promise<void> {
-  const settings = ctx.settings;
-  // 1) Resource discovery against the existing pipeline, before any DB write.
-  const probeInput = bindInputForNewTitle(title, 'unknown', settings);
-  let bind = await bindSourceForDrama(probeInput);
+  await runWatchPlan(ctx, { title });
+}
 
-  const scannedCount = bind.candidates.length;
-  if (bind.status === 'no_sources') {
-    await reply(ctx, `没找到《${title}》：还没有可用的频道。请先在网页端「来源管理」添加频道，然后再发「想看 ${title}」。`);
-    updateCommand(ctx.command.id, { state: 'no_source', error: 'no_sources' });
-    return;
-  }
-  // Only below-floor matches: ask instead of saying "not found", and create no
-  // drama/subscription until the user accepts (slice C). A matched candidate
-  // always wins — that source is auto-picked without asking (slice B).
-  if (bind.matchedEpisodes === 0) {
-    const sizeBlocked = pickSizeBlockedCandidate(bind);
-    if (sizeBlocked !== null) {
-      await promptSizeAccept(ctx, title, sizeBlocked);
-      return;
-    }
-  }
-  if (bind.status === 'no_match' || bind.candidates.length === 0) {
-    const failedCount = bind.candidates.filter(
-      (candidate) => typeof candidate.scanError === 'string' && candidate.scanError !== '',
-    ).length;
-    const movieHintCount = bind.movieHints.reduce((sum, hint) => sum + hint.count, 0);
-    await reply(
-      ctx,
-      buildNoMatchLines(title, scannedCount, failedCount, movieHintCount).join('\n'),
-    );
-    updateCommand(ctx.command.id, { state: 'no_match', error: 'no_match' });
-    return;
-  }
+/**
+ * Thin adapter: one plan value → one execution → one reply. All ladder
+ * branching lives in `planWatch`; all writes live in `executeWatchPlan`.
+ */
+async function runWatchPlan(
+  ctx: CommandContext,
+  input: { title?: string; dramaId?: number },
+): Promise<void> {
+  const plan = await planWatch({ ...input, settings: ctx.settings });
+  await runWatchExecution(ctx, plan);
+}
 
-  // 2) Hits exist: now the drama may be created. Enrichment keeps its bounded
-  // wait; a metadata-classified type may require one more bind with that rule set.
-  const created = createDramaForTitle(title, 'QQ 群');
-  updateCommand(ctx.command.id, { dramaId: created.id });
-  await waitForMetadataBeforeBind(enqueueMetadataForNewDrama(created.id));
-
-  const metadataType = readDramaMediaType(created.id);
-  const hitType = bindMediaType(bind);
-  if (
-    metadataType !== 'unknown' &&
-    hitType !== 'unknown' &&
-    metadataType !== hitType
-  ) {
-    bind = await bindSourceForDrama(
-      bindInputForNewTitle(created.title, metadataType, settings),
-    );
-    if (bind.status === 'no_match' || bind.status === 'no_sources') {
-      const failedCount = bind.candidates.filter(
-        (candidate) => typeof candidate.scanError === 'string' && candidate.scanError !== '',
-      ).length;
-      const scanned = bind.candidates.length;
-      await reply(
-        ctx,
-        buildNoMatchLines(created.title, scanned, failedCount, 0).join('\n'),
-      );
-      updateCommand(ctx.command.id, { state: 'no_match', error: 'no_match' });
-      return;
-    }
-  }
-
-  const inferred =
-    bind.inferredMediaType !== null && metadataType === 'unknown'
-      ? bind.inferredMediaType
-      : null;
-  const inferredApplied =
-    inferred !== null ? backfillInferredMediaType(created.id, inferred, bind) : false;
-
-  // Near-tie source hits never ask: coverage first (see `autoPickSource`).
-  const autoPick =
-    bind.status === 'ambiguous' ? { consideredSources: bind.candidates.length } : null;
-  const picked = autoPick !== null ? autoPickSource(bind) : bind;
-  await startSubscriptionForSource(
-    ctx,
-    created.id,
-    picked,
-    inferredApplied ? inferred : null,
-    autoPick,
-  );
+async function runWatchExecution(
+  ctx: CommandContext,
+  plan: WatchPlan,
+  options: WatchExecuteOptions = {},
+): Promise<void> {
+  const watchCtx: WatchExecutionContext = {
+    commandId: ctx.command.id,
+    settings: ctx.settings,
+    updateCommand: (patch) => updateCommand(ctx.command.id, patch),
+  };
+  const execution = await executeWatchPlan(watchCtx, plan, options);
+  if (execution.reply.length > 0) await reply(ctx, execution.reply.join('\n'));
 }
 
 async function continueWatch(ctx: CommandContext, dramaId: number): Promise<void> {
@@ -1902,220 +1349,9 @@ async function continueWatch(ctx: CommandContext, dramaId: number): Promise<void
     return;
   }
 
-  // 2) Existing drama but no subscription: bind a source automatically.
-  const bindInput = bindInputForDrama(drama, mediaType, settings);
-  const bind = await bindSourceForDrama(bindInput);
-  // task-11: `unknown` dramas may have been recognized as tv/movie from the
-  // scanned resources. Persist it with a CAS update (never overrides a user-set
-  // type) and keep using this very bind result for the subscription.
-  const inferred =
-    bind.inferredMediaType !== null && mediaType === 'unknown' ? bind.inferredMediaType : null;
-  const inferredApplied =
-    inferred !== null ? backfillInferredMediaType(drama.id, inferred, bind) : false;
-
-  if (bind.status === 'no_sources') {
-    await reply(
-      ctx,
-      `没找到《${drama.title}》：还没有可用的频道。请先在网页端「来源管理」添加频道，然后再发「想看 ${drama.title}」。`,
-    );
-    updateCommand(ctx.command.id, { state: 'no_source', error: 'no_sources' });
-    return;
-  }
-  if (bind.status === 'no_match') {
-    // Only below-floor hits: ask before creating a subscription (slice C).
-    const sizeBlocked = bind.matchedEpisodes === 0 ? pickSizeBlockedCandidate(bind) : null;
-    if (sizeBlocked !== null) {
-      await promptSizeAccept(ctx, drama.title, sizeBlocked, drama.id);
-      return;
-    }
-    const scanned = bind.candidates;
-    const failed = scanned.filter(
-      (candidate) => typeof candidate.scanError === 'string' && candidate.scanError !== '',
-    );
-    // Fallback explanation for movie-only resources: the `unknown` path already
-    // scanned movie rules inside bind(); explicitly-tv dramas get one extra scan.
-    const hints =
-      bind.movieHints.length > 0
-        ? bind.movieHints
-        : mediaType === 'tv'
-          ? await scanMovieResourceHints(bindInput).catch((): MovieResourceHint[] => [])
-          : [];
-    const movieHintCount = hints.reduce((sum, hint) => sum + hint.count, 0);
-    await reply(
-      ctx,
-      buildNoMatchLines(drama.title, scanned.length, failed.length, movieHintCount).join('\n'),
-    );
-    updateCommand(ctx.command.id, { state: 'no_match', error: 'no_match' });
-    return;
-  }
-  if (bind.status === 'ambiguous') {
-    // Near-tie source hits never ask: coverage first (see `autoPickSource`).
-    await startSubscriptionForSource(
-      ctx,
-      drama.id,
-      autoPickSource(bind),
-      inferredApplied ? inferred : null,
-      { consideredSources: bind.candidates.length },
-    );
-    return;
-  }
-
-  await startSubscriptionForSource(ctx, drama.id, bind, inferredApplied ? inferred : null);
-}
-
-async function startSubscriptionForSource(
-  ctx: CommandContext,
-  dramaId: number,
-  bind: BindResult,
-  inferredMediaType: 'tv' | 'variety' | 'movie' | null = null,
-  autoPick: { consideredSources: number } | null = null,
-): Promise<void> {
-  let drama = getDramaById(dramaId);
-  const settings = ctx.settings;
-  if (bind.status !== 'bound' || typeof bind.sourceId !== 'number') {
-    // ADR 0004: no matched resources means no subscription.
-    await reply(ctx, `没找到《${drama.title}》可以下载的资源，暂时不建追剧。`);
-    updateCommand(ctx.command.id, { state: 'no_match', error: 'no_match' });
-    return;
-  }
-  // A real search hit may only be findable through a translated/original title.
-  // Persist those keywords as drama aliases *before* the subscription rule and
-  // the seed scan: the scheduler's title gate reads title+aliases only, so
-  // without this the seeded messages (and future translated posts) are excluded.
-  drama = persistSearchAliases(drama, bind);
-  const selected = bind.candidates.find((candidate) => candidate.sourceId === bind.sourceId);
-  // Slice 4: the keywords that produced the search hits join the subscription
-  // rule so later sweeps recognize the same posts (cap 12 to keep it bounded).
-  const keywords = uniqueKeywords([
-    drama.title,
-    ...drama.aliases,
-    ...bind.matchedKeywords,
-  ]).slice(0, 12);
-  let qualityPref: SubscriptionDTO['qualityPref'] =
-    bind.qualityFallback || selected?.qualityFallback
-      ? null
-      : (settings.qqDefaultQuality as SubscriptionDTO['qualityPref']);
-  let sub = saveSubscription(drama.id, {
-    sourceId: bind.sourceId as number,
-    include: keywords,
-    exclude: [],
-    qualityPref,
-    startEpisode: 1,
-    scheduleIntervalSeconds: settings.schedulerIntervalSeconds,
-    timezone: settings.timezone,
-    enabled: true,
-  });
-
-  // Search-first seed (slice 4): the keyword search already located the older
-  // episodes, so anchor the hourly backfill at the oldest hit and ingest those
-  // messages in the first scan. `runSubscription` then skips the 100-page
-  // first-creation catch-up and queues every discovered gap immediately.
-  const seed = seedMessagesFromBind(bind);
-  if (seed.length > 0) seedSubscriptionBackfill(sub.id, oldestNumericMessageKey(seed));
-
-  // Without a seed a new subscription may have an initial catch-up pending (up to
-  // `INITIAL_CATCHUP_PAGES` older pages). Its first scan only confirms the head:
-  // the scheduler sweep finds the older episodes and queues every task in one
-  // batch when it ends. The scan itself queues tasks when the channel already
-  // fits in the newest page (nothing older to sweep, or a search seed).
-  let { scan, error } = await scanSafely(sub.id, {
-    backfillPages: 0,
-    ...(seed.length > 0 ? { seedMessages: seed } : {}),
-  });
-  let stats = candidateStats(sub.id);
-  let fallback = bind.qualityFallback || selected?.qualityFallback || false;
-  let fallbackQuality: string | null = bind.bestQuality ?? selected?.bestQuality ?? null;
-
-  // 4K produced no candidates at scan time → rescan once without a quality
-  // preference and explain the downgrade (research §0 / task requirement).
-  // With the catch-up pending no task exists yet, so candidate matches are what
-  // proves the quality filter wrong. Movies have no episode numbers, so
-  // `stats.matched` is always 0 there and they never take this path. The seed is
-  // passed again: dropping the candidates would otherwise lose the old hits.
-  if (!fallback && !error && readDramaMediaType(drama.id) !== 'movie' && stats.matched === 0) {
-    qualityPref = null;
-    sub = saveSubscription(drama.id, subscriptionInputFrom(sub, { qualityPref: null, enabled: true }));
-    // Candidates were judged against the 4K rule; drop them so the rescan can
-    // re-evaluate the same messages without the quality filter.
-    run('DELETE FROM candidates WHERE subscription_id = ?', sub.id);
-    const rescan = await scanSafely(sub.id, {
-      backfillPages: 0,
-      ...(seed.length > 0 ? { seedMessages: seed } : {}),
-    });
-    scan = rescan.scan;
-    error = rescan.error;
-    stats = candidateStats(sub.id);
-    if (stats.matched > 0) fallback = true;
-  }
-
-  // Same catch-up hand-off as the existing-subscription path: the next tick
-  // continues any remaining backfill immediately.
-  requestImmediateScan(sub.id);
-
-  // User-visible wording stays plain: no source names, hit counts, task counts or
-  // media-type jargon (contract §5.3). Technical details live in the audit JSON.
-  const tasksCreated = scan?.tasksCreated ?? 0;
-  const catchUpRemaining = scan?.initialCatchupRemaining ?? 0;
-  const effectiveQuality = fallback ? fallbackQuality : qualityPref;
-  // Date-named variety counts 期 and names the units by date.
-  const dateMode =
-    readDramaMediaType(drama.id) === 'variety' &&
-    resolveDramaVarietyFormat(drama.id) === 'date';
-  const dateLabels = dateMode ? computeDramaCoverage(drama.id).missingDates : [];
-  const lines: string[] = [];
-  if (error) {
-    lines.push(`《${drama.title}》找到了，但刚才检查频道时出了点问题，稍后我再试。`);
-  } else if (tasksCreated > 0) {
-    lines.push(
-      dateMode && dateLabels.length > 0
-        ? `《${drama.title}》找到了，已经开始下载 ${dateLabels.join('、')} 这 ${dateLabels.length} 期（${qualityLabel(effectiveQuality)} 画质）。`
-        : `《${drama.title}》找到了，已经开始下载（${qualityLabel(effectiveQuality)} 画质）。`,
-    );
-    if (fallback) lines.push('没找到 4K，先用现有最清楚的版本下载。');
-  } else if (catchUpRemaining > 0) {
-    // First-creation sweep is still running: no task until it finishes.
-    lines.push(
-      dateMode
-        ? `《${drama.title}》找到了，正在回补更早的期数，扫完会一次性开始下载。`
-        : `《${drama.title}》找到了，正在回补更早的集数，扫完会一次性开始下载。`,
-    );
-  } else {
-    // task-19: an empty task count must reflect reality, not "maybe already done".
-    const archivedCount = countArchivedMedia(drama.id);
-    if (archivedCount > 0) {
-      lines.push(`《${drama.title}》已经下载好了，不用再下啦。`);
-    } else {
-      lines.push(`《${drama.title}》还没找到可以下载的新内容，我会继续帮你留意。`);
-    }
-    if (fallback) lines.push('没找到 4K，先用现有最清楚的版本下载。');
-  }
-  // The detected kind is user-visible in plain words (no jargon, contract §5.3).
-  if (inferredMediaType === 'variety') lines.push('已自动识别为综艺节目。');
-  if (!error && stats.needsReview > 0) {
-    lines.push(`还有 ${stats.needsReview} 条我不太确定，之后可以在网页端确认。`);
-  }
-  await reply(ctx, lines.join('\n'));
-  updateCommand(ctx.command.id, {
-    state: error ? 'scan_failed' : 'done',
-    subscriptionId: sub.id,
-    taskIds: scan?.taskIds ?? [],
-    error: error ?? null,
-    factsJson: JSON.stringify({
-      sourceId: bind.sourceId,
-      sourceTitle: bind.sourceTitle ?? null,
-      matchedEpisodes: bind.matchedEpisodes,
-      qualityPref,
-      usedDefaultSource: bind.usedDefaultSource,
-      qualityFallback: fallback,
-      fallbackQuality,
-      seedMessages: seed.length,
-      skippedCatchup: scan?.skippedCatchup ?? false,
-      ...(inferredMediaType === null ? {} : { inferredMediaType }),
-      ...(autoPick === null
-        ? {}
-        : { autoPickedSource: true, consideredSources: autoPick.consideredSources }),
-    }),
-  });
+  // 2) Existing drama but no subscription: the plan decides (the ladder lives in
+  // `planWatch`, including the size question and coverage-first auto-pick).
+  await runWatchPlan(ctx, { dramaId: drama.id });
 }
 
 /* ----------------------------------------------------------- choice flow */
@@ -2221,11 +1457,22 @@ async function handleChoose(
     },
     candidate.sourceId,
   );
-  const inferred =
-    bind.inferredMediaType !== null && mediaType === 'unknown' ? bind.inferredMediaType : null;
-  const inferredApplied =
-    inferred !== null ? backfillInferredMediaType(drama.id, inferred, bind) : false;
-  await startSubscriptionForSource(ctx, drama.id, bind, inferredApplied ? inferred : null);
+  // Same subscribe value the watch ladder produces: subscription, seed and 4K
+  // fallback are executed in one place. `inferMediaType: false` keeps the old
+  // source-choice behaviour (it never rewrote the drama's media type).
+  await runWatchExecution(
+    ctx,
+    {
+      kind: 'subscribe',
+      dramaId: drama.id,
+      title: drama.title,
+      bind,
+      seed: seedMessagesFromBind(bind),
+      reply: [],
+      autoPick: null,
+    },
+    { inferMediaType: false },
+  );
 }
 
 /* ----------------------------------------------------------- status/help */
