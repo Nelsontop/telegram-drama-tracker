@@ -7,6 +7,8 @@
  * missing field renders as a dash / empty state instead of a fake value.
  */
 
+import type { DevJobStatus } from './devStatus.ts';
+
 /* ------------------------------------------------------------------ */
 /* §1 public infrastructure                                            */
 /* ------------------------------------------------------------------ */
@@ -905,33 +907,11 @@ export interface QqGroupsResponse {
 /* §10 dev agent (QQ owner auto-development)                          */
 /* ------------------------------------------------------------------ */
 
-/** Mirrors `server/src/services/dev/types.ts` (camelCase wire shape). */
-export type DevJobStatus =
-  | 'received'
-  | 'clarifying'
-  | 'queued'
-  | 'provisioning'
-  | 'running'
-  | 'testing'
-  | 'merging'
-  | 'restarting'
-  | 'verifying'
-  | 'pushing'
-  | 'succeeded'
-  | 'push_failed'
-  | 'deploy_failed'
-  | 'branch_ready'
-  | 'blocked'
-  | 'superseded'
-  | 'cancelled'
-  | 'timed_out'
-  | 'failed'
-  | 'paused'
-  | 'rolling_back'
-  | 'rolled_back'
-  | 'rollback_failed'
-  | 'interrupted'
-  | 'deploy_interrupted';
+/**
+ * Mirrors `server/src/services/dev/types.ts` (camelCase wire shape). The union
+ * is derived from `devStatus.ts`, which owns the single list of statuses.
+ */
+export type { DevJobStatus };
 
 export interface DevBriefDTO {
   goal: string;

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { api, toApiError, type ApiError } from '../api.ts';
-import { devJobTiming, devJobTotalMs, isDevJobTerminal } from '../devTiming.ts';
+import { devJobTiming, devJobTotalMs } from '../devTiming.ts';
+import { DELETE_BLOCKED_STATUSES, isDevTerminal } from '../devStatus.ts';
 import { formatDateTime, formatDuration, formatRelative } from '../format.ts';
 import { useDebouncedValue, useFlash, useNow } from '../hooks.ts';
 import { devJobStatusMeta } from '../labels.ts';
@@ -36,21 +37,6 @@ const POLL_MS = 5000;
 const LOG_POLL_MS = 3000;
 const TABLE_COLUMNS = 8;
 const SKELETON_ROWS = 4;
-
-/** Statuses a worker/finalizer still owns; deleting them is refused by the API. */
-const DELETE_BLOCKED = new Set([
-  'provisioning',
-  'running',
-  'testing',
-  'merging',
-  'restarting',
-  'verifying',
-  'pushing',
-  'rolling_back',
-  'push_failed',
-  'rollback_failed',
-  'deploy_interrupted',
-]);
 
 interface JobForm {
   title: string;
@@ -90,7 +76,7 @@ export function DevTasksPage() {
   const [menuFor, setMenuFor] = useState<number | null>(null);
   const { flash, showFlash } = useFlash();
   // Tick only while a visible job is live so finished rows stay static.
-  const now = useNow(jobs.some((job) => !isDevJobTerminal(job.status)));
+  const now = useNow(jobs.some((job) => !isDevTerminal(job.status)));
 
   useEffect(() => {
     setPage(0);
@@ -576,7 +562,7 @@ function DevRowActions({
   const menuId = `dev-actions-${job.id}`;
   const canPause = job.status === 'running';
   const canRetry = job.status === 'failed' || job.status === 'paused';
-  const canDelete = !DELETE_BLOCKED.has(job.status);
+  const canDelete = !DELETE_BLOCKED_STATUSES.includes(job.status);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -706,7 +692,7 @@ function DevLogSheet({ job, onClose }: { job: DevJobDTO | null; onClose: () => v
   const activeJobRef = useRef<number | null>(null);
   const requestSeqRef = useRef(0);
   const detailSeqRef = useRef(0);
-  const now = useNow(jobId !== null && job !== null && !isDevJobTerminal(job.status));
+  const now = useNow(jobId !== null && job !== null && !isDevTerminal(job.status));
 
   const poll = useCallback(
     async (mode: 'initial' | 'manual' | 'auto') => {
@@ -772,7 +758,7 @@ function DevLogSheet({ job, onClose }: { job: DevJobDTO | null; onClose: () => v
     setSnapshot(null);
     setDetail(null);
     setError(null);
-    setAutoRefresh(job !== null && !isDevJobTerminal(job.status));
+    setAutoRefresh(job !== null && !isDevTerminal(job.status));
     void poll('initial');
     void loadDetail();
     return () => {

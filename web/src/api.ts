@@ -76,6 +76,7 @@ import type {
   TelegramQr,
   TelegramStatusResponse,
 } from './types.ts';
+import { DEV_JOB_STATUSES } from './devStatus.ts';
 
 export class ApiError extends Error {
   readonly status: number;
@@ -1122,33 +1123,7 @@ async function testQqLlmIntent(payload: QqLlmTestPayload): Promise<QqLlmTestResp
 /* §10 dev agent                                                      */
 /* ------------------------------------------------------------------ */
 
-const DEV_JOB_STATUS_SET = new Set<string>([
-  'received',
-  'clarifying',
-  'queued',
-  'provisioning',
-  'running',
-  'testing',
-  'merging',
-  'restarting',
-  'verifying',
-  'pushing',
-  'succeeded',
-  'push_failed',
-  'deploy_failed',
-  'branch_ready',
-  'blocked',
-  'superseded',
-  'cancelled',
-  'timed_out',
-  'failed',
-  'paused',
-  'rolling_back',
-  'rolled_back',
-  'rollback_failed',
-  'interrupted',
-  'deploy_interrupted',
-]);
+const DEV_JOB_STATUS_SET = new Set<string>(DEV_JOB_STATUSES);
 
 function normaliseDevStatus(value: unknown): DevJobStatus {
   return typeof value === 'string' && DEV_JOB_STATUS_SET.has(value)

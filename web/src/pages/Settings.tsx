@@ -3,7 +3,8 @@ import { api, toApiError } from '../api.ts';
 import { formatBytes, formatInterval, formatRelative, formatUptime, qualityOptionLabel } from '../format.ts';
 import { useAsyncData, useFlash } from '../hooks.ts';
 import { useSession } from '../session.ts';
-import type { Tone } from '../labels.ts';
+import { devJobStatusMeta, type Tone } from '../labels.ts';
+import { DEV_ACTIVE_STATUSES } from '../devStatus.ts';
 import type {
   AppSettings,
   DevBriefDTO,
@@ -1243,55 +1244,6 @@ function SystemAlertsCard() {
 /* Dev agent card (QQ owner auto-development)                          */
 /* ------------------------------------------------------------------ */
 
-const DEV_JOB_STATUS_META: Record<string, { label: string; tone: Tone }> = {
-  received: { label: '已收到', tone: 'blue' },
-  clarifying: { label: '澄清中', tone: 'orange' },
-  queued: { label: '排队中', tone: 'blue' },
-  provisioning: { label: '准备中', tone: 'blue' },
-  running: { label: '执行中', tone: 'blue' },
-  testing: { label: '验收中', tone: 'blue' },
-  merging: { label: '合并中', tone: 'orange' },
-  restarting: { label: '重启中', tone: 'orange' },
-  verifying: { label: '校验中', tone: 'orange' },
-  pushing: { label: '推送中', tone: 'orange' },
-  succeeded: { label: '已上线', tone: 'green' },
-  branch_ready: { label: '分支就绪', tone: 'green' },
-  push_failed: { label: '推送失败', tone: 'red' },
-  deploy_failed: { label: '部署失败', tone: 'red' },
-  blocked: { label: '已阻塞', tone: 'orange' },
-  superseded: { label: '已过期', tone: 'gray' },
-  cancelled: { label: '已取消', tone: 'gray' },
-  timed_out: { label: '已超时', tone: 'orange' },
-  failed: { label: '失败', tone: 'red' },
-  paused: { label: '已暂停', tone: 'orange' },
-  rolling_back: { label: '回滚中', tone: 'orange' },
-  rolled_back: { label: '已回滚', tone: 'orange' },
-  rollback_failed: { label: '回滚失败', tone: 'red' },
-  interrupted: { label: '已中断', tone: 'orange' },
-  deploy_interrupted: { label: '部署中断', tone: 'red' },
-};
-
-/** Mirrors DEV_ACTIVE_STATUSES in server/src/services/dev/types.ts. */
-const DEV_ACTIVE_STATUSES = new Set<string>([
-  'received',
-  'clarifying',
-  'queued',
-  'provisioning',
-  'running',
-  'testing',
-  'merging',
-  'restarting',
-  'verifying',
-  'pushing',
-  'rolling_back',
-  'interrupted',
-  'deploy_interrupted',
-]);
-
-function devStatusMeta(status?: string | null): { label: string; tone: Tone } {
-  return DEV_JOB_STATUS_META[status ?? ''] ?? { label: status ?? '未知', tone: 'gray' };
-}
-
 const DEV_BRIEF_FIELDS: ReadonlyArray<{ key: keyof DevBriefDTO; label: string }> = [
   { key: 'goal', label: '目标' },
   { key: 'current', label: '现状' },
@@ -1669,7 +1621,7 @@ function DevAgentCard() {
                 <div className="qq-command-head">
                   <span className="qq-command-time">#{job.id}</span>
                   <span className="qq-command-badges">
-                    <Pill meta={devStatusMeta(job.status)} dot={false} />
+                    <Pill meta={devJobStatusMeta(job.status)} dot={false} />
                     {job.risk ? (
                       <Pill
                         meta={{ label: job.risk, tone: job.risk === 'high' ? 'red' : 'gray' }}
@@ -1689,7 +1641,7 @@ function DevAgentCard() {
                   <Button size="sm" variant="secondary" onClick={() => void openDetail(job.id)}>
                     查看
                   </Button>
-                  {DEV_ACTIVE_STATUSES.has(job.status) ? (
+                  {DEV_ACTIVE_STATUSES.includes(job.status) ? (
                     <Button
                       size="sm"
                       variant="destructive"
@@ -1722,7 +1674,7 @@ function DevAgentCard() {
         ) : detail ? (
           <div className="form-grid">
             <div className="qq-status-line">
-              <Pill meta={devStatusMeta(detail.job.status)} dot={false} />
+              <Pill meta={devJobStatusMeta(detail.job.status)} dot={false} />
               <span className="mono">{detail.job.branch || '未创建分支'}</span>
               <span>更新 {formatRelative(detail.job.updatedAt || detail.job.createdAt)}</span>
               {detail.job.verifyLevel ? <span>验收 {detail.job.verifyLevel}</span> : null}

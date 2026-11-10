@@ -1,24 +1,5 @@
-import type { DevJobDTO, DevJobEventDTO, DevJobStatus } from './types.ts';
-
-/** Mirrors server `DEV_TERMINAL_STATUSES`; live durations stop advancing here. */
-export const DEV_TERMINAL_STATUSES: ReadonlySet<DevJobStatus> = new Set<DevJobStatus>([
-  'succeeded',
-  'push_failed',
-  'deploy_failed',
-  'branch_ready',
-  'blocked',
-  'superseded',
-  'cancelled',
-  'timed_out',
-  'failed',
-  'paused',
-  'rolled_back',
-  'rollback_failed',
-]);
-
-export function isDevJobTerminal(status: DevJobStatus): boolean {
-  return DEV_TERMINAL_STATUSES.has(status);
-}
+import { isDevTerminal } from './devStatus.ts';
+import type { DevJobDTO, DevJobEventDTO } from './types.ts';
 
 export type DevStageKey = 'analysis' | 'execution' | 'verification' | 'merge';
 
@@ -78,7 +59,7 @@ function jobStart(job: DevJobDTO, events: readonly DevJobEventDTO[]): number | n
 function jobEnd(job: DevJobDTO, events: readonly DevJobEventDTO[], now: number): number {
   const finished = parseTime(job.finishedAt);
   if (finished !== null) return finished;
-  if (isDevJobTerminal(job.status)) {
+  if (isDevTerminal(job.status)) {
     return parseTime(job.updatedAt) ?? lastEventAt(events) ?? now;
   }
   return now;

@@ -63,7 +63,13 @@ const RETRYABLE_STATES = new Set([
   'retry_scheduled',
 ]);
 /** The server only allows deleting tasks that reached a terminal state. */
-const DELETABLE_STATES = new Set(['completed', 'failed', 'cancelled', 'needs_review']);
+const DELETABLE_STATES = new Set([
+  'completed',
+  'failed',
+  'cancelled',
+  'needs_review',
+  'awaiting_manual',
+]);
 
 const POSTER_GRADIENTS = [
   'linear-gradient(150deg, #0a84ff, #5e5ce6)',
