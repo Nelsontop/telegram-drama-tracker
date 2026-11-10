@@ -18,6 +18,10 @@
  *
  * Liveness rule (the ONE rule): a task owns its unit unless it is `cancelled`
  * or a scan-retryable terminal row (`failed`, `needs_review(media_invalid)`).
+ *
+ * Availability is not decided here either: "do we already have this unit?" is
+ * `units.alreadyHave()` (ADR 0007), and this module only decides what to do
+ * with that answer (`already_archived`).
  * Everything that differs between the three call sites now lives in options:
  *
  *  - `mode: 'scheduled'` — subscription-driven scans (automated or manual):
@@ -35,10 +39,9 @@ import { recordEvent } from '../events.ts';
 import { normalizeSegmentIndex } from './archive.ts';
 import { subscriptionFallbackEpisodes } from './catalog.ts';
 import {
+  alreadyHave,
   archivedSegmentsByUnit,
-  hasSegmentMedia,
   identify,
-  isUnitCovered,
   unitKey,
 } from './units.ts';
 import {
@@ -391,16 +394,6 @@ export function rebuildFailedTaskOrEscalate(
 }
 
 /* ------------------------------------------------------- unit read helpers */
-
-/**
- * `true` when a usable media row exists for exactly this segment (a merge
- * product answers for segment 1). The projection — including the merge folding —
- * lives in `./units.ts`; this name stays exported because the scheduler and the
- * fallback logic call it.
- */
-export function hasMedia(dramaId: number, season: number, episode: number, segment = 1): boolean {
-  return hasSegmentMedia(dramaId, season, episode, segment);
-}
 
 /**
  * The one liveness rule: `failed` / `needs_review(media_invalid)` do not own
@@ -896,9 +889,15 @@ function requestScheduledUnit(
   });
 
   if (options.create) {
-    const archived =
-      hasMedia(drama.id, season, episode, segment) ||
-      isUnitCovered({ dramaId: drama.id, season, episode });
+    // ADR 0007: one availability answer for the whole system. A unit whose only
+    // media rows are `missing` is not "already archived" — it may be re-queued.
+    const archived = alreadyHave({
+      dramaId: drama.id,
+      mediaType: drama.media_type ?? 'tv',
+      season,
+      episode,
+      segment,
+    });
     if (archived) {
       block(outcome, entry, 'already_archived');
       return;
@@ -1026,8 +1025,13 @@ function requestManualUnit(
   const { season, episode } = entry;
 
   if (
-    hasMedia(drama.id, season, episode, entry.segment) ||
-    isUnitCovered({ dramaId: drama.id, season, episode })
+    alreadyHave({
+      dramaId: drama.id,
+      mediaType: drama.media_type ?? 'tv',
+      season,
+      episode,
+      segment: entry.segment,
+    })
   ) {
     block(outcome, entry, 'already_archived');
     return;
@@ -1131,14 +1135,6 @@ export function requestUnits(
 
 /* ------------------------------------------------------------- requestMovie */
 
-function hasMovieMedia(dramaId: number): boolean {
-  const row = get<{ n: number }>(
-    'SELECT COUNT(*) AS n FROM media_files WHERE drama_id = ?',
-    dramaId,
-  );
-  return Number(row?.n ?? 0) > 0;
-}
-
 /** Live movie task under the one liveness rule (`failed`/`cancelled` do not own). */
 function liveMovieTask(dramaId: number): TaskRow | undefined {
   const rows = all<TaskRow>(
@@ -1169,7 +1165,7 @@ export function requestMovie(
   const entry = newEntry(unit);
   outcome.units.push(entry);
 
-  if (hasMovieMedia(drama.id)) {
+  if (alreadyHave({ dramaId: drama.id, mediaType: 'movie' })) {
     block(outcome, entry, 'already_archived');
     return outcome;
   }

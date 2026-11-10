@@ -28,14 +28,11 @@ import {
 import { ensureEpisode, type CandidateRow, type DramaRow } from '../src/services/download.ts';
 import type { MatchDecision } from '../src/services/matcher.ts';
 import { missingUnits } from '../src/services/queueing.ts';
-import {
-  hasArchivedEpisode,
-  unitSegmentDemand,
-  type SubscriptionRow,
-} from '../src/services/scheduler.ts';
+import { unitSegmentDemand, type SubscriptionRow } from '../src/services/scheduler.ts';
 import { updateSettings } from '../src/services/settings.ts';
 import { createTestApp } from '../src/testing/harness.ts';
 import {
+  alreadyHave,
   archivedSegments,
   archivedSegmentsByUnit,
   completeEpisodes,
@@ -514,6 +511,82 @@ test('85: 合并态媒体标 missing 时不覆盖任何分段', async () => {
   }
 });
 
+/* ------------------------------------------------------------ alreadyHave */
+
+test('85: alreadyHave — tv 已入库为 true，只有 missing 行时为 false', async () => {
+  const scene = await createScene({ totalEpisodes: 3, airedEpisodes: 3 });
+  try {
+    const tv = (episode: number, segment?: number | null) =>
+      alreadyHave({ dramaId: scene.dramaId, mediaType: 'tv', season: 1, episode, segment });
+
+    // Nothing archived yet.
+    assert.equal(tv(1), false);
+
+    scene.addMedia({ episode: 1, segment: 1 });
+    assert.equal(tv(1), true, 'a usable media row answers for the unit');
+
+    // ADR 0007: the single-row `missing` case is *not* had — this is the fix.
+    scene.addMedia({ episode: 2, segment: 1, verifyState: 'missing' });
+    assert.equal(tv(2), false, 'a missing-state row is audit evidence, not availability');
+    assert.equal(tv(2, 1), false);
+
+    // …and it becomes had again as soon as a usable row lands.
+    scene.addMedia({ episode: 2, segment: 1 });
+    assert.equal(tv(2), true);
+  } finally {
+    await scene.close();
+  }
+});
+
+test('85: alreadyHave — 电影只看可用媒体行，与集号/分段无关', async () => {
+  const scene = await createScene({ mediaType: 'movie' });
+  try {
+    const movie = () => alreadyHave({ dramaId: scene.dramaId, mediaType: 'movie' });
+
+    assert.equal(movie(), false, 'no media at all');
+    // A missing row must not answer "already archived" (ADR 0006/0007).
+    scene.addMedia({ episode: 1, segment: 1, verifyState: 'missing' });
+    assert.equal(movie(), false, 'only a missing row');
+    // No season/episode/segment input is involved: one usable row is enough.
+    scene.addMedia({ episode: 1, segment: 1 });
+    assert.equal(movie(), true);
+  } finally {
+    await scene.close();
+  }
+});
+
+test('85: alreadyHave — 部分分段仍可补，合并产物覆盖 1..N', async () => {
+  const scene = await createScene({ mediaType: 'variety', totalEpisodes: 2, airedEpisodes: 2 });
+  try {
+    const variety = (episode: number, segment?: number | null) =>
+      alreadyHave({ dramaId: scene.dramaId, mediaType: 'variety', season: 1, episode, segment });
+
+    // Episode 1: seg1 archived only → the 期 is had per segment, not as a whole.
+    for (const segment of [1, 2]) scene.addCandidate({ episode: 1, segment });
+    scene.addMedia({ episode: 1, segment: 1 });
+    assert.equal(variety(1, 1), true);
+    assert.equal(variety(1, 2), false, 'the unarchived segment is still downloadable');
+    assert.equal(variety(1), true, 'segment defaults to 1');
+    assert.equal(isUnitCovered({ dramaId: scene.dramaId, season: 1, episode: 1 }), false);
+
+    // Episode 2: a merge product covering 1..3 (no segment rows left).
+    for (const segment of [1, 2, 3]) scene.addCandidate({ episode: 2, segment });
+    scene.addMedia({ episode: 2, mergedCount: 3 });
+    assert.equal(variety(2, 1), true, 'a merge product answers for segment 1');
+    assert.equal(variety(2, 2), true, 'and the unit coverage folds 1..N in');
+    assert.equal(variety(2, 3), true);
+
+    // Episode 3: the merge stops at segment 2 of 3 → the unit is not covered.
+    for (const segment of [1, 2, 3]) scene.addCandidate({ episode: 3, segment });
+    scene.addMedia({ episode: 3, mergedCount: 2 });
+    assert.equal(variety(3, 1), true, 'the merge still answers for segment 1');
+    assert.equal(variety(3, 2), false, 'neither a segment row nor a complete unit');
+    assert.equal(variety(3, 3), false);
+  } finally {
+    await scene.close();
+  }
+});
+
 /* -------------------------------------------------- coverage ↔ queueing */
 
 test('85: coverage 与 queueing.missingUnits 在同一 fixture 上一致', async () => {
@@ -621,10 +694,8 @@ test('85: expected 的订阅维度——订阅只看自己的候选，coverage �
     scene.addMedia({ episode: 1, segment: 1 });
     scene.addMedia({ episode: 1, segment: 2 });
     assert.equal(isUnitArchived(scene.dramaId, 1, 1), false, 'seg3 (fallback) still missing');
-    assert.equal(hasArchivedEpisode(scene.dramaId, 1, 1), false);
     scene.addMedia({ episode: 1, segment: 3 });
     assert.equal(isUnitArchived(scene.dramaId, 1, 1), true);
-    assert.equal(hasArchivedEpisode(scene.dramaId, 1, 1), true);
   } finally {
     await scene.close();
   }
@@ -650,10 +721,6 @@ test('85: 委派壳与投影同源（queryUnitSegmentState / isUnitArchived / un
     assert.deepEqual(unitSegmentDemand(scene.subscriptionId, scene.dramaId, 1, 1), state);
     assert.equal(
       isUnitArchived(scene.dramaId, 1, 1),
-      isUnitCovered({ dramaId: scene.dramaId, season: 1, episode: 1 }),
-    );
-    assert.equal(
-      hasArchivedEpisode(scene.dramaId, 1, 1),
       isUnitCovered({ dramaId: scene.dramaId, season: 1, episode: 1 }),
     );
     assert.deepEqual(queryArchivedEpisodeNumbers(scene.dramaId), [2]);

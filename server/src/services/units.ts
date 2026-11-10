@@ -21,6 +21,9 @@
  *  - `unitState()` / `isUnitCovered()` — single-unit reads.
  *  - `archivedSegmentsByUnit()` — per-drama archived map for the read half of
  *    queueing (one grouped query, merges folded in).
+ *  - `alreadyHave()` — the one answer to "do we already have this unit?"
+ *    (ADR 0007). Policy (may this become a task, and why not) stays in
+ *    `queueing.ts`; this module only answers the fact.
  *
  * Rules (unchanged from the code this replaced):
  *  - archived means `media_files.verify_state <> 'missing'`; a row flagged
@@ -435,6 +438,54 @@ export function hasSegmentMedia(
     normalized,
   );
   return Number(row?.n ?? 0) > 0;
+}
+
+/* ---------------------------------------------------------- availability */
+
+export interface AlreadyHaveInput {
+  dramaId: number;
+  /**
+   * `dramas.media_type`. Exactly `'movie'` is the single-resource path; every
+   * other value (tv / variety / unknown) is episodic. Deliberately required,
+   * not looked up: callers already hold the drama row, and a hidden read would
+   * make the fact depend on a second table.
+   */
+  mediaType: 'tv' | 'movie' | 'variety' | string;
+  season?: number | null;
+  episode?: number | null;
+  /** Split-期 segment (defaults to 1). Ignored for a movie. */
+  segment?: number | null;
+}
+
+/**
+ * The one answer to "do we already have this unit?" (ADR 0007).
+ *
+ *  - movie: a single resource, so any usable `media_files` row of the drama
+ *    answers for it — no episode/segment requirement (ADR 0006);
+ *  - episodic: this segment has usable media, or the whole unit is covered
+ *    (every expected segment archived, merge products folded in). The second
+ *    half is what makes a fully merged 期 — which has no segment rows left —
+ *    count as archived.
+ *
+ * `verify_state = 'missing'` rows are audit evidence only: a unit whose media
+ * is all `missing` is *not* had, so scan/manual/forced may download it again.
+ *
+ * Deliberately no `mode` parameter: this answers a fact. "May it become a task
+ * anyway (and why not)" is queueing policy and stays in `./queueing.ts`.
+ */
+export function alreadyHave(input: AlreadyHaveInput): boolean {
+  if (input.mediaType === 'movie') {
+    const row = get<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM media_files
+        WHERE drama_id = ? AND verify_state <> 'missing'`,
+      input.dramaId,
+    );
+    return Number(row?.n ?? 0) > 0;
+  }
+  const season = Math.trunc(input.season ?? 1);
+  const episode = Math.trunc(input.episode ?? 1);
+  if (hasSegmentMedia(input.dramaId, season, episode, input.segment ?? 1)) return true;
+  return isUnitCovered({ dramaId: input.dramaId, season, episode });
 }
 
 /** Unit keys (`${season}x${episode}`) with more than one expected segment. */

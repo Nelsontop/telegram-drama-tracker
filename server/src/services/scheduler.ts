@@ -29,7 +29,7 @@ import {
   type Quality,
 } from './matcher.ts';
 import { minDownloadSizeBytes } from './settings.ts';
-import { identify, isUnitCovered, unitState, type UnitSegmentState } from './units.ts';
+import { hasSegmentMedia, identify, unitState, type UnitSegmentState } from './units.ts';
 import {
   findDrama,
   findSource,
@@ -39,7 +39,6 @@ import {
 } from './download.ts';
 import {
   hasLiveTask,
-  hasMedia,
   missingUnits,
   pickBestCandidate,
   pickMovieCandidate,
@@ -1616,7 +1615,7 @@ function ensureFallbackSubscriptions(
   // The episode may have been filled by another source (or a manual task) while
   // this task was retrying: no fallback is needed then.
   if (
-    hasMedia(drama.id, target.season, target.episode) ||
+    hasSegmentMedia(drama.id, target.season, target.episode) ||
     hasLiveTask(drama.id, target.season, target.episode)
   ) {
     return;
@@ -1729,7 +1728,7 @@ function completeFallbackIfSatisfied(
   if (targets.length === 0) return;
   const satisfied = targets.every(
     (target) =>
-      hasMedia(drama.id, target.season, target.episode) ||
+      hasSegmentMedia(drama.id, target.season, target.episode) ||
       hasLiveTask(drama.id, target.season, target.episode),
   );
   if (!satisfied) return;
@@ -2727,11 +2726,6 @@ export function unitSegmentDemand(
   episode: number,
 ): UnitSegmentDemand {
   return unitState({ subscriptionId, dramaId, season, episode });
-}
-
-/** Complete-unit "已入库": every expected segment has a usable media row. */
-export function hasArchivedEpisode(dramaId: number, season: number, episode: number): boolean {
-  return isUnitCovered({ dramaId, season, episode });
 }
 
 /** Best matched/confirmed candidate for one episode segment (manual support). */

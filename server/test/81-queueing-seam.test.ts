@@ -619,3 +619,64 @@ test('81: requestMovie 幂等、live_task、已入库', async () => {
     await scene.close();
   }
 });
+
+/* ------------------------------------- 7. ADR 0007 at the queueing seam */
+
+/** One `media_files` row for the movie anchor (episode 1×1). */
+function addMovieMedia(dramaId: number, verifyState: string): void {
+  getDb()
+    .prepare(
+      `INSERT INTO media_files
+         (drama_id, episode_id, quality, path, size_bytes, sha256, verify_state, archived_at, created_at)
+       VALUES (?, ?, '1080p', ?, 10, 'abc', ?, ?, ?)`,
+    )
+    .run(
+      dramaId,
+      ensureEpisode(dramaId, 1, 1).id,
+      `电影-${verifyState}.mp4`,
+      verifyState,
+      nowIso(),
+      nowIso(),
+    );
+}
+
+test('81: 电影仅剩 missing 行时重新建任务，有可用行时仍是 already_archived', async () => {
+  // (a) The file disappeared: the single media row is `missing`. ADR 0007 says
+  // that is audit evidence, not availability, so the scan must rebuild a task.
+  const lost = await createScene();
+  try {
+    const { dramaId, subscriptionId, sourceId } = lost.addDrama({ mediaType: 'movie' });
+    const candidateId = lost.addCandidate({ subscriptionId, sourceId, dramaId, episode: 1 });
+    addMovieMedia(dramaId, 'missing');
+
+    const outcome = requestMovie(lost.subscription(subscriptionId), lost.drama(dramaId), {
+      mode: 'scheduled',
+      automated: true,
+    });
+    assert.equal(outcome.created, 1, 'a missing-only movie must be downloadable again');
+    assert.deepEqual(outcome.blocked, []);
+    const task = taskByKey(`subscription:${subscriptionId}:movie`);
+    assert.equal(task?.candidate_id, candidateId);
+    assert.equal(task?.state, 'queued');
+  } finally {
+    await lost.close();
+  }
+
+  // (b) The reverse: a usable row still answers already_archived (unchanged).
+  const usable = await createScene();
+  try {
+    const { dramaId, subscriptionId, sourceId } = usable.addDrama({ mediaType: 'movie' });
+    usable.addCandidate({ subscriptionId, sourceId, dramaId, episode: 1 });
+    addMovieMedia(dramaId, 'verified');
+
+    const outcome = requestMovie(usable.subscription(subscriptionId), usable.drama(dramaId), {
+      mode: 'scheduled',
+      automated: true,
+    });
+    assert.equal(outcome.created, 0);
+    assert.deepEqual(outcome.blocked.map((blocked) => blocked.reason), ['already_archived']);
+    assert.equal(taskByKey(`subscription:${subscriptionId}:movie`), undefined);
+  } finally {
+    await usable.close();
+  }
+});

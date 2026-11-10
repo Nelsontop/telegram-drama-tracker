@@ -37,7 +37,6 @@ import {
 } from '../services/download.ts';
 import {
   findSubscriptionByDrama,
-  hasArchivedEpisode,
   pickCandidateForEpisode,
   refreshCrossSourceCandidates,
   scanSubscriptionNow,
@@ -46,6 +45,7 @@ import {
   type ManualScanResult,
 } from '../services/scheduler.ts';
 import { requestUnits, type QueueUnit } from '../services/queueing.ts';
+import { alreadyHave, isUnitCovered } from '../services/units.ts';
 import { normalizeSegmentIndex } from '../services/archive.ts';
 import {
   deriveAiredBoundary,
@@ -684,11 +684,7 @@ export function register(app: FastifyInstance): void {
       if (!subscription) {
         throw errors.conflict('请先保存该剧的订阅规则（来源与匹配规则）');
       }
-      const archived = get<{ n: number }>(
-        'SELECT COUNT(*) AS n FROM media_files WHERE drama_id = ?',
-        dramaId,
-      );
-      if (Number(archived?.n ?? 0) > 0) {
+      if (alreadyHave({ dramaId, mediaType: 'movie' })) {
         throw errors.conflict('该电影已入库，无需重复下载');
       }
 
@@ -807,7 +803,7 @@ export function register(app: FastifyInstance): void {
       }
       // "Already archived" means the whole 期 is complete: a partial split-期
       // (seg1 only) must still allow the remaining segments to be downloaded.
-      if (hasArchivedEpisode(dramaId, season, episode)) {
+      if (isUnitCovered({ dramaId, season, episode })) {
         throw errors.conflict('该集已入库，无需重复下载');
       }
 

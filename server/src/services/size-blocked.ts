@@ -14,6 +14,7 @@
 import { all, get } from '../db/index.ts';
 import { minDownloadSizeBytes } from './settings.ts';
 import type { CandidateRow } from './download.ts';
+import { alreadyHave, archivedSegmentsByUnit, unitKey } from './units.ts';
 
 /** Matcher reason fragment for "below the size floor" exclusions. */
 const SIZE_FLOOR_REASON = '最小下载限制';
@@ -108,18 +109,6 @@ function episodeKey(season: number, episode: number): string {
   return `${season}:${episode}`;
 }
 
-/** Archived episode keys of a drama (movie=false path). */
-function archivedEpisodeKeys(dramaId: number): Set<string> {
-  const rows = all<{ season_number: number; episode_number: number }>(
-    `SELECT e.season_number, e.episode_number
-       FROM media_files m
-       JOIN episodes e ON e.id = m.episode_id
-      WHERE m.drama_id = ?`,
-    dramaId,
-  );
-  return new Set(rows.map((row) => episodeKey(Number(row.season_number), Number(row.episode_number))));
-}
-
 /** Episode keys that already have a live (non failed/cancelled) task. */
 function liveTaskEpisodeKeys(dramaId: number): Set<string> {
   const rows = all<{ season_number: number; episode_number: number }>(
@@ -130,14 +119,6 @@ function liveTaskEpisodeKeys(dramaId: number): Set<string> {
     dramaId,
   );
   return new Set(rows.map((row) => episodeKey(Number(row.season_number), Number(row.episode_number))));
-}
-
-function hasMovieMedia(dramaId: number): boolean {
-  const row = get<{ n: number }>(
-    'SELECT COUNT(*) AS n FROM media_files WHERE drama_id = ?',
-    dramaId,
-  );
-  return Number(row?.n ?? 0) > 0;
 }
 
 function hasLiveMovieTask(dramaId: number): boolean {
@@ -271,7 +252,14 @@ export function listSizeBlockedResources(input: {
   const rows = candidatesOfSubscription(input.dramaId, input.subscriptionId);
 
   if (drama.media_type === 'movie') {
-    if (hasMovieMedia(input.dramaId) || hasLiveMovieTask(input.dramaId)) return [];
+    // ADR 0007: a movie whose only media rows are `missing` is not had, so the
+    // rescue list still offers its below-floor resource.
+    if (
+      alreadyHave({ dramaId: input.dramaId, mediaType: 'movie' }) ||
+      hasLiveMovieTask(input.dramaId)
+    ) {
+      return [];
+    }
     const blocked = rows
       .filter((row) => row.episode_number === null && isBlockedBelowFloor(row, floorBytes))
       .sort(bySizeThenRecency);
@@ -282,7 +270,11 @@ export function listSizeBlockedResources(input: {
   const subscription = readSubscription(input.subscriptionId);
   const startEpisode = subscription?.start_episode ?? 1;
   const totalEpisodes = drama.total_episodes;
-  const archived = archivedEpisodeKeys(input.dramaId);
+  // One grouped query for the archived side (missing rows excluded, merge
+  // products folded in). The per-candidate answer still comes from
+  // `units.alreadyHave()` so a partial 期 keeps offering its unarchived
+  // segments instead of the whole unit being written off by one row.
+  const archivedByUnit = archivedSegmentsByUnit(input.dramaId);
   const live = liveTaskEpisodeKeys(input.dramaId);
   // Only a variety drama can have date-keyed candidates; a tv/movie row that
   // happens to carry `air_date` remains a normal episode.
@@ -309,7 +301,24 @@ export function listSizeBlockedResources(input: {
     }
     const season = seasonOf(row);
     const key = episodeKey(season, episode);
-    if (archived.has(key) || live.has(key)) continue;
+    if (live.has(key)) continue;
+    // Cheap negative: nothing usable is archived for this unit, so it cannot be
+    // "already had". Otherwise ask the one availability rule per candidate so a
+    // partial 期 still offers the segment that is actually missing (the rescued
+    // unit is re-downloaded by segment, not by whole 期).
+    if (
+      (archivedByUnit.get(unitKey(season, episode))?.size ?? 0) > 0 &&
+      alreadyHave({
+        dramaId: input.dramaId,
+        mediaType: drama.media_type ?? 'tv',
+        season,
+        episode,
+        // tv/movie rows are segment-free (`NULL` reads as segment 1).
+        segment: row.segment_index,
+      })
+    ) {
+      continue;
+    }
     if (hasQualifyingCandidate(rows, season, episode, floorBytes)) continue;
     const current = byEpisode.get(key);
     if (!current || bySizeThenRecency(row, current) < 0) byEpisode.set(key, row);
