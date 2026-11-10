@@ -2,28 +2,18 @@ import type { FastifyInstance } from 'fastify';
 import { all, get } from '../db/index.ts';
 import { errors } from '../lib/errors.ts';
 import { idParam } from '../lib/validate.ts';
-import { resolveMediaAbsolutePath } from '../services/archive.ts';
+import { resolveMediaAbsolutePath, type MediaFileRow } from '../services/archive.ts';
 
 /**
  * Library / media inventory routes (contract §5). A "group" is one drama with
  * its seasons and episodes; each episode lists all archived media files.
+ *
+ * The `media_files` row shape (segment/merge columns included) is the archive
+ * module's type; this route only projects it into the DTO, so it never declares
+ * the columns again.
  */
 
-export interface MediaFileRow {
-  id: number;
-  drama_id: number;
-  episode_id: number;
-  task_id: number | null;
-  quality: string | null;
-  path: string;
-  size_bytes: number;
-  sha256: string;
-  verify_state: string;
-  merged_at?: string | null;
-  merged_segment_count?: number | null;
-  archived_at: string;
-  created_at: string;
-}
+export type { MediaFileRow } from '../services/archive.ts';
 
 interface LibraryRow extends MediaFileRow {
   season_number: number;

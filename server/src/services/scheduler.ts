@@ -6,9 +6,7 @@ import { isAdapterError, type WebAdapter, type WebMessage } from '../adapters/ty
 import { isMaintenanceActive, type TaskDTO, type TaskRow } from './task-queue.ts';
 import {
   computeCoverage,
-  dateEpisodeKey,
   formatAirDateLabel,
-  isUnitArchived,
   resolveDramaVarietyFormat,
   syncAiredCompletion,
 } from './coverage.ts';
@@ -31,7 +29,7 @@ import {
   type Quality,
 } from './matcher.ts';
 import { minDownloadSizeBytes } from './settings.ts';
-import { normalizeSegmentIndex } from './archive.ts';
+import { identify, isUnitCovered, unitState, type UnitSegmentState } from './units.ts';
 import {
   findDrama,
   findSource,
@@ -625,13 +623,14 @@ export function ingestCandidateMessages(
   for (const entry of prepared) {
     const { message, attachment, decision } = entry;
     // Date identity (variety only): the air date + 上/下 part is the episode
-    // identity even when a 期号 is present. The synthetic key keeps 上/下 as two
-    // independent units and leaves `parsed_episode` free for audit.
+    // identity even when a 期号 is present. `units.identify` is the single owner
+    // of "date unit → season 1 + synthetic key"; the guard stays here because the
+    // ingest still persists `episode_number = NULL` for a post without a 期号
+    // (parsed_* stays an audit trail), which `identify` must not do.
     const dateIdentity = isVariety && decision.airDate !== null && decision.episodeNumber === null;
-    const seasonNumber = dateIdentity ? 1 : decision.seasonNumber;
-    const episodeNumber = dateIdentity
-      ? dateEpisodeKey(decision.airDate as string, decision.part)
-      : decision.episodeNumber;
+    const identity = dateIdentity ? identify(decision, { variety: true }) : null;
+    const seasonNumber = identity === null ? decision.seasonNumber : identity.season;
+    const episodeNumber = identity === null ? decision.episodeNumber : identity.episode;
     const reviewState = decision.verdict === 'needs_review' ? 'needs_review' : 'auto';
     // Split-期 metadata is variety-only; tv/movie keep it NULL so a stray
     // `seg1` in a TV file name never turns into multi-file semantics.
@@ -2716,13 +2715,10 @@ export function requestImmediateScan(subscriptionId: number, now: Date = new Dat
  * Expected/archived/missing segments of one 期 unit for a subscription, used by
  * the manual download route. Expected segments come from this subscription's
  * matched/confirmed candidates (no marker = 1); archived from usable media rows
- * of the drama (shared across subscriptions).
+ * of the drama (shared across subscriptions, merge products folded in). The
+ * projection itself lives in `./units.ts`.
  */
-export interface UnitSegmentDemand {
-  expected: number[];
-  archived: number[];
-  missing: number[];
-}
+export type UnitSegmentDemand = UnitSegmentState;
 
 export function unitSegmentDemand(
   subscriptionId: number,
@@ -2730,62 +2726,12 @@ export function unitSegmentDemand(
   season: number,
   episode: number,
 ): UnitSegmentDemand {
-  const expectedSet = new Set<number>();
-  for (const row of all<{ segment: number }>(
-    `SELECT DISTINCT COALESCE(segment_index, 1) AS segment
-       FROM candidates
-      WHERE subscription_id = ? AND COALESCE(season_number, 1) = ? AND episode_number = ?
-        AND (verdict = 'matched' OR review_state = 'confirmed')`,
-    subscriptionId,
-    Math.trunc(season),
-    Math.trunc(episode),
-  )) {
-    expectedSet.add(normalizeSegmentIndex(Number(row.segment)));
-  }
-  if (expectedSet.size === 0) expectedSet.add(1);
-  const archivedSet = new Set<number>();
-  for (const row of all<{ segment: number }>(
-    `SELECT DISTINCT COALESCE(m.segment_index, 1) AS segment
-       FROM media_files m
-       JOIN episodes e ON e.id = m.episode_id
-      WHERE m.drama_id = ? AND e.season_number = ? AND e.episode_number = ?
-        AND m.verify_state <> 'missing'
-        AND m.merged_at IS NULL`,
-    dramaId,
-    Math.trunc(season),
-    Math.trunc(episode),
-  )) {
-    archivedSet.add(normalizeSegmentIndex(Number(row.segment)));
-  }
-  // A merge product covers segments 1..MAX(merged_segment_count): those are
-  // archived even though their segment rows were deleted (plan §11.3).
-  const mergedRow = get<{ merged_count: number | null }>(
-    `SELECT MAX(m.merged_segment_count) AS merged_count
-       FROM media_files m
-       JOIN episodes e ON e.id = m.episode_id
-      WHERE m.drama_id = ? AND e.season_number = ? AND e.episode_number = ?
-        AND m.verify_state <> 'missing'
-        AND m.merged_at IS NOT NULL`,
-    dramaId,
-    Math.trunc(season),
-    Math.trunc(episode),
-  );
-  const mergedCountRaw = Number(mergedRow?.merged_count ?? 0);
-  const mergedCount =
-    Number.isFinite(mergedCountRaw) && mergedCountRaw > 0 ? Math.trunc(mergedCountRaw) : 0;
-  for (let segment = 1; segment <= mergedCount; segment += 1) archivedSet.add(segment);
-  const expected = [...expectedSet].sort((left, right) => left - right);
-  const archived = [...archivedSet].sort((left, right) => left - right);
-  return {
-    expected,
-    archived,
-    missing: expected.filter((segment) => !archivedSet.has(segment)),
-  };
+  return unitState({ subscriptionId, dramaId, season, episode });
 }
 
 /** Complete-unit "已入库": every expected segment has a usable media row. */
 export function hasArchivedEpisode(dramaId: number, season: number, episode: number): boolean {
-  return isUnitArchived(dramaId, season, episode);
+  return isUnitCovered({ dramaId, season, episode });
 }
 
 /** Best matched/confirmed candidate for one episode segment (manual support). */

@@ -34,7 +34,13 @@ import { all, get, run, transaction } from '../db/index.ts';
 import { recordEvent } from '../events.ts';
 import { normalizeSegmentIndex } from './archive.ts';
 import { subscriptionFallbackEpisodes } from './catalog.ts';
-import { isUnitArchived } from './coverage.ts';
+import {
+  archivedSegmentsByUnit,
+  hasSegmentMedia,
+  identify,
+  isUnitCovered,
+  unitKey,
+} from './units.ts';
 import {
   candidateRelativeTargetPath,
   ensureEpisode,
@@ -386,22 +392,14 @@ export function rebuildFailedTaskOrEscalate(
 
 /* ------------------------------------------------------- unit read helpers */
 
+/**
+ * `true` when a usable media row exists for exactly this segment (a merge
+ * product answers for segment 1). The projection — including the merge folding —
+ * lives in `./units.ts`; this name stays exported because the scheduler and the
+ * fallback logic call it.
+ */
 export function hasMedia(dramaId: number, season: number, episode: number, segment = 1): boolean {
-  const normalized = normalizeSegmentIndex(segment);
-  const row = get<{ n: number }>(
-    `SELECT COUNT(*) AS n FROM media_files m
-     JOIN episodes e ON e.id = m.episode_id
-     WHERE m.drama_id = ? AND e.season_number = ? AND e.episode_number = ?
-       AND m.verify_state <> 'missing'
-       AND (COALESCE(m.segment_index, 1) = ?
-            OR (? = 1 AND m.merged_at IS NOT NULL))`,
-    dramaId,
-    season,
-    episode,
-    normalized,
-    normalized,
-  );
-  return Number(row?.n ?? 0) > 0;
+  return hasSegmentMedia(dramaId, season, episode, segment);
 }
 
 /**
@@ -506,53 +504,10 @@ export function missingUnits(
         )
       : null;
 
-  // Archived segments of every unit of this drama in one grouped query. Merge
-  // products are NOT segment rows (plan §11.3); their coverage is read below.
-  const archivedByUnit = new Map<string, Set<number>>();
-  for (const row of all<{ season_number: number; episode_number: number; segment: number }>(
-    `SELECT e.season_number AS season_number,
-            e.episode_number AS episode_number,
-            COALESCE(m.segment_index, 1) AS segment
-       FROM media_files m
-       JOIN episodes e ON e.id = m.episode_id
-      WHERE m.drama_id = ? AND m.verify_state <> 'missing'
-        AND m.merged_at IS NULL
-      GROUP BY e.season_number, e.episode_number, COALESCE(m.segment_index, 1)`,
-    drama.id,
-  )) {
-    const key = `${Number(row.season_number)}x${Number(row.episode_number)}`;
-    let bucket = archivedByUnit.get(key);
-    if (bucket === undefined) {
-      bucket = new Set<number>();
-      archivedByUnit.set(key, bucket);
-    }
-    bucket.add(Number(row.segment));
-  }
-
-  // Merged coverage: a usable merge product covers segments `1..mergedCount`.
-  const mergedByUnit = new Map<string, number>();
-  for (const row of all<{
-    season_number: number;
-    episode_number: number;
-    merged_count: number;
-  }>(
-    `SELECT e.season_number AS season_number,
-            e.episode_number AS episode_number,
-            MAX(m.merged_segment_count) AS merged_count
-       FROM media_files m
-       JOIN episodes e ON e.id = m.episode_id
-      WHERE m.drama_id = ? AND m.verify_state <> 'missing'
-        AND m.merged_at IS NOT NULL AND m.merged_segment_count IS NOT NULL
-      GROUP BY e.season_number, e.episode_number`,
-    drama.id,
-  )) {
-    const count = Number(row.merged_count);
-    if (!Number.isFinite(count) || count <= 0) continue;
-    mergedByUnit.set(
-      `${Number(row.season_number)}x${Number(row.episode_number)}`,
-      Math.trunc(count),
-    );
-  }
+  // Archived segments of every unit of this drama in one grouped query, with
+  // merge products folded in (`units` owns the projection; a merge covers
+  // `1..merged_segment_count`, plan §11.3).
+  const archivedByUnit = archivedSegmentsByUnit(drama.id);
 
   interface CandidateUnit {
     season: number;
@@ -564,21 +519,21 @@ export function missingUnits(
   }
   const units = new Map<string, CandidateUnit>();
   for (const candidate of rows) {
-    const season = candidate.season_number ?? 1;
-    const episode = candidate.episode_number as number;
+    // Identity of the row (season/episode/date/segment) comes from the single
+    // identity entry point; date identity only applies to a variety drama, so a
+    // legacy `air_date` on a tv/movie row stays a plain episode.
+    const identity = identify(candidate, { variety: drama.media_type === 'variety' });
     // Date-named variety units (synthetic episode key) are counted by 期: they
     // skip the 集-number window/boundary/total checks entirely (plan §4).
-    // Defence in depth: only a variety drama may use date identity, so legacy /
-    // externally written `air_date` rows on a tv/movie drama stay normal episodes.
-    const isDateUnit = drama.media_type === 'variety' && candidate.air_date !== null;
-    const key = `${season}x${episode}`;
+    const isDateUnit = identity.airDate !== null;
+    const key = unitKey(identity.season, identity.episode);
     let unit = units.get(key);
     if (unit === undefined) {
       unit = {
-        season,
-        episode,
-        airDate: isDateUnit ? candidate.air_date : null,
-        part: isDateUnit ? (candidate.part ?? null) : null,
+        season: identity.season,
+        episode: identity.episode,
+        airDate: identity.airDate,
+        part: identity.part,
         isDateUnit,
         segments: new Set<number>(),
       };
@@ -586,7 +541,7 @@ export function missingUnits(
     }
     // Fallback targets are explicit episodes only; they keep the historical
     // one-task-per-episode behaviour (segment 1, no multi-segment fan-out).
-    unit.segments.add(fallbackTargets ? 1 : normalizeSegmentIndex(candidate.segment_index));
+    unit.segments.add(fallbackTargets ? 1 : identity.segment);
   }
 
   const missing: MissingEpisode[] = [];
@@ -601,10 +556,9 @@ export function missingUnits(
       if (drama.total_episodes !== null && unit.episode > drama.total_episodes) continue;
     }
     const archived = archivedByUnit.get(unitKeyValue) ?? new Set<number>();
-    const mergedCount = mergedByUnit.get(unitKeyValue) ?? 0;
     const segments = [...unit.segments].sort((left, right) => left - right);
     for (const segment of segments) {
-      if (archived.has(segment) || segment <= mergedCount) continue;
+      if (archived.has(segment)) continue;
       // Keep the historical `{season, episode}` shape for 期号/集号 gaps; date
       // units additionally carry their air date and 上/下 part. Segment 1 omits
       // the field so single-file callers keep the old object shape.
@@ -943,7 +897,8 @@ function requestScheduledUnit(
 
   if (options.create) {
     const archived =
-      hasMedia(drama.id, season, episode, segment) || isUnitArchived(drama.id, season, episode);
+      hasMedia(drama.id, season, episode, segment) ||
+      isUnitCovered({ dramaId: drama.id, season, episode });
     if (archived) {
       block(outcome, entry, 'already_archived');
       return;
@@ -1072,7 +1027,7 @@ function requestManualUnit(
 
   if (
     hasMedia(drama.id, season, episode, entry.segment) ||
-    isUnitArchived(drama.id, season, episode)
+    isUnitCovered({ dramaId: drama.id, season, episode })
   ) {
     block(outcome, entry, 'already_archived');
     return;

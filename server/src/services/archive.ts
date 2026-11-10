@@ -9,6 +9,7 @@ import { archiveExtensionFor, probeMediaFile, resolvePathUnder } from '../lib/me
 import { computeCoverage, deriveAiredBoundary, syncAiredCompletion } from './coverage.ts';
 import { replaceSubscriptionMissing } from './catalog.ts';
 import { getSettings, probeStorage } from './settings.ts';
+import { normalizeSegmentIndex } from './units.ts';
 import {
   clearTaskArchiveProgress,
   setTaskArchiveProgress,
@@ -123,16 +124,11 @@ export interface TargetPathInput {
 }
 
 /**
- * Normalise a split-期 segment to `1..99`; `null`/invalid values mean segment 1
- * (the historical single-file unit). Old rows store NULL and are read through
- * `COALESCE(segment_index, 1)`, so every caller agrees on the same default.
+ * Split-期 segment normalisation is unit identity, so `./units.ts` owns it; the
+ * name is re-exported here because the media path and its callers (queueing,
+ * media-merge, routes) import it from this module.
  */
-export function normalizeSegmentIndex(value: number | null | undefined): number {
-  const raw = Number(value);
-  if (!Number.isFinite(raw)) return 1;
-  const integer = Math.trunc(raw);
-  return integer >= 1 && integer <= 99 ? integer : 1;
-}
+export { normalizeSegmentIndex };
 
 /**
  * Plan §8 naming: `剧名 (年份)/Season 01/剧名 - S01E01 - 2160p.ext`.
