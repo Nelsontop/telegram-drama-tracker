@@ -26,7 +26,11 @@ import { recordEvent as recordAppEvent } from '../../events.ts';
 import { nowIso } from '../../lib/util.ts';
 import type { QqIncomingMessage } from '../qq/transport.ts';
 import { parseDevCommand, DEV_HELP_TEXT, type ParsedDevCommand } from '../qq/dev-command.ts';
-import { requestQqChatCompletion } from '../qq/llm.ts';
+import {
+  qqLlmFailureMessage,
+  requestQqChatCompletion,
+  type QqLlmFailure,
+} from '../qq/llm.ts';
 import { getSettings, type AppSettings } from '../settings.ts';
 import {
   answerQuestion,
@@ -336,6 +340,11 @@ interface AnalysisOutcome {
   ok: boolean;
   analysis: DevClarifyAnalysis | null;
   error: string | null;
+  /**
+   * Typed transport failure behind `error`; null for parse/schema failures,
+   * which carry a locally produced string instead.
+   */
+  failure: QqLlmFailure | null;
   /** Last raw LLM content, sanitized + bounded; null when no content arrived. */
   rawPreview: string | null;
   contentLength: number;
@@ -371,11 +380,13 @@ function failedOutcome(
   error: string,
   content: string | null,
   fallbackAllowed = true,
+  failure: QqLlmFailure | null = null,
 ): AnalysisOutcome {
   return {
     ok: false,
     analysis: null,
     error,
+    failure,
     rawPreview: content === null ? null : sanitizeRawPreview(content),
     contentLength: content === null ? 0 : content.length,
     fallbackAllowed,
@@ -399,13 +410,16 @@ async function analyzeRequirement(
     temperature: 0,
     groupOpenId,
   });
-  if (!first.ok) return failedOutcome(first.error, null, false);
+  if (!first.ok) {
+    return failedOutcome(qqLlmFailureMessage(first), null, false, first);
+  }
   const firstParse = parseAnalysisContent(first.content);
   if (firstParse.kind === 'ok' && isUsableFinalAnalysis(firstParse.analysis)) {
     return {
       ok: true,
       analysis: firstParse.analysis,
       error: null,
+      failure: null,
       rawPreview: null,
       contentLength: first.content.length,
       fallbackAllowed: true,
@@ -424,13 +438,16 @@ async function analyzeRequirement(
     temperature: 0,
     groupOpenId,
   });
-  if (!retry.ok) return failedOutcome(retry.error, first.content);
+  if (!retry.ok) {
+    return failedOutcome(qqLlmFailureMessage(retry), first.content, true, retry);
+  }
   const retryParse = parseAnalysisContent(retry.content);
   if (retryParse.kind === 'ok' && isUsableFinalAnalysis(retryParse.analysis)) {
     return {
       ok: true,
       analysis: retryParse.analysis,
       error: null,
+      failure: null,
       rawPreview: null,
       contentLength: retry.content.length,
       fallbackAllowed: true,
@@ -452,27 +469,49 @@ function buildQaContext(jobId: number): string {
 /**
  * Turn an analysis error into an actionable owner-facing reply. `canRetry` is
  * true only when a paused job exists, so `/dev 重试` is a real recovery path.
+ * Transport failures arrive typed (`QqLlmFailure`), so this switches on the
+ * shared code instead of re-decoding the error sentence; parse/schema failures
+ * keep their locally produced strings and only fall through here as `null`.
  */
-function analysisFailureReply(error: string | null, canRetry: boolean): string {
-  const value = String(error ?? '');
-  if (/LLM 未启用|未配置 API Key/.test(value)) {
-    return 'LLM 未启用或未配置 API Key，请在设置 → QQ 机器人 → 自然语言指令（LLM）中启用并配置后重试。';
-  }
-  if (/请求超时/.test(value)) {
-    return 'LLM 请求超时，请重试或调大超时时间后重试。';
-  }
-  if (/输出不是 JSON|输出不是合法 JSON|输出缺少必要字段|响应缺少内容|响应读取失败/.test(value)) {
-    return canRetry
+function analysisFailureReply(
+  error: string | null,
+  failure: QqLlmFailure | null,
+  canRetry: boolean,
+): string {
+  const formatFailure = (): string =>
+    canRetry
       ? '模型返回格式异常，任务保持暂停，可发送 /dev 重试。'
       : '模型返回格式异常，请稍后重试。';
+  const unavailable = (): string =>
+    canRetry
+      ? '开发需求分析暂不可用，任务保持暂停，可发送 /dev 重试。'
+      : '开发需求分析暂不可用，请稍后重试。';
+
+  if (failure !== null) {
+    switch (failure.code) {
+      case 'disabled':
+      case 'no_key':
+        return 'LLM 未启用或未配置 API Key，请在设置 → QQ 机器人 → 自然语言指令（LLM）中启用并配置后重试。';
+      case 'timeout':
+        return 'LLM 请求超时，请重试或调大超时时间后重试。';
+      case 'bad_body':
+      case 'no_content':
+        return formatFailure();
+      case 'network':
+        return failure.detail === 'read' ? formatFailure() : unavailable();
+      case 'http':
+        return typeof failure.status === 'number' && failure.status > 0
+          ? `LLM 接口返回 ${failure.status}，请检查配置后重试。`
+          : unavailable();
+    }
   }
-  const http = /HTTP\s*(\d{3})/.exec(value);
-  if (http) {
-    return `LLM 接口返回 ${http[1]}，请检查配置后重试。`;
+
+  // Parse/schema failures are produced locally (parseAnalysisContent).
+  const value = String(error ?? '');
+  if (/输出不是 JSON|输出不是合法 JSON|输出缺少必要字段/.test(value)) {
+    return formatFailure();
   }
-  return canRetry
-    ? '开发需求分析暂不可用，任务保持暂停，可发送 /dev 重试。'
-    : '开发需求分析暂不可用，请稍后重试。';
+  return unavailable();
 }
 
 /* ------------------------------------------------------------------ replies */
@@ -584,7 +623,7 @@ async function startBrief(
       action: 'brief',
       jobId: null,
       queued: false,
-      reply: analysisFailureReply(outcome.error, false),
+      reply: analysisFailureReply(outcome.error, outcome.failure, false),
     };
   }
 

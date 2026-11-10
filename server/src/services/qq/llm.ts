@@ -380,21 +380,31 @@ function extractJsonObject(raw: string): unknown {
 
 /**
  * Unwrap the chat-completions envelope. `choices[0].message.content` must be a
- * string, otherwise the response counts as invalid output (§3).
+ * string, otherwise the response counts as invalid output (§3). The envelope is
+ * classified (`bad_body` = not JSON at all, `no_content` = JSON without a usable
+ * content string) so callers can keep their retry decisions; both render to the
+ * same legacy sentence.
  */
-function extractMessageContent(raw: string): string | null {
+type ChatCompletionEnvelope =
+  | { kind: 'ok'; content: string }
+  | { kind: 'bad_body' }
+  | { kind: 'no_content' };
+
+function readChatCompletionContent(raw: string): ChatCompletionEnvelope {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw) as unknown;
   } catch {
-    return null;
+    return { kind: 'bad_body' };
   }
-  if (!parsed || typeof parsed !== 'object') return null;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { kind: 'bad_body' };
+  }
   const choices = (parsed as { choices?: unknown }).choices;
-  if (!Array.isArray(choices) || choices.length === 0) return null;
+  if (!Array.isArray(choices) || choices.length === 0) return { kind: 'no_content' };
   const first = choices[0] as { message?: { content?: unknown } } | null;
   const content = first?.message?.content;
-  return typeof content === 'string' ? content : null;
+  return typeof content === 'string' ? { kind: 'ok', content } : { kind: 'no_content' };
 }
 
 function buildUserMessage(text: string, pendingChoice: QqIntentInput['pendingChoice']): string {
@@ -494,44 +504,139 @@ function fallbackIntent(
   };
 }
 
-/* ------------------------------------- generic chat-completion transport helper */
+/* ------------------------------------ chat-completion transport (single path) */
 
-export interface QqChatCompletionRequest {
-  /** System prompt (versioned in code, never user data). */
-  system: string;
-  /** User message: only public, non-secret content. */
-  user: string;
-  maxTokens?: number;
-  /** Overrides the configured timeout; never exceeds `config.timeoutMs`. */
-  timeoutMs?: number;
-  temperature?: number;
-  /** Optional group context for the OpenCode Go session header. */
-  groupOpenId?: string;
+/**
+ * Typed failure vocabulary for the ONE chat-completions transport below.
+ *
+ * The project contract (docs/implementation/qq-llm-intent.md §2.4) fixes the
+ * user-facing / persisted error strings, and `QqIntent.error` is copied verbatim
+ * into `qq_commands.intent_error`. Codes therefore map 1:1 to those exact
+ * sentences — `qqLlmFailureMessage` is the only place that renders them:
+ *
+ *   disabled   → `LLM 未启用`
+ *   no_key     → `未配置 API Key`
+ *   http       → `HTTP <status>` (no status code seen → `请求失败`)
+ *   timeout    → `请求超时`
+ *   network    → `网络请求失败` (detail `read` → `响应读取失败`)
+ *   bad_body   → `响应缺少内容` (response body was not JSON)
+ *   no_content → `响应缺少内容` (JSON without `choices[0].message.content`)
+ *
+ * `bad_body`/`no_content` share one legacy sentence because the previous
+ * implementation never told them apart; the codes differ only in intent, and
+ * both are retryable. `parseQqLlmFailureMessage` is the inverse (total; the
+ * shared sentence decodes to `bad_body`), so consumers that only hold the
+ * persisted string (workflow reply wording, dev intake) can switch on a code
+ * instead of re-deriving the vocabulary with their own regexes.
+ */
+export type QqLlmFailureCode =
+  | 'disabled'
+  | 'no_key'
+  | 'http'
+  | 'timeout'
+  | 'network'
+  | 'bad_body'
+  | 'no_content';
+
+export interface QqLlmFailure {
+  code: QqLlmFailureCode;
+  /** Only for `http`: the response status, when the transport actually saw one. */
+  status?: number;
+  /** Sanitized diagnostic detail; `read` marks a response-body read failure. */
+  detail?: string;
 }
 
 export type QqChatCompletionResult =
   | { ok: true; content: string; model: string }
-  | { ok: false; error: string };
+  | ({ ok: false } & QqLlmFailure);
+
+const QQ_LLM_FAILURE_MESSAGES: Record<QqLlmFailureCode, string> = {
+  disabled: 'LLM 未启用',
+  no_key: '未配置 API Key',
+  http: '请求失败',
+  timeout: '请求超时',
+  network: '网络请求失败',
+  bad_body: '响应缺少内容',
+  no_content: '响应缺少内容',
+};
+
+/** Render a typed failure to the legacy Chinese sentence (contract §2.4). */
+export function qqLlmFailureMessage(failure: QqLlmFailure): string {
+  if (failure.code === 'http') {
+    return typeof failure.status === 'number' && failure.status > 0
+      ? `HTTP ${failure.status}`
+      : QQ_LLM_FAILURE_MESSAGES.http;
+  }
+  if (failure.code === 'network' && failure.detail === 'read') return '响应读取失败';
+  return QQ_LLM_FAILURE_MESSAGES[failure.code];
+}
+
+/** Inverse of `qqLlmFailureMessage`; null for non-transport failures. */
+export function parseQqLlmFailureMessage(message: string | null): QqLlmFailure | null {
+  const value = String(message ?? '').trim();
+  if (value === '') return null;
+  if (value === 'LLM 未启用') return { code: 'disabled' };
+  if (value === '未配置 API Key') return { code: 'no_key' };
+  if (value === '请求超时') return { code: 'timeout' };
+  if (value === '网络请求失败') return { code: 'network' };
+  if (value === '请求失败') return { code: 'http' };
+  if (value === '响应读取失败') return { code: 'network', detail: 'read' };
+  if (value === '响应缺少内容') return { code: 'bad_body' };
+  const http = /^HTTP\s*(\d{1,3})$/.exec(value);
+  if (http) return { code: 'http', status: Number(http[1]) };
+  return null;
+}
+
+export interface QqChatCompletionRequest {
+  /** System prompt (versioned in code, never user data). */
+  system?: string;
+  /** User message: only public, non-secret content. */
+  user?: string;
+  /** Explicit messages; when present they win over `system`/`user`. */
+  messages?: ReadonlyArray<{ role: 'system' | 'user'; content: string }>;
+  maxTokens?: number;
+  /** Overrides the configured timeout; clamped to 100..config.timeoutMs. */
+  timeoutMs?: number;
+  /** Response body cap; defaults to MAX_RESPONSE_CHARS (64 KB). */
+  maxChars?: number;
+  temperature?: number;
+  /** Optional group context for the OpenCode Go session header. */
+  groupOpenId?: string;
+  /**
+   * Admin "test analysis" only (`analyzeQqText(..., {forceLlm:true})`): call the
+   * provider even while `qqLlmEnabled` is false. A key is still required.
+   */
+  force?: boolean;
+}
 
 /**
- * Generic, non-throwing chat-completions request that reuses the QQ LLM config,
- * injected fetch (`setQqLlmFetchForTests`), timeout, auth headers and provider
- * session header. It returns the raw `choices[0].message.content`; each caller
- * is responsible for validating it. `analyzeQqText` keeps its own request loop
- * (retry semantics), so its behavior is unchanged.
+ * The only chat-completions request path in this module: config/credentials,
+ * injected fetch (`setQqLlmFetchForTests`), Bearer + provider headers, timeout
+ * via `AbortController`, response-body cap and typed failures. Never throws and
+ * never retries — callers own their retry policy and validate `content`.
  */
 export async function requestQqChatCompletion(
   input: QqChatCompletionRequest,
 ): Promise<QqChatCompletionResult> {
   const config = loadQqLlmConfig();
-  if (config.enabled !== true) return { ok: false, error: 'LLM 未启用' };
-  if (config.apiKey === '') return { ok: false, error: '未配置 API Key' };
+  if (config.enabled !== true && input.force !== true) return { ok: false, code: 'disabled' };
+  if (config.apiKey === '') return { ok: false, code: 'no_key' };
 
   const requestedTimeout = Number(input.timeoutMs);
   const timeoutMs = Number.isFinite(requestedTimeout)
     ? Math.max(100, Math.min(Math.trunc(requestedTimeout), config.timeoutMs))
     : config.timeoutMs;
   const groupOpenId = typeof input.groupOpenId === 'string' ? input.groupOpenId.trim() : '';
+  const messages =
+    input.messages === undefined
+      ? [
+          { role: 'system', content: String(input.system ?? '') },
+          { role: 'user', content: String(input.user ?? '') },
+        ]
+      : input.messages.map((message) => ({
+          role: message.role,
+          content: String(message.content ?? ''),
+        }));
   const body = JSON.stringify({
     model: config.model,
     temperature: Number.isFinite(Number(input.temperature)) ? Number(input.temperature) : 0,
@@ -540,10 +645,7 @@ export async function requestQqChatCompletion(
         ? Math.trunc(Number(input.maxTokens))
         : MAX_TOKENS,
     stream: false,
-    messages: [
-      { role: 'system', content: String(input.system ?? '') },
-      { role: 'user', content: String(input.user ?? '') },
-    ],
+    messages,
   });
 
   const controller = new AbortController();
@@ -569,109 +671,43 @@ export async function requestQqChatCompletion(
     });
     if (!response || response.ok !== true) {
       const status = typeof response?.status === 'number' ? response.status : 0;
-      return { ok: false, error: status > 0 ? `HTTP ${status}` : '请求失败' };
+      return status > 0 ? { ok: false, code: 'http', status } : { ok: false, code: 'http' };
     }
     let raw = '';
     try {
       raw = await response.text();
     } catch {
-      return { ok: false, error: '响应读取失败' };
+      return { ok: false, code: 'network', detail: 'read' };
     }
     if (typeof raw !== 'string') raw = '';
-    if (raw.length > MAX_RESPONSE_CHARS) raw = raw.slice(0, MAX_RESPONSE_CHARS);
-    const content = extractMessageContent(raw);
-    if (content === null) return { ok: false, error: '响应缺少内容' };
-    return { ok: true, content, model: config.model };
+    const maxChars =
+      Number.isFinite(Number(input.maxChars)) && Number(input.maxChars) > 0
+        ? Math.trunc(Number(input.maxChars))
+        : MAX_RESPONSE_CHARS;
+    if (raw.length > maxChars) raw = raw.slice(0, maxChars);
+    const envelope = readChatCompletionContent(raw);
+    if (envelope.kind === 'bad_body') return { ok: false, code: 'bad_body' };
+    if (envelope.kind === 'no_content') return { ok: false, code: 'no_content' };
+    return { ok: true, content: envelope.content, model: config.model };
   } catch (error) {
     const rawMessage = error instanceof Error ? error.message : String(error ?? '');
     const detail = sanitizeQqLlmAuditText(rawMessage, 80, [config.apiKey]) ?? '';
     const timedOut = controller.signal.aborted || /abort|timeout|timed?\s*out/i.test(detail);
-    return { ok: false, error: timedOut ? '请求超时' : '请求失败' };
+    if (timedOut) return { ok: false, code: 'timeout' };
+    // `detail` is always present so `网络请求失败` is the only rendering of
+    // `network` (and `请求失败` stays reserved for an HTTP answer without status).
+    return { ok: false, code: 'network', detail: detail === '' ? 'error' : detail };
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** Retried once by the intent analyzer: the request worked, the answer did not. */
+function isRetryableQqLlmFailure(failure: QqLlmFailure): boolean {
+  return failure.code === 'bad_body' || failure.code === 'no_content';
 }
 
 /* ----------------------------------------------------------------- analysis */
-
-type LlmAttemptOutcome =
-  | { kind: 'ok'; intent: QqIntent }
-  /** Parse/validation failure: the request itself worked, so one retry is worth it. */
-  | { kind: 'retry'; error: string }
-  /** HTTP/network/timeout failure: never retried (single failure path). */
-  | { kind: 'fatal'; error: string };
-
-/** One chat-completions request with its own timeout; sanitizes every failure. */
-async function attemptChatCompletion(
-  fetchImpl: QqLlmFetch,
-  config: QqLlmConfig,
-  body: string,
-  groupOpenId: string,
-  startedAt: number,
-): Promise<LlmAttemptOutcome> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => {
-    try {
-      controller.abort();
-    } catch {
-      /* already aborted */
-    }
-  }, config.timeoutMs);
-  try {
-    const response = await fetchImpl(chatCompletionsUrl(config.baseUrl), {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${config.apiKey}`,
-        'Content-Type': 'application/json',
-        'User-Agent': QQ_LLM_USER_AGENT,
-        ...providerHeaders(config.baseUrl, groupOpenId),
-      },
-      body,
-      signal: controller.signal,
-    });
-    if (!response || response.ok !== true) {
-      const status = typeof response?.status === 'number' ? response.status : 0;
-      return { kind: 'fatal', error: status > 0 ? `HTTP ${status}` : '请求失败' };
-    }
-    let raw = '';
-    try {
-      raw = await response.text();
-    } catch {
-      return { kind: 'fatal', error: '响应读取失败' };
-    }
-    if (typeof raw !== 'string') raw = '';
-    if (raw.length > MAX_RESPONSE_CHARS) raw = raw.slice(0, MAX_RESPONSE_CHARS);
-    const content = extractMessageContent(raw);
-    if (content === null) return { kind: 'retry', error: '响应缺少内容' };
-    const normalized = normalizeModelIntent(extractJsonObject(content));
-    if (!normalized) return { kind: 'retry', error: '输出不是合法意图' };
-    return {
-      kind: 'ok',
-      intent: {
-        kind: normalized.kind,
-        dramaTitle: normalized.dramaTitle,
-        choiceIndex: normalized.choiceIndex,
-        reason: normalized.reason,
-        source: 'llm',
-        model: config.model,
-        latencyMs: Math.max(0, Date.now() - startedAt),
-        error: null,
-      },
-    };
-  } catch (error) {
-    const rawMessage = error instanceof Error ? error.message : String(error ?? '');
-    const detail = sanitizeQqLlmAuditText(rawMessage, 80, [config.apiKey]) ?? '';
-    const timedOut = controller.signal.aborted || /abort|timeout|timed?\s*out/i.test(detail);
-    const message = timedOut
-      ? '请求超时'
-      : /fetch|network|econn|enotfound|eai_again|socket|tls/i.test(detail)
-        ? '网络请求失败'
-        : '请求失败';
-    return { kind: 'fatal', error: message };
-  } finally {
-    clearTimeout(timer);
-  }
-}
 
 /**
  * Analyze one group message. NEVER throws: disabled / unconfigured → rules,
@@ -693,37 +729,46 @@ export async function analyzeQqText(
   if (config.apiKey === '') return rulesIntentFrom(parsed);
 
   const startedAt = Date.now();
-  const body = JSON.stringify({
-    model: config.model,
-    temperature: 0,
-    max_tokens: MAX_TOKENS,
-    stream: false,
-    messages: [
-      { role: 'system', content: QQ_LLM_SYSTEM_PROMPT },
-      { role: 'user', content: buildUserMessage(text, pendingChoice) },
-    ],
-  });
-  const fetchImpl = injectedFetch ?? defaultFetch;
+  const system = QQ_LLM_SYSTEM_PROMPT;
+  const user = buildUserMessage(text, pendingChoice);
   let lastRetryError = '输出不是合法意图';
   try {
     // task-13: one extra attempt only for "request succeeded but output was not a
     // usable intent"; HTTP/network/timeout failures keep their single failure path.
     for (let attempt = 0; attempt < MAX_LLM_ATTEMPTS; attempt += 1) {
-      const outcome = await attemptChatCompletion(
-        fetchImpl,
-        config,
-        body,
+      const result = await requestQqChatCompletion({
+        system,
+        user,
+        maxTokens: MAX_TOKENS,
+        temperature: 0,
         groupOpenId,
-        startedAt,
-      );
-      if (outcome.kind === 'ok') return outcome.intent;
-      if (outcome.kind === 'fatal') {
-        return fallbackIntent(parsed, config, startedAt, outcome.error);
+        force: forceLlm,
+      });
+      if (result.ok) {
+        const normalized = normalizeModelIntent(extractJsonObject(result.content));
+        if (normalized) {
+          return {
+            kind: normalized.kind,
+            dramaTitle: normalized.dramaTitle,
+            choiceIndex: normalized.choiceIndex,
+            reason: normalized.reason,
+            source: 'llm',
+            model: result.model,
+            latencyMs: Math.max(0, Date.now() - startedAt),
+            error: null,
+          };
+        }
+        lastRetryError = '输出不是合法意图';
+        continue;
       }
-      lastRetryError = outcome.error;
+      if (!isRetryableQqLlmFailure(result)) {
+        return fallbackIntent(parsed, config, startedAt, qqLlmFailureMessage(result));
+      }
+      lastRetryError = qqLlmFailureMessage(result);
     }
     return fallbackIntent(parsed, config, startedAt, lastRetryError);
   } catch (error) {
+    // The transport never throws; this guard only protects "never throws" itself.
     const rawMessage = error instanceof Error ? error.message : String(error ?? '');
     const detail = sanitizeQqLlmAuditText(rawMessage, 80, [config.apiKey]) ?? '';
     return fallbackIntent(
@@ -976,74 +1021,21 @@ export async function composeQqUserReply(
   if (!config.enabled || config.apiKey === '') {
     return { text: template, source: 'template', error: null };
   }
-  const groupOpenId = typeof input.groupOpenId === 'string' ? input.groupOpenId.trim() : '';
-  const controller = new AbortController();
-  const timer = setTimeout(() => {
-    try {
-      controller.abort();
-    } catch {
-      /* already aborted */
-    }
-  }, config.timeoutMs);
-  const fetchImpl = injectedFetch ?? defaultFetch;
-  try {
-    const body = JSON.stringify({
-      model: config.model,
-      temperature: 0,
-      max_tokens: 200,
-      stream: false,
-      messages: [
-        { role: 'system', content: QQ_REPLY_SYSTEM_PROMPT },
-        {
-          role: 'user',
-          content: `用户原话：${String(input.text ?? '').slice(0, 200)}\n事实 JSON：${JSON.stringify(facts)}\n请直接输出给用户的回复正文。`,
-        },
-      ],
-    });
-    const response = await fetchImpl(chatCompletionsUrl(config.baseUrl), {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${config.apiKey}`,
-        'Content-Type': 'application/json',
-        'User-Agent': QQ_LLM_USER_AGENT,
-        ...providerHeaders(config.baseUrl, groupOpenId),
-      },
-      body,
-      signal: controller.signal,
-    });
-    if (!response || response.ok !== true) {
-      const status = typeof response?.status === 'number' ? response.status : 0;
-      return {
-        text: template,
-        source: 'template',
-        error: status > 0 ? `HTTP ${status}` : '请求失败',
-      };
-    }
-    let raw = '';
-    try {
-      raw = await response.text();
-    } catch {
-      return { text: template, source: 'template', error: '响应读取失败' };
-    }
-    if (raw.length > MAX_RESPONSE_CHARS) raw = raw.slice(0, MAX_RESPONSE_CHARS);
-    const content = extractMessageContent(raw);
-    const validated = content === null ? null : validateComposedReply(content, facts);
-    if (validated === null) {
-      return { text: template, source: 'template', error: '回复不合规' };
-    }
-    return { text: validated, source: 'llm', error: null };
-  } catch (error) {
-    const rawMessage = error instanceof Error ? error.message : String(error ?? '');
-    const detail = sanitizeQqLlmAuditText(rawMessage, 80, [config.apiKey]) ?? '';
-    const timedOut = controller.signal.aborted || /abort|timeout|timed?\s*out/i.test(detail);
-    return {
-      text: template,
-      source: 'template',
-      error: timedOut ? '请求超时' : '请求失败',
-    };
-  } finally {
-    clearTimeout(timer);
+  const result = await requestQqChatCompletion({
+    system: QQ_REPLY_SYSTEM_PROMPT,
+    user: `用户原话：${String(input.text ?? '').slice(0, 200)}\n事实 JSON：${JSON.stringify(facts)}\n请直接输出给用户的回复正文。`,
+    maxTokens: 200,
+    temperature: 0,
+    groupOpenId: input.groupOpenId,
+  });
+  if (!result.ok) {
+    return { text: template, source: 'template', error: qqLlmFailureMessage(result) };
   }
+  const validated = validateComposedReply(result.content, facts);
+  if (validated === null) {
+    return { text: template, source: 'template', error: '回复不合规' };
+  }
+  return { text: validated, source: 'llm', error: null };
 }
 
 /* ------------------------------------- base chat replies (help/unknown/status) */
@@ -1242,87 +1234,32 @@ export async function composeQqChatReply(
   const groupOpenId = typeof input.groupOpenId === 'string' ? input.groupOpenId.trim() : '';
   const intent = input.intent;
   const instruction = QQ_CHAT_INTENT_INSTRUCTIONS[intent] ?? QQ_CHAT_INTENT_INSTRUCTIONS.unknown;
-  const controller = new AbortController();
-  const timer = setTimeout(() => {
-    try {
-      controller.abort();
-    } catch {
-      /* already aborted */
-    }
-  }, config.timeoutMs);
-  const fetchImpl = injectedFetch ?? defaultFetch;
-  try {
-    const factsLine =
-      intent === 'status' && input.statusFacts
-        ? `\n状态事实 JSON：${JSON.stringify(input.statusFacts)}`
-        : '';
-    const body = JSON.stringify({
-      model: config.model,
-      // help can be a bit livelier; every other intent stays closer to the facts.
-      temperature: intent === 'help' ? 0.7 : 0.5,
-      max_tokens: 400,
-      stream: false,
-      messages: [
-        { role: 'system', content: `${QQ_CHAT_SYSTEM_PROMPT}\n\n${instruction}` },
-        {
-          role: 'user',
-          content: `用户原话：${String(input.text ?? '').slice(0, 200)}${factsLine}\n请直接输出回复正文。`,
-        },
-      ],
-    });
-    const response = await fetchImpl(chatCompletionsUrl(config.baseUrl), {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${config.apiKey}`,
-        'Content-Type': 'application/json',
-        'User-Agent': QQ_LLM_USER_AGENT,
-        ...providerHeaders(config.baseUrl, groupOpenId),
-      },
-      body,
-      signal: controller.signal,
-    });
-    if (!response || response.ok !== true) {
-      const status = typeof response?.status === 'number' ? response.status : 0;
-      return {
-        text: fallbackText,
-        source: 'template',
-        error: status > 0 ? `HTTP ${status}` : '请求失败',
-      };
-    }
-    let raw = '';
-    try {
-      raw = await response.text();
-    } catch {
-      return { text: fallbackText, source: 'template', error: '响应读取失败' };
-    }
-    if (typeof raw !== 'string') raw = '';
-    if (raw.length > MAX_RESPONSE_CHARS) raw = raw.slice(0, MAX_RESPONSE_CHARS);
-    const content = extractMessageContent(raw);
-    if (content === null) {
-      return { text: fallbackText, source: 'template', error: '响应缺少内容' };
-    }
-    // Belt-and-braces: the configured key must never be echoed, even in a shape
-    // the generic secret regex would miss.
-    if (config.apiKey !== '' && content.includes(config.apiKey)) {
-      return { text: fallbackText, source: 'template', error: '回复不合规' };
-    }
-    const validated = validateQqChatReply(content, input);
-    if (validated === null) {
-      return { text: fallbackText, source: 'template', error: '回复不合规' };
-    }
-    return { text: validated, source: 'llm', error: null };
-  } catch (error) {
-    const rawMessage = error instanceof Error ? error.message : String(error ?? '');
-    const detail = sanitizeQqLlmAuditText(rawMessage, 80, [config.apiKey]) ?? '';
-    const timedOut = controller.signal.aborted || /abort|timeout|timed?\s*out/i.test(detail);
-    return {
-      text: fallbackText,
-      source: 'template',
-      error: timedOut ? '请求超时' : '请求失败',
-    };
-  } finally {
-    clearTimeout(timer);
+  const factsLine =
+    intent === 'status' && input.statusFacts
+      ? `\n状态事实 JSON：${JSON.stringify(input.statusFacts)}`
+      : '';
+  const result = await requestQqChatCompletion({
+    system: `${QQ_CHAT_SYSTEM_PROMPT}\n\n${instruction}`,
+    user: `用户原话：${String(input.text ?? '').slice(0, 200)}${factsLine}\n请直接输出回复正文。`,
+    // help can be a bit livelier; every other intent stays closer to the facts.
+    temperature: intent === 'help' ? 0.7 : 0.5,
+    maxTokens: 400,
+    groupOpenId,
+  });
+  if (!result.ok) {
+    return { text: fallbackText, source: 'template', error: qqLlmFailureMessage(result) };
   }
+  const content = result.content;
+  // Belt-and-braces: the configured key must never be echoed, even in a shape
+  // the generic secret regex would miss.
+  if (config.apiKey !== '' && content.includes(config.apiKey)) {
+    return { text: fallbackText, source: 'template', error: '回复不合规' };
+  }
+  const validated = validateQqChatReply(content, input);
+  if (validated === null) {
+    return { text: fallbackText, source: 'template', error: '回复不合规' };
+  }
+  return { text: validated, source: 'llm', error: null };
 }
 
 /* ------------------------------------------------------------------- test hooks */

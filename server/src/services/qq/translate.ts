@@ -7,7 +7,12 @@
  * non-throwing result so the caller can continue with the deterministic plan.
  */
 
-import { loadQqLlmConfig, requestQqChatCompletion, sanitizeQqLlmAuditText } from './llm.ts';
+import {
+  loadQqLlmConfig,
+  qqLlmFailureMessage,
+  requestQqChatCompletion,
+  sanitizeQqLlmAuditText,
+} from './llm.ts';
 import { normalizeDramaTitle } from './resolve.ts';
 
 export interface TitleTranslation {
@@ -59,10 +64,6 @@ function stripLeadingHash(value: string): string {
 function cacheKeyFor(title: string): string {
   const normalized = normalizeDramaTitle(title);
   return normalized !== '' ? normalized : title.trim().toLowerCase();
-}
-
-function sanitizeError(raw: string, apiKey: string): string {
-  return sanitizeQqLlmAuditText(raw, MAX_ERROR_LENGTH, [apiKey]) ?? '翻译失败';
 }
 
 function buildUserMessage(title: string, aliases: string[]): string {
@@ -148,7 +149,7 @@ export async function translateTitlesForSearch(input: {
       maxTokens: MAX_TOKENS,
       timeoutMs: Math.min(config.timeoutMs, TRANSLATION_TIMEOUT_CAP_MS),
     });
-    if (!result.ok) return none(sanitizeError(result.error, config.apiKey));
+    if (!result.ok) return none(qqLlmFailureMessage(result));
 
     const keywords = parseTranslationKeywords(result.content);
     if (!keywords) return none('输出不是合法关键词');

@@ -87,6 +87,7 @@ import {
   analyzeQqText,
   composeQqChatReply,
   composeQqUserReply,
+  parseQqLlmFailureMessage,
   type QqChatIntent,
   type QqIntent,
   type QqReplyActionTaken,
@@ -293,20 +294,38 @@ async function replyWithChat(
 }
 
 /**
- * Map a sanitized LLM failure reason to a sentence ordinary users understand
- * (contract §5.3). The raw error/正文/密钥 never reaches the group.
+ * Map a typed LLM failure to a sentence ordinary users understand (contract
+ * §5.3). `intent.error` is the persisted string form of the code vocabulary
+ * (`parseQqLlmFailureMessage` owns that decode), so this switches on the code —
+ * never on a private regex table. The raw error/正文/密钥 never reaches the group.
  */
 function humanizeLlmFallbackReason(error: string | null): string {
-  const value = String(error ?? '');
-  if (/超时|timeout/i.test(value)) return '刚才联网分析超时了，请再发一次试试。';
-  if (/HTTP\s*40[13]|Invalid credential|鉴权|unauthorized/i.test(value)) {
-    return 'AI 助手的登录凭据失效了，请在网页设置里重新填写 API Key。';
+  const failure = parseQqLlmFailureMessage(error);
+  // Non-transport failures (e.g. 输出不是合法意图 / 回复不合规) keep the vague reply.
+  if (failure === null) return '我刚才没听清楚，请换一种说法或再发一次试试。';
+  switch (failure.code) {
+    case 'timeout':
+      return '刚才联网分析超时了，请再发一次试试。';
+    case 'http': {
+      const status = failure.status ?? 0;
+      // No status at all: the legacy sentence was `请求失败`, which the old
+      // 网络/请求失败 branch answered with the connectivity line.
+      if (status <= 0) return 'AI 助手暂时连不上，请稍后再试。';
+      if (status === 401 || status === 403) {
+        return 'AI 助手的登录凭据失效了，请在网页设置里重新填写 API Key。';
+      }
+      if (status === 429) return 'AI 助手太忙了，请稍后再试。';
+      if (status >= 500 && status <= 599) return 'AI 助手暂时连不上，请稍后再试。';
+      return '我刚才没听清楚，请换一种说法或再发一次试试。';
+    }
+    case 'network':
+    case 'bad_body':
+    case 'no_content':
+      return 'AI 助手暂时连不上，请稍后再试。';
+    case 'disabled':
+    case 'no_key':
+      return '我刚才没听清楚，请换一种说法或再发一次试试。';
   }
-  if (/HTTP\s*429|限流|rate.?limit/i.test(value)) return 'AI 助手太忙了，请稍后再试。';
-  if (/HTTP\s*5\d\d|网络|请求失败|响应/i.test(value)) {
-    return 'AI 助手暂时连不上，请稍后再试。';
-  }
-  return '我刚才没听清楚，请换一种说法或再发一次试试。';
 }
 
 /** Fixed replies for the intent-layer outcomes (contract §5.2). */
