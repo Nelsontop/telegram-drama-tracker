@@ -33,6 +33,7 @@ import {
   syncAiredCompletion,
   type CoverageDTO,
 } from './coverage.ts';
+import { cursorState, resetForSourceChange } from './scan-plan.ts';
 
 export const DRAMA_STATUSES = ['watching', 'completed', 'paused', 'dropped', 'planned'] as const;
 export type DramaStatus = (typeof DRAMA_STATUSES)[number];
@@ -641,19 +642,12 @@ interface SubscriptionCursorFacts {
 
 /** Backfill/catch-up state shown by the detail page (absent row = no data yet). */
 function subscriptionCursorFacts(subscriptionId: number): SubscriptionCursorFacts {
-  const row = get<{
-    backfill_done: number;
-    backfill_pages: number;
-    initial_catchup_remaining: number;
-  }>(
-    `SELECT backfill_done, backfill_pages, initial_catchup_remaining
-       FROM subscription_cursors WHERE subscription_id = ?`,
-    subscriptionId,
-  );
+  // Cursor facts come from their owner; the DTO field names are unchanged.
+  const state = cursorState(subscriptionId);
   return {
-    backfillDone: row?.backfill_done === 1,
-    backfillPages: Number(row?.backfill_pages ?? 0),
-    initialCatchupRemaining: Number(row?.initial_catchup_remaining ?? 0),
+    backfillDone: state.backfillDone,
+    backfillPages: state.backfillPages,
+    initialCatchupRemaining: state.catchUpRemaining ?? 0,
   };
 }
 
@@ -1116,22 +1110,14 @@ export function saveSubscription(dramaId: number, input: SubscriptionInput): Sub
       insertSubscriptionRevision(existing.id, ruleVersion, input, now);
     }
     if (existing.source_id !== input.sourceId) {
-      // A manual source change restarts the automatic switch bookkeeping: the new
-      // channel is the baseline again (`auto_switch_at/count` stay as history).
-      run(
-        `UPDATE subscriptions
-            SET auto_switch_probe_at = NULL, auto_switch_seen_max = 0,
-                auto_switch_probe_outcome = NULL, updated_at = ?
-          WHERE id = ?`,
-        now,
-        existing.id,
-      );
-      // Cursors are message positions of the *old* channel. Keeping them would
-      // make the first sweep of the new channel resume from a foreign position
-      // and silently skip every message that is newer than it (the E11 blind
-      // spot). Dropping the row makes the next scan start over from the head
-      // (`backfill_pages === 0`, same as an automatic source switch).
-      run('DELETE FROM subscription_cursors WHERE subscription_id = ?', existing.id);
+      // A source change invalidates the whole scan bookkeeping, and both halves
+      // are owned by `./scan-plan.ts`: the auto-switch baseline restarts (the
+      // new channel is the baseline again; `auto_switch_at/count` stay as
+      // history), and the cursors — message positions of the *old* channel —
+      // are dropped so the first sweep of the new channel starts over from the
+      // head (its backfill position was never written, same as an automatic
+      // source switch).
+      resetForSourceChange(existing.id, { at: now });
       // Old candidates point at messages of another channel; keep human decisions,
       // drop machine verdicts so a new preview can rebuild them.
       run(
