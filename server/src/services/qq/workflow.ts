@@ -99,12 +99,25 @@ import {
   qqErrorCodeFromMessage,
   type QqSendFailure,
 } from './official.ts';
+import {
+  claimFinalReply,
+  deferFinalReply,
+  dueFinalReplyIds,
+  enqueueFinalReply,
+  finalReplyStats,
+  markFinalReplyExhausted,
+  markFinalReplyFailed,
+  markFinalReplySent,
+  readFinalReply,
+  recoverSendingFinalReplies,
+  skipFinalReply,
+  type FinalReplyDeliveryStats,
+} from './final-reply.ts';
 import { retryTask as retryDownloadTask } from '../task-queue.ts';
 
 const PASSIVE_REPLY_LIMIT = 5;
 const COMMAND_WINDOW_MS = 60_000;
 const FINAL_REPLY_MAX_ATTEMPTS_DEFAULT = 5;
-const FINAL_REPLY_RETRY_MS_DEFAULT = 30_000;
 const ACTIVE_BACKOFF_MS_DEFAULT = 30 * 60 * 1000;
 const FINAL_REPLY_FLUSH_MS_DEFAULT = 30_000;
 const PENDING_CHOICE_STATES = ['awaiting_choice', 'awaiting_source_choice'];
@@ -150,10 +163,6 @@ function envMs(name: string, fallback: number): number {
 
 function finalReplyMaxAttempts(): number {
   return Math.max(1, envMs('QQ_FINAL_REPLY_MAX_ATTEMPTS', FINAL_REPLY_MAX_ATTEMPTS_DEFAULT));
-}
-
-function finalReplyRetryMs(): number {
-  return envMs('QQ_FINAL_REPLY_RETRY_MS', FINAL_REPLY_RETRY_MS_DEFAULT);
 }
 
 function activeBackoffMs(): number {
@@ -412,14 +421,11 @@ export interface QqAsyncDispatchResult {
   queued: boolean;
 }
 
-export interface QqDeliveryStats {
-  pending: number;
-  sending: number;
-  failed: number;
-  sent: number;
-  skipped: number;
-  oldestPendingAt: string | null;
-}
+/**
+ * Delivery counters of the final-reply state machine. Owned by
+ * `final-reply.ts`; re-exported under the historic name.
+ */
+export type QqDeliveryStats = FinalReplyDeliveryStats;
 
 /**
  * Pending-question types live in `pending.ts` (the only owner of the pending
@@ -772,98 +778,59 @@ function activeBackoffRemaining(groupOpenId: string): number {
  * `final_reply_sent` is 1 (or whose row is already in `sending`) is never sent
  * again. Failures stay `pending` with bounded attempts, or become `failed`
  * (observable + event) once the cap is reached.
+ *
+ * This function owns the transport, the per-group active-message backoff and the
+ * retry cap; every `final_reply_*` state transition belongs to `final-reply.ts`.
  */
 export async function deliverFinalReply(commandId: number): Promise<
   'sent' | 'deferred' | 'retry' | 'failed' | 'skipped' | 'busy' | 'missing'
 > {
-  const row = get<QqCommandRow>('SELECT * FROM qq_commands WHERE id = ?', commandId);
-  if (!row) return 'missing';
-  if (Number(row.final_reply_sent) !== 0 || row.final_reply_state === 'sent') return 'sent';
-  const text = sanitizeReplyText(String(row.final_reply_text ?? ''));
+  const row = readFinalReply(commandId);
+  if (row === null) return 'missing';
+  if (row.sent !== 0 || row.state === 'sent') return 'sent';
+  const text = sanitizeReplyText(String(row.text ?? ''));
   if (text === '') {
-    run(
-      `UPDATE qq_commands
-          SET final_reply_sent = 1, final_reply_state = 'skipped', final_reply_at = ?, updated_at = ?
-        WHERE id = ? AND final_reply_sent = 0`,
-      nowIso(),
-      nowIso(),
-      commandId,
-    );
+    skipFinalReply(commandId);
     return 'skipped';
   }
   const now = Date.now();
-  const nextAt = row.final_reply_next_at ? Date.parse(row.final_reply_next_at) : 0;
+  const nextAt = row.nextAt ? Date.parse(row.nextAt) : 0;
   if (Number.isFinite(nextAt) && nextAt > now) return 'deferred';
-  const backoffMs = activeBackoffRemaining(row.group_openid);
+  const backoffMs = activeBackoffRemaining(row.groupOpenId);
   if (backoffMs > 0) {
-    run(
-      `UPDATE qq_commands SET final_reply_state = 'pending', final_reply_next_at = ?, updated_at = ?
-        WHERE id = ? AND final_reply_sent = 0`,
-      new Date(now + backoffMs).toISOString(),
-      nowIso(),
-      commandId,
-    );
+    deferFinalReply(commandId, { nextAt: new Date(now + backoffMs).toISOString() });
     return 'deferred';
   }
 
   // Claim the row so concurrent flushers/duplicate events cannot double-send.
-  const claimed = run(
-    `UPDATE qq_commands SET final_reply_state = 'sending', updated_at = ?
-      WHERE id = ? AND final_reply_sent = 0 AND final_reply_state != 'sending'`,
-    nowIso(),
-    commandId,
-  );
-  if (claimed.changes === 0) return 'busy';
+  const claim = claimFinalReply(commandId);
+  if (claim !== 'claimed') return claim;
 
-  const attempts = Number(row.final_reply_attempts ?? 0) + 1;
+  const attempts = row.attempts + 1;
   const transport = getQqTransport();
   const result = await transport
-    .sendActive(row.group_openid, text)
+    .sendActive(row.groupOpenId, text)
     .catch((error: unknown) => ({ ok: false, error: errorSummary(error) }));
   if (result.ok === true) {
-    run(
-      `UPDATE qq_commands
-          SET final_reply_sent = 1, final_reply_state = 'sent', final_reply_attempts = ?,
-              final_reply_error = NULL, final_reply_at = ?, final_reply_next_at = NULL, updated_at = ?
-        WHERE id = ?`,
-      attempts,
-      nowIso(),
-      nowIso(),
-      commandId,
-    );
+    markFinalReplySent(commandId, attempts);
     recordReply(commandId, 'active', text, true, null);
-    activeBackoffNoted.delete(row.group_openid);
+    activeBackoffNoted.delete(row.groupOpenId);
     return 'sent';
   }
 
   const error = sendFailureMessage(result);
   if (isActiveBackoffResult(result)) {
-    markActiveBackoff(row.group_openid);
-    run(
-      `UPDATE qq_commands
-          SET final_reply_state = 'pending', final_reply_attempts = ?, final_reply_error = ?,
-              final_reply_next_at = ?, updated_at = ?
-        WHERE id = ?`,
+    markActiveBackoff(row.groupOpenId);
+    deferFinalReply(commandId, {
       attempts,
       error,
-      new Date(Date.now() + activeBackoffMs()).toISOString(),
-      nowIso(),
-      commandId,
-    );
+      nextAt: new Date(Date.now() + activeBackoffMs()).toISOString(),
+    });
     return 'deferred';
   }
 
   if (attempts >= finalReplyMaxAttempts()) {
-    run(
-      `UPDATE qq_commands
-          SET final_reply_state = 'failed', final_reply_attempts = ?, final_reply_error = ?,
-              final_reply_next_at = NULL, updated_at = ?
-        WHERE id = ?`,
-      attempts,
-      error,
-      nowIso(),
-      commandId,
-    );
+    markFinalReplyExhausted(commandId, attempts, error);
     try {
       recordEvent({
         severity: 'error',
@@ -875,7 +842,7 @@ export async function deliverFinalReply(commandId: number): Promise<
           type: 'qq.final_reply_failed',
           commandId,
           attempts,
-          groupOpenId: row.group_openid,
+          groupOpenId: row.groupOpenId,
         },
       });
     } catch {
@@ -884,17 +851,7 @@ export async function deliverFinalReply(commandId: number): Promise<
     return 'failed';
   }
 
-  run(
-    `UPDATE qq_commands
-        SET final_reply_state = 'pending', final_reply_attempts = ?, final_reply_error = ?,
-            final_reply_next_at = ?, updated_at = ?
-      WHERE id = ?`,
-    attempts,
-    error,
-    new Date(Date.now() + finalReplyRetryMs()).toISOString(),
-    nowIso(),
-    commandId,
-  );
+  markFinalReplyFailed(commandId, attempts, error);
   return 'retry';
 }
 
@@ -902,40 +859,21 @@ export async function deliverFinalReply(commandId: number): Promise<
 async function finalizeCommand(commandId: number, replies: string[]): Promise<void> {
   const text = sanitizeReplyText(truncateReplyText(replies.join('\n')));
   if (text === '') {
-    run(
-      `UPDATE qq_commands
-          SET final_reply_sent = 1, final_reply_state = 'skipped', final_reply_at = ?, updated_at = ?
-        WHERE id = ? AND final_reply_sent = 0`,
-      nowIso(),
-      nowIso(),
-      commandId,
-    );
+    skipFinalReply(commandId);
     return;
   }
-  run(
-    `UPDATE qq_commands
-        SET final_reply_text = ?, final_reply_state = 'pending', final_reply_next_at = NULL, updated_at = ?
-      WHERE id = ? AND final_reply_sent = 0`,
-    text,
-    nowIso(),
-    commandId,
-  );
+  // Default enqueue: text/state/next_at only. A command that already burned its
+  // attempts keeps that budget instead of silently getting a fresh one.
+  enqueueFinalReply(commandId, text);
   await deliverFinalReply(commandId);
 }
 
 /** Retry due pending final replies (called by the runtime timer and tests). */
 export async function flushPendingFinalReplies(limit = 20): Promise<number> {
-  const due = all<{ id: number }>(
-    `SELECT id FROM qq_commands
-      WHERE final_reply_sent = 0 AND final_reply_state = 'pending'
-        AND (final_reply_next_at IS NULL OR final_reply_next_at <= ?)
-      ORDER BY id ASC LIMIT ?`,
-    nowIso(),
-    limit,
-  );
+  const due = dueFinalReplyIds(limit);
   let delivered = 0;
-  for (const row of due) {
-    const outcome = await deliverFinalReply(row.id);
+  for (const commandId of due) {
+    const outcome = await deliverFinalReply(commandId);
     if (outcome === 'sent' || outcome === 'skipped') delivered += 1;
   }
   return delivered;
@@ -944,11 +882,7 @@ export async function flushPendingFinalReplies(limit = 20): Promise<number> {
 /** Start the periodic retry loop (runtime start). Idempotent; returns stop. */
 export function startFinalReplyFlusher(): () => void {
   // A crash during send leaves rows in `sending`; no live sender exists now.
-  run(
-    `UPDATE qq_commands SET final_reply_state = 'pending', updated_at = ?
-      WHERE final_reply_sent = 0 AND final_reply_state = 'sending'`,
-    nowIso(),
-  );
+  recoverSendingFinalReplies();
   if (!finalReplyFlusher) {
     finalReplyFlusher = setInterval(() => {
       void flushPendingFinalReplies().catch(() => undefined);
@@ -965,31 +899,7 @@ export function stopFinalReplyFlusher(): void {
 
 /** Observability for `/api/qq/status`: never contains message text. */
 export function qqFinalReplyStats(): QqDeliveryStats {
-  const row = get<{
-    pending: number;
-    sending: number;
-    failed: number;
-    sent: number;
-    skipped: number;
-    oldest: string | null;
-  }>(
-    `SELECT
-       SUM(CASE WHEN final_reply_sent = 0 AND final_reply_state = 'pending' THEN 1 ELSE 0 END) AS pending,
-       SUM(CASE WHEN final_reply_sent = 0 AND final_reply_state = 'sending' THEN 1 ELSE 0 END) AS sending,
-       SUM(CASE WHEN final_reply_sent = 0 AND final_reply_state = 'failed' THEN 1 ELSE 0 END) AS failed,
-       SUM(CASE WHEN final_reply_sent = 1 AND final_reply_state != 'skipped' THEN 1 ELSE 0 END) AS sent,
-       SUM(CASE WHEN final_reply_state = 'skipped' THEN 1 ELSE 0 END) AS skipped,
-       MIN(CASE WHEN final_reply_sent = 0 THEN created_at END) AS oldest
-     FROM qq_commands`,
-  );
-  return {
-    pending: Number(row?.pending ?? 0),
-    sending: Number(row?.sending ?? 0),
-    failed: Number(row?.failed ?? 0),
-    sent: Number(row?.sent ?? 0),
-    skipped: Number(row?.skipped ?? 0),
-    oldestPendingAt: row?.oldest ?? null,
-  };
+  return finalReplyStats();
 }
 
 /* -------------------------------------------------- per-group serialization */

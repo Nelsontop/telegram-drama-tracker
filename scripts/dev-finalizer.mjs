@@ -73,6 +73,14 @@ export function redactSensitive(value) {
     );
 }
 
+/**
+ * Mirror of `FINAL_REPLY_ELIGIBLE` in `server/src/services/qq/final-reply.ts`.
+ * This script cannot import TypeScript — it must survive a broken application
+ * build — so the predicate is duplicated exactly once here; the test
+ * `server/test/88-final-reply.test.ts` asserts both literals are identical.
+ */
+export const FINAL_REPLY_ELIGIBLE = 'final_reply_sent = 0';
+
 function tail(value, max = 2_000) {
   const text = String(value ?? '').trim();
   return text.length <= max ? text : text.slice(text.length - max);
@@ -151,7 +159,7 @@ export function createDbHelpers(dbPath, options = {}) {
               SET final_reply_text = ?, final_reply_state = 'pending',
                   final_reply_next_at = NULL, final_reply_attempts = 0,
                   final_reply_error = NULL, updated_at = ?
-            WHERE id = ? AND final_reply_sent = 0`,
+            WHERE id = ? AND ${FINAL_REPLY_ELIGIBLE}`,
         )
         .run(String(text ?? ''), stamp(), commandId);
       return Number(result.changes) === 1;

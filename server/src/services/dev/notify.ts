@@ -1,18 +1,17 @@
 /**
  * Slice 2A terminal notifications.
  *
- * The executor does not own the QQ transport. It only writes the short text into
- * the originating `qq_commands` row and leaves `final_reply_state='pending'`;
- * the existing flusher (`services/qq/workflow.ts`) performs delivery and retry.
- * Importing `workflow.ts` here would create a cycle (workflow → intake → dev),
- * so this module talks to the table directly.
+ * The executor does not own the QQ transport. It only enqueues the short text on
+ * the originating `qq_commands` row and leaves it `pending`; the existing
+ * flusher (`services/qq/workflow.ts`) performs delivery and retry. The
+ * "exactly one final reply" state machine lives in `services/qq/final-reply.ts`,
+ * which depends only on `db/index.ts`, so importing it cannot form a cycle.
  *
  * Text rules: no URLs, no local paths, no branch names/shas (the QQ sanitizer
  * strips URLs/paths anyway); identify the job by its number.
  */
 
-import { run } from '../../db/index.ts';
-import { nowIso } from '../../lib/util.ts';
+import { enqueueFinalReply } from '../qq/final-reply.ts';
 import { sanitizeReplyText } from '../qq/commands.ts';
 import type { DevJob } from './types.ts';
 
@@ -63,17 +62,8 @@ export function notifyDevJob(
   const text = sanitizeReplyText(devTerminalMessage(job.id, notice, detail), 400);
   if (text === '') return false;
   try {
-    const result = run(
-      `UPDATE qq_commands
-          SET final_reply_text = ?, final_reply_state = 'pending',
-              final_reply_next_at = NULL, final_reply_attempts = 0,
-              final_reply_error = NULL, updated_at = ?
-        WHERE id = ? AND final_reply_sent = 0`,
-      text,
-      nowIso(),
-      job.commandId,
-    );
-    return result.changes === 1;
+    // The dev-notify path historically starts a fresh delivery budget.
+    return enqueueFinalReply(job.commandId, text, { resetAttempts: true });
   } catch {
     return false;
   }
