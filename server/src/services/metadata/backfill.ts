@@ -9,6 +9,10 @@
  * than the retry window. Manual edits participate too (user decision): the
  * existing audit note records「覆盖了手动值」when that happens.
  *
+ * Finished dramas (`status='completed'`, the UI's「已完结」) are skipped — their
+ * metadata does not change anymore — while `paused`/`dropped`/`planned` keep
+ * participating; flipping a drama back to「追更中」makes it due again.
+ *
  * `force: true` is mandatory: the provider success cache lives 30 days, and
  * without bypassing it a daily refresh would just re-read the stale cached
  * payload instead of seeing the provider's new values.
@@ -77,14 +81,17 @@ export function metadataBackfillBatchSize(): number {
 }
 
 /**
- * Due = never enriched (`metadata_fetched_at` NULL) or last attempt older than
- * the retry window. No field/poster/provider filter: every drama participates,
- * manual rows included (the refresh audit note records the overwrite).
+ * Due = not finished and (never enriched (`metadata_fetched_at` NULL) or last
+ * attempt older than the retry window). `status='completed'`（界面「已完结」)
+ * is skipped; `paused`/`dropped`/`planned` still participate. No field/poster/
+ * provider filter otherwise: manual rows are included too (the refresh audit
+ * note records the overwrite).
  */
 const DUE_DRAMAS_SQL = `
   SELECT d.id AS id
     FROM dramas d
-   WHERE d.metadata_fetched_at IS NULL OR d.metadata_fetched_at <= ?
+   WHERE COALESCE(d.status, '') <> 'completed'
+     AND (d.metadata_fetched_at IS NULL OR d.metadata_fetched_at <= ?)
    ORDER BY CASE WHEN d.metadata_fetched_at IS NULL THEN 0 ELSE 1 END,
             d.metadata_fetched_at ASC,
             d.id ASC

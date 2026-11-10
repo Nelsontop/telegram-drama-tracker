@@ -2136,3 +2136,12 @@ remote + 临时 SQLite；健康服务器读取 repo `health.json` 与 `git rev-p
   - `npx tsc -p tsconfig.json --noEmit` → exit 0。
 - 未覆盖：未跑全量 `npm test`（§7 M 级）；未在真实 provider/生产库上验证每日 force 的限流与熔断表现
   （测试全部 fake provider）；worker 的 10 分钟节流与 tick 接线无直接单元测试（独立验收用临时探针验证）。
+- 追加（2026-11-10，用户决策）：**已完结剧集跳过重抓**。到期 SQL 只排除 `dramas.status='completed'`
+  （界面「已完结」）；`paused`/`dropped`/`planned` 仍参与，手动改回「追更中」后恢复参与。
+  `server/test/80-metadata-backfill.test.ts` 增至 12 例（新增：completed 过期不命中/provider 0 调用/无事件/值不变；
+  paused/dropped/planned 仍命中；改回 watching 后真实重抓 36→40）。
+  验证（runId `20261110T023252Z`，证据 `artifacts/e2e/metadata-backfill/20261110T023252Z/`；
+  独立验收 runId `20261110T023507Z`，证据 `artifacts/lead-acceptance/metadata-backfill/20261110T023507Z/`）：
+  `80` 默认/host-env 均 `12/12 pass`，元数据套件 `57/57 pass`，`tsc` exit 0；独立验收 PASS。
+  已知非阻塞风险：详情页对 `auto_completed` 是读时派生（DB 仍可能为 watching），定时器以 DB status 为准；
+  订阅禁用/无订阅且未触发任何写路径时，这类剧可能仍被重抓（仅多一次 provider 请求，不改坏数据）。

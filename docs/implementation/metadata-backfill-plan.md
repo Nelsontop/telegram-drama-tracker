@@ -13,7 +13,8 @@ provider 数据会变化：例如《嫁金钗》首次抓到总集数 33，后�
 
 | 决策 | 取值 |
 | --- | --- |
-| 触发条件 | **所有剧集**，`metadata_fetched_at` 为空或距上次抓取 ≥ 24h |
+| 触发条件 | **所有未完结剧集**，`metadata_fetched_at` 为空或距上次抓取 ≥ 24h |
+| 已完结剧集 | `dramas.status = 'completed'`（界面「已完结」）**跳过**，不再重抓 |
 | 扫描间隔 | 10 分钟（`METADATA_BACKFILL_INTERVAL_SECONDS`，默认 600s） |
 | 同一剧集重试间隔 | 24 小时（`METADATA_BACKFILL_RETRY_HOURS`，默认 24h） |
 | 单次扫描上限 | 3 部（`METADATA_BACKFILL_BATCH`，默认 3） |
@@ -56,6 +57,7 @@ export function refreshDueDramaMetadata(options?: {
 1. `METADATA_BACKFILL_ENABLED` 关闭、`getMetadataDeps().autoEnrich()` 为 false、或
    `isMaintenanceActive()` 为真时直接返回全 0，不查库、不写事件。
 2. 查询到期剧集（不再判断封面/任何字段是否缺失）：
+   - `dramas.status <> 'completed'`（已完结剧集跳过；`paused`/`dropped`/`planned` 仍参与）；
    - `metadata_fetched_at IS NULL OR metadata_fetched_at <= now - retryAfterMs`；
    - 不排除 `metadata_provider='manual'`。
 3. 排序：从未抓取过的优先，其次 `metadata_fetched_at` 最旧，最后按 `id`。
@@ -102,6 +104,7 @@ if (now - lastSweepAt >= metadataBackfillIntervalMs()) {
 | 备份/恢复维护中 | 本轮直接跳过 |
 | `APP_METADATA_ENRICH=0` | 整个自动重抓关闭（创建时和定时器都不跑） |
 | 手动编辑过的剧集 | 参与重抓，provider 非空字段覆盖手动值，审计注明「覆盖了手动值」 |
+| 已完结剧集（`status='completed'`） | 永久跳过，不再打 provider；用户把它改回「追更中」后恢复参与 |
 
 ## 5. 测试与验收
 
@@ -118,6 +121,9 @@ if (now - lastSweepAt >= metadataBackfillIntervalMs()) {
 8. provider 失败不抛错，`metadata_fetched_at` 更新，下一轮（重试窗口内）不再命中。
 9. 事件只在命中时写一条，message/data 字段符合契约。
 10. 综艺/电影同样参与，且不改变 `media_type`。
+11. **已完结跳过**：`status='completed'` 且 `metadata_fetched_at` 已过期 → 不命中、provider 不被调用；
+    手动改回 `watching` 后同一部剧恢复命中。
+12. 环境变量默认值与上下限夹取。
 
 验收命令（实现者与验收者各跑一次）：
 

@@ -14,7 +14,8 @@
  *  8. provider 失败不抛错、metadata_fetched_at 更新、窗口内不再命中；
  *  9. 事件只在命中时写一条，message/data 符合契约；
  * 10. 综艺/电影同样参与，且不改变 media_type；
- * 11. 环境变量默认值与夹取范围。
+ * 11. 已完结（status='completed'）跳过，改回 watching 后恢复参与（paused/dropped/planned 仍参与）；
+ * 12. 环境变量默认值与夹取范围。
  *
  * Run: node --test server/test/80-metadata-backfill.test.ts
  */
@@ -562,6 +563,61 @@ test('综艺/电影同样参与，且不改变 media_type', async () => {
     assert.equal(dramaRow(movie).total_episodes, 40);
     assert.equal(dramaRow(variety).media_type, 'variety', 'media_type 不被重抓改写');
     assert.equal(dramaRow(movie).media_type, 'movie', 'media_type 不被重抓改写');
+  } finally {
+    await cleanup(t);
+  }
+});
+
+test('已完结跳过：status=completed 不重抓，改回 watching 后恢复参与', async () => {
+  installDeps();
+  const t = await createAuthedApp();
+  try {
+    // 已完结 + 锚点已过窗（封面有无不影响判定）。
+    const completed = await createDrama(t, {
+      title: '已完结剧',
+      totalEpisodes: 36,
+      posterUrl: 'https://example.com/cover.jpg',
+    });
+    const oldAnchor = hoursAgo(48);
+    setFetchedAt(completed, oldAnchor);
+    run("UPDATE dramas SET status = 'completed' WHERE id = ?", completed);
+
+    state.autoEnrich = true;
+    state.loaderCalls = 0;
+    const skipped = sweep();
+    assert.equal(skipped.candidates, 0);
+    assert.equal(skipped.scheduled, 0);
+    assert.equal(skipped.skipped, 0);
+    assert.deepEqual(skipped.dramaIds, []);
+    assert.equal(state.loaderCalls, 0, '已完结不调用 provider');
+    assert.equal(sweepEventCount(), 0, '已完结不写事件');
+    assert.equal(dramaRow(completed).total_episodes, 36, '原值不变');
+    assert.equal(dramaRow(completed).metadata_fetched_at, oldAnchor, '锚点不变');
+
+    // 其它状态仍参与：paused / dropped / planned。
+    state.autoEnrich = false;
+    const paused = await createDrama(t, { title: '暂停剧' });
+    const dropped = await createDrama(t, { title: '弃剧' });
+    const planned = await createDrama(t, { title: '待看剧' });
+    run("UPDATE dramas SET status = 'paused' WHERE id = ?", paused);
+    run("UPDATE dramas SET status = 'dropped' WHERE id = ?", dropped);
+    run("UPDATE dramas SET status = 'planned' WHERE id = ?", planned);
+
+    state.autoEnrich = true;
+    const others = sweep({ max: 10 });
+    assert.deepEqual(others.dramaIds, [paused, dropped, planned], JSON.stringify(others));
+    await metadataQueueIdle();
+
+    // 改回「追更中」→ 同一部剧恢复命中并被重抓。
+    run("UPDATE dramas SET status = 'watching' WHERE id = ?", completed);
+    const restored = sweep();
+    assert.equal(restored.candidates, 1);
+    assert.equal(restored.scheduled, 1);
+    assert.deepEqual(restored.dramaIds, [completed]);
+
+    await metadataQueueIdle();
+    assert.equal(dramaRow(completed).total_episodes, 40, '恢复参与后写入 provider 值');
+    assert.notEqual(dramaRow(completed).metadata_fetched_at, oldAnchor);
   } finally {
     await cleanup(t);
   }
