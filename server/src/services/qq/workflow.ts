@@ -34,7 +34,7 @@ import {
   seedSubscriptionBackfill,
   type ManualScanResult,
 } from '../scheduler.ts';
-import type { AttachmentInfo, WebMessage } from '../../adapters/types.ts';
+import type { WebMessage } from '../../adapters/types.ts';
 import type { Quality } from '../matcher.ts';
 import {
   bindSourceForDrama,
@@ -47,6 +47,14 @@ import {
   type SizeBlockedMatch,
 } from './bind.ts';
 import { createDramaForTitle, getDramaById, normalizeDramaTitle, resolveDramaTitle } from './resolve.ts';
+import {
+  loadPendingQuestion,
+  savePendingQuestion,
+  type ChoiceArgs,
+  type ChoiceCandidate,
+  type PendingQuestion,
+  type SizeAcceptArgs,
+} from './pending.ts';
 import {
   normalizeCommandText,
   parseQqCommand,
@@ -342,16 +350,11 @@ export interface QqCommandRow {
   raw_text: string;
   command: string | null;
   /**
-   * Pending question state (migration 021). Reply facts are audited in
-   * `args_json`, which no longer carries pending state.
+   * Answer bookkeeping of a pending question (migration 021). The question
+   * payload itself is owned by `services/qq/pending.ts`; reply facts are
+   * audited in `args_json`, which no longer carries pending state.
    */
-  pending_kind: string | null;
   pending_action: string | null;
-  pending_title: string | null;
-  pending_source_id: number | null;
-  pending_source_title: string | null;
-  pending_size_floor_bytes: number | null;
-  pending_drama_id: number | null;
   state: string;
   drama_id: number | null;
   subscription_id: number | null;
@@ -413,20 +416,11 @@ export interface QqDeliveryStats {
   oldestPendingAt: string | null;
 }
 
-interface ChoiceCandidate {
-  kind: 'drama' | 'source';
-  dramaId?: number;
-  title?: string;
-  sourceId?: number;
-  matchedEpisodes?: number;
-  bestQuality?: string | null;
-  qualityFallback?: boolean;
-}
-
-interface ChoiceArgs {
-  kind: 'drama' | 'source';
-  candidates: ChoiceCandidate[];
-}
+/**
+ * Pending-question types live in `pending.ts` (the only owner of the pending
+ * table/column shape). Re-exported here so existing importers keep working.
+ */
+export type { ChoiceArgs, ChoiceCandidate, PendingQuestion, SizeAcceptArgs } from './pending.ts';
 
 interface CommandContext {
   msg: QqIncomingMessage;
@@ -494,7 +488,7 @@ function updateCommand(
     /** Reply facts audit only (`args_json`). Pending state uses `pending`. */
     factsJson?: string;
     /** Replaces the whole pending question (scalars + child rows) atomically. */
-    pending?: ChoiceArgs | SizeAcceptArgs | null;
+    pending?: PendingQuestion | null;
     /** Pending answer bookkeeping (e.g. `accept`), independent of `pending`. */
     pendingAction?: string | null;
     state?: string;
@@ -571,281 +565,21 @@ function updateCommand(
       sets.push('pending_action = ?');
       params.push(patch.pendingAction);
     }
-    if (patch.pending !== undefined) {
-      for (const [column, value] of pendingScalarColumns(patch.pending)) {
-        // `pendingAction` above wins when both are supplied.
-        if (column === 'pending_action' && patch.pendingAction !== undefined) continue;
-        sets.push(`${column} = ?`);
-        params.push(value);
-      }
-    }
     sets.push('updated_at = ?');
     params.push(nowIso());
     params.push(commandId);
     run(`UPDATE qq_commands SET ${sets.join(', ')} WHERE id = ?`, ...params);
     // `qq_command_tasks` is the only storage for the command's task ids.
     if (patch.taskIds !== undefined) replaceCommandTasks(commandId, patch.taskIds);
-    if (patch.pending !== undefined) replacePending(commandId, patch.pending);
+    // Pending question = 7 scalar columns + 4 child tables, all inside this
+    // same transaction; `pendingAction` (bookkeeping) wins over the reset.
+    if (patch.pending !== undefined) {
+      savePendingQuestion(commandId, patch.pending, { action: patch.pendingAction });
+    }
   };
   // Scalars + child rows of a pending question must land together.
   if (getDb().isTransaction) apply();
   else transaction(apply);
-}
-
-/** Scalar columns of `qq_commands` owned by the pending question. */
-function pendingScalarColumns(
-  pending: ChoiceArgs | SizeAcceptArgs | null,
-): Array<[string, string | number | null]> {
-  if (pending !== null && pending.kind === 'size_accept') {
-    return [
-      ['pending_kind', 'size_accept'],
-      ['pending_action', null],
-      ['pending_title', pending.title],
-      ['pending_source_id', pending.sourceId],
-      ['pending_source_title', pending.sourceTitle],
-      ['pending_size_floor_bytes', pending.sizeFloorBytes],
-      ['pending_drama_id', pending.dramaId],
-    ];
-  }
-  return [
-    ['pending_kind', pending === null ? null : pending.kind],
-    ['pending_action', null],
-    ['pending_title', null],
-    ['pending_source_id', null],
-    ['pending_source_title', null],
-    ['pending_size_floor_bytes', null],
-    ['pending_drama_id', null],
-  ];
-}
-
-const PENDING_CHILD_TABLES = [
-  'qq_command_choices',
-  'qq_command_size_episodes',
-  'qq_command_size_messages',
-  'qq_command_size_attachments',
-] as const;
-
-function clearPendingChildren(commandId: number): void {
-  for (const table of PENDING_CHILD_TABLES) {
-    run(`DELETE FROM ${table} WHERE command_id = ?`, commandId);
-  }
-}
-
-/**
- * Rewrites the child rows of a pending question (`sort_order` = array index,
- * `message_order` = index in the messages array). Caller owns the transaction.
- */
-function replacePending(commandId: number, pending: ChoiceArgs | SizeAcceptArgs | null): void {
-  clearPendingChildren(commandId);
-  if (pending === null) return;
-  if (pending.kind === 'size_accept') {
-    pending.episodes.forEach((episode, index) => {
-      const sizeBytes =
-        typeof episode.sizeBytes === 'number' && Number.isFinite(episode.sizeBytes)
-          ? Math.trunc(episode.sizeBytes)
-          : 0;
-      run(
-        `INSERT INTO qq_command_size_episodes
-           (command_id, sort_order, season, episode, quality, size_bytes, file_name)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        commandId,
-        index,
-        Math.trunc(episode.season),
-        Math.trunc(episode.episode),
-        episode.quality ?? null,
-        sizeBytes,
-        typeof episode.fileName === 'string' ? episode.fileName : '',
-      );
-    });
-    pending.messages.forEach((message, messageOrder) => {
-      run(
-        `INSERT INTO qq_command_size_messages
-           (command_id, sort_order, message_key, link, text, posted_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        commandId,
-        messageOrder,
-        String(message.messageKey ?? ''),
-        typeof message.link === 'string' ? message.link : null,
-        String(message.text ?? ''),
-        String(message.postedAt ?? ''),
-      );
-      (message.attachments ?? []).forEach((attachment, sortOrder) => {
-        run(
-          `INSERT INTO qq_command_size_attachments
-             (command_id, message_order, sort_order, attachment_key, file_name, size_bytes, mime_type)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          commandId,
-          messageOrder,
-          sortOrder,
-          String(attachment.attachmentKey ?? ''),
-          String(attachment.fileName ?? ''),
-          typeof attachment.sizeBytes === 'number' && Number.isFinite(attachment.sizeBytes)
-            ? Math.trunc(attachment.sizeBytes)
-            : null,
-          attachment.mimeType ?? null,
-        );
-      });
-    });
-    return;
-  }
-  pending.candidates.forEach((candidate, index) => {
-    run(
-      `INSERT INTO qq_command_choices
-         (command_id, sort_order, kind, drama_id, title, source_id, matched_episodes,
-          best_quality, quality_fallback)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      commandId,
-      index,
-      candidate.kind,
-      typeof candidate.dramaId === 'number' ? candidate.dramaId : null,
-      candidate.title ?? null,
-      typeof candidate.sourceId === 'number' ? candidate.sourceId : null,
-      typeof candidate.matchedEpisodes === 'number' ? candidate.matchedEpisodes : null,
-      candidate.bestQuality ?? null,
-      // `undefined`/`null` means "key absent"; 0/false stays explicit.
-      candidate.qualityFallback === undefined || candidate.qualityFallback === null
-        ? null
-        : candidate.qualityFallback
-          ? 1
-          : 0,
-    );
-  });
-}
-
-/** Rebuilds the pending drama/source choice from columns + child rows. */
-function loadChoiceArgs(commandId: number): ChoiceArgs | null {
-  const row = get<{ pending_kind: string | null }>(
-    'SELECT pending_kind FROM qq_commands WHERE id = ?',
-    commandId,
-  );
-  const kind = row?.pending_kind;
-  if (kind !== 'drama' && kind !== 'source') return null;
-  const rows = all<{
-    kind: string;
-    drama_id: number | null;
-    title: string | null;
-    source_id: number | null;
-    matched_episodes: number | null;
-    best_quality: string | null;
-    quality_fallback: number | null;
-  }>(
-    `SELECT kind, drama_id, title, source_id, matched_episodes, best_quality, quality_fallback
-       FROM qq_command_choices WHERE command_id = ? ORDER BY sort_order ASC`,
-    commandId,
-  );
-  const candidates: ChoiceCandidate[] = rows.map((item) => {
-    const candidate: ChoiceCandidate = {
-      kind: item.kind === 'drama' || item.kind === 'source' ? item.kind : kind,
-    };
-    // Absent keys never come back as explicit null/undefined keys (wire shape).
-    if (item.drama_id !== null) candidate.dramaId = Number(item.drama_id);
-    if (item.title !== null) candidate.title = item.title;
-    if (item.source_id !== null) candidate.sourceId = Number(item.source_id);
-    if (item.matched_episodes !== null) {
-      candidate.matchedEpisodes = Number(item.matched_episodes);
-    }
-    if (item.best_quality !== null) candidate.bestQuality = item.best_quality;
-    if (item.quality_fallback !== null) {
-      candidate.qualityFallback = Number(item.quality_fallback) !== 0;
-    }
-    return candidate;
-  });
-  return { kind, candidates };
-}
-
-/** Rebuilds a pending size-floor question from columns + child rows. */
-function loadSizeAcceptArgs(commandId: number): SizeAcceptArgs | null {
-  const row = get<{
-    pending_kind: string | null;
-    pending_title: string | null;
-    pending_source_id: number | null;
-    pending_source_title: string | null;
-    pending_size_floor_bytes: number | null;
-    pending_drama_id: number | null;
-  }>(
-    `SELECT pending_kind, pending_title, pending_source_id, pending_source_title,
-            pending_size_floor_bytes, pending_drama_id
-       FROM qq_commands WHERE id = ?`,
-    commandId,
-  );
-  if (!row || row.pending_kind !== 'size_accept') return null;
-  const title = (row.pending_title ?? '').trim();
-  if (title === '') return null;
-  if (row.pending_source_id === null || !Number.isInteger(row.pending_source_id)) return null;
-
-  const episodes: SizeBlockedMatch[] = all<{
-    season: number;
-    episode: number;
-    quality: string | null;
-    size_bytes: number | null;
-    file_name: string;
-  }>(
-    `SELECT season, episode, quality, size_bytes, file_name
-       FROM qq_command_size_episodes WHERE command_id = ? ORDER BY sort_order ASC`,
-    commandId,
-  ).map((item) => ({
-    season: Number(item.season),
-    episode: Number(item.episode),
-    quality: item.quality as Quality | null,
-    sizeBytes: Number(item.size_bytes ?? 0) > 0 ? Number(item.size_bytes) : 0,
-    fileName: item.file_name,
-  }));
-  if (episodes.length === 0) return null;
-
-  const attachmentsByMessage = new Map<number, AttachmentInfo[]>();
-  for (const attachment of all<{
-    message_order: number;
-    attachment_key: string;
-    file_name: string;
-    size_bytes: number | null;
-    mime_type: string | null;
-  }>(
-    `SELECT message_order, attachment_key, file_name, size_bytes, mime_type
-       FROM qq_command_size_attachments
-      WHERE command_id = ? ORDER BY message_order ASC, sort_order ASC`,
-    commandId,
-  )) {
-    const list = attachmentsByMessage.get(Number(attachment.message_order)) ?? [];
-    list.push({
-      attachmentKey: attachment.attachment_key,
-      fileName: attachment.file_name,
-      sizeBytes: attachment.size_bytes === null ? null : Number(attachment.size_bytes),
-      mimeType: attachment.mime_type,
-    });
-    attachmentsByMessage.set(Number(attachment.message_order), list);
-  }
-
-  const messages: WebMessage[] = all<{
-    sort_order: number;
-    message_key: string;
-    link: string | null;
-    text: string;
-    posted_at: string;
-  }>(
-    `SELECT sort_order, message_key, link, text, posted_at
-       FROM qq_command_size_messages WHERE command_id = ? ORDER BY sort_order ASC`,
-    commandId,
-  ).map((item) => ({
-    messageKey: item.message_key,
-    link: item.link,
-    text: item.text,
-    postedAt: item.posted_at,
-    attachments: attachmentsByMessage.get(Number(item.sort_order)) ?? [],
-  }));
-
-  return {
-    kind: 'size_accept',
-    title,
-    sourceId: Number(row.pending_source_id),
-    sourceTitle: row.pending_source_title ?? '',
-    sizeFloorBytes:
-      Number(row.pending_size_floor_bytes ?? 0) > 0
-        ? Number(row.pending_size_floor_bytes)
-        : 0,
-    dramaId: row.pending_drama_id === null ? null : Number(row.pending_drama_id),
-    episodes,
-    messages,
-  };
 }
 
 /** Task ids of a command, in stored order (`qq_command_tasks`). */
@@ -1738,23 +1472,6 @@ function autoPickSource(bind: BindResult): BindResult {
 
 /* ------------------------------------------- size-floor acceptance (slice C) */
 
-interface SizeAcceptArgs {
-  kind: 'size_accept';
-  title: string;
-  sourceId: number;
-  sourceTitle: string;
-  sizeFloorBytes: number;
-  /** Set when the question came from an existing drama (`continueWatch`). */
-  dramaId: number | null;
-  episodes: SizeBlockedMatch[];
-  /**
-   * The discovery messages themselves (serializable WebMessage shape). Storing
-   * them lets acceptance ingest the exact posts even when they are far outside
-   * the initial catch-up window.
-   */
-  messages: WebMessage[];
-}
-
 /** Bounded pending payload: 95 posts are fine, thousands are not. */
 const MAX_SIZE_ACCEPT_MESSAGES = 500;
 
@@ -2414,6 +2131,12 @@ function findPendingChoice(groupOpenId: string): QqCommandRow | null {
   );
 }
 
+/** Pending drama/source choice of a command (the codec also stores size questions). */
+function pendingChoiceOf(commandId: number): ChoiceArgs | null {
+  const question = loadPendingQuestion(commandId);
+  return question !== null && question.kind !== 'size_accept' ? question : null;
+}
+
 /**
  * Candidate context handed to the LLM so a bare「第一个」/「选一」 can resolve to
  * the pending drama/source choice. Labels mirror contract §5.1.3.
@@ -2423,7 +2146,7 @@ function pendingChoiceContext(
 ): { kind: 'drama' | 'source'; labels: string[] } | null {
   const pending = findPendingChoice(groupOpenId);
   if (!pending) return null;
-  const choice = loadChoiceArgs(pending.id);
+  const choice = pendingChoiceOf(pending.id);
   if (!choice || choice.candidates.length === 0) return null;
   const labels = choice.candidates.map((candidate, index) => {
     if (choice.kind === 'source') {
@@ -2446,7 +2169,7 @@ async function handleChoose(
     updateCommand(ctx.command.id, { command: 'choose', state: 'nothing_pending' });
     return;
   }
-  const choice = loadChoiceArgs(pending.id);
+  const choice = pendingChoiceOf(pending.id);
   if (!choice || choice.candidates.length === 0) {
     updateCommand(pending.id, { state: 'done' });
     await reply(ctx, '刚才的选择失效了，请重新发「想看 <剧名>」。');
@@ -2787,7 +2510,8 @@ async function processCommand(
     if (pendingSize !== null) {
       const action = sizeAcceptAction(ctx.msg.text ?? '');
       if (action !== null) {
-        const args = loadSizeAcceptArgs(pendingSize.id);
+        const loaded = loadPendingQuestion(pendingSize.id);
+        const args = loaded !== null && loaded.kind === 'size_accept' ? loaded : null;
         if (args === null) {
           updateCommand(pendingSize.id, { state: 'done' });
           updateCommand(ctx.command.id, { command: 'unknown', state: 'done' });
