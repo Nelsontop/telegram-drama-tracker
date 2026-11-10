@@ -7,10 +7,12 @@
  *
  *  - `missingUnits` is read-only (no task rows, no retry/retire side effects);
  *  - blocked reasons cover every refusal (no_candidate / size_floor / not_aired /
- *    live_task / candidate_missing / already_archived / rejected_candidate);
+ *    live_task / candidate_missing / already_archived / rejected_candidate /
+ *    candidate_excluded / candidate_needs_confirmation);
  *  - idempotency: asking twice never creates a second row;
- *  - `scheduled` vs `manual` vs `forced` create the same task rows the old call
- *    sites did (automated flag, idempotency key, revive semantics);
+ *  - `queueUnit` (the one decision) behaves the same through `scheduled`,
+ *    `manual` and `forced`: same task rows as the migrated routes (automated
+ *    flag, idempotency key, revive semantics), one liveness rule, one floor;
  *  - retry/retire side effects are visible in the outcome;
  *  - retirement is gated by the retry policy: `retry: 'none'` (daily reconcile)
  *    never deletes a task or tombstones its candidate.
@@ -25,6 +27,7 @@ import {
   RETIRED_CANDIDATE_REASON,
   SCHEDULER_REBUILD_HARD_CAP,
   missingUnits,
+  queueUnit,
   requestMovie,
   requestUnits,
 } from '../src/services/queueing.ts';
@@ -678,5 +681,488 @@ test('81: 电影仅剩 missing 行时重新建任务，有可用行时仍是 alr
     assert.equal(taskByKey(`subscription:${subscriptionId}:movie`), undefined);
   } finally {
     await usable.close();
+  }
+});
+
+/* ------------------------------------------------ 8. queueUnit: one decision */
+
+/** One `media_files` row for a tv episode (`verifyState` decides availability). */
+function addEpisodeMedia(
+  dramaId: number,
+  season: number,
+  episode: number,
+  verifyState: string,
+  path: string,
+): void {
+  getDb()
+    .prepare(
+      `INSERT INTO media_files
+         (drama_id, episode_id, quality, path, size_bytes, sha256, verify_state, archived_at, created_at)
+       VALUES (?, ?, '1080p', ?, 10, 'abc', ?, ?, ?)`,
+    )
+    .run(dramaId, ensureEpisode(dramaId, season, episode).id, path, verifyState, nowIso(), nowIso());
+}
+
+function setAllowSmallFiles(subscriptionId: number, value: boolean): void {
+  getDb()
+    .prepare('UPDATE subscriptions SET allow_small_files = ? WHERE id = ?')
+    .run(value ? 1 : 0, subscriptionId);
+}
+
+test('81: queueUnit 三种 mode 是同一决策（automated/幂等键/forced 候选键）', async () => {
+  const scene = await createScene();
+  try {
+    const { dramaId, subscriptionId, sourceId } = scene.addDrama();
+    for (const episode of [1, 2]) {
+      scene.addCandidate({ subscriptionId, sourceId, dramaId, episode });
+    }
+    const subscription = scene.subscription(subscriptionId);
+    const drama = scene.drama(dramaId);
+
+    const scheduled = queueUnit(subscription, drama, { season: 1, episode: 1 }, { mode: 'scheduled' });
+    assert.equal(scheduled.status, 'created');
+    assert.equal(scheduled.task?.automated, true);
+    assert.equal(
+      scheduled.task?.idempotencyKey,
+      unitTaskIdempotencyKey(subscriptionId, { season: 1, episode: 1 }),
+    );
+
+    const manual = queueUnit(subscription, drama, { season: 1, episode: 2 }, { mode: 'manual' });
+    assert.equal(manual.status, 'created');
+    assert.equal(manual.task?.automated, false);
+    assert.equal(
+      manual.task?.idempotencyKey,
+      unitTaskIdempotencyKey(subscriptionId, { season: 1, episode: 2 }),
+    );
+
+    updateSettings({ minDownloadSizeMb: 1 });
+    const small = scene.addCandidate({
+      subscriptionId,
+      sourceId,
+      dramaId,
+      episode: 3,
+      sizeBytes: SMALL_BYTES,
+    });
+    const refused = queueUnit(subscription, drama, { season: 1, episode: 3 }, {
+      mode: 'manual',
+      candidateId: small,
+    });
+    assert.equal(refused.status, 'blocked');
+    assert.equal(refused.reason, 'size_floor');
+    assert.equal(taskRows(subscriptionId).length, 2, 'a refusal never writes a task');
+
+    const forced = queueUnit(subscription, drama, { season: 1, episode: 3 }, {
+      mode: 'forced',
+      candidateId: small,
+    });
+    assert.equal(forced.status, 'created');
+    assert.equal(forced.task?.automated, false);
+    assert.equal(forced.task?.candidateId, small);
+    assert.match(forced.task?.idempotencyKey ?? '', new RegExp(`^candidate:${small}:`));
+  } finally {
+    updateSettings({ minDownloadSizeMb: 0 });
+    await scene.close();
+  }
+});
+
+test('81: queueUnit 钉住的候选不会被排序绕过（本人候选/别人家/退休墓碑）', async () => {
+  const scene = await createScene();
+  try {
+    const { dramaId, subscriptionId, sourceId } = scene.addDrama();
+    const big = scene.addCandidate({
+      subscriptionId,
+      sourceId,
+      dramaId,
+      episode: 1,
+      sizeBytes: BIG_BYTES,
+    });
+    const small = scene.addCandidate({ subscriptionId, sourceId, dramaId, episode: 1 });
+    // A different drama/subscription: its candidate must never be dropped into
+    // this subscription's task.
+    const other = scene.addDrama({ title: '别的剧' });
+    const foreign = scene.addCandidate({
+      subscriptionId: other.subscriptionId,
+      sourceId: other.sourceId,
+      dramaId: other.dramaId,
+      episode: 1,
+    });
+
+    const subscription = scene.subscription(subscriptionId);
+    const drama = scene.drama(dramaId);
+
+    const pinned = queueUnit(subscription, drama, { season: 1, episode: 1 }, {
+      mode: 'manual',
+      candidateId: small,
+    });
+    assert.equal(pinned.status, 'created');
+    assert.equal(pinned.task?.candidateId, small, 'the pinned row wins over ranking');
+
+    const missing = queueUnit(subscription, drama, { season: 1, episode: 2 }, {
+      mode: 'manual',
+      candidateId: foreign,
+    });
+    assert.equal(missing.status, 'blocked');
+    assert.equal(missing.reason, 'candidate_missing');
+
+    // Retirement tombstone: the scan must not resurrect it, an explicit click
+    // reports its own refusal (verdict first, floor second).
+    const retired = scene.addCandidate({
+      subscriptionId,
+      sourceId,
+      dramaId,
+      episode: 2,
+      verdict: 'excluded',
+      reviewState: 'rejected',
+    });
+    const scan = queueUnit(subscription, drama, { season: 1, episode: 2 }, {
+      mode: 'scheduled',
+      candidateId: retired,
+    });
+    assert.equal(scan.reason, 'rejected_candidate');
+    const click = queueUnit(subscription, drama, { season: 1, episode: 2 }, {
+      mode: 'manual',
+      candidateId: retired,
+    });
+    assert.equal(click.status, 'blocked');
+    assert.equal(click.reason, 'candidate_excluded');
+
+    // A needs_review row that a human has not confirmed yet.
+    const unconfirmed = scene.addCandidate({
+      subscriptionId,
+      sourceId,
+      dramaId,
+      episode: 3,
+      verdict: 'needs_review',
+    });
+    const confirm = queueUnit(subscription, drama, { season: 1, episode: 3 }, {
+      mode: 'manual',
+      candidateId: unconfirmed,
+    });
+    assert.equal(confirm.reason, 'candidate_needs_confirmation');
+    assert.ok(big > 0);
+  } finally {
+    await scene.close();
+  }
+});
+
+test('81: 体积下限取订阅有效下限（allow_small_files=1 放行全局下限以下的小文件）', async () => {
+  const scene = await createScene();
+  try {
+    const { dramaId, subscriptionId, sourceId } = scene.addDrama();
+    const small = scene.addCandidate({
+      subscriptionId,
+      sourceId,
+      dramaId,
+      episode: 1,
+      sizeBytes: SMALL_BYTES,
+    });
+    // Same shape, no bypass: the global floor still applies.
+    const plain = scene.addDrama({ title: '普通剧' });
+    scene.addCandidate({
+      subscriptionId: plain.subscriptionId,
+      sourceId: plain.sourceId,
+      dramaId: plain.dramaId,
+      episode: 1,
+      sizeBytes: SMALL_BYTES,
+    });
+    updateSettings({ minDownloadSizeMb: 1 });
+
+    const subscription = scene.subscription(subscriptionId);
+    const drama = scene.drama(dramaId);
+
+    const beforeBypass = queueUnit(subscription, drama, { season: 1, episode: 1 }, {
+      mode: 'manual',
+      candidateId: small,
+    });
+    assert.equal(beforeBypass.reason, 'size_floor', 'the global floor still applies');
+
+    setAllowSmallFiles(subscriptionId, true);
+    const bypassed = scene.subscription(subscriptionId);
+    const pinned = queueUnit(bypassed, drama, { season: 1, episode: 1 }, {
+      mode: 'manual',
+      candidateId: small,
+    });
+    assert.equal(pinned.status, 'created', 'the subscription floor is 0 while bypassing');
+    assert.equal(pinned.task?.candidateId, small);
+
+    // Ranking path uses the same subscription floor, not the bare global one.
+    const other = scene.addCandidate({
+      subscriptionId,
+      sourceId,
+      dramaId,
+      episode: 2,
+      sizeBytes: SMALL_BYTES,
+    });
+    const ranked = queueUnit(bypassed, drama, { season: 1, episode: 2 }, { mode: 'manual' });
+    assert.equal(ranked.status, 'created');
+    assert.equal(ranked.task?.candidateId, other);
+
+    // The other subscription has no bypass: unchanged size_floor refusal.
+    const plainSubscription = scene.subscription(plain.subscriptionId);
+    const plainRefusal = queueUnit(
+      plainSubscription,
+      scene.drama(plain.dramaId),
+      { season: 1, episode: 1 },
+      { mode: 'manual' },
+    );
+    assert.equal(plainRefusal.reason, 'size_floor');
+  } finally {
+    updateSettings({ minDownloadSizeMb: 0 });
+    await scene.close();
+  }
+});
+
+test('81: 同一 liveness 规则贯穿三种 mode（在跑的任务谁都不重建）', async () => {
+  const scene = await createScene();
+  try {
+    const { dramaId, subscriptionId, sourceId } = scene.addDrama();
+    const first = scene.addCandidate({ subscriptionId, sourceId, dramaId, episode: 1 });
+    const second = scene.addCandidate({ subscriptionId, sourceId, dramaId, episode: 2 });
+    const subscription = scene.subscription(subscriptionId);
+    const drama = scene.drama(dramaId);
+
+    const scan = queueUnit(subscription, drama, { season: 1, episode: 1 }, { mode: 'scheduled' });
+    assert.equal(scan.status, 'created');
+    const taskId = scan.taskId;
+    assert.ok(taskId);
+
+    // Manual and forced reuse the live row instead of refusing or duplicating it.
+    const manual = queueUnit(subscription, drama, { season: 1, episode: 1 }, { mode: 'manual' });
+    assert.equal(manual.status, 'duplicate');
+    assert.equal(manual.taskId, taskId);
+    assert.equal(manual.task?.id, taskId);
+    const forced = queueUnit(subscription, drama, { season: 1, episode: 1 }, {
+      mode: 'forced',
+      candidateId: first,
+    });
+    assert.equal(forced.status, 'duplicate');
+    assert.equal(forced.taskId, taskId);
+    assert.equal(taskRows(subscriptionId).length, 1);
+
+    // A candidate-keyed live row (forced) is still the unit's owner: the scan
+    // answers live_task instead of building a second task.
+    const forcedTask = queueUnit(subscription, drama, { season: 1, episode: 2 }, {
+      mode: 'forced',
+      candidateId: second,
+    });
+    assert.equal(forcedTask.status, 'created');
+    assert.ok(forcedTask.taskId);
+    assert.match(forcedTask.task?.idempotencyKey ?? '', new RegExp(`^candidate:${second}:`));
+    const replay = queueUnit(subscription, drama, { season: 1, episode: 2 }, { mode: 'scheduled' });
+    assert.equal(replay.status, 'blocked');
+    assert.equal(replay.reason, 'live_task');
+    assert.equal(replay.existingTaskId, forcedTask.taskId);
+    assert.equal(taskRows(subscriptionId).length, 2);
+  } finally {
+    await scene.close();
+  }
+});
+
+test('81: ADR-0007 missing 媒体不算已入库，queueUnit 各 mode 都会重建任务', async () => {
+  const scene = await createScene();
+  try {
+    const { dramaId, subscriptionId, sourceId } = scene.addDrama({ totalEpisodes: 2 });
+    scene.addCandidate({ subscriptionId, sourceId, dramaId, episode: 1 });
+    scene.addCandidate({ subscriptionId, sourceId, dramaId, episode: 2 });
+    addEpisodeMedia(dramaId, 1, 1, 'missing', '测试剧/测试剧 - S01E01 - 1080p.mp4');
+    addEpisodeMedia(dramaId, 1, 2, 'missing', '测试剧/测试剧 - S01E02 - 1080p.mp4');
+
+    const subscription = scene.subscription(subscriptionId);
+    const drama = scene.drama(dramaId);
+
+    const scan = queueUnit(subscription, drama, { season: 1, episode: 1 }, { mode: 'scheduled' });
+    assert.equal(scan.status, 'created', 'a missing media row must not block the scan');
+    const manual = queueUnit(subscription, drama, { season: 1, episode: 2 }, { mode: 'manual' });
+    assert.equal(manual.status, 'created', 'nor an explicit click');
+    assert.equal(taskRows(subscriptionId).length, 2);
+
+    // A usable row (any verify_state other than missing) is still already_archived
+    // in every mode.
+    addEpisodeMedia(dramaId, 1, 1, 'verified', '测试剧/测试剧 - S01E01 - 1080p - verified.mp4');
+    const scanAgain = queueUnit(subscription, drama, { season: 1, episode: 1 }, { mode: 'scheduled' });
+    assert.equal(scanAgain.status, 'blocked');
+    assert.equal(scanAgain.reason, 'already_archived');
+    const clickAgain = queueUnit(subscription, drama, { season: 1, episode: 1 }, { mode: 'manual' });
+    assert.equal(clickAgain.reason, 'already_archived');
+  } finally {
+    await scene.close();
+  }
+});
+
+test('81: /api/candidates/:id/download 由 queueUnit 决策（allow_small_files 放行/入库拒绝/重复）', async () => {
+  const t = await createTestApp({ initialized: true, telegramReady: true });
+  updateSettings({ minDownloadSizeMb: 1 });
+  try {
+    const login = await t.client.login('admin', 'test-password-123');
+    assert.equal(login.status, 200, JSON.stringify(login.body));
+    const db = getDb();
+    const stamp = nowIso();
+    const sourceId = Number(
+      db
+        .prepare(
+          `INSERT INTO sources (channel_key, title, username, health, last_scan_at, created_at, updated_at)
+           VALUES ('route-seam', '接口测试频道', NULL, 'healthy', NULL, ?, ?)`,
+        )
+        .run(stamp, stamp).lastInsertRowid,
+    );
+    const dramaId = Number(
+      db
+        .prepare(
+          `INSERT INTO dramas (title, year, total_episodes, status, media_type, created_at, updated_at)
+           VALUES ('接口测试剧', 2026, 3, 'watching', 'tv', ?, ?)`,
+        )
+        .run(stamp, stamp).lastInsertRowid,
+    );
+    const subscriptionId = Number(
+      db
+        .prepare(
+          `INSERT INTO subscriptions
+             (drama_id, source_id, quality_pref, start_episode, schedule_interval_seconds,
+              timezone, enabled, rule_version, allow_small_files, created_at, updated_at)
+           VALUES (?, ?, NULL, NULL, 3600, 'Asia/Shanghai', 1, 1, 1, ?, ?)`,
+        )
+        .run(dramaId, sourceId, stamp, stamp).lastInsertRowid,
+    );
+    const candidate = (episode: number): number =>
+      Number(
+        db
+          .prepare(
+            `INSERT INTO candidates
+               (subscription_id, source_id, drama_id, message_key, message_link, raw_text,
+                quality, size_bytes, attachment_key, attachment_name, verdict, reason, review_state,
+                season_number, episode_number, first_seen_at, updated_at)
+             VALUES (?, ?, ?, ?, NULL, '接口测试', '1080p', ?, ?, 'ep.mp4', 'matched', '测试候选',
+                     'auto', 1, ?, ?, ?)`,
+          )
+          .run(
+            subscriptionId,
+            sourceId,
+            dramaId,
+            `route-${episode}-${Math.random()}`,
+            SMALL_BYTES,
+            `att-route-${episode}-${Math.random()}`,
+            episode,
+            stamp,
+            stamp,
+          ).lastInsertRowid,
+      );
+
+    // The QQ size-floor accept path creates the subscription with the bypass; a
+    // matched-but-below-floor candidate must download through the candidate route
+    // (this is the bug slice 02 fixes: the route used the bare global floor).
+    const first = candidate(1);
+    const created = await t.client.post(`/api/candidates/${first}/download`);
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    assert.equal((created.body as { task: { automated: boolean } }).task.automated, false);
+
+    const duplicate = await t.client.post(`/api/candidates/${first}/download`);
+    assert.equal(duplicate.status, 200, JSON.stringify(duplicate.body));
+    assert.equal((duplicate.body as { duplicate: boolean }).duplicate, true);
+    assert.equal(
+      (duplicate.body as { task: { id: number } }).task.id,
+      (created.body as { task: { id: number } }).task.id,
+    );
+
+    // Body `episode` is an explicit identity override: the click plans the
+    // requested episode, not the candidate's parsed one (historic contract).
+    const parsed5 = candidate(5);
+    const overridden = await t.client.post(`/api/candidates/${parsed5}/download`, { episode: 7 });
+    assert.equal(overridden.status, 201, JSON.stringify(overridden.body));
+    const overriddenTask = get<{ episode_id: number; idempotency_key: string }>(
+      'SELECT episode_id, idempotency_key FROM download_tasks WHERE id = ?',
+      (overridden.body as { task: { id: number } }).task.id,
+    );
+    assert.ok(overriddenTask);
+    assert.equal(overriddenTask.idempotency_key, `subscription:${subscriptionId}:episode:1x7`);
+    assert.equal(
+      get<{ episode_number: number }>(
+        'SELECT episode_number FROM episodes WHERE id = ?',
+        overriddenTask.episode_id,
+      )?.episode_number,
+      7,
+    );
+
+    // Bypass gone: the subscription floor refuses with the historical payload.
+    db.prepare('UPDATE subscriptions SET allow_small_files = 0 WHERE id = ?').run(subscriptionId);
+    const belowFloor = candidate(2);
+    const refused = await t.client.post(`/api/candidates/${belowFloor}/download`);
+    assert.equal(refused.status, 409, JSON.stringify(refused.body));
+    const error = (refused.body as { error: { message: string; details: Record<string, unknown> } })
+      .error;
+    assert.match(error.message, /小于最小下载限制/);
+    assert.equal(error.details.sizeBytes, SMALL_BYTES);
+    assert.equal(error.details.minSizeBytes, 1024 * 1024);
+
+    // The archive gate now lives in the seam too (the route had none).
+    const archivedCandidate = candidate(3);
+    addEpisodeMedia(dramaId, 1, 3, 'verified', '接口测试剧/接口测试剧 - S01E03 - 1080p.mp4');
+    const archived = await t.client.post(`/api/candidates/${archivedCandidate}/download`);
+    assert.equal(archived.status, 409, JSON.stringify(archived.body));
+    assert.match((archived.body as { error: { message: string } }).error.message, /已入库/);
+  } finally {
+    updateSettings({ minDownloadSizeMb: 0 });
+    await t.close();
+  }
+});
+
+test('81: episodeOverride 把钉住的候选排进指定集；缺省时集号不符仍被拒绝', async () => {
+  const scene = await createScene();
+  try {
+    const { dramaId, subscriptionId, sourceId } = scene.addDrama({ totalEpisodes: 10 });
+    const parsed5 = scene.addCandidate({ subscriptionId, sourceId, dramaId, episode: 5 });
+    const subscription = scene.subscription(subscriptionId);
+    const drama = scene.drama(dramaId);
+
+    // (a) Explicit override: the requested episode wins over the candidate's own
+    // parsed number (candidate-download body `episode`), and the task/episode row
+    // is built for that episode.
+    const overridden = queueUnit(
+      subscription,
+      drama,
+      { season: 1, episode: 7, candidateId: parsed5 },
+      {
+        mode: 'manual',
+        candidateId: parsed5,
+        episodeOverride: { season: 1, episode: 7 },
+      },
+    );
+    assert.equal(overridden.status, 'created', JSON.stringify(overridden));
+    assert.equal(overridden.task?.candidateId, parsed5);
+    assert.equal(
+      overridden.task?.idempotencyKey,
+      unitTaskIdempotencyKey(subscriptionId, { season: 1, episode: 7 }),
+    );
+    assert.match(overridden.task?.targetPath ?? '', /S01E07/);
+    const seven = get<{ season_number: number; episode_number: number }>(
+      'SELECT season_number, episode_number FROM episodes WHERE id = ?',
+      overridden.task?.episodeId ?? -1,
+    );
+    assert.deepEqual([seven?.season_number, seven?.episode_number], [1, 7]);
+
+    // (b) No override: the same pin for a different episode is a documented
+    // `candidate_missing` refusal (the candidate's parsed episode must match).
+    const mismatch = queueUnit(subscription, drama, { season: 1, episode: 8 }, {
+      mode: 'manual',
+      candidateId: parsed5,
+    });
+    assert.equal(mismatch.status, 'blocked');
+    assert.equal(mismatch.reason, 'candidate_missing');
+    assert.equal(taskRows(subscriptionId).length, 1, 'the refusal writes nothing');
+
+    // (c) Season defaults to the requested unit's season when only the episode is
+    // overridden.
+    const episodeOnly = queueUnit(subscription, drama, { season: 1, episode: 9 }, {
+      mode: 'manual',
+      candidateId: parsed5,
+      episodeOverride: { episode: 9 },
+    });
+    assert.equal(episodeOnly.status, 'created', JSON.stringify(episodeOnly));
+    assert.equal(
+      episodeOnly.task?.idempotencyKey,
+      unitTaskIdempotencyKey(subscriptionId, { season: 1, episode: 9 }),
+    );
+    assert.equal(taskRows(subscriptionId).length, 2);
+  } finally {
+    await scene.close();
   }
 });

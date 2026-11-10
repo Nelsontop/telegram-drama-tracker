@@ -10,10 +10,14 @@
  *
  *  - `missingUnits()` is the READ-ONLY half: the downloadable gaps of one
  *    subscription. It never writes a task (no retry, no retire).
- *  - `requestUnits()` turns units into tasks: candidate pick, size floor, aired
- *    boundary, idempotency key, `ensureEpisode` + `createTask`, and the
- *    retry/retire policy for existing tasks. Every call site maps the outcome
- *    back to its own presentation (HTTP error, gap event, scan counters).
+ *  - `queueUnit()` is THE decision for one unit: availability, candidate pick,
+ *    size floor, aired boundary, idempotency key, liveness, `ensureEpisode` +
+ *    `createTask`, and the retry/retire policy for existing tasks. Routes and
+ *    the scheduler call it and only translate the outcome (HTTP status/message,
+ *    gap event, scan counter) — none of them re-implements a gate.
+ *  - `requestUnits()` is `queueUnit()` in a loop over a scan's gap list (same
+ *    `QueueOutcome` shape: `created`/`taskIds`/`retried`/`retired`/`blocked`/
+ *    `units`).
  *  - `requestMovie()` is the same decision for the single-resource movie unit.
  *
  * Liveness rule (the ONE rule): a task owns its unit unless it is `cancelled`
@@ -26,8 +30,9 @@
  *
  *  - `mode: 'scheduled'` — subscription-driven scans (automated or manual):
  *    retry/retire policy, idempotency-key lookup first, size floor enforced.
- *  - `mode: 'manual'` — explicit per-unit user click: revive a terminal row in
- *    place (`createTask({reviveTerminal})`), manual tasks.
+ *  - `mode: 'manual'` — explicit per-unit user click: the archive/candidate gates
+ *    run first (the candidate key may be derived from the row), a terminal row is
+ *    revived in place (`createTask({reviveTerminal})`), tasks are manual.
  *  - `mode: 'forced'` — explicit click that ignores the size floor: adds the
  *    below-floor fallback and the candidate-scoped idempotency key.
  */
@@ -51,7 +56,7 @@ import {
   type DramaRow,
 } from './download.ts';
 import { compareCandidatesByPreference, normalizeQuality, type Quality } from './matcher.ts';
-import { getSettings, minDownloadSizeBytes } from './settings.ts';
+import { getSettings } from './settings.ts';
 import {
   isSizeBlockedCandidate,
   pickSizeBlockedCandidateForEpisode,
@@ -60,8 +65,11 @@ import {
 } from './size-blocked.ts';
 import {
   createTask,
+  getTaskByIdempotencyKey,
+  isRevivableTask,
   isScanRetryableTask,
   retryTask,
+  taskToDto,
   transitionTask,
   type TaskDTO,
   type TaskRow,
@@ -99,7 +107,14 @@ export type QueueMode = 'scheduled' | 'manual' | 'forced';
 /** Existing-task policy of `scheduled` mode. */
 export type QueueRetryPolicy = 'backoff' | 'immediate' | 'none';
 
-/** Why a unit may not become a task right now. */
+/**
+ * Why a unit may not become a task right now.
+ *
+ * `candidate_excluded` / `candidate_needs_confirmation` are explicit-click
+ * refusals split out of `rejected_candidate` (which stays the scan's tombstone
+ * verdict): the download routes render their own message/details for an
+ * operator-pinned candidate and must not have to re-read the row to pick one.
+ */
 export type BlockedReason =
   | 'no_candidate'
   | 'size_floor'
@@ -107,7 +122,9 @@ export type BlockedReason =
   | 'live_task'
   | 'candidate_missing'
   | 'already_archived'
-  | 'rejected_candidate';
+  | 'rejected_candidate'
+  | 'candidate_excluded'
+  | 'candidate_needs_confirmation';
 
 /** What happened to one unit. */
 export type UnitStatus =
@@ -196,6 +213,12 @@ export interface QueueOptions {
    * omitted means "rank this subscription's candidates".
    */
   candidateId?: number | null;
+  /**
+   * `targetQuality` of the created task. Only an explicit candidate click uses
+   * it (`POST /api/candidates/:id/download` body `quality`); every other caller
+   * keeps the candidate's own quality.
+   */
+  quality?: string | null;
   /** Called for every immediate re-queue (`retry: 'immediate'`). */
   onRetried?: (taskId: number) => void;
   /** Called after a task was retired; the scheduler hooks fallback-source setup here. */
@@ -211,6 +234,14 @@ interface ResolvedOptions {
   retry: QueueRetryPolicy;
   onRetried: ((taskId: number) => void) | undefined;
   onRetired: ((info: RetirementInfo) => void) | undefined;
+  /**
+   * `false` for the subscription scan, `true` for an explicit user click. The
+   * click resolves a revivable row in place and resolves the existing task AFTER
+   * picking the candidate (its key may be candidate-scoped); the scan resolves
+   * ownership first and applies the retry/retirement policy.
+   */
+  revive: boolean;
+  qualityOverride: string | null;
 }
 
 function resolveOptions(options: QueueOptions): ResolvedOptions {
@@ -224,6 +255,8 @@ function resolveOptions(options: QueueOptions): ResolvedOptions {
     retry: options.retry ?? 'backoff',
     onRetried: options.onRetried,
     onRetired: options.onRetired,
+    revive: mode !== 'scheduled',
+    qualityOverride: options.quality ?? null,
   };
 }
 
@@ -399,14 +432,14 @@ export function rebuildFailedTaskOrEscalate(
  * The one liveness rule: `failed` / `needs_review(media_invalid)` do not own
  * their unit (the scan may rebuild them); `cancelled` is a user decision.
  */
-export function hasLiveTask(
+export function findLiveTask(
   dramaId: number,
   season: number,
   episode: number,
   segment = 1,
-): boolean {
-  const rows = all<Pick<TaskRow, 'id' | 'state' | 'error_code'>>(
-    `SELECT t.id, t.state, t.error_code FROM download_tasks t
+): TaskRow | undefined {
+  const rows = all<TaskRow>(
+    `SELECT t.* FROM download_tasks t
      JOIN episodes e ON e.id = t.episode_id
      WHERE t.drama_id = ? AND e.season_number = ? AND e.episode_number = ?
        AND COALESCE(t.segment_index, 1) = ?
@@ -417,7 +450,17 @@ export function hasLiveTask(
     episode,
     normalizeSegmentIndex(segment),
   );
-  return rows.some((row) => row.state !== 'cancelled' && !isScanRetryableTask(row));
+  return rows.find((row) => row.state !== 'cancelled' && !isScanRetryableTask(row));
+}
+
+/** Same rule, boolean form (kept for call sites that only need the answer). */
+export function hasLiveTask(
+  dramaId: number,
+  season: number,
+  episode: number,
+  segment = 1,
+): boolean {
+  return findLiveTask(dramaId, season, episode, segment) !== undefined;
 }
 
 /**
@@ -576,19 +619,6 @@ function subscriptionQualityPref(subscriptionId: number): Quality | null {
   return raw === null ? null : (normalizeQuality(raw) ?? null);
 }
 
-/** True while the subscription temporarily bypasses the global size floor. */
-function subscriptionAllowsSmallFiles(subscriptionId: number): boolean {
-  const row = get<{ allow_small_files: number }>(
-    'SELECT allow_small_files FROM subscriptions WHERE id = ?',
-    subscriptionId,
-  );
-  return Number(row?.allow_small_files ?? 0) === 1;
-}
-
-function isDownloadableCandidate(candidate: CandidateRow): boolean {
-  return candidate.verdict === 'matched' || candidate.review_state === 'confirmed';
-}
-
 /** Below the subscription's effective floor (subscription override included). */
 function isBelowFloor(candidate: CandidateRow, floorBytes: number): boolean {
   if (floorBytes <= 0) return false;
@@ -625,9 +655,9 @@ export function pickBestCandidate(
   );
   if (rows.length === 0) return null;
   const pref = subscriptionQualityPref(subscriptionId);
-  const minBytes = subscriptionAllowsSmallFiles(subscriptionId) ? 0 : minDownloadSizeBytes();
+  const floorBytes = sizeFloorBytesForSubscription(subscriptionId);
   const eligible = rows.filter(
-    (row) => minBytes <= 0 || row.size_bytes === null || row.size_bytes >= minBytes,
+    (row) => floorBytes <= 0 || row.size_bytes === null || row.size_bytes >= floorBytes,
   );
   if (eligible.length === 0) return null;
   return eligible.sort((a, b) =>
@@ -650,9 +680,9 @@ export function pickMovieCandidate(subscriptionId: number): CandidateRow | null 
   );
   if (rows.length === 0) return null;
   const pref = subscriptionQualityPref(subscriptionId);
-  const minBytes = subscriptionAllowsSmallFiles(subscriptionId) ? 0 : minDownloadSizeBytes();
+  const floorBytes = sizeFloorBytesForSubscription(subscriptionId);
   const eligible = rows.filter(
-    (row) => minBytes <= 0 || row.size_bytes === null || row.size_bytes >= minBytes,
+    (row) => floorBytes <= 0 || row.size_bytes === null || row.size_bytes >= floorBytes,
   );
   if (eligible.length === 0) return null;
   return eligible.sort((left, right) =>
@@ -675,13 +705,22 @@ interface CandidateContext {
   season: number;
   episode: number;
   segment: number;
+  /**
+   * The caller explicitly pinned the unit's episode (`QueueUnitRequest.episodeOverride`,
+   * e.g. the candidate-download body `episode`): a candidate whose own parsed
+   * episode differs is still that candidate, so the identity mismatch must not be
+   * reported as `candidate_missing`.
+   */
+  episodeOverridden: boolean;
 }
 
 /**
  * Candidate resolution. A caller-chosen candidate (`candidateId`) is trusted by
  * identity in `scheduled` mode (reconcile/ingest already gated it, tombstones
- * included); an explicit user click re-checks the current floor, and `forced`
- * bypasses the floor entirely.
+ * included); an explicit user click re-checks the verdict and the subscription's
+ * current floor, and `forced` bypasses the floor entirely. A pinned candidate is
+ * only rejected on an episode mismatch when the caller did not override the
+ * episode itself.
  */
 function chooseCandidate(context: CandidateContext, unit: QueueUnit): CandidateChoice {
   if (unit.candidateId === null) {
@@ -695,7 +734,11 @@ function chooseCandidate(context: CandidateContext, unit: QueueUnit): CandidateC
     if (!row || row.subscription_id !== context.subscription.id) {
       return { candidate: null, reason: 'candidate_missing' };
     }
-    if (row.episode_number !== null && Number(row.episode_number) !== context.episode) {
+    if (
+      !context.episodeOverridden &&
+      row.episode_number !== null &&
+      Number(row.episode_number) !== context.episode
+    ) {
       return { candidate: null, reason: 'candidate_missing' };
     }
     // Retired-candidate tombstone (scheduler task retirement): a subscription
@@ -708,11 +751,16 @@ function chooseCandidate(context: CandidateContext, unit: QueueUnit): CandidateC
       return { candidate: null, reason: 'rejected_candidate' };
     }
     if (context.mode === 'manual') {
-      const floorBytes = sizeFloorBytesForSubscription(context.subscription.id);
-      if (!isDownloadableCandidate(row) && !isSizeBlockedCandidate(row, context.subscription.id)) {
-        return { candidate: null, reason: 'rejected_candidate' };
+      // An explicit click may name any row; the refusals are the ones the
+      // download route has always reported (excluded / not-yet-confirmed), then
+      // the subscription's own floor (`allow_small_files=1` = no floor).
+      if (row.verdict === 'excluded') return { candidate: null, reason: 'candidate_excluded' };
+      if (row.verdict === 'needs_review' && row.review_state !== 'confirmed') {
+        return { candidate: null, reason: 'candidate_needs_confirmation' };
       }
-      if (isBelowFloor(row, floorBytes)) return { candidate: null, reason: 'size_floor' };
+      if (isBelowFloor(row, sizeFloorBytesForSubscription(context.subscription.id))) {
+        return { candidate: null, reason: 'size_floor' };
+      }
     }
     return { candidate: row };
   }
@@ -729,11 +777,11 @@ function chooseCandidate(context: CandidateContext, unit: QueueUnit): CandidateC
     context.segment,
   );
   const pref = subscriptionQualityPref(context.subscription.id);
-  const minBytes = subscriptionAllowsSmallFiles(context.subscription.id)
-    ? 0
-    : minDownloadSizeBytes();
+  // One floor source in every mode: the subscription's effective floor
+  // (`allow_small_files=1` gives 0), never the bare global setting.
+  const floorBytes = sizeFloorBytesForSubscription(context.subscription.id);
   const eligible = rows.filter(
-    (row) => minBytes <= 0 || row.size_bytes === null || row.size_bytes >= minBytes,
+    (row) => floorBytes <= 0 || row.size_bytes === null || row.size_bytes >= floorBytes,
   );
   if (eligible.length > 0) {
     return {
@@ -800,14 +848,19 @@ function block(outcome: QueueOutcome, entry: UnitOutcome, reason: BlockedReason)
 }
 
 type TaskResolution =
-  | { status: 'retried' | 'retired' | 'duplicate'; taskId: number }
-  | { status: 'live'; taskId: number | null }
+  | { status: 'retried' | 'retired' | 'duplicate'; taskId: number; task?: TaskRow }
+  | { status: 'revivable'; taskId: number; task: TaskRow }
+  | { status: 'live'; taskId: number | null; task?: TaskRow }
   | { status: 'none' };
 
 /**
- * Existing-task policy shared by both halves. Mirrors the historical order of
+ * Existing-task policy for every mode. Mirrors the historical order of
  * `computeMissingEpisodes`: retryable terminal row → exhausted `awaiting_manual`
  * retirement → liveness → orphan row.
+ *
+ * An explicit click (`options.revive`) short-circuits the *policy* branches: a
+ * revivable terminal row is re-queued in place by `createTask`, and the
+ * retirement of an exhausted legacy row is never a side effect of a user click.
  */
 function resolveExistingTask(input: {
   dramaId: number;
@@ -822,6 +875,11 @@ function resolveExistingTask(input: {
     'SELECT * FROM download_tasks WHERE idempotency_key = ?',
     input.idempotencyKey,
   );
+  // Explicit click on a revivable row (failed / cancelled / media-invalid): the
+  // caller revives that exact row in place (`createTask({reviveTerminal})`).
+  if (existing && options.revive && isRevivableTask(existing)) {
+    return { status: 'revivable', taskId: existing.id, task: existing };
+  }
   if (existing && options.retry !== 'none' && isScanRetryableTask(existing)) {
     if (options.retry === 'immediate') {
       const retried = retryTask(existing.id);
@@ -844,6 +902,7 @@ function resolveExistingTask(input: {
   // policy: `retry: 'none'` (daily reconcile) must never delete a task or
   // tombstone its candidate — the row stays live/manual instead.
   if (
+    !options.revive &&
     options.retry !== 'none' &&
     existing?.state === 'awaiting_manual' &&
     (existing.scheduler_rebuilds ?? 0) >= SCHEDULER_REBUILD_HARD_CAP
@@ -851,155 +910,72 @@ function resolveExistingTask(input: {
     const retired = retireExhaustedTask(existing, options.now, options.onRetired);
     return retired
       ? { status: 'retired', taskId: existing.id }
-      : { status: 'duplicate', taskId: existing.id };
+      : { status: 'duplicate', taskId: existing.id, task: existing };
   }
-  if (hasLiveTask(input.dramaId, input.season, input.episode, input.segment)) {
-    return { status: 'live', taskId: existing?.id ?? null };
+  const live = findLiveTask(input.dramaId, input.season, input.episode, input.segment);
+  if (live) {
+    return { status: 'live', taskId: existing?.id ?? live.id, task: existing ?? live };
   }
   if (existing) {
     // `failed` is retryable now; every other state (queued/downloading/...)
     // already represents a tracked episode.
-    if (options.retry !== 'none') {
+    if (!options.revive && options.retry !== 'none') {
       rebuildFailedTaskOrEscalate(existing, options.now, options.onRetired);
     }
-    return { status: 'duplicate', taskId: existing.id };
+    return { status: 'duplicate', taskId: existing.id, task: existing };
   }
   return { status: 'none' };
 }
 
-/* ------------------------------------------------------------- requestUnits */
+/* ------------------------------------------------------------------ queueUnit */
 
-function requestScheduledUnit(
-  outcome: QueueOutcome,
-  subscription: QueueSubscription,
-  drama: DramaRow,
+/**
+ * One unit request. `candidateId`/`segment`/`airedBoundary`/`now`/`create`/
+ * `automated` override the same fields of `unit`; everything else about the
+ * decision is the mode.
+ */
+export interface QueueUnitRequest {
+  /** `scheduled` = subscription scan, `manual` = user click, `forced` = click that ignores the floor. */
+  mode: QueueMode;
+  /** Explicitly chosen candidate row; `null` = "the caller holds none". */
+  candidateId?: number | null;
+  /** Split-期 segment of the requested unit (defaults to `unit.segment`). */
+  segment?: number | null;
+  /** Aired boundary of this request; absent = no `not_aired` gate. */
+  airedBoundary?: number | null;
+  now?: Date;
+  /** `false` only runs the existing-task policy (never creates). Default `true`. */
+  create?: boolean;
+  /** `automated` flag of the created task; defaults to `mode === 'scheduled'`. */
+  automated?: boolean;
+  /** `targetQuality` override of an explicit candidate click. */
+  quality?: string | null;
+  /**
+   * Explicit unit identity for a pinned candidate (`POST /api/candidates/:id/download`
+   * body `season`/`episode`). The requested episode wins over the candidate's own
+   * parsed number and the mismatch refusal is skipped; `season` defaults to the
+   * unit's season. Absent = the candidate must match the unit it is requested for.
+   */
+  episodeOverride?: { season?: number | null; episode: number } | null;
+}
+
+/**
+ * Normalised override identity (`null` = no usable override). Season falls back to
+ * the requested unit's season, then to 1.
+ */
+function resolveEpisodeOverride(
   unit: QueueUnit,
-  options: ResolvedOptions,
-): void {
-  const entry = newEntry(unit);
-  outcome.units.push(entry);
-  const { season, episode } = entry;
-  const segment = entry.segment;
-  const idempotencyKey = unitTaskIdempotencyKey(subscription.id, {
-    season,
+  override: QueueUnitRequest['episodeOverride'],
+): { season: number; episode: number } | null {
+  if (override === undefined || override === null) return null;
+  const episode = Math.trunc(Number(override.episode));
+  if (!Number.isInteger(episode) || episode <= 0) return null;
+  const requestedSeason = override.season ?? unit.season;
+  const season = Math.trunc(Number(requestedSeason));
+  return {
+    season: Number.isInteger(season) && season > 0 ? season : Math.max(1, Math.trunc(unit.season) || 1),
     episode,
-    airDate: unit.airDate ?? null,
-    part: unit.part ?? null,
-    segment,
-  });
-
-  if (options.create) {
-    // ADR 0007: one availability answer for the whole system. A unit whose only
-    // media rows are `missing` is not "already archived" — it may be re-queued.
-    const archived = alreadyHave({
-      dramaId: drama.id,
-      mediaType: drama.media_type ?? 'tv',
-      season,
-      episode,
-      segment,
-    });
-    if (archived) {
-      block(outcome, entry, 'already_archived');
-      return;
-    }
-  }
-
-  const resolution = resolveExistingTask({
-    dramaId: drama.id,
-    season,
-    episode,
-    segment,
-    idempotencyKey,
-    options,
-  });
-  if (resolution.status === 'retried') {
-    entry.status = 'retried';
-    entry.taskId = resolution.taskId;
-    entry.existingTaskId = resolution.taskId;
-    outcome.retried.push(resolution.taskId);
-    return;
-  }
-  if (resolution.status === 'retired') {
-    entry.status = 'retired';
-    entry.taskId = resolution.taskId;
-    entry.existingTaskId = resolution.taskId;
-    outcome.retired.push(resolution.taskId);
-    return;
-  }
-  if (resolution.status === 'live') {
-    entry.existingTaskId = resolution.taskId;
-    block(outcome, entry, 'live_task');
-    return;
-  }
-  if (resolution.status === 'duplicate') {
-    entry.status = 'duplicate';
-    entry.taskId = resolution.taskId;
-    entry.existingTaskId = resolution.taskId;
-    return;
-  }
-  // Nothing owns the unit. The read half stops here: `create: false` reports the
-  // gap instead of writing a task (scheduler catch-up phase).
-  if (!options.create) {
-    entry.status = 'skipped';
-    return;
-  }
-
-  // Priority matches the historical manual route: size floor > aired > "no
-  // candidate". A pinned candidate that does not exist is never ranked around.
-  const notAired = airedReason(unit, episode, options);
-  const choice = chooseCandidate(
-    { subscription, mode: options.mode, season, episode, segment },
-    unit,
-  );
-  if (!choice.candidate) {
-    const reason = choice.reason ?? 'no_candidate';
-    if (
-      reason === 'size_floor' ||
-      reason === 'candidate_missing' ||
-      reason === 'rejected_candidate'
-    ) {
-      block(outcome, entry, reason);
-      return;
-    }
-    block(outcome, entry, notAired ?? reason);
-    return;
-  }
-  const candidate = choice.candidate;
-  entry.candidate = candidate;
-  if (notAired !== null) {
-    block(outcome, entry, notAired);
-    return;
-  }
-  const airDate = unit.airDate ?? null;
-  const part = unit.part ?? null;
-  const episodeRow = ensureEpisode(drama.id, season, episode, airDate, part);
-  const targetPath = candidateRelativeTargetPath(candidate, drama, season, episode, {
-    airDate,
-    part,
-    segment,
-  });
-  const result = createTask({
-    idempotencyKey,
-    candidateId: candidate.id,
-    episodeId: episodeRow.id,
-    dramaId: drama.id,
-    targetPath,
-    targetQuality: candidate.quality,
-    // TV/movie rows stay segment-free (no multi-file semantics); variety
-    // persists the segment (1 for single-file units too).
-    segmentIndex: drama.media_type === 'variety' ? segment : null,
-    automated: options.automated,
-  });
-  entry.task = result.task;
-  entry.taskId = result.task.id;
-  if (result.duplicate) {
-    entry.status = 'duplicate';
-    entry.existingTaskId = result.task.id;
-    return;
-  }
-  entry.status = 'created';
-  outcome.created += 1;
-  outcome.taskIds.push(result.task.id);
+  };
 }
 
 /** `not_aired` for 集号 units beyond the boundary; date units have no ladder. */
@@ -1013,18 +989,100 @@ function airedReason(
   return episode > options.airedBoundary ? 'not_aired' : null;
 }
 
-function requestManualUnit(
+/**
+ * Refusals of a caller-pinned candidate outrank the aired fallback: the caller
+ * must learn *why the resource* was refused, not "not aired yet".
+ */
+const CANDIDATE_REFUSALS: ReadonlySet<BlockedReason> = new Set<BlockedReason>([
+  'size_floor',
+  'candidate_missing',
+  'rejected_candidate',
+  'candidate_excluded',
+  'candidate_needs_confirmation',
+]);
+
+/**
+ * Apply the existing-task answer to one unit. Returns `true` when the unit is
+ * settled (retried / retired / duplicated / blocked) and `false` when the caller
+ * must continue towards `createTask`.
+ */
+function applyTaskResolution(
+  outcome: QueueOutcome,
+  entry: UnitOutcome,
+  resolution: TaskResolution,
+  options: ResolvedOptions,
+): boolean {
+  if (resolution.status === 'retried') {
+    entry.status = 'retried';
+    entry.taskId = resolution.taskId;
+    entry.existingTaskId = resolution.taskId;
+    outcome.retried.push(resolution.taskId);
+    return true;
+  }
+  if (resolution.status === 'retired') {
+    entry.status = 'retired';
+    entry.taskId = resolution.taskId;
+    entry.existingTaskId = resolution.taskId;
+    outcome.retired.push(resolution.taskId);
+    return true;
+  }
+  if (resolution.status === 'live') {
+    entry.existingTaskId = resolution.taskId;
+    if (options.revive) {
+      // An explicit click asked for exactly this unit; a live task is the answer
+      // (HTTP 200 duplicate), not a refusal.
+      entry.status = 'duplicate';
+      entry.taskId = resolution.taskId;
+      entry.task = resolution.task ? taskToDto(resolution.task) : null;
+      return true;
+    }
+    block(outcome, entry, 'live_task');
+    return true;
+  }
+  if (resolution.status === 'duplicate') {
+    entry.status = 'duplicate';
+    entry.taskId = resolution.taskId;
+    entry.existingTaskId = resolution.taskId;
+    entry.task = resolution.task ? taskToDto(resolution.task) : null;
+    return true;
+  }
+  // `revivable` (explicit click) and `none`: nothing owns the unit yet.
+  return false;
+}
+
+/**
+ * The decision for one unit (`queueUnit`) — shared by every mode so no caller can
+ * re-implement a gate. Order of the meaning-preserving steps:
+ *
+ *   1. availability (`units.alreadyHave`, ADR 0007) — every mode;
+ *   2. ownership: a scan resolves the existing task before picking a candidate
+ *      (a live task outranks a missing candidate); an explicit click resolves it
+ *      after, because a forced key is candidate-scoped and a manual key is
+ *      labelled with the candidate's own segment/date;
+ *   3. candidate pick (verdict gate, subscription floor, below-floor rescue);
+ *   4. aired boundary (a forced below-floor candidate is an explicit override);
+ *   5. `ensureEpisode` + `createTask` with the intent's key/automated/revive flags.
+ *
+ * `episodeOverridden` only relaxes the pinned-candidate identity check: the
+ * caller already replaced the unit's episode (see `QueueUnitRequest`).
+ */
+function requestUnitInto(
   outcome: QueueOutcome,
   subscription: QueueSubscription,
   drama: DramaRow,
   unit: QueueUnit,
   options: ResolvedOptions,
+  episodeOverridden = false,
 ): void {
   const entry = newEntry(unit);
   outcome.units.push(entry);
   const { season, episode } = entry;
+  const scanDriven = options.mode === 'scheduled';
 
+  // ADR 0007: one availability answer for the whole system. A unit whose only
+  // media rows are `missing` is not "already archived" — it may be re-queued.
   if (
+    options.create &&
     alreadyHave({
       dramaId: drama.id,
       mediaType: drama.media_type ?? 'tv',
@@ -1037,34 +1095,62 @@ function requestManualUnit(
     return;
   }
 
+  const scanKey = unitTaskIdempotencyKey(subscription.id, {
+    season,
+    episode,
+    airDate: unit.airDate ?? null,
+    part: unit.part ?? null,
+    segment: entry.segment,
+  });
+
+  if (scanDriven) {
+    const resolution = resolveExistingTask({
+      dramaId: drama.id,
+      season,
+      episode,
+      segment: entry.segment,
+      idempotencyKey: scanKey,
+      options,
+    });
+    if (applyTaskResolution(outcome, entry, resolution, options)) return;
+    // Nothing owns the unit. The read half stops here: `create: false` reports the
+    // gap instead of writing a task (scheduler catch-up phase).
+    if (!options.create) {
+      entry.status = 'skipped';
+      return;
+    }
+  }
+
+  // Priority matches the historical route: size floor > aired > "no candidate".
+  // A pinned candidate that does not exist is never ranked around.
+  const notAired = airedReason(unit, episode, options);
   const choice = chooseCandidate(
-    { subscription, mode: options.mode, season, episode, segment: entry.segment },
+    {
+      subscription,
+      mode: options.mode,
+      season,
+      episode,
+      segment: entry.segment,
+      episodeOverridden,
+    },
     unit,
   );
   if (!choice.candidate) {
     const reason = choice.reason ?? 'no_candidate';
-    if (reason === 'size_floor') {
-      // Size floor outranks the aired boundary (test 59: an observed-only `0`
-      // boundary must still surface the force-download offer).
-      block(outcome, entry, reason);
-      return;
-    }
-    if (reason === 'candidate_missing' || reason === 'rejected_candidate') {
-      block(outcome, entry, reason);
-      return;
-    }
-    block(outcome, entry, airedReason(unit, episode, options) ?? reason);
+    block(outcome, entry, CANDIDATE_REFUSALS.has(reason) ? reason : (notAired ?? reason));
     return;
   }
   const candidate = choice.candidate;
   entry.candidate = candidate;
-  // Manual mode keys/labels on the candidate's own segment (historical route
-  // behaviour: `picks` were fetched per demanded segment but written per
-  // candidate).
-  const segment = normalizeSegmentIndex(candidate.segment_index ?? entry.segment);
-  entry.segment = segment;
-  const airDate = unit.airDate ?? candidate.air_date ?? null;
-  const part = unit.part ?? candidate.part ?? null;
+  // An explicit click labels the unit on the candidate row (historical route
+  // behaviour: picks were fetched per demanded segment but written per
+  // candidate); the scan trusts the unit it computed from the candidate set.
+  const segment = scanDriven
+    ? entry.segment
+    : normalizeSegmentIndex(candidate.segment_index ?? entry.segment);
+  if (!scanDriven) entry.segment = segment;
+  const airDate = unit.airDate ?? (scanDriven ? null : (candidate.air_date ?? null));
+  const part = unit.part ?? (scanDriven ? null : (candidate.part ?? null));
   // A forced below-floor candidate is an intentional override: it must not be
   // blocked by a boundary that only counted downloadable rows.
   const floorOverride =
@@ -1083,7 +1169,26 @@ function requestManualUnit(
       ? // The force path keys on the candidate so a previous failed subscription
         // task is not reused for a different (below-floor) resource.
         `candidate:${candidate.id}:${targetPath}`
-      : unitTaskIdempotencyKey(subscription.id, { season, episode, airDate, part, segment });
+      : scanDriven
+        ? scanKey
+        : unitTaskIdempotencyKey(subscription.id, { season, episode, airDate, part, segment });
+
+  if (!scanDriven) {
+    const resolution = resolveExistingTask({
+      dramaId: drama.id,
+      season,
+      episode,
+      segment,
+      idempotencyKey,
+      options,
+    });
+    if (applyTaskResolution(outcome, entry, resolution, options)) return;
+    if (!options.create) {
+      entry.status = 'skipped';
+      return;
+    }
+  }
+
   const episodeRow = ensureEpisode(drama.id, season, episode, airDate, part);
   const result = createTask({
     idempotencyKey,
@@ -1091,12 +1196,19 @@ function requestManualUnit(
     episodeId: episodeRow.id,
     dramaId: drama.id,
     targetPath,
-    targetQuality: candidate.quality,
-    segmentIndex: drama.media_type === 'variety' ? candidate.segment_index ?? null : null,
-    automated: false,
+    targetQuality: options.qualityOverride ?? candidate.quality,
+    // TV/movie rows stay segment-free (no multi-file semantics); variety
+    // persists the segment (1 for single-file units too).
+    segmentIndex:
+      drama.media_type === 'variety'
+        ? scanDriven
+          ? segment
+          : (candidate.segment_index ?? null)
+        : null,
+    automated: scanDriven ? options.automated : false,
     // Manual click: a failed / cancelled / media-invalid task is re-queued in
     // place instead of answering "已有任务".
-    reviveTerminal: true,
+    reviveTerminal: !scanDriven,
   });
   entry.task = result.task;
   entry.taskId = result.task.id;
@@ -1108,6 +1220,44 @@ function requestManualUnit(
   entry.status = 'created';
   outcome.created += 1;
   outcome.taskIds.push(result.task.id);
+}
+
+/**
+ * Queue exactly one unit (the seam every download route and the scheduler call).
+ * Returns the unit's outcome; the caller only renders it.
+ */
+export function queueUnit(
+  subscription: QueueSubscription,
+  drama: DramaRow,
+  unit: QueueUnit,
+  request: QueueUnitRequest,
+): UnitOutcome {
+  const options = resolveOptions({
+    mode: request.mode,
+    now: request.now,
+    create: request.create,
+    automated: request.automated,
+    airedBoundary: request.airedBoundary,
+    quality: request.quality,
+  });
+  const candidateId = request.candidateId === undefined ? unit.candidateId : request.candidateId;
+  const segment = request.segment === undefined || request.segment === null
+    ? unit.segment
+    : request.segment;
+  // An explicit identity override replaces the unit the candidate is queued for
+  // (the requested episode wins), and relaxes the identity check on the pin.
+  const identity = resolveEpisodeOverride(unit, request.episodeOverride);
+  const merged: QueueUnit = {
+    ...unit,
+    ...(identity === null ? {} : { season: identity.season, episode: identity.episode }),
+    ...(segment === undefined ? {} : { segment }),
+    ...(candidateId === undefined ? {} : { candidateId }),
+  };
+  const outcome = createOutcome();
+  requestUnitInto(outcome, subscription, drama, merged, options, identity !== null);
+  const entry = outcome.units[0];
+  if (entry === undefined) throw new Error('queueUnit produced no unit outcome');
+  return entry;
 }
 
 /**
@@ -1123,13 +1273,7 @@ export function requestUnits(
 ): QueueOutcome {
   const options = resolveOptions(optionsInput);
   const outcome = createOutcome();
-  for (const unit of units) {
-    if (options.mode === 'scheduled') {
-      requestScheduledUnit(outcome, subscription, drama, unit, options);
-    } else {
-      requestManualUnit(outcome, subscription, drama, unit, options);
-    }
-  }
+  for (const unit of units) requestUnitInto(outcome, subscription, drama, unit, options);
   return outcome;
 }
 
@@ -1148,6 +1292,10 @@ function liveMovieTask(dramaId: number): TaskRow | undefined {
  * One movie = one unit. `scheduled` keeps the historical
  * `subscription:{id}:movie` key and never revives; `manual`/`forced` key on the
  * candidate (`movie:{dramaId}:{candidateId}`) and revive terminal rows in place.
+ *
+ * `forced` resolves its candidate key *before* the live-task guard, because the
+ * forced route treats the exact same request as idempotent (200 duplicate) while
+ * a different live task is still an active-task conflict.
  */
 export function requestMovie(
   subscription: QueueSubscription,
@@ -1169,6 +1317,33 @@ export function requestMovie(
     block(outcome, entry, 'already_archived');
     return outcome;
   }
+
+  if (options.mode === 'forced') {
+    const choice = chooseMovieCandidate(subscription, unit, options.mode);
+    if (!choice.candidate) {
+      block(outcome, entry, choice.reason ?? 'no_candidate');
+      return outcome;
+    }
+    const candidate = choice.candidate;
+    entry.candidate = candidate;
+    const idempotencyKey = `movie:${drama.id}:${candidate.id}`;
+    const existing = getTaskByIdempotencyKey(idempotencyKey);
+    if (existing && !isRevivableTask(existing)) {
+      entry.status = 'duplicate';
+      entry.taskId = existing.id;
+      entry.existingTaskId = existing.id;
+      entry.task = taskToDto(existing);
+      return outcome;
+    }
+    const live = liveMovieTask(drama.id);
+    if (live) {
+      entry.existingTaskId = live.id;
+      block(outcome, entry, 'live_task');
+      return outcome;
+    }
+    return createMovieTask(outcome, entry, drama, candidate, idempotencyKey, options);
+  }
+
   const live = liveMovieTask(drama.id);
   if (live) {
     entry.existingTaskId = live.id;
@@ -1182,13 +1357,24 @@ export function requestMovie(
   }
   const candidate = choice.candidate;
   entry.candidate = candidate;
-  const automated = options.automated;
   // The subscription scan always uses the historical key (manual or automated);
   // only an explicit click keys on the candidate it picked.
   const scanOwned = options.mode === 'scheduled';
   const idempotencyKey = scanOwned
     ? `subscription:${subscription.id}:movie`
     : `movie:${drama.id}:${candidate.id}`;
+  return createMovieTask(outcome, entry, drama, candidate, idempotencyKey, options);
+}
+
+/** `ensureEpisode(1,1)` + `createTask` tail shared by every movie mode. */
+function createMovieTask(
+  outcome: QueueOutcome,
+  entry: UnitOutcome,
+  drama: DramaRow,
+  candidate: CandidateRow,
+  idempotencyKey: string,
+  options: ResolvedOptions,
+): QueueOutcome {
   const anchor = ensureEpisode(drama.id, 1, 1);
   const targetPath = candidateRelativeTargetPath(candidate, drama, 1, 1);
   const result = createTask({
@@ -1198,9 +1384,9 @@ export function requestMovie(
     dramaId: drama.id,
     targetPath,
     targetQuality: candidate.quality,
-    automated,
+    automated: options.automated,
     // A manual click may revive a media-invalid/failed/cancelled movie task.
-    reviveTerminal: !scanOwned,
+    reviveTerminal: options.mode !== 'scheduled',
   });
   entry.task = result.task;
   entry.taskId = result.task.id;

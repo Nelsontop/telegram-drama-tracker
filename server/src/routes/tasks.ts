@@ -7,17 +7,17 @@ import { errors } from '../lib/errors.ts';
 import { bodyObject, idParam, optionalInt, optionalString } from '../lib/validate.ts';
 import {
   candidateEpisodeNumbers,
-  candidateRelativeTargetPath,
-  ensureEpisode,
   findCandidate,
   findDrama,
   findEpisode,
   type CandidateRow,
 } from '../services/download.ts';
+import { queueUnit, type QueueSubscription } from '../services/queueing.ts';
 import * as queue from '../services/task-queue.ts';
 import type { TaskRow } from '../services/task-queue.ts';
-import { getSettings, minDownloadSizeBytes } from '../services/settings.ts';
+import { getSettings } from '../services/settings.ts';
 import { formatBytes } from '../services/matcher.ts';
+import { sizeFloorBytesForSubscription } from '../services/size-blocked.ts';
 import { candidateParsed, type CandidateParsedColumns } from '../services/catalog.ts';
 import { mediaFileDto, type MediaFileRow } from './library.ts';
 
@@ -106,37 +106,26 @@ function parseTaskStateQuery(raw: unknown): queue.TaskState | null {
 }
 
 export function register(app: FastifyInstance): void {
-  /** Manual download of one confirmed/matched candidate (idempotent). */
+  /**
+   * Manual download of one confirmed/matched candidate (idempotent).
+   *
+   * The route only validates its arguments and renders the answer; every gate
+   * (availability, verdict, subscription size floor, liveness, idempotency key)
+   * is `queueUnit(mode:'manual')`.
+   */
   app.post('/api/candidates/:id/download', async (request, reply) => {
     const candidateId = idParam((request.params as { id?: string }).id);
     const body = bodyObject(request.body ?? {});
     const candidate = findCandidate(candidateId);
     if (!candidate) throw errors.notFound('候选资源不存在');
-    if (candidate.verdict === 'excluded') {
-      throw errors.conflict('候选资源已被排除，不能下载', { verdict: candidate.verdict });
-    }
-    if (candidate.verdict === 'needs_review' && candidate.review_state !== 'confirmed') {
-      throw errors.conflict('候选资源需要人工确认季集映射后才能下载', {
-        verdict: candidate.verdict,
-        reviewState: candidate.review_state,
-      });
-    }
-    // Same floor the matcher/auto path uses (settings: minDownloadSizeMb).
-    const minBytes = minDownloadSizeBytes();
-    if (
-      minBytes > 0 &&
-      typeof candidate.size_bytes === 'number' &&
-      candidate.size_bytes > 0 &&
-      candidate.size_bytes < minBytes
-    ) {
-      throw errors.conflict(
-        `文件仅 ${formatBytes(candidate.size_bytes)}，小于最小下载限制 ${formatBytes(minBytes)}，已跳过`,
-        { sizeBytes: candidate.size_bytes, minSizeBytes: minBytes },
-      );
-    }
+    // Body `season`/`episode` are an explicit identity override for this click:
+    // the planned episode wins over the candidate's parsed number (historic
+    // behaviour of this endpoint — validated by `candidateEpisodeNumbers`).
+    const seasonParam = optionalInt(body, 'season', { min: 1, max: 99 });
+    const episodeParam = optionalInt(body, 'episode', { min: 1, max: 9999 });
     const numbers = candidateEpisodeNumbers(candidate, {
-      season: optionalInt(body, 'season', { min: 1, max: 99 }),
-      episode: optionalInt(body, 'episode', { min: 1, max: 9999 }),
+      season: seasonParam,
+      episode: episodeParam,
     });
     if (!numbers) {
       throw errors.conflict('候选资源缺少可用的季集号，请先确认候选', {
@@ -146,24 +135,64 @@ export function register(app: FastifyInstance): void {
     }
     const drama = findDrama(candidate.drama_id);
     if (!drama) throw errors.notFound('候选资源关联的剧集不存在');
-    const episode = ensureEpisode(drama.id, numbers.season, numbers.episode);
-    const quality = optionalString(body, 'quality', { max: 32 });
-    const targetPath = candidateRelativeTargetPath(candidate, drama, numbers.season, numbers.episode);
-    const idempotencyKey = `candidate:${candidate.id}:${targetPath}`;
-    const result = queue.createTask({
-      idempotencyKey,
-      candidateId: candidate.id,
-      episodeId: episode.id,
-      dramaId: drama.id,
-      targetPath,
-      targetQuality: quality ?? candidate.quality,
-      segmentIndex: drama.media_type === 'variety' ? candidate.segment_index ?? null : null,
-      automated: false,
-      // Manual candidate download: revive a terminal row for the same candidate.
-      reviveTerminal: true,
-    });
-    void reply.code(result.duplicate ? 200 : 201);
-    return result.duplicate ? { task: result.task, duplicate: true } : { task: result.task };
+    // A candidate always belongs to its own subscription (FK); the floor and the
+    // idempotency key are that subscription's, never the global default.
+    const subscription = get<QueueSubscription>(
+      'SELECT * FROM subscriptions WHERE id = ?',
+      candidate.subscription_id,
+    );
+    if (!subscription) throw errors.notFound('候选资源关联的订阅不存在');
+
+    const entry = queueUnit(
+      subscription,
+      drama,
+      {
+        season: numbers.season,
+        episode: numbers.episode,
+        segment: candidate.segment_index ?? 1,
+        candidateId: candidate.id,
+      },
+      {
+        mode: 'manual',
+        candidateId: candidate.id,
+        quality: optionalString(body, 'quality', { max: 32 }),
+        // Only an explicit body field is an override; otherwise the candidate
+        // must match the unit it is requested for.
+        ...(seasonParam === undefined && episodeParam === undefined
+          ? {}
+          : { episodeOverride: { season: numbers.season, episode: numbers.episode } }),
+      },
+    );
+
+    if (entry.task !== null && (entry.status === 'created' || entry.status === 'duplicate')) {
+      void reply.code(entry.status === 'duplicate' ? 200 : 201);
+      return entry.status === 'duplicate'
+        ? { task: entry.task, duplicate: true }
+        : { task: entry.task };
+    }
+
+    // Blocked: each reason keeps the message/details this endpoint always sent.
+    if (entry.reason === 'candidate_excluded') {
+      throw errors.conflict('候选资源已被排除，不能下载', { verdict: candidate.verdict });
+    }
+    if (entry.reason === 'candidate_needs_confirmation') {
+      throw errors.conflict('候选资源需要人工确认季集映射后才能下载', {
+        verdict: candidate.verdict,
+        reviewState: candidate.review_state,
+      });
+    }
+    if (entry.reason === 'size_floor') {
+      const minSizeBytes = sizeFloorBytesForSubscription(subscription.id);
+      const sizeBytes = Number(candidate.size_bytes ?? 0);
+      throw errors.conflict(
+        `文件仅 ${formatBytes(sizeBytes)}，小于最小下载限制 ${formatBytes(minSizeBytes)}，已跳过`,
+        { sizeBytes: candidate.size_bytes, minSizeBytes },
+      );
+    }
+    if (entry.reason === 'already_archived') {
+      throw errors.conflict('该集已入库，无需重复下载');
+    }
+    throw errors.conflict('候选资源暂时无法下载');
   });
 
   app.get('/api/tasks', async (request) => {

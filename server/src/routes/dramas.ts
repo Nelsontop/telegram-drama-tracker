@@ -28,13 +28,7 @@ import {
 } from '../services/catalog.ts';
 import { QUALITY_INPUT_HINT, formatBytes, normalizeQuality, type Quality } from '../services/matcher.ts';
 import { minDownloadSizeBytes } from '../services/settings.ts';
-import {
-  candidateRelativeTargetPath,
-  ensureEpisode,
-  findCandidate,
-  findDrama,
-  type CandidateRow,
-} from '../services/download.ts';
+import { findCandidate, findDrama, type CandidateRow } from '../services/download.ts';
 import {
   findSubscriptionByDrama,
   pickCandidateForEpisode,
@@ -44,8 +38,8 @@ import {
   unitSegmentDemand,
   type ManualScanResult,
 } from '../services/scheduler.ts';
-import { requestUnits, type QueueUnit } from '../services/queueing.ts';
-import { alreadyHave, isUnitCovered } from '../services/units.ts';
+import { requestMovie, requestUnits, type QueueUnit } from '../services/queueing.ts';
+import { isUnitCovered } from '../services/units.ts';
 import { normalizeSegmentIndex } from '../services/archive.ts';
 import {
   deriveAiredBoundary,
@@ -70,13 +64,6 @@ import {
   type ManualMetadataInput,
 } from '../services/metadata/index.ts';
 import { enqueueDramaMetadata, runMetadataSerial } from '../services/metadata/queue.ts';
-import {
-  createTask,
-  getTaskByIdempotencyKey,
-  isRevivableTask,
-  taskToDto,
-  type TaskState,
-} from '../services/task-queue.ts';
 import { AppError, errors } from '../lib/errors.ts';
 import { readFile } from 'node:fs/promises';
 import {
@@ -684,10 +671,9 @@ export function register(app: FastifyInstance): void {
       if (!subscription) {
         throw errors.conflict('请先保存该剧的订阅规则（来源与匹配规则）');
       }
-      if (alreadyHave({ dramaId, mediaType: 'movie' })) {
-        throw errors.conflict('该电影已入库，无需重复下载');
-      }
-
+      // Argument validation only: which resource the operator wants to force is
+      // the caller's stated intent. Availability, liveness, idempotency key and
+      // task creation are `requestMovie(mode:'forced')`.
       const candidate =
         candidateId !== null
           ? findCandidate(candidateId)
@@ -702,48 +688,31 @@ export function register(app: FastifyInstance): void {
         throw errors.conflict('该候选不是被体积下限挡住的小体积资源，无法强制下载');
       }
 
-      // Idempotency first: a repeated force request must return the same task
-      // (200) instead of colliding with the "active task" guard below. A
-      // terminal row is revivable on purpose (manual re-download).
-      const idempotencyKey = `movie:${dramaId}:${candidate.id}`;
-      const existing = getTaskByIdempotencyKey(idempotencyKey);
-      if (existing && !isRevivableTask(existing)) {
-        void reply.code(200);
-        return {
-          taskId: existing.id,
-          message: '该电影已有下载任务',
-          created: false,
-          targetPath: existing.target_path,
-          task: taskToDto(existing),
-        };
-      }
-
-      const liveTask = all<{ id: number; state: TaskState; error_code: string | null }>(
-        `SELECT id, state, error_code FROM download_tasks
-          WHERE drama_id = ? ORDER BY id ASC LIMIT 20`,
-        dramaId,
-      ).find((row) => row.state !== 'cancelled' && !isRevivableTask(row));
-      if (liveTask) throw errors.conflict('该电影已有进行中的下载任务');
-
-      const anchor = ensureEpisode(dramaId, 1, 1);
-      const targetPath = candidateRelativeTargetPath(candidate, drama, 1, 1);
-      const result = createTask({
-        idempotencyKey,
+      const outcome = requestMovie(subscription, drama, {
+        mode: 'forced',
         candidateId: candidate.id,
-        episodeId: anchor.id,
-        dramaId,
-        targetPath,
-        targetQuality: candidate.quality,
-        automated: false,
-        reviveTerminal: true,
       });
-      void reply.code(result.duplicate ? 200 : 201);
+      const entry = outcome.units[0];
+      if (entry === undefined) {
+        throw errors.conflict('未找到被体积下限挡住的小体积电影资源');
+      }
+      if (entry.reason === 'already_archived') {
+        throw errors.conflict('该电影已入库，无需重复下载');
+      }
+      if (entry.reason === 'live_task') {
+        throw errors.conflict('该电影已有进行中的下载任务');
+      }
+      if (entry.task === null) {
+        throw errors.conflict('未找到被体积下限挡住的小体积电影资源');
+      }
+      const duplicate = entry.status === 'duplicate';
+      void reply.code(duplicate ? 200 : 201);
       return {
-        taskId: result.task.id,
-        message: result.duplicate ? '该电影已有下载任务' : '已创建电影下载任务，开始下载',
-        created: !result.duplicate,
-        targetPath,
-        task: result.task,
+        taskId: entry.task.id,
+        message: duplicate ? '该电影已有下载任务' : '已创建电影下载任务，开始下载',
+        created: !duplicate,
+        targetPath: entry.task.targetPath,
+        task: entry.task,
       };
     }
 
