@@ -6,6 +6,7 @@ import { publishEvent, recordEvent } from '../events.ts';
 import { nowIso, pathExists, safeUnlink } from '../lib/util.ts';
 import type { CandidateRow } from './download.ts';
 import { getSettings } from './settings.ts';
+import type { WireTask, WireTaskAttempt } from '../../../shared/wire.ts';
 
 /**
  * Persistent download task queue: state machine, idempotency keys, leases and
@@ -259,43 +260,12 @@ export interface TaskRow {
   updated_at: string;
 }
 
-export interface TaskDTO {
-  id: number;
-  idempotencyKey: string;
-  kind: string;
-  candidateId: number | null;
-  episodeId: number | null;
-  dramaId: number | null;
-  targetPath: string;
-  targetQuality: string | null;
-  /** Split-期 segment (NULL/1 = single or legacy task). */
-  segmentIndex: number | null;
-  state: TaskState;
-  priority: number;
-  attempts: number;
-  maxAttempts: number;
-  networkRetries: number;
-  recoveryRetries: number;
-  hardFailures: number;
-  schedulerRebuilds: number;
-  archivePhase: string | null;
-  archiveProgressBytes: number;
-  archiveTotalBytes: number | null;
-  progressBytes: number;
-  totalBytes: number | null;
-  /** Bytes/second, measured from consecutive progress writes; null when idle. */
-  speedBytesPerSec: number | null;
-  errorCode: string | null;
-  errorMessage: string | null;
-  resultUnknown: boolean;
-  automated: boolean;
-  nextRetryAt: string | null;
-  leaseOwner: string | null;
-  leaseExpiresAt: string | null;
-  generation: number;
-  createdAt: string;
-  updatedAt: string;
-}
+/**
+ * Wire shape of a download task. Declared once in `shared/wire.ts` so the web
+ * client and the server builders cannot drift; kept under the historical name
+ * for existing importers (`scheduler.ts`, `queueing.ts`).
+ */
+export type TaskDTO = WireTask;
 
 export interface TaskAttemptRow {
   id: number;
@@ -312,19 +282,8 @@ export interface TaskAttemptRow {
   ended_at: string | null;
 }
 
-export interface TaskAttemptDTO {
-  id: number;
-  attemptNo: number;
-  state: string;
-  stagedPath: string | null;
-  bytes: number;
-  totalBytes: number | null;
-  sha256: string | null;
-  errorCode: string | null;
-  errorMessage: string | null;
-  startedAt: string;
-  endedAt: string | null;
-}
+/** Wire shape of one download attempt; see `shared/wire.ts`. */
+export type TaskAttemptDTO = WireTaskAttempt;
 
 export function isTaskState(value: string): value is TaskState {
   return (TASK_STATES as readonly string[]).includes(value);
@@ -342,7 +301,7 @@ export function isMaintenanceActive(): boolean {
   return Number(row?.active ?? 0) === 1;
 }
 
-export function taskToDto(row: TaskRow): TaskDTO {
+export function taskToDto(row: TaskRow): WireTask {
   return {
     id: row.id,
     idempotencyKey: row.idempotency_key,
@@ -380,7 +339,7 @@ export function taskToDto(row: TaskRow): TaskDTO {
   };
 }
 
-export function attemptToDto(row: TaskAttemptRow): TaskAttemptDTO {
+export function attemptToDto(row: TaskAttemptRow): WireTaskAttempt {
   return {
     id: row.id,
     attemptNo: row.attempt_no,

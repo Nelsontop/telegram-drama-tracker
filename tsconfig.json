@@ -17,6 +17,7 @@
     "noFallthroughCasesInSwitch": true
   },
   "include": [
+    "shared/**/*.ts",
     "server/**/*.ts",
     "web/src/**/*.ts",
     "web/src/**/*.tsx",

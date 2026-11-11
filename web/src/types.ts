@@ -9,6 +9,7 @@
 
 import type { DevJobStatus } from './devStatus.ts';
 import type { TaskState } from './taskStatus.ts';
+import type { WireTask, WireTaskAttempt } from '../../shared/wire.ts';
 
 /* ------------------------------------------------------------------ */
 /* §1 public infrastructure                                            */
@@ -592,35 +593,12 @@ export interface DownloadCandidatePayload {
 /** Derived from `taskStatus.ts`, which owns the single list of states. */
 export type { TaskState };
 
-export interface TaskDTO {
-  id: number;
-  kind?: string;
-  candidateId?: number | null;
-  episodeId?: number | null;
-  dramaId?: number | null;
-  targetPath?: string | null;
-  targetQuality?: string | null;
-  state: TaskState;
-  priority?: number;
-  attempts?: number;
-  maxAttempts?: number;
-  leaseOwner?: string | null;
-  leaseExpiresAt?: string | null;
-  generation?: number;
-  nextRetryAt?: string | null;
-  progressBytes?: number;
-  totalBytes?: number | null;
-  speedBytesPerSec?: number | null;
-  /** Archiving stage progress (schema 009); absent on historical tasks. */
-  archivePhase?: 'copying' | 'verifying' | 'publishing' | null;
-  archiveProgressBytes?: number;
-  archiveTotalBytes?: number | null;
-  errorCode?: string | null;
-  errorMessage?: string | null;
-  resultUnknown?: boolean;
-  automated?: boolean;
-  createdAt?: string;
-  updatedAt?: string;
+/**
+ * Task row: the wire fields come from `shared/wire.ts` (single declaration
+ * shared with the server). The extras are joins the task list/detail routes add
+ * on top of `taskToDto` for rendering.
+ */
+export interface TaskDTO extends WireTask {
   dramaTitle?: string | null;
   drama?: { id?: number; title?: string } | null;
   candidate?: CandidateDTO | null;
@@ -685,18 +663,8 @@ export interface ManualTaskResponse {
   scan?: ManualScanResult | null;
 }
 
-export interface TaskAttemptDTO {  id?: number;
-  attemptNo?: number;
-  state?: string;
-  stagedPath?: string | null;
-  bytes?: number;
-  totalBytes?: number | null;
-  sha256?: string | null;
-  errorCode?: string | null;
-  errorMessage?: string | null;
-  startedAt?: string;
-  endedAt?: string | null;
-}
+/** One attempt of a task, shared with the server via `shared/wire.ts`. */
+export type TaskAttemptDTO = WireTaskAttempt;
 
 export interface TaskDetailDTO {
   task: TaskDTO;

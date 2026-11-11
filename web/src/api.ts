@@ -712,44 +712,12 @@ interface ListTasksQuery {
   offset?: number;
 }
 
-/** Task rows carry numbers, while older JSON dumps used numeric strings. */
-function asTaskNumber(value: unknown): number | undefined {
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
-  if (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) {
-    return Number(value);
-  }
-  return undefined;
-}
-
-/** Adds the schema-009 archive progress fields (absent on historical tasks). */
-function normaliseTask(value: unknown): TaskDTO {
-  const task = value as TaskDTO;
-  const record = asRecord(value);
-  const rawPhase = asString(record.archivePhase) ?? asString(record.archive_phase);
-  const phase: TaskDTO['archivePhase'] =
-    rawPhase === 'copying' || rawPhase === 'verifying' || rawPhase === 'publishing'
-      ? rawPhase
-      : null;
-  return {
-    ...task,
-    archivePhase: phase,
-    archiveProgressBytes:
-      asTaskNumber(record.archiveProgressBytes) ??
-      asTaskNumber(record.archive_progress_bytes) ??
-      0,
-    archiveTotalBytes:
-      asTaskNumber(record.archiveTotalBytes) ??
-      asTaskNumber(record.archive_total_bytes) ??
-      null,
-  };
-}
-
 async function listTasks(query: ListTasksQuery = {}): Promise<TaskDTO[]> {
   const data = await request<unknown>(
     'GET',
     `/api/tasks${buildQuery({ state: query.state, kind: query.kind, limit: query.limit, offset: query.offset })}`,
   );
-  return unwrapList<unknown>(data, ['tasks']).map(normaliseTask);
+  return unwrapList<TaskDTO>(data, ['tasks']);
 }
 
 /** Paginated variant: keeps `total` and server-computed per-state `counts`. */
@@ -759,7 +727,7 @@ async function listTasksPage(query: ListTasksQuery = {}): Promise<TaskPageDTO> {
     `/api/tasks${buildQuery({ state: query.state, kind: query.kind, limit: query.limit, offset: query.offset })}`,
   );
   const record = asRecord(data);
-  const tasks = unwrapList<unknown>(record, ['tasks']).map(normaliseTask);
+  const tasks = unwrapList<TaskDTO>(record, ['tasks']);
   const counts: Record<string, number> = {};
   for (const [state, value] of Object.entries(asRecord(record.counts))) {
     const n = asNumber(value);
@@ -775,21 +743,18 @@ async function listTasksPage(query: ListTasksQuery = {}): Promise<TaskPageDTO> {
 async function getTask(id: number): Promise<TaskDetailDTO> {
   const data = await request<unknown>('GET', `/api/tasks/${id}`);
   const record = asRecord(data);
-  if (record.task) {
-    const detail = data as TaskDetailDTO;
-    return { ...detail, task: normaliseTask(detail.task) };
-  }
-  return { task: normaliseTask(data) };
+  if (record.task) return data as TaskDetailDTO;
+  return { task: data as TaskDTO };
 }
 
 async function cancelTask(id: number): Promise<TaskDTO> {
   const data = await request<unknown>('POST', `/api/tasks/${id}/cancel`);
-  return normaliseTask(unwrapObject<unknown>(data, ['task']));
+  return unwrapObject<TaskDTO>(data, ['task']);
 }
 
 async function retryTask(id: number): Promise<TaskDTO> {
   const data = await request<unknown>('POST', `/api/tasks/${id}/retry`);
-  return normaliseTask(unwrapObject<unknown>(data, ['task']));
+  return unwrapObject<TaskDTO>(data, ['task']);
 }
 
 /**
