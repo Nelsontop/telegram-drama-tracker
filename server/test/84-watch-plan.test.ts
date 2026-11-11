@@ -24,12 +24,17 @@ import type {
   SizeBlockedMatch,
 } from '../src/services/qq/bind.ts';
 import type { ManualScanResult } from '../src/services/scheduler.ts';
+import { buildQqUserReplyTemplate } from '../src/services/qq/llm.ts';
 import {
+  acceptedSizePlan,
   executeWatchPlan,
   planWatch,
+  type DramaMediaType,
+  type DramaTaskSummary,
   type WatchCommandPatch,
   type WatchExecutionContext,
   type WatchExecuteDeps,
+  type WatchCoverage,
   type WatchPlan,
   type WatchSubscription,
 } from '../src/services/qq/watch-plan.ts';
@@ -168,6 +173,19 @@ function subscription(id: number, overrides: Partial<WatchSubscription> = {}): W
     timezone: 'Asia/Shanghai',
     enabled: true,
     allowSmallFiles: false,
+    ...overrides,
+  };
+}
+
+function coverageStub(overrides: Partial<WatchCoverage> = {}): WatchCoverage {
+  return {
+    have: 0,
+    totalKnown: false,
+    missingTotal: 0,
+    downloadableMissingCount: 0,
+    mode: 'episode',
+    missingDates: [],
+    archivedDates: [],
     ...overrides,
   };
 }
@@ -514,7 +532,7 @@ test('executeWatchPlan: 首次扫描 0 匹配 → 去掉 4K 过滤重扫并说�
       getDrama: () => dramaDto({ id: 7, title: '测试剧' }),
       readMediaType: () => 'tv',
       varietyFormat: () => null,
-      coverage: () => ({ missingDates: [] }),
+      coverage: () => coverageStub(),
       countArchived: () => 0,
       persistAliases: (drama) => drama,
       backfillMediaType: () => false,
@@ -599,7 +617,7 @@ test('executeWatchPlan: 命中不足 4K 但 bind 已标记 qualityFallback → �
       getDrama: () => dramaDto({ id: 7, title: '测试剧' }),
       readMediaType: () => 'tv',
       varietyFormat: () => null,
-      coverage: () => ({ missingDates: [] }),
+      coverage: () => coverageStub(),
       countArchived: () => 0,
       persistAliases: (drama) => drama,
       backfillMediaType: () => false,
@@ -670,7 +688,7 @@ test('executeWatchPlan: 选来源（source choice）不推断/不回填媒体类
         requestScan: () => undefined,
         countArchived: () => 0,
         varietyFormat: () => null,
-        coverage: () => ({ missingDates: [] }),
+        coverage: () => coverageStub(),
       } satisfies WatchExecuteDeps,
     };
     return { ctx, patches };
@@ -697,4 +715,454 @@ test('executeWatchPlan: 选来源（source choice）不推断/不回填媒体类
     (watched.patches[watched.patches.length - 1]?.factsJson ?? '{}') as string,
   ) as Record<string, unknown>;
   assert.equal(watchFacts.inferredMediaType, 'variety');
+});
+
+/* ------------------------------------------------------------------ */
+/* planWatch: resume                                                  */
+/* ------------------------------------------------------------------ */
+
+test('planWatch: 已有订阅 → resume；不 bind、不读剧、不写库', async () => {
+  const plan = await planWatch({
+    dramaId: 7,
+    existing: subscription(55),
+    settings: SETTINGS,
+    deps: {
+      bind: () => {
+        throw new Error('a resume must not run discovery');
+      },
+      getDrama: () => {
+        throw new Error('a resume decides without reading the drama');
+      },
+      otherDramaTitles: () => {
+        throw new Error('a resume needs no title exclusions');
+      },
+    },
+  });
+
+  assert.equal(plan.kind, 'resume');
+  if (plan.kind !== 'resume') return;
+  assert.equal(plan.dramaId, 7);
+  assert.equal(plan.subscription.id, 55);
+  assert.deepEqual(plan.reply, [], 'the resume reply is decided by the execution');
+});
+
+/* ------------------------------------------------------------------ */
+/* executeWatchPlan: the resume ladder                                */
+/* ------------------------------------------------------------------ */
+
+interface ResumeScene {
+  ctx: WatchExecutionContext;
+  patches: WatchCommandPatch[];
+  calls: {
+    created: number;
+    seeded: number;
+    retried: number[];
+    retriedOk: boolean;
+    scans: number;
+    requests: number;
+    composedActions: string[];
+  };
+  subscriptionWrites: Array<{ allowSmallFiles: boolean | undefined; enabled: boolean; qualityPref: string | null }>;
+}
+
+interface ResumeSceneOptions {
+  scan?: ManualScanResult | null;
+  error?: string | null;
+  stats?: { matched: number; needsReview: number };
+  archived?: number;
+  latest?: DramaTaskSummary | null;
+  coverage?: WatchCoverage;
+  mediaType?: DramaMediaType;
+  catchup?: number;
+  retriedOk?: boolean;
+}
+
+function taskSummary(overrides: Partial<DramaTaskSummary> = {}): DramaTaskSummary {
+  return {
+    id: 30,
+    state: 'downloading',
+    progress_bytes: 0,
+    total_bytes: null,
+    error_code: null,
+    target_quality: '2160p',
+    archive_phase: null,
+    archive_progress_bytes: 0,
+    archive_total_bytes: null,
+    ...overrides,
+  };
+}
+
+function resumeScene(options: ResumeSceneOptions = {}): ResumeScene {
+  const patches: WatchCommandPatch[] = [];
+  const calls: ResumeScene['calls'] = {
+    created: 0,
+    seeded: 0,
+    retried: [],
+    retriedOk: options.retriedOk ?? true,
+    scans: 0,
+    requests: 0,
+    composedActions: [],
+  };
+  const subscriptionWrites: ResumeScene['subscriptionWrites'] = [];
+  const ctx: WatchExecutionContext = {
+    commandId: 11,
+    settings: SETTINGS,
+    updateCommand: (patch) => patches.push(patch),
+    replyContext: { text: '想看 测试剧', groupOpenId: 'group-1' },
+    deps: {
+      getDrama: () => dramaDto({ id: 7, title: '测试剧' }),
+      readMediaType: () => options.mediaType ?? 'tv',
+      countArchived: () => options.archived ?? 0,
+      coverage: () => options.coverage ?? coverageStub(),
+      latestTask: () => options.latest ?? null,
+      initialCatchupRemaining: () => options.catchup ?? 0,
+      varietyFormat: () => null,
+      persistAliases: (drama) => drama,
+      backfillMediaType: () => false,
+      createDrama: () => {
+        calls.created += 1;
+        return dramaDto();
+      },
+      deleteCandidates: () => {
+        throw new Error('a resume never drops candidates');
+      },
+      seedDiscovered: () => {
+        throw new Error('a resume never seeds discovery messages');
+      },
+      saveSubscription: (_dramaId, input) => {
+        subscriptionWrites.push({
+          allowSmallFiles: input.allowSmallFiles,
+          enabled: input.enabled,
+          qualityPref: input.qualityPref,
+        });
+        return subscription(500, {
+          sourceId: input.sourceId,
+          include: input.include,
+          qualityPref: input.qualityPref,
+          enabled: input.enabled,
+        });
+      },
+      seedBackfill: () => {
+        calls.seeded += 1;
+      },
+      scan: async () => {
+        calls.scans += 1;
+        return { scan: options.scan ?? scanResult(), error: options.error ?? null };
+      },
+      candidateStats: () => options.stats ?? { matched: 0, needsReview: 0 },
+      requestScan: () => {
+        calls.requests += 1;
+      },
+      retryTask: (taskId) => {
+        calls.retried.push(taskId);
+        return { ok: calls.retriedOk };
+      },
+      composeReply: async ({ facts }) => {
+        calls.composedActions.push(facts.actionTaken);
+        return { text: buildQqUserReplyTemplate(facts), source: 'template' };
+      },
+    } satisfies WatchExecuteDeps,
+  };
+  return { ctx, patches, calls, subscriptionWrites };
+}
+
+function lastPatch(patches: WatchCommandPatch[]): WatchCommandPatch {
+  const patch = patches[patches.length - 1];
+  assert.ok(patch, 'the execution must book the command');
+  return patch;
+}
+
+test('resume: 已全部入库 → already_done，且不新建剧/任务', async () => {
+  const scene = resumeScene({
+    archived: 8,
+    coverage: coverageStub({ have: 8, totalKnown: true, missingTotal: 0 }),
+  });
+  const plan = await planWatch({ dramaId: 7, existing: subscription(55), settings: SETTINGS });
+  const execution = await executeWatchPlan(scene.ctx, plan);
+
+  assert.equal(execution.kind, 'resume');
+  assert.equal(execution.action, 'already_done');
+  assert.equal(execution.state, 'done');
+  assert.equal(execution.subscriptionId, 500);
+  assert.equal(scene.calls.created, 0);
+  assert.equal(scene.calls.scans, 1);
+  assert.equal(scene.calls.requests, 1, 'the next tick must continue the catch-up');
+  assert.match(execution.reply[0] ?? '', /《测试剧》已经全部入库了，不用再下啦。/);
+  const patch = lastPatch(scene.patches);
+  assert.equal(patch.state, 'done');
+  assert.deepEqual(patch.taskIds, []);
+  assert.equal(patch.error, null);
+  const facts = JSON.parse(patch.factsJson ?? '{}') as Record<string, unknown>;
+  assert.equal(facts.action, 'already_done');
+  assert.equal(facts.source, 'template');
+  assert.equal(facts.archivedCount, 8);
+});
+
+test('resume: 首建回补未完成 → catching_up，不得说已经开始下载', async () => {
+  const scene = resumeScene({
+    scan: scanResult({ initialCatchupRemaining: 3 }),
+    catchup: 3,
+  });
+  const plan = await planWatch({ dramaId: 7, existing: subscription(55), settings: SETTINGS });
+  const execution = await executeWatchPlan(scene.ctx, plan);
+
+  assert.equal(execution.action, 'catching_up');
+  assert.match(
+    execution.reply[0] ?? '',
+    /《测试剧》找到了，正在回补更早的集数，扫完会一次性开始下载。/,
+  );
+  assert.doesNotMatch(execution.reply[0] ?? '', /已经开始下载/);
+  const facts = JSON.parse(lastPatch(scene.patches).factsJson ?? '{}') as Record<string, unknown>;
+  assert.equal(facts.action, 'catching_up');
+});
+
+test('resume: 扫描建了任务 → started，任务 id 写进命令', async () => {
+  const scene = resumeScene({
+    scan: scanResult({ tasksCreated: 2, taskIds: [41, 42] }),
+  });
+  const plan = await planWatch({ dramaId: 7, existing: subscription(55), settings: SETTINGS });
+  const execution = await executeWatchPlan(scene.ctx, plan);
+
+  assert.equal(execution.action, 'started');
+  assert.match(execution.reply[0] ?? '', /《测试剧》找到了，已经开始下载（4K 画质）。/);
+  const patch = lastPatch(scene.patches);
+  assert.deepEqual(patch.taskIds, [41, 42]);
+  const facts = JSON.parse(patch.factsJson ?? '{}') as Record<string, unknown>;
+  assert.equal(facts.tasksCreated, 2);
+});
+
+test('resume: 正在下载 → active，带进度且不新建任务', async () => {
+  const scene = resumeScene({
+    latest: taskSummary({ id: 30, state: 'downloading', progress_bytes: 40, total_bytes: 100 }),
+  });
+  const plan = await planWatch({ dramaId: 7, existing: subscription(55), settings: SETTINGS });
+  const execution = await executeWatchPlan(scene.ctx, plan);
+
+  assert.equal(execution.action, 'active');
+  assert.match(execution.reply[0] ?? '', /正在下载，已经完成 40%/);
+  assert.equal(scene.calls.retried.length, 0);
+  assert.deepEqual(lastPatch(scene.patches).taskIds, []);
+});
+
+test('resume: failed 任务 → retried，retry 复用同一条任务 id', async () => {
+  const scene = resumeScene({ latest: taskSummary({ id: 30, state: 'failed' }) });
+  const plan = await planWatch({ dramaId: 7, existing: subscription(55), settings: SETTINGS });
+  const execution = await executeWatchPlan(scene.ctx, plan);
+
+  assert.equal(execution.action, 'retried');
+  assert.deepEqual(scene.calls.retried, [30]);
+  assert.match(execution.reply[0] ?? '', /上次没下成，我已经重新开始了/);
+  const patch = lastPatch(scene.patches);
+  assert.deepEqual(patch.taskIds, [30]);
+  const facts = JSON.parse(patch.factsJson ?? '{}') as Record<string, unknown>;
+  assert.equal(facts.retriedTaskId, 30);
+  assert.equal(facts.latestTaskId, 30);
+});
+
+test('resume: retry 失败 → retry_failed，不写任务 id', async () => {
+  const scene = resumeScene({
+    latest: taskSummary({ id: 30, state: 'cancelled' }),
+    retriedOk: false,
+  });
+  const plan = await planWatch({ dramaId: 7, existing: subscription(55), settings: SETTINGS });
+  const execution = await executeWatchPlan(scene.ctx, plan);
+
+  assert.equal(execution.action, 'retry_failed');
+  assert.match(execution.reply[0] ?? '', /想重新开始但没成功/);
+  assert.deepEqual(lastPatch(scene.patches).taskIds, []);
+});
+
+test('resume: 0 命中且无任务 → no_candidate；零命中不创建任何业务行', async () => {
+  const scene = resumeScene();
+  const plan = await planWatch({ dramaId: 7, existing: subscription(55), settings: SETTINGS });
+  const execution = await executeWatchPlan(scene.ctx, plan);
+
+  assert.equal(execution.kind, 'resume');
+  assert.equal(execution.action, 'no_candidate');
+  assert.match(execution.reply[0] ?? '', /暂时还没有可下载的新内容，我会继续帮你留意。/);
+  // Zero hits write nothing beyond re-enabling the existing subscription and the
+  // command bookkeeping: no drama, no seed, no candidate deletion, no task id.
+  assert.equal(scene.calls.created, 0);
+  assert.equal(scene.calls.seeded, 0);
+  assert.deepEqual(lastPatch(scene.patches).taskIds, []);
+  assert.equal(scene.subscriptionWrites.length, 1, 'the resume only re-enables the stored row');
+  assert.equal(scene.subscriptionWrites[0]?.enabled, true);
+  assert.equal(
+    scene.subscriptionWrites[0]?.allowSmallFiles,
+    false,
+    'the stored floor bypass is carried through, never invented',
+  );
+});
+
+/* ------------------------------------------------------------------ */
+/* acceptedSizePlan + its execution                                   */
+/* ------------------------------------------------------------------ */
+
+function acceptedSizeArgs() {
+  return {
+    kind: 'size_accept' as const,
+    title: '破冰行动',
+    sourceId: 3,
+    sourceTitle: '破冰频道',
+    sizeFloorBytes: MIB,
+    dramaId: 7 as number | null,
+    episodes: [sizeEpisode(46)],
+    messages: [message('ice-46')],
+  };
+}
+
+test('acceptedSizePlan: 接受体积问句 → subscribe 计划，带 4K 重扫意图=false', () => {
+  const plan = acceptedSizePlan(acceptedSizeArgs(), 7);
+  assert.equal(plan.kind, 'subscribe');
+  if (plan.kind !== 'subscribe') return;
+  assert.equal(plan.dramaId, 7);
+  assert.equal(plan.title, '破冰行动');
+  assert.equal(plan.bind.status, 'bound');
+  assert.equal(plan.bind.sourceId, 3);
+  assert.deepEqual(plan.seed, []);
+  assert.deepEqual(plan.reply, []);
+  assert.equal(plan.acceptedSize?.rescan4k, false);
+  assert.deepEqual(
+    plan.acceptedSize?.messages.map((item) => item.messageKey),
+    ['ice-46'],
+  );
+});
+
+test('executeWatchPlan: 接受体积 → 体积豁免订阅 + 重放发现消息 + 不重扫', async () => {
+  const patches: WatchCommandPatch[] = [];
+  const pendingPatches: WatchCommandPatch[] = [];
+  const writes: Array<Record<string, unknown>> = [];
+  const seeded: string[][] = [];
+  const scans: string[] = [];
+  let scanRequests = 0;
+  const ctx: WatchExecutionContext = {
+    commandId: 21,
+    settings: SETTINGS,
+    updateCommand: (patch) => patches.push(patch),
+    updatePendingCommand: (patch) => pendingPatches.push(patch),
+    deps: {
+      getDrama: () => dramaDto({ id: 7, title: '破冰行动', aliases: [] }),
+      readMediaType: () => 'tv',
+      readDramaMediaType: () => 'tv',
+      saveSubscription: (_dramaId, input) => {
+        writes.push({ ...input });
+        return subscription(600, { sourceId: input.sourceId, include: input.include });
+      },
+      seedDiscovered: (_subscriptionId, messages) =>
+        seeded.push(messages.map((item) => item.messageKey)),
+      scan: async () => {
+        scans.push('scan');
+        return { scan: scanResult(), error: null };
+      },
+      requestScan: () => {
+        scanRequests += 1;
+      },
+    } as WatchExecuteDeps,
+  };
+
+  const execution = await executeWatchPlan(ctx, acceptedSizePlan(acceptedSizeArgs(), 7));
+  assert.equal(execution.kind, 'subscribe');
+  assert.equal(execution.state, 'done');
+  assert.equal(execution.subscriptionId, 600);
+  assert.equal(execution.reply.length, 1);
+  assert.match(execution.reply[0] ?? '', /好的，已接受小文件，正在为你回补\/下载《破冰行动》…/);
+
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0]?.allowSmallFiles, true, 'accept bypasses the size floor');
+  assert.equal(writes[0]?.qualityPref, null, 'accept drops the quality preference');
+  assert.deepEqual(writes[0]?.include, ['破冰行动']);
+  assert.deepEqual(seeded, [['ice-46']], 'the discovery messages are re-ingested');
+  assert.equal(scans.length, 0, 'no 4K rescan: the plan says rescan4k=false');
+  assert.equal(scanRequests, 1);
+
+  assert.deepEqual(pendingPatches, [
+    { state: 'done', dramaId: 7, subscriptionId: 600, pendingAction: 'accept' },
+  ]);
+  assert.deepEqual(patches, [
+    { command: 'accept', state: 'done', dramaId: 7, subscriptionId: 600 },
+  ]);
+});
+
+test('executeWatchPlan: 小体积问句的 pending 与 state 落在同一个 patch（同一事务）', async () => {
+  const plan = await planWatch({
+    title: '破冰行动',
+    settings: SETTINGS,
+    deps: {
+      minDownloadSizeBytes: () => MIB,
+      bind: async () =>
+        bindResult({
+          status: 'no_match',
+          matchedEpisodes: 0,
+          candidates: [
+            candidate({
+              sourceId: 3,
+              sourceTitle: '破冰频道',
+              sizeBlocked: [sizeEpisode(46)],
+              sizeBlockedMessages: [message('ice-46')],
+            }),
+          ],
+          sizeBlocked: [sizeEpisode(46)],
+          sizeBlockedMessages: [message('ice-46')],
+        }),
+    },
+  });
+  assert.equal(plan.kind, 'ask_size');
+  if (plan.kind !== 'ask_size') return;
+
+  const patches: WatchCommandPatch[] = [];
+  const ctx: WatchExecutionContext = {
+    commandId: 31,
+    settings: SETTINGS,
+    updateCommand: (patch) => patches.push(patch),
+    deps: { minDownloadSize: () => MIB } satisfies WatchExecuteDeps,
+  };
+  const execution = await executeWatchPlan(ctx, plan);
+
+  assert.equal(execution.kind, 'ask_size');
+  assert.equal(execution.state, 'awaiting_size_accept');
+  // One patch ⇒ the caller's writer persists the question and the state in one
+  // transaction (the pre-refactor flow committed the question, then the state).
+  assert.equal(patches.length, 1, 'pending + state must not be two writes');
+  const patch = patches[0];
+  assert.ok(patch);
+  assert.equal(patch.state, 'awaiting_size_accept');
+  assert.equal(patch.pending?.kind, 'size_accept');
+  if (patch.pending?.kind !== 'size_accept') return;
+  assert.equal(patch.pending.sourceId, 3);
+  assert.deepEqual(patch.pending.messages.map((item) => item.messageKey), ['ice-46']);
+});
+
+test('executeWatchPlan: 订阅计划退化为 0 命中 → kind=no_match，不再谎报 subscribe', async () => {
+  const plan: WatchPlan = {
+    kind: 'subscribe',
+    dramaId: 7,
+    title: '测试剧',
+    bind: bindResult({ status: 'no_match' }),
+    seed: [],
+    reply: [],
+    autoPick: null,
+  };
+  const patches: WatchCommandPatch[] = [];
+  const ctx: WatchExecutionContext = {
+    commandId: 41,
+    settings: SETTINGS,
+    updateCommand: (patch) => patches.push(patch),
+    deps: {
+      getDrama: () => dramaDto({ id: 7, title: '测试剧' }),
+      readMediaType: () => 'tv',
+      saveSubscription: () => {
+        throw new Error('a zero-hit execution must not write a subscription');
+      },
+      scan: async () => {
+        throw new Error('a zero-hit execution must not scan');
+      },
+    } satisfies WatchExecuteDeps,
+  };
+
+  const execution = await executeWatchPlan(ctx, plan);
+  assert.equal(execution.kind, 'no_match');
+  assert.equal(execution.state, 'no_match');
+  assert.equal(execution.subscriptionId, null);
+  assert.match(execution.reply[0] ?? '', /没找到《测试剧》可以下载的资源，暂时不建追剧。/);
+  assert.deepEqual(patches, [{ state: 'no_match', error: 'no_match' }]);
 });
