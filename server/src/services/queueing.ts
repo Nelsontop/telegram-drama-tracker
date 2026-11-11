@@ -267,8 +267,12 @@ function resolveOptions(options: QueueOptions): ResolvedOptions {
 /* ------------------------------------------------------- unit read helpers */
 
 /**
- * The one liveness rule: `failed` / `needs_review(media_invalid)` do not own
- * their unit (the scan may rebuild them); `cancelled` is a user decision.
+ * The one liveness rule: a row owns its unit exactly when it is **not**
+ * revivable (`task-queue.isRevivableTask`) — `cancelled` is a user decision and
+ * the scan may rebuild a `failed` / `needs_review(media_invalid)` row.
+ *
+ * `units.unitState().owner` carries the same answer per unit; this form keeps
+ * the row because callers report its id.
  */
 export function findLiveTask(
   dramaId: number,
@@ -288,7 +292,7 @@ export function findLiveTask(
     episode,
     normalizeSegmentIndex(segment),
   );
-  return rows.find((row) => row.state !== 'cancelled' && !isScanRetryableTask(row));
+  return rows.find((row) => !isRevivableTask(row));
 }
 
 /** Same rule, boolean form (kept for call sites that only need the answer). */
@@ -1125,13 +1129,13 @@ export function requestUnits(
 
 /* ------------------------------------------------------------- requestMovie */
 
-/** Live movie task under the one liveness rule (`failed`/`cancelled` do not own). */
+/** Live movie task under the one liveness rule (a revivable row does not own). */
 function liveMovieTask(dramaId: number): TaskRow | undefined {
   const rows = all<TaskRow>(
     `SELECT * FROM download_tasks WHERE drama_id = ? ORDER BY id ASC LIMIT 20`,
     dramaId,
   );
-  return rows.find((row) => row.state !== 'cancelled' && !isScanRetryableTask(row));
+  return rows.find((row) => !isRevivableTask(row));
 }
 
 /**

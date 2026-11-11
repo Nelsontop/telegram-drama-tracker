@@ -4,6 +4,7 @@ import { getAdapter } from '../runtime.ts';
 import { bodyObject, optionalString } from '../lib/validate.ts';
 import { errors } from '../lib/errors.ts';
 import { getSettings, probeStorage, type StorageDiagnosis } from '../services/settings.ts';
+import { ACTIVE_TASK_STATES, ATTENTION_TASK_STATES } from '../services/task-queue.ts';
 
 /**
  * Home dashboard summary + storage diagnostics (contract §5 路由).
@@ -11,17 +12,13 @@ import { getSettings, probeStorage, type StorageDiagnosis } from '../services/se
  * `completedToday` uses a UTC day boundary on purpose: task timestamps are
  * stored in UTC and the first version does not maintain a timezone-aware
  * calendar index (documented simplification).
+ *
+ * Both task counters read `task-queue`'s vocabulary: `active` = a worker holds
+ * the lease, `attention` = something needs a human or an external condition.
  */
 
-const HOME_ACTIVE_STATES = ['downloading', 'verifying', 'archiving'];
-const HOME_ATTENTION_STATES = [
-  'failed',
-  'needs_review',
-  'waiting_network',
-  'waiting_storage',
-  'waiting_auth',
-  'retry_scheduled',
-];
+const HOME_ACTIVE_STATES = ACTIVE_TASK_STATES;
+const HOME_ATTENTION_STATES = ATTENTION_TASK_STATES;
 
 function count(sql: string, ...params: (string | number | null)[]): number {
   const row = get<{ n: number }>(sql, ...params);

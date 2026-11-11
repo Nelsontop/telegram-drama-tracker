@@ -437,6 +437,7 @@ test('85: expected/archived/missing — 缺段与 missing 态媒体都不算入�
       expected: [1, 2, 3],
       archived: [1],
       missing: [2, 3],
+      owner: 'none',
     });
     assert.equal(isUnitCovered({ dramaId: scene.dramaId, season: 1, episode: 1 }), false);
 
@@ -508,6 +509,7 @@ test('85: 合并态媒体标 missing 时不覆盖任何分段', async () => {
       expected: [1, 2],
       archived: [],
       missing: [1, 2],
+      owner: 'none',
     });
     assert.equal(isUnitCovered({ dramaId: scene.dramaId, season: 1, episode: 1 }), false);
   } finally {
@@ -654,6 +656,7 @@ test('85: coverage 与 queueing.missingUnits 在同一 fixture 上一致', async
       expected: [1, 2],
       archived: [1],
       missing: [2],
+      owner: 'none',
     });
 
     // Archive the remaining segment: both halves agree on "nothing missing".

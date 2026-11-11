@@ -15,8 +15,7 @@ import { all, get } from '../db/index.ts';
 import { isUsable } from './candidates.ts';
 import { minDownloadSizeBytes } from './settings.ts';
 import type { CandidateRow } from './download.ts';
-import { isScanRetryableTask, type TaskState } from './task-queue.ts';
-import { alreadyHave, archivedSegmentsByUnit, unitKey } from './units.ts';
+import { alreadyHave, archivedSegmentsByUnit, unitKey, unitOwners } from './units.ts';
 
 /** Matcher reason fragment for "below the size floor" exclusions. */
 const SIZE_FLOOR_REASON = '最小下载限制';
@@ -107,45 +106,30 @@ function seasonOf(candidate: CandidateRow): number {
   return candidate.season_number ?? 1;
 }
 
-interface TaskLivenessRow {
-  state: TaskState;
-  error_code: string | null;
+/**
+ * Liveness of the size-floor rescue list, answered by `units.unitOwners()` (one
+ * query for the whole drama) instead of a second copy of the task filter. The
+ * vocabulary is shared, so a `failed` / `needs_review(media_invalid)` /
+ * `cancelled` row never suppresses the rescue offer — the scan may rebuild it.
+ */
+function liveTaskEpisodeKeys(dramaId: number): Set<string> {
+  const keys = new Set<string>();
+  for (const [key, owner] of unitOwners(dramaId)) {
+    if (owner === 'live') keys.add(key);
+  }
+  return keys;
 }
 
 /**
- * Episode keys that already have a live task.
- *
- * Liveness uses the shared `task-queue.isScanRetryableTask` rule — the same one
- * `queueing.findLiveTask` applies — instead of a private `state NOT IN (...)`:
- * a `failed` or `needs_review(media_invalid)` task no longer owns its unit (the
- * scan may rebuild it), so it must not suppress the rescue offer either.
- * `cancelled` is a user decision the next scan may queue again, so it never owns
- * the unit either.
+ * Same owner answer for the single movie unit. A movie is one resource whose
+ * tasks are anchored at episode `(1, 1)` (`queueing.createMovieTask`), so "any
+ * live unit of this drama" and "the movie unit is live" are the same question.
  */
-function liveTaskEpisodeKeys(dramaId: number): Set<string> {
-  const rows = all<
-    TaskLivenessRow & { season_number: number; episode_number: number }
-  >(
-    `SELECT e.season_number, e.episode_number, t.state, t.error_code
-       FROM download_tasks t
-       JOIN episodes e ON e.id = t.episode_id
-      WHERE t.drama_id = ?`,
-    dramaId,
-  );
-  return new Set(
-    rows
-      .filter((row) => row.state !== 'cancelled' && !isScanRetryableTask(row))
-      .map((row) => unitKey(Number(row.season_number), Number(row.episode_number))),
-  );
-}
-
-/** Same liveness rule for the single movie unit (no episode ladder). */
 function hasLiveMovieTask(dramaId: number): boolean {
-  const rows = all<TaskLivenessRow>(
-    'SELECT state, error_code FROM download_tasks WHERE drama_id = ?',
-    dramaId,
-  );
-  return rows.some((row) => row.state !== 'cancelled' && !isScanRetryableTask(row));
+  for (const owner of unitOwners(dramaId).values()) {
+    if (owner === 'live') return true;
+  }
+  return false;
 }
 
 /** Largest first, then newest row (ISO timestamps compare lexicographically). */

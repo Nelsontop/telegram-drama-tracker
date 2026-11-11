@@ -18,7 +18,11 @@
  *    (ingest, before the row exists) and `CandidateRow` (every read path).
  *  - `segmentMaps()` — bulk projection (three grouped queries); coverage and
  *    media-merge both read it.
- *  - `unitState()` / `isUnitCovered()` — single-unit reads.
+ *  - `unitState()` / `isUnitCovered()` — single-unit reads. `unitState()` also
+ *    answers "who owns the remaining work" (`owner`), so a caller never has to
+ *    combine "is it archived" with a second liveness query.
+ *  - `unitOwners()` / `maxLiveEpisode()` — the same owner answer for a whole
+ *    drama in one query (never call `unitState()` in a loop).
  *  - `archivedSegmentsByUnit()` — per-drama archived map for the read half of
  *    queueing (one grouped query, merges folded in).
  *  - `alreadyHave()` — the one answer to "do we already have this unit?"
@@ -39,6 +43,7 @@ import { all, get } from '../db/index.ts';
 import { usableCandidates } from './candidates.ts';
 import type { CandidateRow } from './download.ts';
 import type { MatchDecision } from './matcher.ts';
+import { isRevivableTask, type TaskRow } from './task-queue.ts';
 
 /* ------------------------------------------------------- segment vocabulary */
 
@@ -351,6 +356,8 @@ export interface UnitSegmentState {
   expected: number[];
   archived: number[];
   missing: number[];
+  /** Who still has work for this unit (`none` = nobody, and `missing` is real). */
+  owner: UnitOwner;
 }
 
 function toSegmentList(values: Iterable<number>): number[] {
@@ -386,12 +393,129 @@ export function unitState(input: UnitStateInput): UnitSegmentState {
     expected,
     archived: toSegmentList(archived),
     missing: expected.filter((segment) => !archived.has(segment)),
+    owner: unitOwner(input.dramaId, input.season, input.episode),
   };
 }
 
-/** `true` when the unit is a complete 期 (every expected segment archived). */
+/**
+ * `true` when the unit is a complete 期 (every expected segment archived).
+ *
+ * Deliberately not `unitState().missing.length === 0`: availability
+ * (`alreadyHave`, ADR 0007) must not pay for the ownership query, and ownership
+ * says nothing about whether the media is there.
+ */
 export function isUnitCovered(input: UnitStateInput): boolean {
-  return unitState(input).missing.length === 0;
+  const expected = expectedSegments(input);
+  const archived = archivedSegments(input.dramaId, input.season, input.episode);
+  return expected.every((segment) => archived.has(segment));
+}
+
+/* --------------------------------------------------------------- ownership */
+
+/**
+ * Who still has work for a unit — the second half of the one unit answer.
+ *
+ *  - `live`: a task row owns the unit: a worker/queue holds it, or it is parked
+ *    (`needs_review` with a non-media code, `awaiting_manual`). A scan will not
+ *    re-queue it (`queueing.findLiveTask` reports the same row).
+ *  - `retryable`: every row is revivable by an explicit signal — `failed`,
+ *    `cancelled`, or `needs_review(media_invalid)` — so nothing is working on it
+ *    and the scan/manual click may rebuild it. This is why
+ *    `needs_review(media_invalid)` must not count as coverage (ADR 0007 follow-up).
+ *  - `none`: no task at all.
+ *
+ * The rule is `task-queue`'s own vocabulary and nothing else: a row owns its unit
+ * exactly when it is **not** revivable. Restating state strings here is what let
+ * `scheduler` and `queueing` answer the same unit differently.
+ */
+export type UnitOwner = 'live' | 'retryable' | 'none';
+
+/** The two columns the ownership rule reads (no full `TaskRow` load). */
+type OwnerRow = Pick<TaskRow, 'state' | 'error_code'>;
+
+function foldOwner(rows: readonly OwnerRow[]): UnitOwner {
+  let revivable = false;
+  for (const row of rows) {
+    if (!isRevivableTask(row)) return 'live';
+    revivable = true;
+  }
+  return revivable ? 'retryable' : 'none';
+}
+
+/**
+ * Owner of exactly one unit, resolved through the indexed episode identity
+ * (`episodes (drama_id, season_number, episode_number)`) so a per-unit call
+ * reads one unit's tasks. Bulk callers use `unitOwners()` instead.
+ */
+function unitOwner(dramaId: number, season: number, episode: number): UnitOwner {
+  return foldOwner(
+    all<OwnerRow>(
+      `SELECT t.state AS state, t.error_code AS error_code
+         FROM episodes e
+         JOIN download_tasks t ON t.episode_id = e.id
+        WHERE e.drama_id = ? AND e.season_number = ? AND e.episode_number = ?
+          AND t.drama_id = ?`,
+      dramaId,
+      Math.trunc(season),
+      Math.trunc(episode),
+      dramaId,
+    ),
+  );
+}
+
+/**
+ * Owners of every unit of one drama, keyed by `unitKey` — ONE query for the whole
+ * drama. A caller iterating the unit space (a subscription, a movie's single
+ * unit, the size-floor rescue list) must use this, never `unitState()` per
+ * episode.
+ *
+ * Segments are folded into the unit here: segment 2 having the only live task
+ * makes the whole unit `live`.
+ */
+export function unitOwners(dramaId: number): Map<string, UnitOwner> {
+  const rows = all<OwnerRow & { season_number: number; episode_number: number }>(
+    `SELECT e.season_number AS season_number, e.episode_number AS episode_number,
+            t.state AS state, t.error_code AS error_code
+       FROM download_tasks t
+       JOIN episodes e ON e.id = t.episode_id
+      WHERE t.drama_id = ?`,
+    dramaId,
+  );
+  const grouped = new Map<string, OwnerRow[]>();
+  for (const row of rows) {
+    const key = unitKey(Number(row.season_number), Number(row.episode_number));
+    const bucket = grouped.get(key);
+    if (bucket === undefined) grouped.set(key, [row]);
+    else bucket.push(row);
+  }
+  const owners = new Map<string, UnitOwner>();
+  for (const [key, bucket] of grouped) owners.set(key, foldOwner(bucket));
+  return owners;
+}
+
+/**
+ * Highest episode number of `season` (`null`/absent = every season) whose
+ * `owner === 'live'`; `0` when no episode is live.
+ *
+ * `retryable` does **not** count as covered: it means *nobody* is working on the
+ * unit (the scan may rebuild the row), so counting it would restore the old
+ * disagreement — `scheduler` called a `needs_review(media_invalid)` episode
+ * covered (`state NOT IN ('failed','cancelled')`) while
+ * `queueing.findLiveTask` said the scan may re-queue it. `unitState().owner`
+ * answers both. Named `maxLiveEpisode` (not "owned") so the next reader cannot
+ * mistake it for "any owner", which would include `retryable`.
+ */
+export function maxLiveEpisode(dramaId: number, season?: number | null): number {
+  const narrow = season === null || season === undefined ? null : Math.trunc(season);
+  let max = 0;
+  for (const [key, owner] of unitOwners(dramaId)) {
+    if (owner !== 'live') continue;
+    const [seasonPart, episodePart] = key.split('x').map(Number);
+    if (narrow !== null && seasonPart !== narrow) continue;
+    const episode = episodePart as number;
+    if (episode > max) max = episode;
+  }
+  return max;
 }
 
 /* ------------------------------------------------------------- bulk reads */

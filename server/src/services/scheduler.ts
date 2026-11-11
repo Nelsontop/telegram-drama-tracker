@@ -6,6 +6,7 @@ import { isAdapterError, type WebAdapter, type WebMessage } from '../adapters/ty
 import {
   isMaintenanceActive,
   rebuildOrEscalate,
+  UNSTARTED_TASK_STATES,
   type RetirementInfo,
   type TaskDTO,
   type TaskRow,
@@ -36,7 +37,7 @@ import {
 } from './matcher.ts';
 import { minDownloadSizeBytes } from './settings.ts';
 import { isUsable, maxUsableEpisode } from './candidates.ts';
-import { hasSegmentMedia, identify, unitState, type UnitSegmentState } from './units.ts';
+import { hasSegmentMedia, identify, maxLiveEpisode, unitState, type UnitSegmentState } from './units.ts';
 import {
   findDrama,
   findSource,
@@ -1466,14 +1467,12 @@ async function runSubscription(
   };
 }
 
-/** Task states that are still waiting (never archive/publish) and safe to cancel. */
-const CANCELLABLE_UPCOMING_TASK_STATES = [
-  'queued',
-  'retry_scheduled',
-  'waiting_network',
-  'waiting_storage',
-  'waiting_auth',
-] as const;
+/**
+ * Task states that are still waiting (never archive/publish) and safe to cancel:
+ * the in-flight states that have not started (`task-queue.UNSTARTED_TASK_STATES`).
+ * A running download/verify/archive is never cancelled by an aired-boundary move.
+ */
+const CANCELLABLE_UPCOMING_TASK_STATES = UNSTARTED_TASK_STATES;
 
 /**
  * task-21 v2: when the aired boundary moves, automated tasks for episodes beyond
@@ -2103,18 +2102,6 @@ function maxArchivedEpisode(dramaId: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : 0;
 }
 
-/** Highest episode of a non-retired task of a drama (any source). */
-function maxActiveTaskEpisode(dramaId: number): number {
-  const row = get<{ ep: number | null }>(
-    `SELECT MAX(e.episode_number) AS ep
-       FROM download_tasks t JOIN episodes e ON e.id = t.episode_id
-      WHERE t.drama_id = ? AND t.state NOT IN ('failed', 'cancelled')`,
-    dramaId,
-  );
-  const value = row?.ep ?? null;
-  return typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : 0;
-}
-
 /**
  * Aired target of the drama (`null` = unknown, the only case where `stalled`
  * applies): a manual `aired_episodes` always wins; a completed drama knows its
@@ -2433,7 +2420,7 @@ async function checkAndSwitchLaggingSource(
   const coveredMax = Math.max(
     currentMax,
     maxArchivedEpisode(drama.id),
-    maxActiveTaskEpisode(drama.id),
+    maxLiveEpisode(drama.id),
   );
   const result: AutoSwitchResult = {
     ...emptyAutoSwitchResult('not_lagging'),

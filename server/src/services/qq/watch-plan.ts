@@ -55,7 +55,7 @@ import {
   seedSubscriptionBackfill,
   type ManualScanResult,
 } from '../scheduler.ts';
-import { retryTask } from '../task-queue.ts';
+import { isTaskInFlight, retryTask } from '../task-queue.ts';
 import {
   bindSourceForDrama,
   bindToSource,
@@ -1525,18 +1525,6 @@ function buildSubscribeReply(
 
 /* ---------------------------------------------------------- plan: resume */
 
-/** Task states that mean "something is already happening; do not start another". */
-const ACTIVE_DOWNLOAD_STATES = new Set([
-  'queued',
-  'downloading',
-  'verifying',
-  'archiving',
-  'waiting_network',
-  'waiting_storage',
-  'waiting_auth',
-  'retry_scheduled',
-]);
-
 function latestDramaTask(dramaId: number): DramaTaskSummary | null {
   return (
     get<DramaTaskSummary>(
@@ -1753,7 +1741,7 @@ async function executeResume(
     action = 'catching_up';
   } else if (tasksCreated > 0) {
     action = 'started';
-  } else if (latest !== null && ACTIVE_DOWNLOAD_STATES.has(latest.state)) {
+  } else if (latest !== null && isTaskInFlight(latest.state)) {
     action = 'active';
   } else if (latest !== null && (latest.state === 'failed' || latest.state === 'cancelled')) {
     // The failed task occupies its idempotency key, so the scan above could not

@@ -125,6 +125,44 @@ const RETRYABLE_LOOKUP: ReadonlySet<string> = new Set(RETRYABLE_TASK_STATES);
 const TERMINAL_LOOKUP: ReadonlySet<string> = new Set(TERMINAL_TASK_STATES);
 const DELETABLE_LOOKUP: ReadonlySet<string> = new Set(DELETABLE_TASK_STATES);
 
+/**
+ * States the queue/worker side still considers "going on": the complement of
+ * `TERMINAL_TASK_STATES`. This is the one vocabulary for "is something already
+ * under way?" — the QQ live counts, the progress notifier, the resume guard and
+ * every other read used to restate the same eight states.
+ *
+ * A terminal row is deliberately absent: `completed` is done, `failed` /
+ * `cancelled` / `needs_review` / `awaiting_manual` wait for the automatic or
+ * explicit retry policy instead of a worker.
+ */
+export const IN_FLIGHT_TASK_STATES: readonly TaskState[] = TASK_STATES.filter(
+  (state) => !TERMINAL_LOOKUP.has(state),
+);
+
+/**
+ * In-flight states that have not started yet (no worker holds a lease), i.e.
+ * `IN_FLIGHT_TASK_STATES` minus `ACTIVE_TASK_STATES`. Cancelling an aired-boundary
+ * violation is only legal here: a running download must never be yanked.
+ */
+export const UNSTARTED_TASK_STATES: readonly TaskState[] = IN_FLIGHT_TASK_STATES.filter(
+  (state) => !ACTIVE_LOOKUP.has(state),
+);
+
+/**
+ * States the dashboard lists under "needs attention": a failure, a parked
+ * review, or a wait for an external condition (network/storage/auth/backoff).
+ * Not the same question as "in flight" — a `queued` task is in flight but needs
+ * nobody, and a `completed` task is neither.
+ */
+export const ATTENTION_TASK_STATES: readonly TaskState[] = [
+  'failed',
+  'needs_review',
+  'waiting_network',
+  'waiting_storage',
+  'waiting_auth',
+  'retry_scheduled',
+];
+
 /** A worker currently holds the lease (or is writing files) for this state. */
 export function isTaskActive(state: string): boolean {
   return ACTIVE_LOOKUP.has(state);
@@ -133,6 +171,11 @@ export function isTaskActive(state: string): boolean {
 /** No worker will touch this row again without an explicit user action. */
 export function isTaskTerminal(state: string): boolean {
   return TERMINAL_LOOKUP.has(state);
+}
+
+/** The queue/worker side still has work for this state (`!isTaskTerminal`). */
+export function isTaskInFlight(state: string): boolean {
+  return !TERMINAL_LOOKUP.has(state);
 }
 
 /** `cancelTask` accepts exactly these states. */
