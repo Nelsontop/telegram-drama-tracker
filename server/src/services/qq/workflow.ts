@@ -66,10 +66,17 @@ import {
   type QqStatusFacts,
 } from './llm.ts';
 import {
-  isActiveBackoffResult,
   qqErrorCodeFromMessage,
   type QqSendFailure,
 } from './official.ts';
+import {
+  activeCooldownRemaining,
+  activeDeferHorizonMs,
+  appendQqReply,
+  captureActiveSend,
+  resetActiveMessageStateForTests,
+  sendActiveOnce,
+} from './active-message.ts';
 import {
   claimFinalReply,
   deferFinalReply,
@@ -88,7 +95,6 @@ import {
 const PASSIVE_REPLY_LIMIT = 5;
 const COMMAND_WINDOW_MS = 60_000;
 const FINAL_REPLY_MAX_ATTEMPTS_DEFAULT = 5;
-const ACTIVE_BACKOFF_MS_DEFAULT = 30 * 60 * 1000;
 const FINAL_REPLY_FLUSH_MS_DEFAULT = 30_000;
 const PENDING_CHOICE_STATES = ['awaiting_choice', 'awaiting_source_choice'];
 /** A size-floor question stays answerable for 30 minutes (plan §4.1). */
@@ -135,8 +141,16 @@ function finalReplyMaxAttempts(): number {
   return Math.max(1, envMs('QQ_FINAL_REPLY_MAX_ATTEMPTS', FINAL_REPLY_MAX_ATTEMPTS_DEFAULT));
 }
 
-function activeBackoffMs(): number {
-  return envMs('QQ_ACTIVE_BACKOFF_MS', ACTIVE_BACKOFF_MS_DEFAULT);
+/**
+ * Test/deployment override for the active-message cooldown. Unset in production
+ * so `official.ts`'s per-code `retryActiveAfterMs` (read inside
+ * `active-message.ts`) decides how long a group stays quiet.
+ */
+function activeBackoffOverrideMs(): number | undefined {
+  const raw = process.env.QQ_ACTIVE_BACKOFF_MS;
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? Math.trunc(value) : undefined;
 }
 
 /**
@@ -514,23 +528,7 @@ function recordReply(
   ok: boolean,
   error: string | null,
 ): number {
-  const seqRow = get<{ seq: number }>(
-    'SELECT COALESCE(MAX(msg_seq), 0) + 1 AS seq FROM qq_replies WHERE command_id = ?',
-    commandId,
-  );
-  const seq = Number(seqRow?.seq ?? 1);
-  run(
-    `INSERT INTO qq_replies (command_id, msg_seq, kind, text, ok, error, sent_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    commandId,
-    seq,
-    kind,
-    text,
-    ok ? 1 : 0,
-    error,
-    nowIso(),
-  );
-  return seq;
+  return appendQqReply({ commandId, kind, text, ok, error });
 }
 
 function errorSummary(error: unknown): string {
@@ -556,27 +554,26 @@ async function reply(ctx: CommandContext, text: string): Promise<boolean> {
     'passive',
   );
   const passiveCount = Number(countRow?.n ?? 0);
-  const transport = getQqTransport();
   if (passiveCount >= PASSIVE_REPLY_LIMIT) {
-    // Passive window exhausted: fall back to one throttled active message.
-    const since = new Date(nowMs() - COMMAND_WINDOW_MS).toISOString();
-    const recentActive = get<{ n: number }>(
-      "SELECT COUNT(*) AS n FROM qq_replies r JOIN qq_commands c ON c.id = r.command_id WHERE r.kind = 'active' AND c.group_openid = ? AND r.sent_at >= ?",
-      ctx.msg.groupOpenId,
-      since,
-    );
-    if (Number(recentActive?.n ?? 0) > 0) {
-      recordReply(ctx.command.id, 'active', clean, false, '主动消息节流');
-      return false;
+    // Passive window exhausted: fall back to one throttled active message. The
+    // 60s window is now the shared per-group throttle of the active-message
+    // policy, so a progress push in the same minute also defers this reply.
+    const outcome = await sendActiveOnce({
+      groupOpenId: ctx.msg.groupOpenId,
+      text: clean,
+      commandId: ctx.command.id,
+      policy: { throttleMs: COMMAND_WINDOW_MS },
+    });
+    if (outcome === 'sent') {
+      ctx.replies.push(clean);
+      return true;
     }
-    const result = await transport
-      .sendActive(ctx.msg.groupOpenId, clean)
-      .catch((error: unknown) => ({ ok: false, error: errorSummary(error) }));
-    recordReply(ctx.command.id, 'active', clean, result.ok === true, result.ok ? null : result.error ?? '发送失败');
-    if (result.ok) ctx.replies.push(clean);
-    return result.ok === true;
+    if (outcome === 'deferred') {
+      recordReply(ctx.command.id, 'active', clean, false, '主动消息节流');
+    }
+    return false;
   }
-  const result = await transport
+  const result = await getQqTransport()
     .reply({ groupOpenId: ctx.msg.groupOpenId, messageId: ctx.msg.messageId }, clean)
     .catch((error: unknown) => ({ ok: false, error: errorSummary(error) }));
   const seq = recordReply(ctx.command.id, 'passive', clean, result.ok === true, result.ok ? null : result.error ?? '发送失败');
@@ -588,11 +585,11 @@ async function reply(ctx: CommandContext, text: string): Promise<boolean> {
 /* ------------------------------------------------ final reply delivery (P3) */
 
 /**
- * Active-message backoff per group. Mirrors progress.ts: 40034105 (no active
- * permission) / 40034100 (active quota) stop active pushes for 30 minutes.
- * Pending final replies stay in the DB and are retried after the cooldown.
+ * Observability only: which groups already got the `qq.final_reply_deferred`
+ * event for the current cooldown episode. The cooldown itself belongs to
+ * `active-message.ts`; pending final replies stay in the DB and are retried
+ * after it expires.
  */
-const activeBackoffUntil = new Map<string, number>();
 const activeBackoffNoted = new Set<string>();
 let finalReplyFlusher: ReturnType<typeof setInterval> | null = null;
 
@@ -602,15 +599,8 @@ function isPassiveExpiredResult(result: { ok: boolean; error?: string }): boolea
   return qqErrorCodeFromMessage(result.error) === 40034005;
 }
 
-function sendFailureMessage(result: { ok: boolean; error?: string }): string {
-  return sanitizeReplyText(result.error ?? '发送失败', 200);
-}
-
-function markActiveBackoff(groupOpenId: string): void {
-  const now = Date.now();
-  const wasActive = (activeBackoffUntil.get(groupOpenId) ?? 0) > now;
-  activeBackoffUntil.set(groupOpenId, now + activeBackoffMs());
-  if (wasActive || activeBackoffNoted.has(groupOpenId)) return;
+function noteFinalReplyDeferred(groupOpenId: string): void {
+  if (activeBackoffNoted.has(groupOpenId)) return;
   activeBackoffNoted.add(groupOpenId);
   try {
     recordEvent({
@@ -620,16 +610,12 @@ function markActiveBackoff(groupOpenId: string): void {
       data: {
         type: 'qq.final_reply_deferred',
         groupOpenId,
-        backoffMs: activeBackoffMs(),
+        backoffMs: activeCooldownRemaining(groupOpenId),
       },
     });
   } catch {
     /* observability must never break delivery */
   }
-}
-
-function activeBackoffRemaining(groupOpenId: string): number {
-  return Math.max(0, (activeBackoffUntil.get(groupOpenId) ?? 0) - Date.now());
 }
 
 /**
@@ -638,8 +624,9 @@ function activeBackoffRemaining(groupOpenId: string): number {
  * again. Failures stay `pending` with bounded attempts, or become `failed`
  * (observable + event) once the cap is reached.
  *
- * This function owns the transport, the per-group active-message backoff and the
- * retry cap; every `final_reply_*` state transition belongs to `final-reply.ts`.
+ * This function owns the retry cap and the deferral timing; `final-reply.ts` owns
+ * every `final_reply_*` state transition (ADR-0002) and `active-message.ts` owns
+ * the shared quota/cooldown and the audit row.
  */
 export async function deliverFinalReply(commandId: number): Promise<
   'sent' | 'deferred' | 'retry' | 'failed' | 'skipped' | 'busy' | 'missing'
@@ -655,7 +642,7 @@ export async function deliverFinalReply(commandId: number): Promise<
   const now = Date.now();
   const nextAt = row.nextAt ? Date.parse(row.nextAt) : 0;
   if (Number.isFinite(nextAt) && nextAt > now) return 'deferred';
-  const backoffMs = activeBackoffRemaining(row.groupOpenId);
+  const backoffMs = activeCooldownRemaining(row.groupOpenId);
   if (backoffMs > 0) {
     deferFinalReply(commandId, { nextAt: new Date(now + backoffMs).toISOString() });
     return 'deferred';
@@ -666,24 +653,48 @@ export async function deliverFinalReply(commandId: number): Promise<
   if (claim !== 'claimed') return claim;
 
   const attempts = row.attempts + 1;
-  const transport = getQqTransport();
-  const result = await transport
-    .sendActive(row.groupOpenId, text)
-    .catch((error: unknown) => ({ ok: false, error: errorSummary(error) }));
-  if (result.ok === true) {
+  const capture = captureActiveSend();
+  const outcome = await sendActiveOnce({
+    groupOpenId: row.groupOpenId,
+    text,
+    commandId,
+    policy: {
+      quotaCooldownMs: activeBackoffOverrideMs(),
+      onFailure: capture.onFailure,
+      onDeferred: capture.onDeferred,
+    },
+  });
+  if (outcome === 'sent') {
     markFinalReplySent(commandId, attempts);
-    recordReply(commandId, 'active', text, true, null);
     activeBackoffNoted.delete(row.groupOpenId);
     return 'sent';
   }
 
-  const error = sendFailureMessage(result);
-  if (isActiveBackoffResult(result)) {
-    markActiveBackoff(row.groupOpenId);
+  const failure = capture.failure();
+  const error = failure === null ? '发送失败' : failure.error;
+  if (outcome === 'quota') {
+    noteFinalReplyDeferred(row.groupOpenId);
+    const cooldownMs = Math.max(1, activeCooldownRemaining(row.groupOpenId));
     deferFinalReply(commandId, {
       attempts,
       error,
-      nextAt: new Date(Date.now() + activeBackoffMs()).toISOString(),
+      nextAt: new Date(Date.now() + cooldownMs).toISOString(),
+    });
+    return 'deferred';
+  }
+  if (outcome === 'deferred') {
+    // Deferred by policy: keep the reply queued until the suppression lifts
+    // (another sender burned the shared quota, the throttle is still warm, or
+    // the daily cap only returns at UTC midnight) instead of counting it as a
+    // delivery attempt — and never re-poll every flush tick.
+    const reason = capture.deferred() ?? 'cooldown';
+    const horizon =
+      reason === 'cooldown'
+        ? Math.max(1, activeCooldownRemaining(row.groupOpenId))
+        : activeDeferHorizonMs(reason);
+    noteFinalReplyDeferred(row.groupOpenId);
+    deferFinalReply(commandId, {
+      nextAt: new Date(Date.now() + horizon).toISOString(),
     });
     return 'deferred';
   }
@@ -808,8 +819,8 @@ export function resetQqWorkflowStateForTests(): void {
   stopFinalReplyFlusher();
   groupQueues.clear();
   groupQueueDepth.clear();
-  activeBackoffUntil.clear();
   activeBackoffNoted.clear();
+  resetActiveMessageStateForTests();
 }
 
 /**
@@ -1422,22 +1433,24 @@ async function sendImmediateReply(
   let result = await transport
     .reply({ groupOpenId: message.groupOpenId, messageId: message.messageId }, clean)
     .catch((error: unknown) => ({ ok: false, passive: true, error: errorSummary(error) }));
-  let kind: 'passive' | 'active' = 'passive';
   if (!result.ok && isPassiveExpiredResult(result)) {
-    // Expired msg_id: an active message is the only way to reach the group.
-    result = await transport
-      .sendActive(message.groupOpenId, clean)
-      .catch((error: unknown) => ({ ok: false, passive: false, error: errorSummary(error) }));
-    kind = 'active';
+    // Expired msg_id: an active message is the only way to reach the group. The
+    // ack has no extra policy, but it still respects the shared cooldown/quotas.
+    const outcome = await sendActiveOnce({
+      groupOpenId: message.groupOpenId,
+      text: clean,
+      commandId,
+    });
+    return outcome === 'sent';
   }
   const seq = recordReply(
     commandId,
-    kind,
+    'passive',
     clean,
     result.ok === true,
     result.ok ? null : (result.error ?? '发送失败'),
   );
-  if (kind === 'passive') updateCommand(commandId, { replyCount: seq });
+  updateCommand(commandId, { replyCount: seq });
   return result.ok === true;
 }
 

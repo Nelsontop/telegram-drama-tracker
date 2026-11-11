@@ -6,8 +6,10 @@
  * dedupe, retry/backoff and retention are unchanged from the original design.
  *
  * If no group has interacted in the last 7 days the alert is marked `skipped`
- * with reason `no_recent_group` instead of retrying forever. Active-message
- * quota errors (40034105/40034100) back off for 30 minutes and stay pending.
+ * with reason `no_recent_group` instead of retrying forever. Delivery goes
+ * through the shared active-message policy (`active-message.ts`): quota errors
+ * (40034105/40034100) and a cooldown armed by another sender keep the row
+ * pending for 30 minutes — an alert is deferred, never dropped (ADR-0005).
  *
  * Alert contents never include secrets, file paths or message bodies: events
  * carry aggregate counts/ids only (robustness review §4).
@@ -20,8 +22,12 @@ import { formatEpisodeRanges } from '../lib/episodes.ts';
 import { newId } from '../lib/util.ts';
 import { getSettings } from './settings.ts';
 import { sanitizeReplyText } from './qq/commands.ts';
-import { getQqTransport } from './qq/transport.ts';
-import { isActiveBackoffResult, qqErrorCodeFromMessage } from './qq/official.ts';
+import {
+  captureActiveSend,
+  sendActiveOnce,
+  type ActiveDeferralReason,
+  type ActiveSendOutcome,
+} from './qq/active-message.ts';
 import { formatAirDateLabel } from './coverage.ts';
 
 export const ALERT_RETRY_DELAYS_MS = [0, 5_000, 10_000] as const;
@@ -105,6 +111,10 @@ export interface AlertGroupResult {
   errorCode: number | null;
   error: string | null;
   quota: boolean;
+  /** Shared active-message cooldown suppressed the send (nothing was attempted). */
+  deferred?: boolean;
+  /** Why the policy deferred it (daily cap vs cooldown), when known. */
+  deferReason?: ActiveDeferralReason;
 }
 
 export interface DailySummary {
@@ -189,29 +199,36 @@ function groupFailureSummary(results: AlertGroupResult[]): string | null {
   );
 }
 
-async function sendToGroups(groups: string[], text: string): Promise<AlertGroupResult[]> {
-  const transport = getQqTransport();
+async function sendToGroups(
+  groups: string[],
+  text: string,
+  now: Date,
+): Promise<AlertGroupResult[]> {
   const results: AlertGroupResult[] = [];
   for (const groupOpenId of groups) {
-    try {
-      const result = await transport.sendActive(groupOpenId, text);
-      const quota = isActiveBackoffResult(result);
-      results.push({
-        groupOpenId,
-        ok: result.ok === true,
-        errorCode: result.ok ? null : qqErrorCodeFromMessage(result.error),
-        error: result.ok ? null : sanitizeError(result.error),
-        quota,
-      });
-    } catch (error) {
-      results.push({
-        groupOpenId,
-        ok: false,
-        errorCode: null,
-        error: sanitizeError((error as Error)?.message ?? 'send failed'),
-        quota: false,
-      });
-    }
+    const capture = captureActiveSend();
+    const outcome: ActiveSendOutcome = await sendActiveOnce({
+      groupOpenId,
+      text,
+      policy: {
+        // Alert scheduling may run in a simulated clock (tests); the shared
+        // cooldown must be armed and read in that same domain.
+        now: () => now.getTime(),
+        onFailure: capture.onFailure,
+        onDeferred: capture.onDeferred,
+      },
+    });
+    const failure = capture.failure();
+    const deferReason = capture.deferred();
+    results.push({
+      groupOpenId,
+      ok: outcome === 'sent',
+      errorCode: failure === null ? null : failure.code,
+      error: outcome === 'sent' ? null : sanitizeError(failure === null ? null : failure.error),
+      quota: outcome === 'quota',
+      deferred: outcome === 'deferred',
+      ...(deferReason === null ? {} : { deferReason }),
+    });
   }
   return results;
 }
@@ -273,11 +290,12 @@ async function deliverAlert(
   let rounds = 0;
   let results: AlertGroupResult[] = [];
   let quota = false;
+  let cooldown = false;
   for (let index = 0; index < delays.length; index++) {
     const delay = delays[index] ?? 0;
     if (delay > 0) await sleep(delay);
     rounds += 1;
-    results = await sendToGroups(groups, text);
+    results = await sendToGroups(groups, text, now);
     if (results.some((result) => result.ok)) break;
     if (results.some((result) => result.quota)) {
       // Active-message quota/permission: back off the whole alert for 30min
@@ -285,9 +303,25 @@ async function deliverAlert(
       quota = true;
       break;
     }
+    if (results.some((result) => result.deferred === true)) {
+      // Shared cooldown armed by another sender: retrying now would only burn
+      // the retry budget, so keep the alert queued (ADR-0005: never dropped).
+      cooldown = true;
+      break;
+    }
   }
 
-  for (const failure of results.filter((result) => !result.ok)) {
+  // A deferred group never attempted a send, so it is not a failure to report.
+  const failedGroups = results.filter((result) => !result.ok && result.deferred !== true);
+  // ...but a quota rejection is a throttle too: only a real transport error
+  // means the channel itself is broken (that is the one we must alert about).
+  const channelFailures = failedGroups.filter((result) => result.quota !== true);
+  const deferredGroups = results.filter((result) => result.deferred === true);
+  const dailyCapOnly =
+    deferredGroups.length > 0 &&
+    channelFailures.length === 0 &&
+    deferredGroups.every((result) => result.deferReason === 'daily_cap');
+  for (const failure of failedGroups) {
     recordEvent({
       severity: 'warning',
       category: 'alert.group_failed',
@@ -303,7 +337,7 @@ async function deliverAlert(
     });
   }
 
-  const summary = groupFailureSummary(results);
+  const summary = groupFailureSummary(failedGroups);
   if (results.some((result) => result.ok)) {
     run(
       `UPDATE alert_messages
@@ -331,16 +365,37 @@ async function deliverAlert(
     return { ok: true };
   }
 
-  const retryAt = new Date(
-    now.getTime() + (quota ? ALERT_QUOTA_BACKOFF_MS : ALERT_PENDING_RETRY_MS),
-  ).toISOString();
+  // Deferral spent no quota: keep the row queued without burning an attempt
+  // (ADR-0005 — a shared cooldown may delay an alert, never drop it). The
+  // channel-failure fallback alert is only skipped when *every* failed group was
+  // merely throttled: a real transport error must stay visible.
+  const deferredOnly = results.length > 0 && results.every((result) => result.deferred === true);
+  const channelBroken = channelFailures.length > 0;
+  const failureReason = channelBroken
+    ? 'send_failed'
+    : quota
+      ? 'quota_backoff'
+      : dailyCapOnly
+        ? 'active_daily_cap'
+        : 'active_cooldown';
+  const lastError = channelBroken
+    ? summary
+    : quota
+      ? summary
+      : dailyCapOnly
+        ? '主动消息当日配额已用尽，明日补发'
+        : cooldown
+          ? '主动消息冷却中，已保留待补发'
+          : summary;
+  const retryDelayMs = channelBroken ? ALERT_PENDING_RETRY_MS : ALERT_QUOTA_BACKOFF_MS;
+  const retryAt = new Date(now.getTime() + retryDelayMs).toISOString();
   run(
     `UPDATE alert_messages
         SET state = 'pending', attempts = attempts + ?, last_error = ?,
             next_attempt_at = ?, updated_at = ?
       WHERE id = ?`,
-    rounds,
-    summary,
+    deferredOnly ? 0 : rounds,
+    lastError,
     retryAt,
     now.toISOString(),
     id,
@@ -350,18 +405,24 @@ async function deliverAlert(
     category: 'alert.failed',
     refType: 'alert',
     refId: id,
-    message: quota
-      ? `告警发送触发主动消息配额，已退避 30 分钟：${summary ?? '发送失败'}`
-      : `告警发送失败，已落盘等待补发：${summary ?? '发送失败'}`,
+    message: channelBroken
+      ? `告警发送失败，已落盘等待补发：${summary ?? '发送失败'}`
+      : quota
+        ? `告警发送触发主动消息配额，已退避 30 分钟：${summary ?? '发送失败'}`
+        : dailyCapOnly
+          ? '告警发送达到主动消息当日上限，明日补发'
+          : cooldown
+            ? '告警发送被主动消息冷却延迟，已保留待补发'
+            : `告警发送失败，已落盘等待补发：${summary ?? '发送失败'}`,
     data: {
       level: row.level,
       eventType: row.event_type,
-      attempts: rounds,
-      reason: quota ? 'quota_backoff' : 'send_failed',
+      attempts: deferredOnly ? 0 : rounds,
+      reason: failureReason,
       groups: results,
     },
   });
-  if (!quota && row.event_type !== 'alert.send_failed') {
+  if (channelBroken && row.event_type !== 'alert.send_failed') {
     await enqueueAlert(
       {
         level: 'P0',

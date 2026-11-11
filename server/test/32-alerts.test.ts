@@ -29,6 +29,7 @@ import {
   type QqSendResult,
   type QqTransport,
 } from '../src/services/qq/transport.ts';
+import { sendActiveOnce } from '../src/services/qq/active-message.ts';
 import { defaultSettings, resetSettingsCache, updateSettings } from '../src/services/settings.ts';
 import { createTestApp, waitFor, type TestApp } from '../src/testing/harness.ts';
 
@@ -393,6 +394,107 @@ test('主动消息配额错误 → 30 分钟退避 pending，不丢弃', async (
     });
     assert.equal(retried.sent, 1);
     assert.equal(alertRow(queued.id).state, 'sent');
+  } finally {
+    await teardown(t);
+  }
+});
+
+test('混合一轮：一个群冷却、另一个群真失败 → 保留真实错误并落通道失败 P0', async () => {
+  const now = new Date();
+  const { t, fake } = await setupAlerts(
+    ['group-cool', 'group-broken'],
+    new Date(now.getTime() - 60 * 60 * 1000).toISOString(),
+  );
+  try {
+    fake.setHandler(async (groupOpenId) =>
+      groupOpenId === 'group-broken'
+        ? ({ ok: false, passive: false, error: '网络不可用' } as QqSendResult)
+        : ({
+            ok: false,
+            passive: false,
+            error: '主动消息配额已用尽 code 40034100',
+            errorCode: '40034100',
+          } as QqSendResult),
+    );
+    // Arm the shared cooldown for group-cool in the alert clock domain.
+    assert.equal(
+      await sendActiveOnce({
+        groupOpenId: 'group-cool',
+        text: '预热：消耗配额',
+        policy: { now: () => now.getTime() },
+      }),
+      'quota',
+    );
+
+    const queued = await enqueueAlert(
+      {
+        level: 'P0',
+        eventType: 'qq.gateway_disconnected',
+        title: 'QQ 网关断开',
+        content: '已断开',
+      },
+      { ...FAST, now: () => now },
+    );
+    const row = alertRow(queued.id);
+    assert.equal(row.state, 'pending');
+    // The real transport error must win over the cooldown wording.
+    assert.match(String(row.last_error ?? ''), /网络不可用/);
+    assert.doesNotMatch(String(row.last_error ?? ''), /冷却/);
+
+    const failedEvent = latestEvent('alert.failed');
+    assert.ok(failedEvent);
+    const failedData = JSON.parse(failedEvent.data_json) as Record<string, unknown>;
+    assert.equal(failedData.reason, 'send_failed');
+
+    // A broken channel is still visible as its own P0 alert.
+    const fallback = getDb()
+      .prepare("SELECT COUNT(*) AS n FROM alert_messages WHERE event_type = 'alert.send_failed'")
+      .get() as { n: number };
+    assert.equal(Number(fallback.n), 1, 'the channel-failure P0 must not be suppressed');
+  } finally {
+    await teardown(t);
+  }
+});
+
+test('当日主动消息上限：reason=active_daily_cap，保留队列且不发通道失败 P0', async () => {
+  const { t } = await setupAlerts(['group-capped']);
+  try {
+    const db = getDb();
+    const command = db
+      .prepare("SELECT id FROM qq_commands WHERE group_openid = 'group-capped' LIMIT 1")
+      .get() as { id: number } | undefined;
+    assert.ok(command);
+    const stamp = new Date().toISOString();
+    const insert = db.prepare(
+      "INSERT INTO qq_replies (command_id, msg_seq, kind, text, ok, sent_at) VALUES (?, ?, 'active', 'x', 1, ?)",
+    );
+    db.exec('BEGIN');
+    for (let index = 0; index < 1000; index += 1) insert.run(command.id, index + 1, stamp);
+    db.exec('COMMIT');
+
+    const queued = await enqueueAlert(
+      {
+        level: 'P0',
+        eventType: 'qq.gateway_disconnected',
+        title: 'QQ 网关断开',
+        content: '已断开',
+      },
+      FAST,
+    );
+    const row = alertRow(queued.id);
+    assert.equal(row.state, 'pending');
+    assert.equal(Number(row.attempts), 0, 'a cap deferral spends no attempt');
+    assert.match(String(row.last_error ?? ''), /当日配额已用尽/);
+
+    const failedEvent = latestEvent('alert.failed');
+    assert.ok(failedEvent);
+    const failedData = JSON.parse(failedEvent.data_json) as Record<string, unknown>;
+    assert.equal(failedData.reason, 'active_daily_cap');
+
+    const fallback = getDb()
+      .prepare("SELECT COUNT(*) AS n FROM alert_messages WHERE event_type = 'alert.send_failed'")
+      .get() as { n: number };
+    assert.equal(Number(fallback.n), 0, 'a cap is not a broken channel');
   } finally {
     await teardown(t);
   }

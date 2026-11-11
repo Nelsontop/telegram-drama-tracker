@@ -8,9 +8,10 @@
  * recovery, attempts/next-at bookkeeping, the terminal failure state and the
  * delivery counters read by `/api/qq/status`.
  *
- * What stays outside: the transport (`sendActive`), the per-group active-message
- * backoff and the retry cap all live in `workflow.ts`; it drives this module and
- * never writes these columns itself. `scripts/dev-finalizer.mjs` cannot import
+ * What stays outside: the transport (`sendActive`) and the per-group
+ * active-message quota/cooldown live in `active-message.ts`; the retry cap and
+ * the deferral timing live in `workflow.ts`, which drives this module and never
+ * writes these columns itself. `scripts/dev-finalizer.mjs` cannot import
  * TypeScript (it must survive a broken app build) and therefore mirrors the
  * predicate in `FINAL_REPLY_ELIGIBLE`; `server/test/88-final-reply.test.ts`
  * asserts the two literals are identical.

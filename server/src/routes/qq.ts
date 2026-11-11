@@ -49,9 +49,9 @@ import {
   type QqLlmStatus,
 } from '../services/qq/llm.ts';
 import {
-  qqErrorCodeFromMessage,
-  type QqSendFailure,
-} from '../services/qq/official.ts';
+  captureActiveSend,
+  sendActiveOnce,
+} from '../services/qq/active-message.ts';
 import {
   credentialsSummary,
   saveQqCredentials,
@@ -565,16 +565,36 @@ export function register(app: FastifyInstance): void {
       });
     }
     const content = text ?? `【追剧机器人】测试消息 ${nowIso()}`;
-    const result = (await transport.sendActive(groupOpenId, content)) as QqSendFailure;
-    const errorCode =
-      result.errorCode === undefined
-        ? qqErrorCodeFromMessage(result.error)
-        : Number.parseInt(result.errorCode, 10);
+    const capture = captureActiveSend();
+    let messageId: string | undefined;
+    const outcome = await sendActiveOnce({
+      groupOpenId,
+      text: content,
+      policy: {
+        probe: true,
+        onFailure: capture.onFailure,
+        onSent: (id) => {
+          messageId = id;
+        },
+      },
+    });
+    const failure = capture.failure();
+    const spec = failure?.spec ?? null;
+    const errorCode = failure?.code ?? null;
+    const errorKind = spec?.kind ?? failure?.kind ?? null;
+    const actionable = spec?.actionable ?? failure?.actionable ?? null;
+    const ok = outcome === 'sent';
     recordEvent({
-      severity: result.ok ? 'info' : 'warning',
+      severity: ok ? 'info' : 'warning',
       category: 'qq',
-      message: result.ok ? 'QQ 机器人测试消息已发送' : 'QQ 机器人测试消息发送失败',
-      data: { groupOpenId, ok: result.ok, errorCode: errorCode ?? null, error: result.error ?? null },
+      message: ok ? 'QQ 机器人测试消息已发送' : 'QQ 机器人测试消息发送失败',
+      data: {
+        groupOpenId,
+        ok,
+        outcome,
+        errorCode: errorCode ?? null,
+        error: failure?.error ?? null,
+      },
     });
     const base = {
       groupOpenId,
@@ -583,27 +603,29 @@ export function register(app: FastifyInstance): void {
       realNetworkVerified: false,
       note: '真实 QQ 发送结果以平台回执为准，待真实接入验收',
     };
-    if (!result.ok) {
+    if (!ok) {
       const isActiveNoPermission = errorCode === 40034105;
       return {
         ...base,
         ok: false,
+        outcome,
         ...(errorCode === null ? {} : { errorCode: String(errorCode) }),
-        error: isActiveNoPermission ? '主动消息无权限' : (result.error ?? '发送失败'),
+        error: isActiveNoPermission ? '主动消息无权限' : (failure?.error ?? '发送失败'),
         hint: isActiveNoPermission
-          ? '未认证/未权限的机器人可能无法主动推送；请在群内 @机器人 发送「帮助」做被动回复测试，或在设置中关闭通知仅使用被动回复'
-          : (result.actionable ?? '真实 QQ 发送结果以平台回执为准，待真实接入验收'),
-        ...(result.errorKind === undefined ? {} : { errorKind: result.errorKind }),
-        ...(result.retryActiveAfterMs === undefined
+          ? (actionable ??
+            '未认证/未权限的机器人可能无法主动推送；请在群内 @机器人 发送「帮助」做被动回复测试，或在设置中关闭通知仅使用被动回复')
+          : (actionable ?? '真实 QQ 发送结果以平台回执为准，待真实接入验收'),
+        ...(errorKind === null ? {} : { errorKind }),
+        ...(spec?.retryActiveAfterMs === undefined
           ? {}
-          : { retryActiveAfterMs: result.retryActiveAfterMs }),
+          : { retryActiveAfterMs: spec.retryActiveAfterMs }),
       };
     }
     return {
       ...base,
       ok: true,
       passive: false,
-      ...(result.messageId === undefined ? {} : { messageId: result.messageId }),
+      ...(messageId === undefined ? {} : { messageId }),
     };
   });
 

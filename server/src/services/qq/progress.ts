@@ -10,31 +10,28 @@
  *    back to groups with any command in the last 7 days (same window as alerts);
  *  - no per-(group, drama) throttle by default: every episode milestone is sent
  *    (`throttleMs` is kept for tests only; > 0 restores the old drop semantics);
- *  - active-message permission/quota errors (40034105 / 40034100) put that group
- *    into a 30-minute backoff: audited once, never retried in a loop, and the
- *    passive command flow keeps working normally;
+ *  - sending (quota, cooldown, dedupe, audit row, `msg_seq`) belongs to
+ *    `active-message.ts`: this module only picks text and targets;
  *  - duplicate milestone per task+state is sent at most once (memory + DB check);
  *  - sending failures are recorded in `qq_replies.error` and never break the
  *    download pipeline or the event bus.
  */
 
-import { all, get, run } from '../../db/index.ts';
-import { recordEvent, subscribeEvents, type AppEvent } from '../../events.ts';
+import { all, get } from '../../db/index.ts';
+import { subscribeEvents, type AppEvent } from '../../events.ts';
 import { formatEpisodeRanges } from '../../lib/episodes.ts';
-import { nowIso } from '../../lib/util.ts';
 import { ALERT_TARGET_GROUP_WINDOW_MS } from '../alerts.ts';
 import { computeDramaCoverage } from '../catalog.ts';
 import { queryArchivedEpisodeNumbers, type CoverageDTO } from '../coverage.ts';
 import { getSettings } from '../settings.ts';
 import { truncateReplyText, sanitizeReplyText } from './commands.ts';
-import { isActiveBackoffResult, qqErrorCodeFromMessage } from './official.ts';
-import { getQqTransport } from './transport.ts';
+import {
+  resetActiveMessageStateForTests,
+  sendActiveOnce,
+} from './active-message.ts';
 
 /** Default "no throttle": consecutive episodes each get their own message. */
 const DEFAULT_THROTTLE_MS = 0;
-/** 40034105 (no active-message permission) / 40034100 (active quota) cooldown. */
-const DEFAULT_ACTIVE_BACKOFF_MS = 30 * 60 * 1000;
-const DAILY_ACTIVE_LIMIT = 1000;
 const LIVE_TASK_STATES = [
   'queued',
   'downloading',
@@ -63,20 +60,21 @@ interface TrackedCommand {
 
 let unsubscribe: (() => void) | null = null;
 let activeWindowMs = DEFAULT_THROTTLE_MS;
-let activeBackoffMs = DEFAULT_ACTIVE_BACKOFF_MS;
-const lastActiveAt = new Map<string, number>();
+/** Test-only override; `undefined` lets the platform per-code values win. */
+let activeBackoffOverrideMs: number | undefined;
 const sentMilestones = new Set<string>();
-/** group_openid → epoch ms until active pushes are suppressed. */
-const activeBackoffUntil = new Map<string, number>();
 
 export interface ProgressNotifierOptions {
   /**
-   * Minimum gap between active messages for the same (group, drama).
+   * Minimum gap between active messages for the same group.
    * Defaults to 0 (no throttle: every milestone is sent). A positive value is
    * kept for tests only and restores the old "drop the message" semantics.
    */
   throttleMs?: number;
-  /** Cooldown after 40034105/40034100 (default 30 minutes, tests use small values). */
+  /**
+   * Test-only override for the 40034105/40034100 cooldown. Production leaves it
+   * unset so `official.ts`'s per-code `retryActiveAfterMs` decides.
+   */
   permissionBackoffMs?: number;
 }
 
@@ -85,10 +83,10 @@ export function startProgressNotifier(options: ProgressNotifierOptions = {}): ()
   // Options are applied even on a repeated call so a leaked/kept subscription
   // never keeps stale throttles (defensive; runtime stops this module on disable).
   activeWindowMs = Math.max(0, options.throttleMs ?? DEFAULT_THROTTLE_MS);
-  activeBackoffMs = Math.max(
-    0,
-    options.permissionBackoffMs ?? DEFAULT_ACTIVE_BACKOFF_MS,
-  );
+  activeBackoffOverrideMs =
+    options.permissionBackoffMs === undefined
+      ? undefined
+      : Math.max(0, options.permissionBackoffMs);
   if (unsubscribe) return stopProgressNotifier;
   unsubscribe = subscribeEvents((event) => {
     void handleAppEvent(event).catch(() => undefined);
@@ -96,18 +94,25 @@ export function startProgressNotifier(options: ProgressNotifierOptions = {}): ()
   return stopProgressNotifier;
 }
 
+/**
+ * Production stop path (called by `runtime.ts` and by the function returned from
+ * `startProgressNotifier`): clears only this notifier's own subscription and
+ * in-memory milestone dedupe. The shared active-message policy state (cooldown,
+ * throttle, daily counters) belongs to every sender and must survive a
+ * notification toggle, so it is only cleared by the test reset below.
+ */
 export function stopProgressNotifier(): void {
   if (unsubscribe) unsubscribe();
   unsubscribe = null;
   activeWindowMs = DEFAULT_THROTTLE_MS;
-  activeBackoffMs = DEFAULT_ACTIVE_BACKOFF_MS;
-  lastActiveAt.clear();
+  activeBackoffOverrideMs = undefined;
   sentMilestones.clear();
-  activeBackoffUntil.clear();
 }
 
+/** Test-only: stop the notifier *and* wipe the shared policy state. */
 export function resetProgressNotifierForTests(): void {
   stopProgressNotifier();
+  resetActiveMessageStateForTests();
 }
 
 function milestoneFromEvent(event: AppEvent): { taskId: number; milestone: Milestone } | null {
@@ -288,19 +293,6 @@ function resolveTargetGroups(dramaId: number): TrackedCommand[] {
   );
 }
 
-function activeSentToday(groupOpenId: string): number {
-  const dayStart = new Date();
-  dayStart.setUTCHours(0, 0, 0, 0);
-  const row = get<{ n: number }>(
-    `SELECT COUNT(*) AS n FROM qq_replies r
-     JOIN qq_commands c ON c.id = r.command_id
-     WHERE r.kind = 'active' AND c.group_openid = ? AND r.sent_at >= ?`,
-    groupOpenId,
-    dayStart.toISOString(),
-  );
-  return Number(row?.n ?? 0);
-}
-
 export async function processProgressEventForTests(event: AppEvent): Promise<void> {
   await handleAppEvent(event);
 }
@@ -331,75 +323,19 @@ async function handleAppEvent(event: AppEvent): Promise<void> {
       sentMilestones.add(dedupeKey);
       return;
     }
-    const transport = getQqTransport();
     for (const target of targets) {
-      const throttleKey = `${target.group_openid}:${task.drama_id}`;
-      const now = Date.now();
-      // 40034105/40034100 cooldown: do not hammer the platform or flood audit rows.
-      if (now < (activeBackoffUntil.get(target.group_openid) ?? 0)) continue;
-      const last = lastActiveAt.get(throttleKey) ?? 0;
-      if (now - last < activeWindowMs) continue;
-      if (activeSentToday(target.group_openid) >= DAILY_ACTIVE_LIMIT) continue;
-      // Cross-process/restart dedupe: same audit row means it was already sent.
-      const already = get<{ n: number }>(
-        "SELECT COUNT(*) AS n FROM qq_replies WHERE command_id = ? AND kind = 'active' AND text = ? AND ok = 1",
-        target.id,
-        clean,
-      );
-      if (Number(already?.n ?? 0) > 0) continue;
-      const result = await transport
-        .sendActive(target.group_openid, clean)
-        .catch((error: unknown) => ({ ok: false, error: (error as Error)?.message ?? 'send failed' }));
-      const error = result.ok ? null : sanitizeReplyText(result.error ?? '发送失败', 200);
-      try {
-        const seqRow = get<{ seq: number }>(
-          'SELECT COALESCE(MAX(msg_seq), 0) + 1 AS seq FROM qq_replies WHERE command_id = ?',
-          target.id,
-        );
-        run(
-          `INSERT INTO qq_replies (command_id, msg_seq, kind, text, ok, error, sent_at)
-           VALUES (?, ?, 'active', ?, ?, ?, ?)`,
-          target.id,
-          Number(seqRow?.seq ?? 1),
-          clean,
-          result.ok ? 1 : 0,
-          error,
-          nowIso(),
-        );
-      } catch {
-        /* audit failures must not break the event bus */
-      }
-      if (result.ok) {
-        lastActiveAt.set(throttleKey, now);
-      } else if (isActiveBackoffResult(result)) {
-        // Active-message permission/quota failure: back off this group and audit
-        // the degradation exactly once instead of retrying at every milestone.
-        const code =
-          (result as { errorCode?: string }).errorCode !== undefined
-            ? Number.parseInt((result as { errorCode?: string }).errorCode ?? '', 10)
-            : qqErrorCodeFromMessage(result.error);
-        const wasActive = (activeBackoffUntil.get(target.group_openid) ?? 0) > now;
-        activeBackoffUntil.set(target.group_openid, now + activeBackoffMs);
-        if (!wasActive) {
-          try {
-            recordEvent({
-              severity: 'warning',
-              category: 'qq',
-              message: `QQ 主动消息受限${Number.isFinite(code) ? `（code ${code}）` : ''}，该群暂停主动推送 ${Math.max(
-                1,
-                Math.round(activeBackoffMs / 60_000),
-              )} 分钟；被动回复不受影响`,
-              data: {
-                code: Number.isFinite(code) ? code : null,
-                groupOpenId: target.group_openid,
-                backoffMs: activeBackoffMs,
-              },
-            });
-          } catch {
-            /* audit failures must not break the event bus */
-          }
-        }
-      }
+      // Cooldown, throttle, daily cap, text dedupe, the audit row and `msg_seq`
+      // all belong to the shared active-message policy layer.
+      await sendActiveOnce({
+        groupOpenId: target.group_openid,
+        text: clean,
+        commandId: target.id,
+        policy: {
+          throttleMs: activeWindowMs,
+          dedupeText: true,
+          quotaCooldownMs: activeBackoffOverrideMs,
+        },
+      });
     }
     sentMilestones.add(dedupeKey);
   } catch {
