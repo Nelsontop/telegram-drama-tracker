@@ -21,10 +21,16 @@
  *    fallback, the resume ladder (enable → optional search seed → scan → retry)
  *    and the command bookkeeping.
  *
+ * The execution result is a `WatchOutcome`: one branch per decision, each
+ * carrying only its own data (`subscribed` / `asked_size` / `no_match` with a
+ * `reason` / `no_source` / `resumed` with the decided `action`). A `subscribe`
+ * plan that cannot produce a subscription reports `no_match` + `reason: 'rebind'`
+ * instead of the caller guessing from a nullable drama id.
+ *
  * The resume outcome (`already_done` / `catching_up` / `started` / `active` /
  * `retried` / `retry_failed` / `no_candidate` / `scan_failed`) is decided here
  * as well. It depends on the scan — which is a write — so it is decided during
- * execution and reported on `WatchExecution.action`; callers no longer re-derive
+ * execution and reported on `WatchOutcome.action`; callers no longer re-derive
  * it from coverage/task rows.
  *
  * Reply text is byte-identical to the pre-refactor flow: the builders moved
@@ -101,45 +107,47 @@ export interface SizeBlockedCandidate {
 }
 
 /**
- * Size-floor acceptance (the plan `acceptedSizePlan` produces). It exists only
- * on an accepted question: the subscription is created with the floor bypassed
- * and the question's own discovery messages are re-ingested, so the accepted
- * episodes become tasks without waiting for a catch-up sweep.
+ * What produced a `subscribe` plan. Each shape carries its own payload, so the
+ * execution never probes an optional sub-shape and never depends on what the
+ * call site remembered to pass:
+ *  - `discovery`: the watch ladder itself; a near-tie auto-pick is an audit fact.
+ *    This is the only shape that may infer/persist `dramas.media_type`.
+ *  - `accepted_size`: an accepted size-floor question. Floor bypassed, the
+ *    question's own discovery messages re-ingested, no quality preference left
+ *    to re-evaluate (so no 4K rescan).
+ *  - `chosen_source`: an explicit `选 N` source choice. It never rewrote the
+ *    drama's media type nor claimed an auto-recognition in the reply.
  */
-export interface AcceptedSizeIntent {
-  /** The discovery messages persisted with the question. */
-  messages: WebMessage[];
-  /**
-   * The 4K-rescan intent. Acceptance already dropped the quality preference, so
-   * there is nothing a "4K matched nothing" rescan could fix: `false` here, and
-   * the executor never guesses.
-   */
-  rescan4k: false;
-}
+export type SubscribeOrigin =
+  | {
+      kind: 'discovery';
+      /** Set when a near-tie list was auto-picked (audit fact only). */
+      autoPick: { consideredSources: number } | null;
+    }
+  | { kind: 'accepted_size'; messages: WebMessage[] }
+  | { kind: 'chosen_source' };
 
 /**
  * The decision value. Exactly one ladder outcome per watch command:
  *  - `subscribe`: at least one source hit; start a subscription for `dramaId`
- *    (create the drama first when `null`).
+ *    (create the drama first when `null`). `origin` says which write path.
  *  - `resume`: the drama already has a subscription; re-enable it and run the
- *    resume ladder (scan → retry → outcome). `reply` is filled by the execution
- *    because the outcome depends on the scan.
+ *    resume ladder (scan → retry → outcome). The reply is decided by the
+ *    execution because the outcome depends on the scan.
  *  - `ask_size`: only below-floor episodes; persist a pending question, create
- *    nothing until the user accepts.
+ *    nothing until the user accepts. The prompt text is built by the execution
+ *    from the same floor value the question stores.
  *  - `no_match` / `no_sources`: ADR-0004 zero-hit outcomes; no writes.
  */
 export type WatchPlan =
   | {
       kind: 'subscribe';
+      /** `null` when the drama still has to be created (hits are proven first). */
       dramaId: number | null;
       title: string;
+      /** The discovery result the subscription is built from. */
       bind: BindResult;
-      seed: WebMessage[];
-      reply: string[];
-      /** Set when a near-tie list was auto-picked (audit fact only). */
-      autoPick?: { consideredSources: number } | null;
-      /** Set only by `acceptedSizePlan` (floor bypass + discovery re-ingest). */
-      acceptedSize?: AcceptedSizeIntent;
+      origin: SubscribeOrigin;
     }
   | {
       kind: 'resume';
@@ -147,18 +155,15 @@ export type WatchPlan =
       dramaId: number;
       /** The stored subscription, re-enabled and scanned by the execution. */
       subscription: WatchSubscription;
-      /** Filled by `executeWatchPlan`: the composed lines of this outcome. */
-      reply: string[];
     }
   | {
       kind: 'ask_size';
-      candidate: SizeBlockedCandidate;
-      dramaId: number | null;
       title: string;
-      reply: string[];
+      dramaId: number | null;
+      candidate: SizeBlockedCandidate;
     }
-  | { kind: 'no_match'; lines: string[]; reply: string[] }
-  | { kind: 'no_sources'; lines: string[]; reply: string[] };
+  | { kind: 'no_match'; reply: string[] }
+  | { kind: 'no_sources'; reply: string[] };
 
 /* ----------------------------------------------------- small shared helpers */
 
@@ -629,7 +634,6 @@ export interface WatchPlanDeps {
   otherDramaTitles?: (excludeId: number) => string[];
   /** Movie-only explanation scan for an explicit-tv drama. */
   scanMovieHints?: (input: BindInput) => Promise<MovieResourceHint[]>;
-  minDownloadSizeBytes?: () => number;
 }
 
 export interface WatchPlanInput {
@@ -668,7 +672,7 @@ export async function planWatch(input: WatchPlanInput): Promise<WatchPlan> {
   if (input.existing !== undefined) {
     const resumeId = input.dramaId ?? input.existing.dramaId;
     if (typeof resumeId === 'number') {
-      return { kind: 'resume', dramaId: resumeId, subscription: input.existing, reply: [] };
+      return { kind: 'resume', dramaId: resumeId, subscription: input.existing };
     }
     // No drama id anywhere: fall through to the ladder (the caller's bug, but
     // never a reason to invent a drama id).
@@ -705,8 +709,7 @@ export async function planWatch(input: WatchPlanInput): Promise<WatchPlan> {
 async function decide(bind: BindResult, context: DecideContext): Promise<WatchPlan> {
   // ADR 0004: no configured source is a zero-hit outcome — nothing is written.
   if (bind.status === 'no_sources') {
-    const lines = buildNoMatchLines(context.title, 0, 0, 0);
-    return { kind: 'no_sources', lines, reply: lines };
+    return { kind: 'no_sources', reply: buildNoMatchLines(context.title, 0, 0, 0) };
   }
   // Only below-floor matches: ask instead of saying "not found", and create no
   // drama/subscription until the user accepts. A matched candidate always wins
@@ -714,13 +717,11 @@ async function decide(bind: BindResult, context: DecideContext): Promise<WatchPl
   if (bind.matchedEpisodes === 0) {
     const candidate = pickSizeBlockedCandidate(bind);
     if (candidate !== null) {
-      const floorBytes = (context.deps.minDownloadSizeBytes ?? minDownloadSizeBytes)();
       return {
         kind: 'ask_size',
-        candidate,
-        dramaId: context.dramaId,
         title: context.title,
-        reply: [buildSizeFloorPrompt(context.title, candidate.sizeBlocked, floorBytes)],
+        dramaId: context.dramaId,
+        candidate,
       };
     }
   }
@@ -742,22 +743,19 @@ async function decide(bind: BindResult, context: DecideContext): Promise<WatchPl
       failedCount,
       movieHintCount,
     );
-    return { kind: 'no_match', lines, reply: lines };
+    return { kind: 'no_match', reply: lines };
   }
 
   // Hits exist: the only remaining outcome is a subscription. Near-tie lists are
   // resolved here (coverage first) so `ambiguous` never escapes as a state.
   const autoPick =
     bind.status === 'ambiguous' ? { consideredSources: bind.candidates.length } : null;
-  const picked = autoPickSource(bind);
   return {
     kind: 'subscribe',
     dramaId: context.dramaId,
     title: context.title,
-    bind: picked,
-    seed: seedMessagesFromBind(picked),
-    reply: [],
-    autoPick,
+    bind: autoPickSource(bind),
+    origin: { kind: 'discovery', autoPick },
   };
 }
 
@@ -765,7 +763,8 @@ async function decide(bind: BindResult, context: DecideContext): Promise<WatchPl
  * An accepted size-floor question as a `subscribe` plan. Pure: nothing is read
  * or written. `dramaId` is the drama the question belonged to, or `null` when it
  * was asked before the drama existed — the execution then creates it exactly as
- * the watch ladder does.
+ * the watch ladder does. `origin` carries the discovery messages to re-ingest
+ * and says the floor is bypassed with no quality preference to re-evaluate.
  */
 export function acceptedSizePlan(q: SizeAcceptArgs, dramaId: number | null): WatchPlan {
   const bind: BindResult = {
@@ -793,20 +792,17 @@ export function acceptedSizePlan(q: SizeAcceptArgs, dramaId: number | null): Wat
     dramaId,
     title: q.title,
     bind,
-    seed: [],
-    reply: [],
-    autoPick: null,
-    acceptedSize: {
+    origin: {
+      kind: 'accepted_size',
       messages: q.messages.map((message) => ({ ...message })),
-      rescan4k: false,
     },
   };
 }
 
 /**
  * An explicit source choice (`选 N` on a legacy source question) as a
- * `subscribe` plan. The caller passes `inferMediaType: false`: this path never
- * rewrote the drama's media type.
+ * `subscribe` plan. `origin: 'chosen_source'` records the policy: this path never
+ * infers nor rewrites the drama's media type.
  */
 export function sourceChoicePlan(dramaId: number, title: string, bind: BindResult): WatchPlan {
   return {
@@ -814,9 +810,7 @@ export function sourceChoicePlan(dramaId: number, title: string, bind: BindResul
     dramaId,
     title,
     bind,
-    seed: seedMessagesFromBind(bind),
-    reply: [],
-    autoPick: null,
+    origin: { kind: 'chosen_source' },
   };
 }
 
@@ -974,18 +968,36 @@ export interface WatchExecutionContext {
 /**
  * What the caller still has to do: send `reply` (nothing else).
  *
- * `kind` is the kind the execution *ended* as: a `subscribe` plan whose
- * re-bind found nothing reports `no_match`, never `subscribe`.
+ * One branch per decision, each carrying only its own data: the execution can no
+ * longer report a `subscribe` plan as `no_match` with a drama id that a real
+ * `no_match` never has — the rebind failure has its own `reason`.
  */
-export interface WatchExecution {
-  kind: WatchPlan['kind'];
-  reply: string[];
-  state: string;
-  dramaId: number | null;
-  subscriptionId: number | null;
-  /** Resume only: the decided outcome (audit `action`), never re-derived. */
-  action?: QqReplyActionTaken;
-}
+export type WatchOutcome =
+  | { kind: 'subscribed'; dramaId: number; subscriptionId: number; reply: string[] }
+  | {
+      kind: 'asked_size';
+      /** The size-floor candidate: the source offering the below-floor episodes. */
+      sourceId: number;
+      title: string;
+      reply: string[];
+    }
+  | {
+      kind: 'no_match';
+      /** `bind`: the plan proved 0 hits and wrote nothing. `rebind`: a `subscribe`
+       *  plan could not produce a subscription (the drama exists, nothing was
+       *  subscribed). */
+      reason: 'bind' | 'rebind';
+      /** Real drama id for `rebind`; `bind` created nothing (ADR-0004). */
+      dramaId: number | null;
+      reply: string[];
+    }
+  | { kind: 'no_source'; reply: string[] }
+  | {
+      kind: 'resumed';
+      /** The resume ladder outcome; the caller never re-derives it. */
+      action: QqReplyActionTaken;
+      reply: string[];
+    };
 
 interface ResolvedExecuteDeps {
   bind: (input: BindInput) => Promise<BindResult>;
@@ -1101,56 +1113,35 @@ function subscriptionInputFrom(
   };
 }
 
-/** Execution knobs that are not part of the plan value. */
-export interface WatchExecuteOptions {
-  /**
-   * Infer/persist `media_type` from the bind result (task-11). The watch ladder
-   * (new title / existing drama) uses the default `true`; the explicit
-   * source-choice path passes `false` because it historically never rewrote the
-   * drama's media type nor claimed an auto-recognition in the reply.
-   */
-  inferMediaType?: boolean;
-}
-
-/** Execute exactly one plan. All writes live here; the reply is returned. */
+/** Execute exactly one plan. All writes live here; the outcome is returned. */
 export async function executeWatchPlan(
   ctx: WatchExecutionContext,
   plan: WatchPlan,
-  options: WatchExecuteOptions = {},
-): Promise<WatchExecution> {
+): Promise<WatchOutcome> {
   const deps = resolveExecuteDeps(ctx.deps);
 
   switch (plan.kind) {
     case 'no_sources':
       ctx.updateCommand({ state: 'no_source', error: 'no_sources' });
-      return {
-        kind: plan.kind,
-        reply: plan.reply,
-        state: 'no_source',
-        dramaId: null,
-        subscriptionId: null,
-      };
+      return { kind: 'no_source', reply: plan.reply };
 
     case 'no_match':
       ctx.updateCommand({ state: 'no_match', error: 'no_match' });
-      return {
-        kind: plan.kind,
-        reply: plan.reply,
-        state: 'no_match',
-        dramaId: null,
-        subscriptionId: null,
-      };
+      return { kind: 'no_match', reason: 'bind', dramaId: null, reply: plan.reply };
 
     case 'ask_size': {
+      const candidate = plan.candidate;
+      // One floor read: the question row and the prompt text can never disagree.
+      const floorBytes = deps.minDownloadSize();
       const pending: SizeAcceptArgs = {
         kind: 'size_accept',
         title: plan.title,
-        sourceId: plan.candidate.sourceId,
-        sourceTitle: plan.candidate.sourceTitle,
-        sizeFloorBytes: deps.minDownloadSize(),
+        sourceId: candidate.sourceId,
+        sourceTitle: candidate.sourceTitle,
+        sizeFloorBytes: floorBytes,
         dramaId: plan.dramaId,
-        episodes: plan.candidate.sizeBlocked.map((episode) => ({ ...episode })),
-        messages: serializeSizeBlockedMessages(plan.candidate.sizeBlockedMessages),
+        episodes: candidate.sizeBlocked.map((episode) => ({ ...episode })),
+        messages: serializeSizeBlockedMessages(candidate.sizeBlockedMessages),
       };
       // The question and the command state travel in ONE patch: the caller's
       // writer persists the pending scalars/child rows and the state inside the
@@ -1161,11 +1152,10 @@ export async function executeWatchPlan(
         pending,
       });
       return {
-        kind: plan.kind,
-        reply: plan.reply,
-        state: 'awaiting_size_accept',
-        dramaId: plan.dramaId,
-        subscriptionId: null,
+        kind: 'asked_size',
+        title: plan.title,
+        sourceId: candidate.sourceId,
+        reply: [buildSizeFloorPrompt(plan.title, candidate.sizeBlocked, floorBytes)],
       };
     }
 
@@ -1173,7 +1163,7 @@ export async function executeWatchPlan(
       return executeResume(ctx, plan, deps);
 
     case 'subscribe':
-      return executeSubscribe(ctx, plan, deps, options);
+      return executeSubscribe(ctx, plan, deps);
   }
 }
 
@@ -1181,8 +1171,8 @@ async function executeSubscribe(
   ctx: WatchExecutionContext,
   plan: Extract<WatchPlan, { kind: 'subscribe' }>,
   deps: ResolvedExecuteDeps,
-  options: WatchExecuteOptions,
-): Promise<WatchExecution> {
+): Promise<WatchOutcome> {
+  const origin = plan.origin;
   let bind = plan.bind;
   let drama: DramaDTO;
 
@@ -1193,11 +1183,11 @@ async function executeSubscribe(
     ctx.updateCommand({ dramaId: drama.id });
     await deps.refreshMetadata(drama.id);
 
-    if (plan.acceptedSize !== undefined) {
+    if (origin.kind === 'accepted_size') {
       // The size question came from a new title: the question row learns the
       // drama id (the old answer flow wrote it right after creating the drama).
       ctx.updatePendingCommand?.({ dramaId: drama.id });
-      return runAcceptedSize(ctx, deps, plan, drama);
+      return runAcceptedSize(ctx, deps, plan, origin.messages, drama);
     }
 
     // A metadata-classified media type may require one more bind with that rule
@@ -1212,32 +1202,26 @@ async function executeSubscribe(
         ).length;
         const lines = buildNoMatchLines(drama.title, bind.candidates.length, failedCount, 0);
         ctx.updateCommand({ state: 'no_match', error: 'no_match' });
-        // The plan said subscribe, the execution ended as no_match: report it.
-        return {
-          kind: 'no_match',
-          reply: lines,
-          state: 'no_match',
-          dramaId: drama.id,
-          subscriptionId: null,
-        };
+        // The plan said subscribe, the execution ended as no_match: say so, and
+        // say which failure it was.
+        return { kind: 'no_match', reason: 'rebind', dramaId: drama.id, reply: lines };
       }
     }
   } else {
     drama = deps.getDrama(plan.dramaId);
-    if (plan.acceptedSize !== undefined) {
-      return runAcceptedSize(ctx, deps, plan, drama);
+    if (origin.kind === 'accepted_size') {
+      return runAcceptedSize(ctx, deps, plan, origin.messages, drama);
     }
   }
 
   // task-11: `unknown` dramas may have been recognized as tv/variety/movie from
   // the scanned resources. Persist it with a CAS update (never overrides a
   // user-set type) and keep using this very bind result for the subscription.
-  // The explicit source-choice path opts out: it never rewrote media_type.
+  // Only the discovery plan may do this: a chosen source never rewrote
+  // media_type, and an accepted size question short-circuits above.
   const mediaType = deps.readMediaType(drama.id);
   const inferred =
-    (options.inferMediaType ?? true) &&
-    bind.inferredMediaType !== null &&
-    mediaType === 'unknown'
+    origin.kind === 'discovery' && bind.inferredMediaType !== null && mediaType === 'unknown'
       ? bind.inferredMediaType
       : null;
   const inferredApplied =
@@ -1248,7 +1232,7 @@ async function executeSubscribe(
     bind,
     seed: seedMessagesFromBind(bind),
     inferredMediaType: inferredApplied ? inferred : null,
-    autoPick: plan.autoPick ?? null,
+    autoPick: origin.kind === 'discovery' ? origin.autoPick : null,
   });
 }
 
@@ -1269,19 +1253,19 @@ async function runSubscription(
   ctx: WatchExecutionContext,
   deps: ResolvedExecuteDeps,
   run: SubscribeRun,
-): Promise<WatchExecution> {
+): Promise<WatchOutcome> {
   const settings = ctx.settings;
   let drama = deps.getDrama(run.dramaId);
   const bind = run.bind;
   if (bind.status !== 'bound' || typeof bind.sourceId !== 'number') {
-    // ADR 0004: no matched resources means no subscription.
+    // ADR 0004: no matched resources means no subscription. A `subscribe` plan
+    // that ends here is a rebind failure, not the zero-hit plan outcome.
     ctx.updateCommand({ state: 'no_match', error: 'no_match' });
     return {
       kind: 'no_match',
-      reply: [`没找到《${drama.title}》可以下载的资源，暂时不建追剧。`],
-      state: 'no_match',
+      reason: 'rebind',
       dramaId: drama.id,
-      subscriptionId: null,
+      reply: [`没找到《${drama.title}》可以下载的资源，暂时不建追剧。`],
     };
   }
   // A real search hit may only be findable through a translated/original title.
@@ -1398,11 +1382,10 @@ async function runSubscription(
   });
 
   return {
-    kind: 'subscribe',
-    reply: lines,
-    state: error ? 'scan_failed' : 'done',
+    kind: 'subscribed',
     dramaId: drama.id,
     subscriptionId: sub.id,
+    reply: lines,
   };
 }
 
@@ -1411,17 +1394,17 @@ async function runSubscription(
  * save the subscription with the floor bypassed and no quality preference,
  * re-ingest exactly the discovery messages (their episodes become tasks right
  * away), ask the scheduler for a scan and send the fixed confirmation. No 4K
- * rescan — `acceptedSize.rescan4k` is `false` because the quality filter was
- * never applied, so there is nothing to re-evaluate.
+ * rescan: an accepted question already dropped the quality preference, so there
+ * is nothing a rescan could re-evaluate.
  */
 async function runAcceptedSize(
   ctx: WatchExecutionContext,
   deps: ResolvedExecuteDeps,
   plan: Extract<WatchPlan, { kind: 'subscribe' }>,
+  messages: WebMessage[],
   drama: DramaDTO,
-): Promise<WatchExecution> {
+): Promise<WatchOutcome> {
   const settings = ctx.settings;
-  const intent = plan.acceptedSize as AcceptedSizeIntent;
   const sub = deps.saveSubscription(drama.id, {
     sourceId: plan.bind.sourceId as number,
     include: uniqueKeywords([drama.title, ...drama.aliases]).slice(0, 12),
@@ -1438,7 +1421,7 @@ async function runAcceptedSize(
   // under the new subscription (matcher floor disabled, quality null) and their
   // episodes are queued immediately. The scheduled catch-up still runs later for
   // other content; task idempotency keys prevent duplicates.
-  if (intent.messages.length > 0) deps.seedDiscovered(sub.id, intent.messages);
+  if (messages.length > 0) deps.seedDiscovered(sub.id, messages);
   deps.requestScan(sub.id);
 
   // The question row keeps its payload and records the answer (`accept`).
@@ -1455,11 +1438,10 @@ async function runAcceptedSize(
     subscriptionId: sub.id,
   });
   return {
-    kind: 'subscribe',
-    reply: [`好的，已接受小文件，正在为你回补/下载《${drama.title}》…`],
-    state: 'done',
+    kind: 'subscribed',
     dramaId: drama.id,
     subscriptionId: sub.id,
+    reply: [`好的，已接受小文件，正在为你回补/下载《${drama.title}》…`],
   };
 }
 
@@ -1646,7 +1628,7 @@ async function executeResume(
   ctx: WatchExecutionContext,
   plan: Extract<WatchPlan, { kind: 'resume' }>,
   deps: ResolvedExecuteDeps,
-): Promise<WatchExecution> {
+): Promise<WatchOutcome> {
   const drama = deps.getDrama(plan.dramaId);
   const settings = ctx.settings;
   ctx.updateCommand({ dramaId: drama.id });
@@ -1717,12 +1699,9 @@ async function executeResume(
       factsJson: JSON.stringify({ source: composed.source, action: 'scan_failed' }),
     });
     return {
-      kind: 'resume',
-      reply: [composed.text],
-      state: 'scan_failed',
-      dramaId: drama.id,
-      subscriptionId: sub.id,
+      kind: 'resumed',
       action: 'scan_failed',
+      reply: [composed.text],
     };
   }
 
@@ -1782,14 +1761,7 @@ async function executeResume(
       tasksCreated,
     }),
   });
-  return {
-    kind: 'resume',
-    reply,
-    state: 'done',
-    dramaId: drama.id,
-    subscriptionId: sub.id,
-    action,
-  };
+  return { kind: 'resumed', action, reply };
 }
 
 /** Compose one resume reply (LLM wording, deterministic template fallback). */

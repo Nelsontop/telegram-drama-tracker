@@ -34,9 +34,8 @@ import {
   planWatch,
   sourceChoicePlan,
   type WatchCommandPatch,
-  type WatchExecuteOptions,
   type WatchExecutionContext,
-  type WatchExecution,
+  type WatchOutcome,
   type WatchPlan,
   type WatchSubscription,
 } from './watch-plan.ts';
@@ -895,7 +894,7 @@ async function handleSizeAcceptAnswer(
     await reply(ctx, '好的，不下载了。');
     return;
   }
-  await runWatchExecution(ctx, acceptedSizePlan(args, args.dramaId), {}, pending.id);
+  await runWatchExecution(ctx, acceptedSizePlan(args, args.dramaId), pending.id);
 }
 
 /** `A、B、C` with a stable order; capped so long channel names stay readable. */
@@ -965,13 +964,16 @@ async function runWatchPlan(
   await runWatchExecution(ctx, plan);
 }
 
-/** Every watch write returns its decided reply here; the caller only sends it. */
+/**
+ * Every watch write returns its decided outcome here; the caller only switches
+ * on `kind` and sends `reply`. Nothing about the decision (drama id,
+ * subscription id, resume action) is re-derived or guessed from nullable fields.
+ */
 async function runWatchExecution(
   ctx: CommandContext,
   plan: WatchPlan,
-  options: WatchExecuteOptions = {},
   pendingCommandId?: number,
-): Promise<WatchExecution> {
+): Promise<WatchOutcome> {
   const watchCtx: WatchExecutionContext = {
     commandId: ctx.command.id,
     settings: ctx.settings,
@@ -984,15 +986,15 @@ async function runWatchExecution(
             updateCommand(pendingCommandId, patch),
         }),
   };
-  const execution = await executeWatchPlan(watchCtx, plan, options);
+  const outcome = await executeWatchPlan(watchCtx, plan);
   // The resume answer keeps its historic shape: one composed message, then the
   // optional "needs review" line as a separate reply.
-  if (execution.kind === 'resume') {
-    for (const line of execution.reply) await reply(ctx, line);
-    return execution;
+  if (outcome.kind === 'resumed') {
+    for (const line of outcome.reply) await reply(ctx, line);
+    return outcome;
   }
-  if (execution.reply.length > 0) await reply(ctx, execution.reply.join('\n'));
-  return execution;
+  if (outcome.reply.length > 0) await reply(ctx, outcome.reply.join('\n'));
+  return outcome;
 }
 
 /**
@@ -1098,11 +1100,9 @@ async function handleChoose(
   }
   const bind = await bindChosenSource(drama, ctx.settings, candidate.sourceId);
   // Same subscribe value the watch ladder produces: subscription, seed and 4K
-  // fallback are executed in one place. `inferMediaType: false` keeps the old
-  // source-choice behaviour (it never rewrote the drama's media type).
-  await runWatchExecution(ctx, sourceChoicePlan(drama.id, drama.title, bind), {
-    inferMediaType: false,
-  });
+  // fallback are executed in one place. The plan's `origin: 'chosen_source'`
+  // carries the old source-choice behaviour: it never rewrites media_type.
+  await runWatchExecution(ctx, sourceChoicePlan(drama.id, drama.title, bind));
 }
 
 /* ----------------------------------------------------------- status/help */

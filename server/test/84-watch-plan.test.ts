@@ -7,7 +7,9 @@
  *   ADR-0004 (0 hits ⇒ no writes) and the coverage-first auto-pick.
  * `executeWatchPlan` is driven with injected write deps to prove the 4K
  * fallback (subscription loses its quality filter) and that a zero-hit plan
- * only writes command bookkeeping.
+ * only writes command bookkeeping. Every plan under test is produced by
+ * `planWatch` / `acceptedSizePlan` / `sourceChoicePlan` — never by a hand-built
+ * literal — so the plan and the outcome can never drift apart.
  *
  * Run: node --test --test-concurrency=1 server/test/84-watch-plan.test.ts
  */
@@ -29,13 +31,13 @@ import {
   acceptedSizePlan,
   executeWatchPlan,
   planWatch,
+  sourceChoicePlan,
   type DramaMediaType,
   type DramaTaskSummary,
   type WatchCommandPatch,
   type WatchExecutionContext,
   type WatchExecuteDeps,
   type WatchCoverage,
-  type WatchPlan,
   type WatchSubscription,
 } from '../src/services/qq/watch-plan.ts';
 
@@ -242,12 +244,9 @@ test('planWatch: 有命中 → subscribe，seed 来自命中消息且不写库',
   assert.equal(plan.title, '测试剧');
   assert.equal(plan.bind.status, 'bound');
   assert.equal(plan.bind.sourceId, 1);
-  assert.deepEqual(
-    plan.seed.map((item) => item.messageKey),
-    ['m-1'],
-  );
-  assert.deepEqual(plan.reply, [], 'subscribe reply is built from the real scan');
-  assert.equal(plan.autoPick ?? null, null);
+  // The ladder origin carries the auto-pick audit fact; the seed is re-derived
+  // by the execution from this very bind result (after any metadata re-bind).
+  assert.deepEqual(plan.origin, { kind: 'discovery', autoPick: null });
   assert.equal(bindInputs.length, 1);
   assert.equal(bindInputs[0]?.mediaType, 'unknown');
   assert.equal(bindInputs[0]?.defaultSourceId, null);
@@ -290,8 +289,7 @@ test('planWatch: 来源命中接近 → 覆盖优先自动选定，不再追问'
   assert.equal(plan.bind.status, 'bound');
   assert.equal(plan.bind.sourceId, 4, 'coverage wins over quality');
   assert.equal(plan.bind.matchedEpisodes, 5);
-  assert.deepEqual(plan.autoPick, { consideredSources: 2 });
-  assert.deepEqual(plan.seed.map((item) => item.messageKey), ['top-1']);
+  assert.deepEqual(plan.origin, { kind: 'discovery', autoPick: { consideredSources: 2 } });
 });
 
 /* ------------------------------------------------------------------ */
@@ -304,7 +302,6 @@ test('planWatch: 只有低于体积下限的命中 → ask_size，不建剧', as
     title: '破冰行动',
     settings: SETTINGS,
     deps: {
-      minDownloadSizeBytes: () => MIB,
       bind: async () =>
         bindResult({
           status: 'no_match',
@@ -333,10 +330,11 @@ test('planWatch: 只有低于体积下限的命中 → ask_size，不建剧', as
     plan.candidate.sizeBlocked.map((episode) => [episode.season, episode.episode]),
     [[1, 46]],
   );
-  const text = plan.reply.join('\n');
-  assert.match(text, /《破冰行动》找到了 1 集/);
-  assert.match(text, /低于当前 1MB 下载下限/);
-  assert.match(text, /回复「接受」或「取消」/);
+  assert.equal(
+    'reply' in plan,
+    false,
+    'the prompt text is built by the execution from the same floor it stores',
+  );
 });
 
 test('planWatch: 已有剧无订阅 + 只有小体积 → ask_size 带 dramaId 和剧名', async () => {
@@ -348,7 +346,6 @@ test('planWatch: 已有剧无订阅 + 只有小体积 → ask_size 带 dramaId �
       getDrama: () => dramaDto({ id: 7, title: '已有剧', aliases: ['别名'] }),
       readMediaType: () => 'tv',
       otherDramaTitles: () => ['别的剧'],
-      minDownloadSizeBytes: () => MIB,
       bind: async (input) => {
         captured.push(input);
         return bindResult({
@@ -370,7 +367,7 @@ test('planWatch: 已有剧无订阅 + 只有小体积 → ask_size 带 dramaId �
   if (plan.kind !== 'ask_size') return;
   assert.equal(plan.dramaId, 7);
   assert.equal(plan.title, '已有剧');
-  assert.match(plan.reply.join('\n'), /《已有剧》找到了 1 集/);
+  assert.equal(plan.candidate.sourceId, 9);
   assert.equal(captured.length, 1);
   assert.equal(captured[0]?.mediaType, 'tv');
   assert.deepEqual(captured[0]?.otherDramaTitles, ['别的剧']);
@@ -402,10 +399,9 @@ test('planWatch: 0 命中 → no_match；不创建剧/订阅，也不碰写入�
   const text = plan.reply.join('\n');
   assert.match(text, /没找到《不存在的剧》。我看了现有的 1 个频道/);
   assert.match(text, /其中 1 个频道暂时打不开/);
-  assert.deepEqual(plan.lines, plan.reply);
 });
 
-test('planWatch: 无来源 → no_sources（同一句「还没有可用的频道」）', async () => {
+test('planWatch: 无来源 → no_sources（同一句「还没有可用的频道」），执行端独立为 no_source', async () => {
   const plan = await planWatch({
     title: '测试剧',
     settings: SETTINGS,
@@ -418,6 +414,15 @@ test('planWatch: 无来源 → no_sources（同一句「还没有可用的频道
     plan.reply[0],
     '没找到《测试剧》：还没有可用的频道。请先在网页端「来源管理」添加频道，然后再发「想看 测试剧」。',
   );
+
+  const patches: WatchCommandPatch[] = [];
+  const outcome = await executeWatchPlan(
+    { commandId: 5, settings: SETTINGS, updateCommand: (patch) => patches.push(patch) },
+    plan,
+  );
+  assert.equal(outcome.kind, 'no_source');
+  assert.equal('reason' in outcome, false, 'no_source is not a no_match');
+  assert.deepEqual(patches, [{ state: 'no_source', error: 'no_sources' }]);
 });
 
 test('planWatch: 明确 tv 的已有剧 0 命中 → 附电影文件提示（额外扫描一次）', async () => {
@@ -476,11 +481,12 @@ test('executeWatchPlan: 0 命中只写命令状态，不触发任何业务写入
     } satisfies WatchExecuteDeps,
   };
 
-  const execution = await executeWatchPlan(ctx, plan);
-  assert.equal(execution.kind, 'no_match');
-  assert.equal(execution.state, 'no_match');
-  assert.equal(execution.subscriptionId, null);
-  assert.match(execution.reply.join('\n'), /没找到《不存在的剧》/);
+  const outcome = await executeWatchPlan(ctx, plan);
+  assert.equal(outcome.kind, 'no_match');
+  if (outcome.kind !== 'no_match') return;
+  assert.equal(outcome.reason, 'bind', 'the plan stage proved 0 hits: nothing was created');
+  assert.equal(outcome.dramaId, null);
+  assert.match(outcome.reply.join('\n'), /没找到《不存在的剧》/);
   assert.deepEqual(patches, [{ state: 'no_match', error: 'no_match' }]);
   assert.equal(writeCalls, 0);
 });
@@ -563,22 +569,27 @@ test('executeWatchPlan: 首次扫描 0 匹配 → 去掉 4K 过滤重扫并说�
     } satisfies WatchExecuteDeps,
   };
 
-  const execution = await executeWatchPlan(ctx, plan);
-  assert.equal(execution.kind, 'subscribe');
-  assert.equal(execution.state, 'done');
-  assert.equal(execution.subscriptionId, 102);
+  const outcome = await executeWatchPlan(ctx, plan);
+  assert.equal(outcome.kind, 'subscribed');
+  if (outcome.kind !== 'subscribed') return;
+  assert.equal(outcome.subscriptionId, 102);
+  assert.deepEqual(outcome.reply, [
+    '《测试剧》找到了，已经开始下载（1080P 画质）。',
+    '没找到 4K，先用现有最清楚的版本下载。',
+  ]);
   assert.equal(deletions.length, 1, 'rescan drops the 4K-judged candidates once');
   assert.equal(scanRequests.length, 1);
   assert.equal(scans.length, 2, 'the rescan is the only retry');
+  assert.deepEqual(
+    (scans[0]?.seedMessages as WebMessage[] | undefined)?.map((item) => item.messageKey),
+    ['m-1'],
+    'the seed is re-derived from the plan bind, not carried as a stale plan field',
+  );
 
   assert.equal(subscriptionWrites.length, 2);
   assert.equal(subscriptionWrites[0]?.qualityPref, '2160p');
   assert.equal(subscriptionWrites[1]?.qualityPref, null, 'fallback drops the 4K filter');
   assert.equal(subscriptionWrites[1]?.enabled, true);
-
-  const text = execution.reply.join('\n');
-  assert.match(text, /《测试剧》找到了，已经开始下载（1080P 画质）。/);
-  assert.match(text, /没找到 4K，先用现有最清楚的版本下载。/);
 
   const last = patches[patches.length - 1];
   assert.ok(last, 'execution must book the command');
@@ -638,10 +649,11 @@ test('executeWatchPlan: 命中不足 4K 但 bind 已标记 qualityFallback → �
     } satisfies WatchExecuteDeps,
   };
 
-  const execution = await executeWatchPlan(ctx, plan);
+  const outcome = await executeWatchPlan(ctx, plan);
+  assert.equal(outcome.kind, 'subscribed');
   assert.equal(scans, 1);
   assert.deepEqual(writes, [null], 'the 4K preference is dropped up front');
-  assert.match(execution.reply.join('\n'), /没找到 4K/);
+  assert.match(outcome.reply.join('\n'), /没找到 4K/);
 });
 
 /* ------------------------------------------------------------------ */
@@ -649,31 +661,43 @@ test('executeWatchPlan: 命中不足 4K 但 bind 已标记 qualityFallback → �
 /* ------------------------------------------------------------------ */
 
 test('executeWatchPlan: 选来源（source choice）不推断/不回填媒体类型，默认 watch 仍会推断', async () => {
-  // The source-choice path binds one explicit source; the drama type is unknown.
-  let mediaType: 'tv' | 'variety' | 'movie' | 'unknown' = 'unknown';
-  const backfills: string[] = [];
-  const plan: WatchPlan = {
-    kind: 'subscribe',
+  // Both plans are produced by the real builders; the policy lives in the plan
+  // (`origin: 'chosen_source'` vs `'discovery'`), never in a call-site option.
+  const chosenPlan = sourceChoicePlan(
+    7,
+    '未知剧',
+    boundBind({ inferredMediaType: 'variety', sourceTitle: '综艺来源' }),
+  );
+  const discoveryPlan = await planWatch({
     dramaId: 7,
-    title: '未知剧',
-    bind: boundBind({ inferredMediaType: 'variety', sourceTitle: '综艺来源' }),
-    seed: [],
-    reply: [],
-    autoPick: null,
-  };
+    settings: SETTINGS,
+    deps: {
+      getDrama: () => dramaDto({ id: 7, title: '未知剧' }),
+      readMediaType: () => 'unknown',
+      otherDramaTitles: () => [],
+      bind: async () => boundBind({ inferredMediaType: 'variety', sourceTitle: '综艺来源' }),
+    },
+  });
 
-  function context(): { ctx: WatchExecutionContext; patches: WatchCommandPatch[] } {
+  // The drama type is unknown when the plan starts.
+  function context(): {
+    ctx: WatchExecutionContext;
+    patches: WatchCommandPatch[];
+    state: { mediaType: 'tv' | 'variety' | 'movie' | 'unknown' };
+  } {
     const patches: WatchCommandPatch[] = [];
+    const state: { mediaType: 'tv' | 'variety' | 'movie' | 'unknown' } = {
+      mediaType: 'unknown',
+    };
     const ctx: WatchExecutionContext = {
       commandId: 3,
       settings: SETTINGS,
       updateCommand: (patch) => patches.push(patch),
       deps: {
         getDrama: () => dramaDto({ id: 7, title: '未知剧' }),
-        readMediaType: () => mediaType,
+        readMediaType: () => state.mediaType,
         backfillMediaType: (_dramaId, inferred) => {
-          backfills.push(inferred);
-          mediaType = inferred;
+          state.mediaType = inferred;
           return true;
         },
         persistAliases: (drama) => drama,
@@ -691,26 +715,26 @@ test('executeWatchPlan: 选来源（source choice）不推断/不回填媒体类
         coverage: () => coverageStub(),
       } satisfies WatchExecuteDeps,
     };
-    return { ctx, patches };
+    return { ctx, patches, state };
   }
 
-  // Source choice: opt out of inference → no CAS write, no auto-recognition line.
+  // Source choice: the plan says never infer → no CAS write, no auto-recognition.
   const chosen = context();
-  const chosenExecution = await executeWatchPlan(chosen.ctx, plan, { inferMediaType: false });
-  assert.equal(mediaType, 'unknown', 'choosing a source must not change media_type');
-  assert.deepEqual(backfills, [], 'choosing a source must not CAS-backfill media_type');
-  assert.doesNotMatch(chosenExecution.reply.join('\n'), /已自动识别/);
+  const chosenOutcome = await executeWatchPlan(chosen.ctx, chosenPlan);
+  assert.equal(chosenOutcome.kind, 'subscribed');
+  assert.equal(chosen.state.mediaType, 'unknown', 'choosing a source must not change media_type');
+  assert.doesNotMatch(chosenOutcome.reply.join('\n'), /已自动识别/);
   const chosenFacts = JSON.parse(
     (chosen.patches[chosen.patches.length - 1]?.factsJson ?? '{}') as string,
   ) as Record<string, unknown>;
   assert.equal('inferredMediaType' in chosenFacts, false);
 
-  // Default watch ladder: inference stays on (same bind, same unknown drama).
+  // Default watch ladder: the discovery plan still infers media_type.
   const watched = context();
-  const watchExecution = await executeWatchPlan(watched.ctx, plan);
-  assert.equal(mediaType, 'variety', 'the default watch path still infers media_type');
-  assert.deepEqual(backfills, ['variety']);
-  assert.match(watchExecution.reply.join('\n'), /已自动识别为综艺节目。/);
+  const watchOutcome = await executeWatchPlan(watched.ctx, discoveryPlan);
+  assert.equal(watchOutcome.kind, 'subscribed');
+  assert.equal(watched.state.mediaType, 'variety', 'the default watch path still infers media_type');
+  assert.match(watchOutcome.reply.join('\n'), /已自动识别为综艺节目。/);
   const watchFacts = JSON.parse(
     (watched.patches[watched.patches.length - 1]?.factsJson ?? '{}') as string,
   ) as Record<string, unknown>;
@@ -743,7 +767,7 @@ test('planWatch: 已有订阅 → resume；不 bind、不读剧、不写库', as
   if (plan.kind !== 'resume') return;
   assert.equal(plan.dramaId, 7);
   assert.equal(plan.subscription.id, 55);
-  assert.deepEqual(plan.reply, [], 'the resume reply is decided by the execution');
+  assert.equal('reply' in plan, false, 'the resume reply is decided by the execution');
 });
 
 /* ------------------------------------------------------------------ */
@@ -878,18 +902,18 @@ test('resume: 已全部入库 → already_done，且不新建剧/任务', async 
     coverage: coverageStub({ have: 8, totalKnown: true, missingTotal: 0 }),
   });
   const plan = await planWatch({ dramaId: 7, existing: subscription(55), settings: SETTINGS });
-  const execution = await executeWatchPlan(scene.ctx, plan);
+  const outcome = await executeWatchPlan(scene.ctx, plan);
 
-  assert.equal(execution.kind, 'resume');
-  assert.equal(execution.action, 'already_done');
-  assert.equal(execution.state, 'done');
-  assert.equal(execution.subscriptionId, 500);
+  assert.equal(outcome.kind, 'resumed');
+  if (outcome.kind !== 'resumed') return;
+  assert.equal(outcome.action, 'already_done');
   assert.equal(scene.calls.created, 0);
   assert.equal(scene.calls.scans, 1);
   assert.equal(scene.calls.requests, 1, 'the next tick must continue the catch-up');
-  assert.match(execution.reply[0] ?? '', /《测试剧》已经全部入库了，不用再下啦。/);
+  assert.match(outcome.reply[0] ?? '', /《测试剧》已经全部入库了，不用再下啦。/);
   const patch = lastPatch(scene.patches);
   assert.equal(patch.state, 'done');
+  assert.equal(patch.subscriptionId, 500, 'the command row is the only carrier of that id');
   assert.deepEqual(patch.taskIds, []);
   assert.equal(patch.error, null);
   const facts = JSON.parse(patch.factsJson ?? '{}') as Record<string, unknown>;
@@ -904,14 +928,16 @@ test('resume: 首建回补未完成 → catching_up，不得说已经开始下�
     catchup: 3,
   });
   const plan = await planWatch({ dramaId: 7, existing: subscription(55), settings: SETTINGS });
-  const execution = await executeWatchPlan(scene.ctx, plan);
+  const outcome = await executeWatchPlan(scene.ctx, plan);
 
-  assert.equal(execution.action, 'catching_up');
+  assert.equal(outcome.kind, 'resumed');
+  if (outcome.kind !== 'resumed') return;
+  assert.equal(outcome.action, 'catching_up');
   assert.match(
-    execution.reply[0] ?? '',
+    outcome.reply[0] ?? '',
     /《测试剧》找到了，正在回补更早的集数，扫完会一次性开始下载。/,
   );
-  assert.doesNotMatch(execution.reply[0] ?? '', /已经开始下载/);
+  assert.doesNotMatch(outcome.reply[0] ?? '', /已经开始下载/);
   const facts = JSON.parse(lastPatch(scene.patches).factsJson ?? '{}') as Record<string, unknown>;
   assert.equal(facts.action, 'catching_up');
 });
@@ -921,10 +947,12 @@ test('resume: 扫描建了任务 → started，任务 id 写进命令', async ()
     scan: scanResult({ tasksCreated: 2, taskIds: [41, 42] }),
   });
   const plan = await planWatch({ dramaId: 7, existing: subscription(55), settings: SETTINGS });
-  const execution = await executeWatchPlan(scene.ctx, plan);
+  const outcome = await executeWatchPlan(scene.ctx, plan);
 
-  assert.equal(execution.action, 'started');
-  assert.match(execution.reply[0] ?? '', /《测试剧》找到了，已经开始下载（4K 画质）。/);
+  assert.equal(outcome.kind, 'resumed');
+  if (outcome.kind !== 'resumed') return;
+  assert.equal(outcome.action, 'started');
+  assert.match(outcome.reply[0] ?? '', /《测试剧》找到了，已经开始下载（4K 画质）。/);
   const patch = lastPatch(scene.patches);
   assert.deepEqual(patch.taskIds, [41, 42]);
   const facts = JSON.parse(patch.factsJson ?? '{}') as Record<string, unknown>;
@@ -936,10 +964,12 @@ test('resume: 正在下载 → active，带进度且不新建任务', async () =
     latest: taskSummary({ id: 30, state: 'downloading', progress_bytes: 40, total_bytes: 100 }),
   });
   const plan = await planWatch({ dramaId: 7, existing: subscription(55), settings: SETTINGS });
-  const execution = await executeWatchPlan(scene.ctx, plan);
+  const outcome = await executeWatchPlan(scene.ctx, plan);
 
-  assert.equal(execution.action, 'active');
-  assert.match(execution.reply[0] ?? '', /正在下载，已经完成 40%/);
+  assert.equal(outcome.kind, 'resumed');
+  if (outcome.kind !== 'resumed') return;
+  assert.equal(outcome.action, 'active');
+  assert.match(outcome.reply[0] ?? '', /正在下载，已经完成 40%/);
   assert.equal(scene.calls.retried.length, 0);
   assert.deepEqual(lastPatch(scene.patches).taskIds, []);
 });
@@ -947,11 +977,13 @@ test('resume: 正在下载 → active，带进度且不新建任务', async () =
 test('resume: failed 任务 → retried，retry 复用同一条任务 id', async () => {
   const scene = resumeScene({ latest: taskSummary({ id: 30, state: 'failed' }) });
   const plan = await planWatch({ dramaId: 7, existing: subscription(55), settings: SETTINGS });
-  const execution = await executeWatchPlan(scene.ctx, plan);
+  const outcome = await executeWatchPlan(scene.ctx, plan);
 
-  assert.equal(execution.action, 'retried');
+  assert.equal(outcome.kind, 'resumed');
+  if (outcome.kind !== 'resumed') return;
+  assert.equal(outcome.action, 'retried');
   assert.deepEqual(scene.calls.retried, [30]);
-  assert.match(execution.reply[0] ?? '', /上次没下成，我已经重新开始了/);
+  assert.match(outcome.reply[0] ?? '', /上次没下成，我已经重新开始了/);
   const patch = lastPatch(scene.patches);
   assert.deepEqual(patch.taskIds, [30]);
   const facts = JSON.parse(patch.factsJson ?? '{}') as Record<string, unknown>;
@@ -965,21 +997,24 @@ test('resume: retry 失败 → retry_failed，不写任务 id', async () => {
     retriedOk: false,
   });
   const plan = await planWatch({ dramaId: 7, existing: subscription(55), settings: SETTINGS });
-  const execution = await executeWatchPlan(scene.ctx, plan);
+  const outcome = await executeWatchPlan(scene.ctx, plan);
 
-  assert.equal(execution.action, 'retry_failed');
-  assert.match(execution.reply[0] ?? '', /想重新开始但没成功/);
+  assert.equal(outcome.kind, 'resumed');
+  if (outcome.kind !== 'resumed') return;
+  assert.equal(outcome.action, 'retry_failed');
+  assert.match(outcome.reply[0] ?? '', /想重新开始但没成功/);
   assert.deepEqual(lastPatch(scene.patches).taskIds, []);
 });
 
 test('resume: 0 命中且无任务 → no_candidate；零命中不创建任何业务行', async () => {
   const scene = resumeScene();
   const plan = await planWatch({ dramaId: 7, existing: subscription(55), settings: SETTINGS });
-  const execution = await executeWatchPlan(scene.ctx, plan);
+  const outcome = await executeWatchPlan(scene.ctx, plan);
 
-  assert.equal(execution.kind, 'resume');
-  assert.equal(execution.action, 'no_candidate');
-  assert.match(execution.reply[0] ?? '', /暂时还没有可下载的新内容，我会继续帮你留意。/);
+  assert.equal(outcome.kind, 'resumed');
+  if (outcome.kind !== 'resumed') return;
+  assert.equal(outcome.action, 'no_candidate');
+  assert.match(outcome.reply[0] ?? '', /暂时还没有可下载的新内容，我会继续帮你留意。/);
   // Zero hits write nothing beyond re-enabling the existing subscription and the
   // command bookkeeping: no drama, no seed, no candidate deletion, no task id.
   assert.equal(scene.calls.created, 0);
@@ -1011,7 +1046,7 @@ function acceptedSizeArgs() {
   };
 }
 
-test('acceptedSizePlan: 接受体积问句 → subscribe 计划，带 4K 重扫意图=false', () => {
+test('acceptedSizePlan: 接受体积问句 → subscribe 计划，origin 带发现消息', () => {
   const plan = acceptedSizePlan(acceptedSizeArgs(), 7);
   assert.equal(plan.kind, 'subscribe');
   if (plan.kind !== 'subscribe') return;
@@ -1019,11 +1054,10 @@ test('acceptedSizePlan: 接受体积问句 → subscribe 计划，带 4K 重扫�
   assert.equal(plan.title, '破冰行动');
   assert.equal(plan.bind.status, 'bound');
   assert.equal(plan.bind.sourceId, 3);
-  assert.deepEqual(plan.seed, []);
-  assert.deepEqual(plan.reply, []);
-  assert.equal(plan.acceptedSize?.rescan4k, false);
+  assert.equal(plan.origin.kind, 'accepted_size');
+  if (plan.origin.kind !== 'accepted_size') return;
   assert.deepEqual(
-    plan.acceptedSize?.messages.map((item) => item.messageKey),
+    plan.origin.messages.map((item) => item.messageKey),
     ['ice-46'],
   );
 });
@@ -1060,19 +1094,20 @@ test('executeWatchPlan: 接受体积 → 体积豁免订阅 + 重放发现消息
     } as WatchExecuteDeps,
   };
 
-  const execution = await executeWatchPlan(ctx, acceptedSizePlan(acceptedSizeArgs(), 7));
-  assert.equal(execution.kind, 'subscribe');
-  assert.equal(execution.state, 'done');
-  assert.equal(execution.subscriptionId, 600);
-  assert.equal(execution.reply.length, 1);
-  assert.match(execution.reply[0] ?? '', /好的，已接受小文件，正在为你回补\/下载《破冰行动》…/);
+  const outcome = await executeWatchPlan(ctx, acceptedSizePlan(acceptedSizeArgs(), 7));
+  assert.equal(outcome.kind, 'subscribed');
+  if (outcome.kind !== 'subscribed') return;
+  assert.equal(outcome.dramaId, 7);
+  assert.equal(outcome.subscriptionId, 600);
+  assert.equal(outcome.reply.length, 1);
+  assert.match(outcome.reply[0] ?? '', /好的，已接受小文件，正在为你回补\/下载《破冰行动》…/);
 
   assert.equal(writes.length, 1);
   assert.equal(writes[0]?.allowSmallFiles, true, 'accept bypasses the size floor');
   assert.equal(writes[0]?.qualityPref, null, 'accept drops the quality preference');
   assert.deepEqual(writes[0]?.include, ['破冰行动']);
   assert.deepEqual(seeded, [['ice-46']], 'the discovery messages are re-ingested');
-  assert.equal(scans.length, 0, 'no 4K rescan: the plan says rescan4k=false');
+  assert.equal(scans.length, 0, 'no 4K rescan: an accepted question has no quality filter');
   assert.equal(scanRequests, 1);
 
   assert.deepEqual(pendingPatches, [
@@ -1088,7 +1123,6 @@ test('executeWatchPlan: 小体积问句的 pending 与 state 落在同一个 pat
     title: '破冰行动',
     settings: SETTINGS,
     deps: {
-      minDownloadSizeBytes: () => MIB,
       bind: async () =>
         bindResult({
           status: 'no_match',
@@ -1116,10 +1150,17 @@ test('executeWatchPlan: 小体积问句的 pending 与 state 落在同一个 pat
     updateCommand: (patch) => patches.push(patch),
     deps: { minDownloadSize: () => MIB } satisfies WatchExecuteDeps,
   };
-  const execution = await executeWatchPlan(ctx, plan);
+  const outcome = await executeWatchPlan(ctx, plan);
 
-  assert.equal(execution.kind, 'ask_size');
-  assert.equal(execution.state, 'awaiting_size_accept');
+  assert.equal(outcome.kind, 'asked_size');
+  if (outcome.kind !== 'asked_size') return;
+  assert.equal(outcome.title, '破冰行动');
+  assert.equal(outcome.sourceId, 3);
+  // The prompt is built from the same floor the pending question stores.
+  const text = outcome.reply.join('\n');
+  assert.match(text, /《破冰行动》找到了 1 集/);
+  assert.match(text, /低于当前 1MB 下载下限/);
+  assert.match(text, /回复「接受」或「取消」/);
   // One patch ⇒ the caller's writer persists the question and the state in one
   // transaction (the pre-refactor flow committed the question, then the state).
   assert.equal(patches.length, 1, 'pending + state must not be two writes');
@@ -1132,19 +1173,67 @@ test('executeWatchPlan: 小体积问句的 pending 与 state 落在同一个 pat
   assert.deepEqual(patch.pending.messages.map((item) => item.messageKey), ['ice-46']);
 });
 
-test('executeWatchPlan: 订阅计划退化为 0 命中 → kind=no_match，不再谎报 subscribe', async () => {
-  const plan: WatchPlan = {
-    kind: 'subscribe',
-    dramaId: 7,
+test('executeWatchPlan: 元数据重绑 0 命中 → no_match/reason=rebind，带真实 dramaId', async () => {
+  // A real plan: the new-title ladder proved hits with an `unknown` probe that
+  // inferred variety, then the created drama was metadata-classified as tv and
+  // the stricter tv re-bind found nothing.
+  const plan = await planWatch({
     title: '测试剧',
-    bind: bindResult({ status: 'no_match' }),
-    seed: [],
-    reply: [],
-    autoPick: null,
-  };
+    settings: SETTINGS,
+    deps: {
+      bind: async () => boundBind({ inferredMediaType: 'variety' }),
+      getDrama: () => {
+        throw new Error('a new title must not read an existing drama');
+      },
+      otherDramaTitles: () => {
+        throw new Error('a new title must not read other drama titles');
+      },
+    },
+  });
+  assert.equal(plan.kind, 'subscribe');
+  if (plan.kind !== 'subscribe') return;
+  assert.equal(plan.origin.kind, 'discovery');
+
   const patches: WatchCommandPatch[] = [];
   const ctx: WatchExecutionContext = {
     commandId: 41,
+    settings: SETTINGS,
+    updateCommand: (patch) => patches.push(patch),
+    deps: {
+      createDrama: () => dramaDto({ id: 7, title: '测试剧' }),
+      refreshMetadata: async () => undefined,
+      getDrama: () => dramaDto({ id: 7, title: '测试剧' }),
+      readMediaType: () => 'tv',
+      // The metadata re-bind (tv rules) finds nothing.
+      bind: async () => bindResult({ status: 'no_match', candidates: [candidate()] }),
+      saveSubscription: () => {
+        throw new Error('a zero-hit execution must not write a subscription');
+      },
+      scan: async () => {
+        throw new Error('a zero-hit execution must not scan');
+      },
+    } satisfies WatchExecuteDeps,
+  };
+
+  const outcome = await executeWatchPlan(ctx, plan);
+  assert.equal(outcome.kind, 'no_match');
+  if (outcome.kind !== 'no_match') return;
+  assert.equal(outcome.reason, 'rebind', 'a subscribe plan that ends as no_match is a rebind');
+  assert.equal(outcome.dramaId, 7, 'the drama was created before the re-bind failed');
+  assert.match(outcome.reply.join('\n'), /没找到《测试剧》。我看了现有的 1 个频道/);
+  assert.deepEqual(patches, [
+    { dramaId: 7 },
+    { state: 'no_match', error: 'no_match' },
+  ]);
+});
+
+test('executeWatchPlan: 选来源的计划无资源 → no_match/reason=rebind，不写订阅', async () => {
+  // `选 N` on a stale source question: the chosen source holds nothing, so the
+  // subscribe plan degrades at execution. Same reason, no subscription row.
+  const plan = sourceChoicePlan(7, '测试剧', bindResult({ status: 'no_match' }));
+  const patches: WatchCommandPatch[] = [];
+  const ctx: WatchExecutionContext = {
+    commandId: 42,
     settings: SETTINGS,
     updateCommand: (patch) => patches.push(patch),
     deps: {
@@ -1159,10 +1248,11 @@ test('executeWatchPlan: 订阅计划退化为 0 命中 → kind=no_match，不�
     } satisfies WatchExecuteDeps,
   };
 
-  const execution = await executeWatchPlan(ctx, plan);
-  assert.equal(execution.kind, 'no_match');
-  assert.equal(execution.state, 'no_match');
-  assert.equal(execution.subscriptionId, null);
-  assert.match(execution.reply[0] ?? '', /没找到《测试剧》可以下载的资源，暂时不建追剧。/);
+  const outcome = await executeWatchPlan(ctx, plan);
+  assert.equal(outcome.kind, 'no_match');
+  if (outcome.kind !== 'no_match') return;
+  assert.equal(outcome.reason, 'rebind');
+  assert.equal(outcome.dramaId, 7);
+  assert.match(outcome.reply[0] ?? '', /没找到《测试剧》可以下载的资源，暂时不建追剧。/);
   assert.deepEqual(patches, [{ state: 'no_match', error: 'no_match' }]);
 });
