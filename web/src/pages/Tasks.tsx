@@ -13,6 +13,14 @@ import {
   truncate,
 } from '../format.ts';
 import { taskStateMeta } from '../labels.ts';
+import {
+  TASK_STATUS_BUCKET,
+  isTaskActive,
+  isTaskCancellable,
+  isTaskDeletable,
+  isTaskRetryable,
+  type TaskState,
+} from '../taskStatus.ts';
 import { useAsyncData, useFlash } from '../hooks.ts';
 import { useEnumSearchParam, useSearchParam } from '../router.tsx';
 import type { TaskAttemptDTO, TaskDTO } from '../types.ts';
@@ -43,34 +51,6 @@ type LiveMode = 'connecting' | 'sse' | 'polling';
 const PAGE_SIZE = 100;
 const MAX_TASKS = 1000;
 
-const ACTIVE_STATES = new Set(['queued', 'downloading', 'verifying', 'archiving']);
-const WAITING_STATES = new Set([
-  'waiting_network',
-  'waiting_storage',
-  'waiting_auth',
-  'retry_scheduled',
-]);
-const ERROR_STATES = new Set(['failed', 'cancelled', 'needs_review']);
-/** Package 1: automatic retries exhausted; a human must decide. */
-const MANUAL_STATES = new Set(['awaiting_manual']);
-const CANCELLABLE_STATES = new Set(['queued', 'downloading', 'verifying']);
-const RETRYABLE_STATES = new Set([
-  'failed',
-  'cancelled',
-  'waiting_network',
-  'waiting_storage',
-  'waiting_auth',
-  'retry_scheduled',
-]);
-/** The server only allows deleting tasks that reached a terminal state. */
-const DELETABLE_STATES = new Set([
-  'completed',
-  'failed',
-  'cancelled',
-  'needs_review',
-  'awaiting_manual',
-]);
-
 const POSTER_GRADIENTS = [
   'linear-gradient(150deg, #0a84ff, #5e5ce6)',
   'linear-gradient(150deg, #30b0c7, #0a84ff)',
@@ -97,13 +77,10 @@ interface DramaGroup {
   aggregateTotal: number | null;
 }
 
+/** Tab filters are exactly the status buckets owned by `taskStatus.ts`. */
 function matchesFilter(task: TaskDTO, filter: TaskFilter): boolean {
   if (filter === 'all') return true;
-  if (filter === 'active') return ACTIVE_STATES.has(task.state);
-  if (filter === 'waiting') return WAITING_STATES.has(task.state);
-  if (filter === 'error') return ERROR_STATES.has(task.state);
-  if (filter === 'manual') return MANUAL_STATES.has(task.state);
-  return task.state === 'completed';
+  return TASK_STATUS_BUCKET[task.state] === filter;
 }
 
 function taskTimestamp(task: TaskDTO): number {
@@ -154,18 +131,18 @@ function buildGroups(tasks: TaskDTO[]): DramaGroup[] {
     let activeProgress = 0;
     let activeTotal = 0;
     for (const task of group.tasks) {
-      if (ACTIVE_STATES.has(task.state)) group.counts.active += 1;
-      else if (WAITING_STATES.has(task.state)) group.counts.waiting += 1;
-      else if (ERROR_STATES.has(task.state)) group.counts.failed += 1;
-      else if (task.state === 'completed') group.counts.completed += 1;
-      if (ACTIVE_STATES.has(task.state)) {
+      const bucket = TASK_STATUS_BUCKET[task.state];
+      if (bucket === 'active') {
+        group.counts.active += 1;
         // Archiving tasks report their own byte counters; download counters are already full.
         const archiving = task.state === 'archiving';
         const progress = archiving ? task.archiveProgressBytes : task.progressBytes;
         const total = archiving ? task.archiveTotalBytes : task.totalBytes;
         if (typeof progress === 'number') activeProgress += progress;
         if (typeof total === 'number') activeTotal += total;
-      }
+      } else if (bucket === 'waiting') group.counts.waiting += 1;
+      else if (bucket === 'error') group.counts.failed += 1;
+      else if (bucket === 'completed') group.counts.completed += 1;
       if (task.updatedAt) {
         if (!group.latestUpdatedAt || Date.parse(task.updatedAt) > Date.parse(group.latestUpdatedAt)) {
           group.latestUpdatedAt = task.updatedAt;
@@ -384,11 +361,13 @@ export function TasksPage() {
     let manual = 0;
     let completed = 0;
     for (const [state, count] of Object.entries(serverCounts)) {
-      if (ACTIVE_STATES.has(state)) active += count;
-      else if (WAITING_STATES.has(state)) waiting += count;
-      else if (ERROR_STATES.has(state)) failed += count;
-      else if (MANUAL_STATES.has(state)) manual += count;
-      else if (state === 'completed') completed += count;
+      if (!Object.hasOwn(TASK_STATUS_BUCKET, state)) continue;
+      const bucket = TASK_STATUS_BUCKET[state as TaskState];
+      if (bucket === 'active') active += count;
+      else if (bucket === 'waiting') waiting += count;
+      else if (bucket === 'error') failed += count;
+      else if (bucket === 'manual') manual += count;
+      else if (bucket === 'completed') completed += count;
     }
     return { all: total, active, waiting, error: failed, manual, completed };
   }, [serverCounts, total]);
@@ -747,9 +726,9 @@ function TaskItem({
   onDelete: () => void;
 }) {
   const state = taskStateMeta(task.state);
-  const cancellable = CANCELLABLE_STATES.has(task.state);
-  const retryable = RETRYABLE_STATES.has(task.state);
-  const deletable = DELETABLE_STATES.has(task.state);
+  const cancellable = isTaskCancellable(task.state);
+  const retryable = isTaskRetryable(task.state);
+  const deletable = isTaskDeletable(task.state);
   const episode = taskEpisodeLabel(task);
   const quality = task.targetQuality ? qualityLabel(task.targetQuality) : null;
   const progressText = taskProgressText(task);
@@ -757,7 +736,7 @@ function TaskItem({
     typeof task.totalBytes === 'number' && task.totalBytes > 0
       ? percent(task.progressBytes, task.totalBytes)
       : null;
-  const active = ACTIVE_STATES.has(task.state);
+  const active = isTaskActive(task.state);
   const archiving = task.state === 'archiving';
   const archiveText = taskArchiveText(task);
 

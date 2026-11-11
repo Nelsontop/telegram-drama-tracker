@@ -1,6 +1,7 @@
 /** Chinese labels + semantic tones for server state machine values. */
 
 import { DEV_JOB_STATUS_META } from './devStatus.ts';
+import { TASK_STATUS_META } from './taskStatus.ts';
 
 export type Tone = 'blue' | 'green' | 'orange' | 'red' | 'gray' | 'purple' | 'teal';
 
@@ -20,25 +21,12 @@ function pick(map: Record<string, StatusMeta>, value?: string | null, fallback =
   return { label: value ?? fallback, tone: 'gray' };
 }
 
-const TASK_STATES: Record<string, StatusMeta> = {
-  queued: { label: '排队中', tone: 'blue' },
-  downloading: { label: '下载中', tone: 'blue' },
-  verifying: { label: '校验中', tone: 'teal' },
-  archiving: { label: '入库中', tone: 'purple' },
-  completed: { label: '已入库', tone: 'green' },
-  waiting_network: { label: '等待网络', tone: 'orange' },
-  waiting_storage: { label: '等待存储', tone: 'orange' },
-  waiting_auth: { label: '等待授权', tone: 'orange' },
-  retry_scheduled: { label: '稍后重试', tone: 'orange' },
-  failed: { label: '失败', tone: 'red' },
-  cancelled: { label: '已取消', tone: 'gray' },
-  needs_review: { label: '待核对', tone: 'purple' },
-  /** Retry budget exhausted; the task waits for a human (`queueing.ts`). */
-  awaiting_manual: { label: '待人工处理', tone: 'orange' },
-};
-
+/** Task copy comes from `taskStatus.ts`; unknown values fall back to the raw string. */
 export function taskStateMeta(value?: string | null): StatusMeta {
-  return pick(TASK_STATES, value);
+  if (!value) return { label: '未知', tone: 'gray' };
+  const meta = TASK_STATUS_META[value];
+  if (!meta) return { label: value, tone: 'gray' };
+  return { label: meta.label, tone: asTone(meta.tone) };
 }
 
 const TELEGRAM_STATES: Record<string, StatusMeta> = {

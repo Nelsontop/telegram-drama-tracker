@@ -8,6 +8,7 @@
  */
 
 import type { DevJobStatus } from './devStatus.ts';
+import type { TaskState } from './taskStatus.ts';
 
 /* ------------------------------------------------------------------ */
 /* §1 public infrastructure                                            */
@@ -588,6 +589,9 @@ export interface DownloadCandidatePayload {
 /* §5 tasks / library / home                                          */
 /* ------------------------------------------------------------------ */
 
+/** Derived from `taskStatus.ts`, which owns the single list of states. */
+export type { TaskState };
+
 export interface TaskDTO {
   id: number;
   kind?: string;
@@ -596,7 +600,7 @@ export interface TaskDTO {
   dramaId?: number | null;
   targetPath?: string | null;
   targetQuality?: string | null;
-  state: string;
+  state: TaskState;
   priority?: number;
   attempts?: number;
   maxAttempts?: number;

@@ -62,15 +62,33 @@ export function maxRecoveryRetries(): number {
   return envLimit('DOWNLOAD_MAX_RECOVERY_RETRIES', DEFAULT_MAX_RECOVERY_RETRIES, 10_000);
 }
 
+/* ------------------------------------------------- task status vocabulary */
+
+/**
+ * Capability classes of `TASK_STATES`. The capability lists overlap, and the
+ * predicates below are the only way callers should ask "can this be cancelled /
+ * retried / deleted?". Routes and the web task center consume these instead of
+ * restating the states in place; `server/test/91-task-status-vocabulary.test.ts`
+ * fails when they drift.
+ */
+
 /** States in which a task holds a lease and may be writing files. */
-export const ACTIVE_TASK_STATES: TaskState[] = ['downloading', 'verifying', 'archiving'];
+export const ACTIVE_TASK_STATES: readonly TaskState[] = [
+  'downloading',
+  'verifying',
+  'archiving',
+];
 
 /** Contract: users may only cancel queued/downloading/verifying tasks. */
-export const CANCELLABLE_TASK_STATES: TaskState[] = ['queued', 'downloading', 'verifying'];
+export const CANCELLABLE_TASK_STATES: readonly TaskState[] = [
+  'queued',
+  'downloading',
+  'verifying',
+];
 
 /** States a user may retry from. `needs_review` is included so conflicts can be
  * resolved from the UI after the operator fixes the media volume. */
-export const RETRYABLE_TASK_STATES: TaskState[] = [
+export const RETRYABLE_TASK_STATES: readonly TaskState[] = [
   'failed',
   'cancelled',
   'waiting_network',
@@ -79,6 +97,58 @@ export const RETRYABLE_TASK_STATES: TaskState[] = [
   'needs_review',
   'awaiting_manual',
 ];
+
+/**
+ * States no worker moves again without an explicit user action: the row is
+ * finished (`completed`), abandoned (`failed`/`cancelled`) or parked for a human
+ * (`needs_review`/`awaiting_manual`).
+ */
+export const TERMINAL_TASK_STATES: readonly TaskState[] = [
+  'completed',
+  'failed',
+  'cancelled',
+  'needs_review',
+  'awaiting_manual',
+];
+
+/**
+ * States whose row may be deleted (`DELETE /api/tasks/:id`). A live row is owned
+ * by a worker (or waiting for one), so deleting it would orphan the run and its
+ * staging bytes; deletion therefore requires exactly the terminal set — this is
+ * the same list, not a second one.
+ */
+export const DELETABLE_TASK_STATES: readonly TaskState[] = TERMINAL_TASK_STATES;
+
+const ACTIVE_LOOKUP: ReadonlySet<string> = new Set(ACTIVE_TASK_STATES);
+const CANCELLABLE_LOOKUP: ReadonlySet<string> = new Set(CANCELLABLE_TASK_STATES);
+const RETRYABLE_LOOKUP: ReadonlySet<string> = new Set(RETRYABLE_TASK_STATES);
+const TERMINAL_LOOKUP: ReadonlySet<string> = new Set(TERMINAL_TASK_STATES);
+const DELETABLE_LOOKUP: ReadonlySet<string> = new Set(DELETABLE_TASK_STATES);
+
+/** A worker currently holds the lease (or is writing files) for this state. */
+export function isTaskActive(state: string): boolean {
+  return ACTIVE_LOOKUP.has(state);
+}
+
+/** No worker will touch this row again without an explicit user action. */
+export function isTaskTerminal(state: string): boolean {
+  return TERMINAL_LOOKUP.has(state);
+}
+
+/** `cancelTask` accepts exactly these states. */
+export function isTaskCancellable(state: string): boolean {
+  return CANCELLABLE_LOOKUP.has(state);
+}
+
+/** `retryTask` accepts exactly these states. */
+export function isTaskRetryable(state: string): boolean {
+  return RETRYABLE_LOOKUP.has(state);
+}
+
+/** `DELETE /api/tasks/:id` accepts exactly these states. */
+export function isTaskDeletable(state: string): boolean {
+  return DELETABLE_LOOKUP.has(state);
+}
 
 /**
  * `needs_review` reason codes that only mean "this download/archive attempt
@@ -1258,6 +1328,9 @@ export interface CancelResult {
 export function cancelTask(taskId: number): CancelResult {
   const current = getTaskRow(taskId);
   if (!current) return { ok: false, task: null, reason: 'not_found' };
+  if (!isTaskCancellable(current.state)) {
+    return { ok: false, task: current, reason: 'not_cancellable' };
+  }
   const result = run(
     `UPDATE download_tasks
         SET state = 'cancelled', lease_owner = NULL, lease_expires_at = NULL,
@@ -1284,7 +1357,7 @@ export function cancelTask(taskId: number): CancelResult {
 export function retryTask(taskId: number): CancelResult {
   const current = getTaskRow(taskId);
   if (!current) return { ok: false, task: null, reason: 'not_found' };
-  if (!RETRYABLE_TASK_STATES.includes(current.state)) {
+  if (!isTaskRetryable(current.state)) {
     return { ok: false, task: current, reason: 'not_cancellable' };
   }
   const result = run(

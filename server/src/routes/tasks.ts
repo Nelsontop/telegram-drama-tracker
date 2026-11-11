@@ -27,19 +27,6 @@ import { mediaFileDto, type MediaFileRow } from './library.ts';
  * validate input and translate queue results into HTTP status codes.
  */
 
-/**
- * States from which a task row may be deleted. Anything else is still owned by a
- * worker (or waiting for one), so deleting it would orphan the download run and
- * its staging files — callers must cancel first.
- */
-const DELETABLE_TASK_STATES: readonly queue.TaskState[] = [
-  'completed',
-  'failed',
-  'cancelled',
-  'needs_review',
-  'awaiting_manual',
-];
-
 /** `SELECT *` row: the download row plus the typed parser columns (migration 018). */
 function candidateDto(candidate: CandidateRow & CandidateParsedColumns): Record<string, unknown> {
   return {
@@ -266,7 +253,7 @@ export function register(app: FastifyInstance): void {
     const task = transaction(() => {
       const current = queue.getTaskRow(taskId);
       if (!current) throw errors.notFound('任务不存在');
-      if (!DELETABLE_TASK_STATES.includes(current.state)) {
+      if (!queue.isTaskDeletable(current.state)) {
         throw errors.conflict('任务正在执行或等待中，请先取消后再删除', {
           state: current.state,
         });
