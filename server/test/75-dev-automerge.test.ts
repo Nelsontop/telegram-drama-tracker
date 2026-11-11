@@ -32,6 +32,7 @@ import {
 } from '../src/services/dev/jobs.ts';
 import type { LaunchFinalizerOptions } from '../src/services/dev/deploy.ts';
 import type { DevDiffFile, GitOperationResult } from '../src/services/dev/git.ts';
+import { devTerminalMessage } from '../src/services/dev/notify.ts';
 import {
   runDevJob,
   type DevDeployTarget,
@@ -533,6 +534,47 @@ test('Phase C：受保护路径仍然 branch_only，不合并', async () => {
   }
 });
 
+test('通知类型：blocked 用自己的 notice，superseded/deploy_failed 仍按失败通知', async () => {
+  const scene = await createScene();
+  try {
+    updateSettings({ qqDevAutoMergeEnabled: true });
+
+    const blockedJob = queueJob();
+    const blockedDeps = scene.deps(createFakeGit({ liveStatus: ' M server/src/app.ts\n' }));
+    assert.equal((await runDevJob(blockedJob, blockedDeps)).status, 'blocked');
+    const blockedLine = blockedDeps.notices.find((line) => line.startsWith('blocked:'));
+    assert.ok(blockedLine, blockedDeps.notices.join('|'));
+    const rendered = devTerminalMessage(blockedJob, 'blocked', blockedLine.slice('blocked:'.length));
+    assert.match(rendered, /自动上线未执行/);
+    assert.doesNotMatch(rendered, /失败/);
+    assert.equal(
+      blockedDeps.notices.some((line) => line.startsWith('failed:')),
+      false,
+      'blocked 不得再以 failed 通知',
+    );
+
+    const supersededJob = queueJob();
+    const supersededDeps = scene.deps(createFakeGit({ remoteMain: ADVANCED_SHA }), {
+      maxResyncAttempts: 0,
+    });
+    assert.equal((await runDevJob(supersededJob, supersededDeps)).status, 'superseded');
+    assert.ok(
+      supersededDeps.notices.some((line) => line.startsWith('failed:')),
+      supersededDeps.notices.join('|'),
+    );
+
+    const deployJob = queueJob();
+    const deployDeps = scene.deps(createFakeGit(), { launchOk: false });
+    assert.equal((await runDevJob(deployJob, deployDeps)).status, 'deploy_failed');
+    assert.ok(
+      deployDeps.notices.some((line) => line.startsWith('failed:')),
+      deployDeps.notices.join('|'),
+    );
+  } finally {
+    await scene.close();
+  }
+});
+
 test('预检：live 工作区脏 → blocked，保留分支且不合并', async () => {
   const scene = await createScene();
   try {
@@ -548,7 +590,10 @@ test('预检：live 工作区脏 → blocked，保留分支且不合并', async 
     assert.match(getJob(jobId)?.error ?? '', /live 工作区不干净/);
     assert.equal(git.mergeRefs.length, 0);
     assert.deepEqual(deps.launches, []);
-    assert.ok(deps.notices.some((line) => /自动上线未执行/.test(line)));
+    assert.ok(
+      deps.notices.some((line) => line.startsWith('blocked:') && /live 工作区不干净/.test(line)),
+      deps.notices.join('|'),
+    );
   } finally {
     await scene.close();
   }
@@ -687,7 +732,10 @@ test('预检 resync 冲突 → blocked（保留分支、不 push 冲突、不合
     assert.ok(kinds.includes('resync_conflict'));
     assert.equal(kinds.includes('superseded'), false);
     assert.equal(kinds.includes('merging'), false);
-    assert.ok(deps.notices.some((line) => /自动上线未执行/.test(line)));
+    assert.ok(
+      deps.notices.some((line) => line.startsWith('blocked:') && /resync_conflict/.test(line)),
+      deps.notices.join('|'),
+    );
   } finally {
     await scene.close();
   }

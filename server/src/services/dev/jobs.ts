@@ -10,6 +10,11 @@ import { all, get, run, transaction } from '../../db/index.ts';
 import { errors } from '../../lib/errors.ts';
 import { nowIso, safeJsonParse } from '../../lib/util.ts';
 import {
+  notifyDevJob,
+  type DevNotifier,
+  type DevTerminalNotice,
+} from './notify.ts';
+import {
   canTransitionDevJob,
   isDevJobStatus,
   isDevJobTerminal,
@@ -926,3 +931,84 @@ export function finishJob(
   return job;
 }
 
+/* ----------------------------------------------------- terminal hand-off */
+
+/** Result envelope shared by every dev executor terminal path. */
+export interface DevJobRunResult {
+  ok: boolean;
+  jobId: number;
+  status: DevJobStatus | null;
+  error: string | null;
+  pushed: boolean;
+  merged: boolean;
+}
+
+export interface TerminalizeDevJobInput {
+  status: DevJobStatus;
+  /**
+   * Persisted as the job error and used as the notice detail. Omit it to keep
+   * the current error column untouched (the happy `branch_ready` path).
+   */
+  detail?: string | null;
+  pushed?: boolean;
+  merged?: boolean;
+}
+
+/**
+ * Status → owner notice. `blocked` is its own kind ("kept the branch, needs a
+ * human"); a deploy failure or a superseded run is still a failure, and the
+ * detail says which.
+ */
+const NOTICE_BY_STATUS: Partial<Record<DevJobStatus, DevTerminalNotice>> = {
+  branch_ready: 'branch_ready',
+  paused: 'paused',
+  timed_out: 'timed_out',
+  blocked: 'blocked',
+  superseded: 'failed',
+  deploy_failed: 'failed',
+  failed: 'failed',
+};
+
+export function noticeForStatus(status: DevJobStatus): DevTerminalNotice {
+  return NOTICE_BY_STATUS[status] ?? 'failed';
+}
+
+/**
+ * The only terminal hand-off for a dev job: guard, transition, release the
+ * lease and enqueue the owner notice. Callers keep their own event text and
+ * pass the outcome flags; each terminal site is a thin wrapper over this.
+ *
+ * A row that is already terminal is a programming error: raising keeps a
+ * double-terminalize bug visible instead of quietly rewriting a finished job.
+ */
+export function terminalize(
+  jobId: number,
+  input: TerminalizeDevJobInput,
+  notify: DevNotifier = notifyDevJob,
+): DevJobRunResult {
+  const job = getJob(jobId);
+  if (!job) throw errors.notFound('开发任务不存在');
+  if (isDevJobTerminal(job.status)) {
+    throw errors.conflict(`开发任务已结束（${job.status}），不能再进入 ${input.status}`, {
+      from: job.status,
+      to: input.status,
+    });
+  }
+  const finished = finishJob(
+    jobId,
+    input.status,
+    input.detail === undefined ? {} : { error: input.detail },
+  );
+  notify(finished, noticeForStatus(input.status), input.detail ?? null);
+  // Same success rule as the executor's result envelope: a pushed branch or a
+  // handed-over restart is "ok"; every other terminal state is a failure.
+  const ok = input.status === 'branch_ready' || input.status === 'restarting';
+  return {
+    ok,
+    jobId,
+    status: input.status,
+    error: ok ? null : (input.detail ?? null),
+    pushed: input.pushed ?? false,
+    merged: input.merged ?? false,
+  };
+}

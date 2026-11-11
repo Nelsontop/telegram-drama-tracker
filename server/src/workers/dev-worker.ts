@@ -31,6 +31,7 @@ import {
   getJob,
   nextQueuedJob,
   recordEvent,
+  terminalize,
   transition,
 } from '../services/dev/jobs.ts';
 import { resolveRepoInfo } from '../services/dev/git.ts';
@@ -219,6 +220,26 @@ function reclaimExpired(job: DevJob, notify: DevNotifier): void {
   notify(fresh, 'failed', '执行中断且重试已用尽');
 }
 
+/**
+ * Last-resort guard for a runner crash (a programming error, not a job verdict).
+ *
+ * It goes through the same terminal hand-off as every other site, so there is
+ * no private status list here. When the row is already terminal (the runner got
+ * as far as `blocked`/`branch_ready` and then threw) `terminalize` raises: that
+ * is surfaced to the caller — the process-level `unhandledRejection` guard
+ * records and alerts — instead of being swallowed as if nothing happened.
+ *
+ * Exported so the raise can be asserted without racing a background promise.
+ */
+export function failCrashedJob(
+  jobId: number,
+  error: unknown,
+  notify: DevNotifier = notifyDevJob,
+): void {
+  recordEvent(jobId, 'worker_error', `执行器异常：${(error as Error).message}`);
+  terminalize(jobId, { status: 'failed', detail: '执行器内部错误' }, notify);
+}
+
 export async function devTick(): Promise<void> {
   const settings = getSettings();
   if (settings.qqDevEnabled !== true) return;
@@ -265,17 +286,7 @@ export async function devTick(): Promise<void> {
     .catch((error: unknown) => {
       // runDevJob handles its own state machine; this is the last-resort guard
       // so a programming error cannot leave a job stuck in provisioning.
-      recordEvent(next.id, 'worker_error', `执行器异常：${(error as Error).message}`);
-      try {
-        const fresh = getJob(next.id);
-        if (fresh && !['failed', 'branch_ready', 'cancelled', 'timed_out'].includes(fresh.status)) {
-          transition(next.id, 'failed', { error: 'worker_error' });
-          clearJobLease(next.id);
-          notify(getJob(next.id) ?? fresh, 'failed', '执行器内部错误');
-        }
-      } catch {
-        /* already terminal */
-      }
+      failCrashedJob(next.id, error, notify);
     })
     .finally(() => {
       inFlight.delete(next.id);

@@ -27,15 +27,16 @@ import {
   claimMergeLock,
   claimQueuedJob,
   clearJobLease,
-  finishJob,
   getJob,
   heartbeatJob,
   recordEvent,
   releaseMergeLock,
+  terminalize,
   transition,
   updateExecutionFields,
+  type DevJobRunResult,
 } from './jobs.ts';
-import { notifyDevJob, type DevNotifier, type DevTerminalNotice } from './notify.ts';
+import { notifyDevJob, type DevNotifier } from './notify.ts';
 import { evaluateDiff, type EvaluateDiffResult } from './policy.ts';
 import {
   runVerification,
@@ -284,14 +285,11 @@ export interface DevRunnerDeps {
   maxResyncAttempts?: number;
 }
 
-export interface RunDevJobResult {
-  ok: boolean;
-  jobId: number;
-  status: DevJobStatus | null;
-  error: string | null;
-  pushed: boolean;
-  merged: boolean;
-}
+/**
+ * Executor result shape. Owned by `jobs.terminalize`, so the terminal hand-off
+ * and the non-terminal `finish()` envelope cannot drift apart.
+ */
+export type RunDevJobResult = DevJobRunResult;
 
 const DEFAULT_LEASE_MS = 5 * 60 * 1000;
 const DEFAULT_MERGE_LOCK_MS = 10 * 60 * 1000;
@@ -440,9 +438,9 @@ export async function runDevJob(
   const logDir = path.join(jobRoot, 'logs');
   updateExecutionFields(jobId, { worktreePath: repoDir, logPath: logDir, error: null });
 
+  /** Result envelope for the non-terminal hand-offs (owner stop / restarting). */
   const finish = (
     status: DevJobStatus,
-    notice: DevTerminalNotice | null,
     detail: string | null,
     pushed = false,
     merged = false,
@@ -453,39 +451,12 @@ export async function runDevJob(
 
   const fail = (detail: string, stage: string): RunDevJobResult => {
     recordEvent(jobId, 'failed', `执行失败（${stage}）：${detail}`);
-    const fresh = getJob(jobId);
-    if (fresh && !isDevJobTerminal(fresh.status)) {
-      try {
-        updateExecutionFields(jobId, { error: detail });
-        finishJob(jobId, 'failed', { error: detail });
-      } catch (error) {
-        recordEvent(jobId, 'failed', `无法标记失败：${(error as Error).message}`);
-        clearJobLease(jobId);
-      }
-    } else {
-      clearJobLease(jobId);
-    }
-    const finalJob = getJob(jobId);
-    if (finalJob) notify(finalJob, 'failed', detail);
-    return finish('failed', 'failed', detail);
+    return terminalize(jobId, { status: 'failed', detail }, notify);
   };
 
   const markTimedOut = (stage: string): RunDevJobResult => {
     recordEvent(jobId, 'timed_out', `执行超时（${stage}）`);
-    const fresh = getJob(jobId);
-    if (fresh && !isDevJobTerminal(fresh.status)) {
-      try {
-        updateExecutionFields(jobId, { error: 'runtime_timeout' });
-        finishJob(jobId, 'timed_out', { error: 'runtime_timeout' });
-      } catch {
-        clearJobLease(jobId);
-      }
-    } else {
-      clearJobLease(jobId);
-    }
-    const finalJob = getJob(jobId);
-    if (finalJob) notify(finalJob, 'timed_out', null);
-    return finish('timed_out', 'timed_out', 'runtime_timeout');
+    return terminalize(jobId, { status: 'timed_out', detail: 'runtime_timeout' }, notify);
   };
 
   const checkpoint = (stage: string): StopPoint | null => {
@@ -506,7 +477,7 @@ export async function runDevJob(
 
   const stopped = (stop: StopPoint): RunDevJobResult => {
     clearJobLease(jobId);
-    return finish(stop.status, null, stop.detail);
+    return finish(stop.status, stop.detail);
   };
 
   recordEvent(jobId, 'provisioning', '开始准备独立 clone');
@@ -847,58 +818,25 @@ export async function runDevJob(
 
   /* ------------------------------------------------------- auto-merge gate */
   const branchReady = (): RunDevJobResult => {
-    try {
-      finishJob(jobId, 'branch_ready');
-    } catch (error) {
-      return fail(`无法标记分支就绪：${(error as Error).message}`, 'branch_ready');
-    }
-    const finalJob = getJob(jobId);
-    if (finalJob) notify(finalJob, 'branch_ready', null);
+    const result = terminalize(jobId, { status: 'branch_ready', pushed: true }, notify);
     recordEvent(jobId, 'branch_ready', '分支已推送，未自动合并');
-    return finish('branch_ready', 'branch_ready', null, true, false);
+    return result;
   };
 
   const blockMerge = (code: string, detail: string, data?: unknown): RunDevJobResult => {
     recordEvent(jobId, code, detail, data);
-    const fresh = getJob(jobId);
-    if (fresh && !isDevJobTerminal(fresh.status)) {
-      try {
-        finishJob(jobId, 'blocked', { error: detail });
-      } catch {
-        clearJobLease(jobId);
-      }
-    }
-    const finalJob = getJob(jobId);
     // Branch is preserved; the owner must retry or merge by hand.
-    if (finalJob) notify(finalJob, 'failed', `自动上线未执行：${detail}`);
-    return finish('blocked', null, detail, true, false);
+    return terminalize(jobId, { status: 'blocked', detail, pushed: true }, notify);
   };
 
   const supersede = (detail: string): RunDevJobResult => {
     recordEvent(jobId, 'superseded', detail);
-    try {
-      finishJob(jobId, 'superseded', { error: detail });
-    } catch {
-      clearJobLease(jobId);
-    }
-    const finalJob = getJob(jobId);
-    if (finalJob) notify(finalJob, 'failed', `开发任务 #${jobId} 已过期：${detail}`);
-    return finish('superseded', null, detail, true, false);
+    return terminalize(jobId, { status: 'superseded', detail, pushed: true }, notify);
   };
 
   const failDeploy = (detail: string): RunDevJobResult => {
     recordEvent(jobId, 'deploy_failed', detail);
-    const fresh = getJob(jobId);
-    if (fresh && !isDevJobTerminal(fresh.status)) {
-      try {
-        finishJob(jobId, 'deploy_failed', { error: detail });
-      } catch {
-        clearJobLease(jobId);
-      }
-    }
-    const finalJob = getJob(jobId);
-    if (finalJob) notify(finalJob, 'failed', detail);
-    return finish('deploy_failed', null, detail, true, false);
+    return terminalize(jobId, { status: 'deploy_failed', detail, pushed: true }, notify);
   };
 
   const decision = decideAutoMerge({
@@ -1276,7 +1214,7 @@ export async function runDevJob(
     // requeue the job after the lease expires, even though the finalizer (and
     // its marker) is still running. Deploy recovery is the marker-based scan.
     clearJobLease(jobId);
-    return finish('restarting', null, null, true, true);
+    return finish('restarting', null, true, true);
   } finally {
     releaseMergeLock(mergeLockOwner);
   }

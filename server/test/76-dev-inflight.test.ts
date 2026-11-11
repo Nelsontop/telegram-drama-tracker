@@ -27,6 +27,7 @@ import { selectVerification } from '../src/services/dev/verify.ts';
 import {
   devTick,
   devWorkerInFlight,
+  failCrashedJob,
   resetDevWorkerDepsForTests,
   setDevWorkerDepsForTests,
 } from '../src/workers/dev-worker.ts';
@@ -198,6 +199,62 @@ test('inFlight：同一进程仍在执行的长任务，lease 过期也不被回
     });
     await waitFor(async () => devWorkerInFlight().length === 0, { timeoutMs: 2000 });
     assert.equal(getJob(jobId)?.attempt, attemptBefore, '释放后也不应重复 claim');
+  } finally {
+    await scene.close();
+  }
+});
+
+test('worker：执行器崩溃走统一终态（failed），保留既有 detail 文案', async () => {
+  const scene = await createScene();
+  try {
+    const jobId = queueJob();
+    run(
+      "UPDATE dev_jobs SET status = 'running', lease_owner = 'dev-crashed', lease_expires_at = ? WHERE id = ?",
+      new Date(Date.now() + 60_000).toISOString(),
+      jobId,
+    );
+    const notices: string[] = [];
+    failCrashedJob(jobId, new Error('boom'), (job, notice, detail) => {
+      notices.push(`${job.id}:${notice}:${detail ?? ''}`);
+      return true;
+    });
+
+    const job = getJob(jobId);
+    assert.equal(job?.status, 'failed');
+    assert.equal(job?.error, '执行器内部错误');
+    assert.equal(job?.leaseOwner, null);
+    assert.equal(job?.leaseExpiresAt, null);
+    assert.deepEqual(notices, [`${jobId}:failed:执行器内部错误`]);
+
+    const event = listEvents(jobId).find((item) => item.kind === 'worker_error');
+    assert.ok(event, '崩溃本身必须留下 worker_error 事件');
+    assert.match(event?.message ?? '', /执行器异常：boom/);
+  } finally {
+    await scene.close();
+  }
+});
+
+test('worker：任务已终态时崩溃不再被吞掉（terminalize 抛出且不改写状态）', async () => {
+  const scene = await createScene();
+  try {
+    const jobId = queueJob();
+    run("UPDATE dev_jobs SET status = 'blocked' WHERE id = ?", jobId);
+    const notices: string[] = [];
+    const notifier = (job: { id: number }, notice: string, detail?: string | null): boolean => {
+      notices.push(`${job.id}:${notice}:${detail ?? ''}`);
+      return true;
+    };
+
+    assert.throws(
+      () => failCrashedJob(jobId, new Error('after blocked'), notifier),
+      /开发任务已结束（blocked）/,
+    );
+    assert.equal(getJob(jobId)?.status, 'blocked', '已终态任务不得被改写为 failed');
+    assert.deepEqual(notices, [], '非法终态化不得发出通知');
+    assert.ok(
+      listEvents(jobId).some((item) => item.kind === 'worker_error'),
+      '崩溃本身仍要留下事件',
+    );
   } finally {
     await scene.close();
   }

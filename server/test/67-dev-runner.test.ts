@@ -20,6 +20,8 @@ import {
   createJob,
   getJob,
   listEvents,
+  noticeForStatus,
+  terminalize,
   updateExecutionFields,
 } from '../src/services/dev/jobs.ts';
 import { devTerminalMessage, notifyDevJob } from '../src/services/dev/notify.ts';
@@ -674,6 +676,101 @@ test('notify：无 commandId 时不写库；已有终态回复不改写', async 
     assert.equal(replyRow(commandId).text, null);
     assert.match(devTerminalMessage(7, 'branch_ready'), /#7/);
     assert.match(devTerminalMessage(7, 'failed', 'boom'), /boom/);
+  } finally {
+    await scene.close();
+  }
+});
+
+/* --------------------------------------------------------- terminal hand-off */
+
+test('noticeForStatus：blocked 有自己的通知类型，其余终态折叠为 failed', () => {
+  assert.equal(noticeForStatus('blocked'), 'blocked');
+  assert.equal(noticeForStatus('branch_ready'), 'branch_ready');
+  assert.equal(noticeForStatus('paused'), 'paused');
+  assert.equal(noticeForStatus('timed_out'), 'timed_out');
+  for (const status of ['failed', 'superseded', 'deploy_failed', 'succeeded', 'cancelled'] as const) {
+    assert.equal(noticeForStatus(status), 'failed', status);
+  }
+
+  const text = devTerminalMessage(7, 'blocked', 'live 工作区不干净');
+  assert.match(text, /#7/);
+  assert.match(text, /自动上线未执行/);
+  assert.doesNotMatch(text, /失败/);
+});
+
+test('terminalize：六种终态各一次调用，写库 / 清租约 / 通知 / 返回值一致', async () => {
+  const scene = await createScene();
+  try {
+    const cases: Array<{ status: DevJobStatus; from: DevJobStatus }> = [
+      { status: 'branch_ready', from: 'testing' },
+      { status: 'failed', from: 'running' },
+      { status: 'timed_out', from: 'running' },
+      { status: 'blocked', from: 'running' },
+      { status: 'superseded', from: 'running' },
+      { status: 'deploy_failed', from: 'restarting' },
+    ];
+    for (const entry of cases) {
+      const jobId = queueJob(null, entry.from);
+      run(
+        'UPDATE dev_jobs SET lease_owner = ?, lease_expires_at = ? WHERE id = ?',
+        'dev-old-owner',
+        new Date(Date.now() + 60_000).toISOString(),
+        jobId,
+      );
+      const notices: string[] = [];
+      const notifier = (
+        job: { id: number },
+        notice: string,
+        detail?: string | null,
+      ): boolean => {
+        notices.push(`${job.id}:${notice}:${detail ?? ''}`);
+        return true;
+      };
+      const detail = entry.status === 'branch_ready' ? null : `detail-${entry.status}`;
+      const result = terminalize(
+        jobId,
+        entry.status === 'branch_ready'
+          ? { status: entry.status, pushed: true }
+          : { status: entry.status, detail, pushed: true, merged: false },
+        notifier,
+      );
+
+      const job = getJob(jobId);
+      assert.equal(job?.status, entry.status, entry.status);
+      assert.ok(job?.finishedAt, `${entry.status} 必须写 finished_at`);
+      assert.equal(job?.leaseOwner, null, `${entry.status} 必须清租约`);
+      assert.equal(job?.leaseExpiresAt, null, `${entry.status} 必须清租约`);
+      assert.equal(job?.error, entry.status === 'branch_ready' ? null : detail);
+
+      assert.equal(result.jobId, jobId);
+      assert.equal(result.status, entry.status);
+      assert.equal(result.ok, entry.status === 'branch_ready');
+      assert.equal(result.error, entry.status === 'branch_ready' ? null : detail);
+      assert.equal(result.pushed, true);
+      assert.equal(result.merged, false);
+      assert.deepEqual(notices, [`${jobId}:${noticeForStatus(entry.status)}:${detail ?? ''}`]);
+    }
+  } finally {
+    await scene.close();
+  }
+});
+
+test('terminalize：已终态或不存在时抛出，不静默改写', async () => {
+  const scene = await createScene();
+  try {
+    const jobId = queueJob(null, 'running');
+    terminalize(jobId, { status: 'failed', detail: 'first' }, () => true);
+    assert.throws(
+      () => terminalize(jobId, { status: 'timed_out', detail: 'second' }, () => true),
+      /开发任务已结束（failed）/,
+    );
+    assert.equal(getJob(jobId)?.status, 'failed');
+    assert.equal(getJob(jobId)?.error, 'first');
+
+    assert.throws(
+      () => terminalize(999_999, { status: 'failed', detail: 'x' }, () => true),
+      /开发任务不存在/,
+    );
   } finally {
     await scene.close();
   }

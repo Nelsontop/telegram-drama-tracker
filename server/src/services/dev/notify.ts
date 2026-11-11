@@ -15,7 +15,16 @@ import { enqueueFinalReply } from '../qq/final-reply.ts';
 import { sanitizeReplyText } from '../qq/commands.ts';
 import type { DevJob } from './types.ts';
 
-export type DevTerminalNotice = 'branch_ready' | 'failed' | 'paused' | 'timed_out';
+/**
+ * Notice kinds. `blocked` exists so "kept the branch, needs a human" is not
+ * reported to the owner as a plain failure.
+ */
+export type DevTerminalNotice =
+  | 'branch_ready'
+  | 'blocked'
+  | 'failed'
+  | 'paused'
+  | 'timed_out';
 
 export interface DevNotifyTarget {
   id: number;
@@ -24,9 +33,12 @@ export interface DevNotifyTarget {
 
 const DETAIL_MAX = 120;
 
-function shortDetail(detail: string | null | undefined): string {
+function shortDetail(
+  detail: string | null | undefined,
+  fallback = '执行失败',
+): string {
   const clean = sanitizeReplyText(String(detail ?? '').replace(/\s+/g, ' ').trim(), DETAIL_MAX);
-  return clean === '' ? '执行失败' : clean;
+  return clean === '' ? fallback : clean;
 }
 
 /** Short user-facing text per terminal state. Kept deliberately terse. */
@@ -42,6 +54,8 @@ export function devTerminalMessage(
       return `开发任务 #${jobId} 已暂停，请补充需求后重新发起。`;
     case 'timed_out':
       return `开发任务 #${jobId} 已超时停止。`;
+    case 'blocked':
+      return `开发任务 #${jobId} 自动上线未执行：${shortDetail(detail, '需人工处理')}`;
     case 'failed':
     default:
       return `开发任务 #${jobId} 失败：${shortDetail(detail)}`;
