@@ -42,6 +42,8 @@ import {
   identify,
   isUnitCovered,
   multiSegmentUnits,
+  segmentMaps,
+  unitComplete,
   unitKey,
   unitState,
 } from '../src/services/units.ts';
@@ -345,6 +347,8 @@ test('85: identify（decision）— 日期期号成 season 1 + 合成键，上/�
   });
   assert.equal(part1.episode, 202611051);
   assert.equal(part2.episode, 202611052);
+  assert.equal(unitKey(part1.season, part1.episode), '1x202611051');
+  assert.equal(unitKey(part2.season, part2.episode), '1x202611052');
   assert.notEqual(part1.episode, part2.episode, '上/下 are two independent units');
 
   // 期号 + date (not a date unit): the parsed 期号 stays the episode identity,
@@ -512,6 +516,35 @@ test('85: 合并态媒体标 missing 时不覆盖任何分段', async () => {
 });
 
 /* ------------------------------------------------------------ alreadyHave */
+
+test('85: unitComplete（media-merge 的完成判定）— 空 key 与空 expected 与投影一致', async () => {
+  const scene = await createScene({ mediaType: 'variety', totalEpisodes: 3, airedEpisodes: 3 });
+  try {
+    const maps = () => segmentMaps({ dramaId: scene.dramaId });
+
+    // A key no query knows about: media-merge must not treat it as mergeable.
+    assert.equal(unitComplete(maps(), unitKey(1, 99)), false, 'unknown key is not complete');
+
+    // Expected segments without any media: incomplete.
+    scene.addCandidate({ episode: 1, segment: 1 });
+    scene.addCandidate({ episode: 1, segment: 2 });
+    assert.equal(unitComplete(maps(), unitKey(1, 1)), false);
+
+    // No expected segment (single-file unit): only segment 1 counts. A naive
+    // "any archived row" check would wrongly call segment 2 complete.
+    scene.addMedia({ episode: 2, segment: 1 });
+    assert.equal(unitComplete(maps(), unitKey(1, 2)), true);
+    scene.addMedia({ episode: 3, segment: 2 });
+    assert.equal(unitComplete(maps(), unitKey(1, 3)), false, 'segment 2 alone is not the unit');
+
+    // A merge product covering 1..N is complete without any expected/archived row.
+    scene.addMedia({ episode: 4, mergedCount: 3 });
+    assert.equal(unitComplete(maps(), unitKey(1, 4)), true);
+    assert.equal(unitComplete(maps(), unitKey(1, 5)), false, 'empty key stays incomplete');
+  } finally {
+    await scene.close();
+  }
+});
 
 test('85: alreadyHave — tv 已入库为 true，只有 missing 行时为 false', async () => {
   const scene = await createScene({ totalEpisodes: 3, airedEpisodes: 3 });

@@ -38,6 +38,7 @@ import {
 } from '../matcher.ts';
 import { listSources, type SourceDto } from '../sources.ts';
 import { minDownloadSizeBytes } from '../settings.ts';
+import { identify, unitKey } from '../units.ts';
 import { buildSearchQueries, type SearchQuery, type SearchQueryKind } from './search-plan.ts';
 import { translateTitlesForSearch, type TitleTranslation } from './translate.ts';
 
@@ -328,14 +329,6 @@ function looksLikeTvEpisode(decision: {
   );
 }
 
-/**
- * `2026-10-24` + part → `20261024 * 10 + part`: the synthetic episode key for
- * date-identity variety (整期 0 / 上 1 / 下 2).
- */
-function airDateKey(airDate: string, part: 1 | 2 | null): number {
-  return Number.parseInt(airDate.replace(/-/g, ''), 10) * 10 + (part ?? 0);
-}
-
 interface MatchCollection {
   found: Map<string, MatchedEpisode>;
   sizeBlocked: Map<string, SizeBlockedMatch>;
@@ -392,11 +385,12 @@ function collectMatches(
         // Title/include already passed (the floor runs after both), so this is a
         // real episode offered by the source that only the size floor rejected.
         const season = decision.seasonNumber ?? 1;
-        const key = `${season}x${decision.episodeNumber}`;
+        const episode = decision.episodeNumber;
+        const key = unitKey(season, episode);
         if (!collection.sizeBlocked.has(key)) {
           collection.sizeBlocked.set(key, {
             season,
-            episode: decision.episodeNumber,
+            episode,
             quality: decision.quality,
             sizeBytes: attachment.sizeBytes ?? 0,
             fileName: attachment.fileName,
@@ -415,22 +409,20 @@ function collectMatches(
         }
         continue;
       }
-      // Date identity has no 期号; synthesize the plan's internal key
-      // (season 1, episode YYYYMMDD * 10 + part) so 上/下 are distinct units.
-      const airDate = decision.airDate;
+      // Date identity has no 期号; `units.identify` is the single owner of the
+      // synthetic key (season 1, episode YYYYMMDD * 10 + part) so 上/下 are
+      // distinct units.
+      const identity = identify(decision, { variety: true });
+      const airDate = identity.airDate;
       const dateIdentity = decision.episodeNumber === null && airDate !== null;
-      const seasonNumber = dateIdentity ? 1 : decision.seasonNumber;
-      const episodeNumber = dateIdentity
-        ? airDateKey(airDate, decision.part)
-        : decision.episodeNumber;
+      const seasonNumber = dateIdentity ? identity.season : decision.seasonNumber;
+      const episodeNumber = dateIdentity ? identity.episode : decision.episodeNumber;
       if (seasonNumber === null || episodeNumber === null) continue;
       sawMatch = true;
       matched += 1;
-      // 日期身份按 `date:YYYY-MM-DD:part` 去重（同一日期上/下各一条）；
-      // 期号身份保持 `sx e`。
-      const key = dateIdentity
-        ? `date:${airDate}:${decision.part ?? 0}`
-        : `${seasonNumber}x${episodeNumber}`;
+      // Dedupe by the same unit key every read path uses (date units have the
+      // synthetic episode number, so no private `date:` namespace is needed).
+      const key = unitKey(seasonNumber, episodeNumber);
       const current = collection.found.get(key);
       const quality = decision.quality;
       if (!current) {
@@ -702,7 +694,7 @@ function aggregateSizeBlocked(candidates: BindCandidate[]): SizeBlockedMatch[] {
   const seen = new Map<string, SizeBlockedMatch>();
   for (const candidate of candidates) {
     for (const match of candidate.sizeBlocked) {
-      const key = `${match.season}x${match.episode}`;
+      const key = unitKey(match.season, match.episode);
       if (!seen.has(key)) seen.set(key, match);
     }
   }

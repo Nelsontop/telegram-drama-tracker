@@ -37,7 +37,7 @@ import {
   resolveMediaAbsolutePath,
   type MediaFileRow,
 } from './archive.ts';
-import { queryUnitSegmentMaps } from './coverage.ts';
+import { segmentMaps, unitComplete, unitKey, type SegmentMaps } from './units.ts';
 import { usableCandidates } from './candidates.ts';
 import { isMaintenanceActive } from './task-queue.ts';
 
@@ -131,10 +131,6 @@ function ffmpegPath(): string {
 
 function ffprobePath(): string {
   return process.env.FFPROBE_PATH?.trim() || 'ffprobe';
-}
-
-function unitKey(season: number, episode: number): string {
-  return `${season}x${episode}`;
 }
 
 function segmentSuffixRelativePath(relativePath: string, segment: number): string {
@@ -433,22 +429,6 @@ function contiguousFrom(rows: readonly MediaFileRow[], firstSegment: number): Me
     next += 1;
   }
   return selected;
-}
-
-function mergeMapsComplete(
-  maps: ReturnType<typeof queryUnitSegmentMaps>,
-  key: string,
-): boolean {
-  const expected = maps.expected.get(key);
-  const archived = maps.archived.get(key);
-  const mergedCount = maps.merged.get(key) ?? 0;
-  const expectedSegments = expected !== undefined && expected.size > 0 ? expected : new Set([1]);
-  for (const segment of expectedSegments) {
-    if (segment <= mergedCount) continue;
-    if (archived?.has(segment) === true) continue;
-    return false;
-  }
-  return true;
 }
 
 /**
@@ -1114,12 +1094,12 @@ export async function runMergeTick(options: { now?: Date } = {}): Promise<MediaM
   const unitRows = discoverCandidateUnits();
   if (unitRows.length === 0) return { processed: false, outcome: 'idle' };
 
-  const mapsByDrama = new Map<number, ReturnType<typeof queryUnitSegmentMaps>>();
+  const mapsByDrama = new Map<number, SegmentMaps>();
   let skippedAny = false;
   for (const unit of unitRows) {
     let maps = mapsByDrama.get(unit.drama_id);
     if (maps === undefined) {
-      maps = queryUnitSegmentMaps({ dramaId: unit.drama_id });
+      maps = segmentMaps({ dramaId: unit.drama_id });
       mapsByDrama.set(unit.drama_id, maps);
     }
     const episode = get<MergeEpisodeRow>(
@@ -1159,7 +1139,7 @@ export async function runMergeTick(options: { now?: Date } = {}): Promise<MediaM
     }
 
     const mapsKey = unitKey(Number(episode.season_number), Number(episode.episode_number));
-    if (!mergeMapsComplete(maps, mapsKey)) continue;
+    if (!unitComplete(maps, mapsKey)) continue;
 
     const mergedRow = loadMergedRow(unit.episode_id);
     const mergedCount = mergedRow

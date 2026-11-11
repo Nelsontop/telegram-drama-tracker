@@ -34,6 +34,7 @@ import {
   type CoverageDTO,
 } from './coverage.ts';
 import { cursorState, resetForSourceChange } from './scan-plan.ts';
+import { unitKey } from './units.ts';
 
 export const DRAMA_STATUSES = ['watching', 'completed', 'paused', 'dropped', 'planned'] as const;
 export type DramaStatus = (typeof DRAMA_STATUSES)[number];
@@ -369,7 +370,7 @@ function uniqueEpisodes(values: readonly EpisodeRef[] | null | undefined): Episo
     const season = Math.trunc(Number(raw?.season));
     const episode = Math.trunc(Number(raw?.episode));
     if (!Number.isFinite(season) || !Number.isFinite(episode)) continue;
-    const key = `${season}x${episode}`;
+    const key = unitKey(season, episode);
     if (seen.has(key)) continue;
     seen.add(key);
     result.push({ season, episode });

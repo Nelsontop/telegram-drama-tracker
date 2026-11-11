@@ -36,6 +36,7 @@ import {
   type EpisodeDTO,
 } from '../src/services/catalog.ts';
 import { scanSubscriptionNow } from '../src/services/scheduler.ts';
+import { maybeRunDailyReconcile } from '../src/services/reconcile.ts';
 import { listSizeBlockedResources } from '../src/services/size-blocked.ts';
 import { updateSettings } from '../src/services/settings.ts';
 import {
@@ -597,6 +598,78 @@ test('回归：TV 剧文件名带日期仍按集处理，不被日期合成键�
       `subscription:${subscriptionId}:episode:1x6`,
     ]);
     assert.equal(dramaVarietyFormat(dramaId), null, 'tv 不写 variety_format');
+  } finally {
+    await scene.close();
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* 4c. daily reconcile: date units are gaps, not skipped              */
+/* ------------------------------------------------------------------ */
+
+test('日期对账：日期型综艺的日期单元记录缺口并建任务（不再被 episode===null 跳过）', async () => {
+  const scene = await createSchedulerScene(DATE_MESSAGES);
+  try {
+    const { dramaId, subscriptionId } = scene.addVarietyDrama();
+    // Fixtures are posted at 2026-10-20T12:00Z; reconcile's window is measured
+    // from the newest message, so any `now` on the same day works.
+    const now = new Date('2026-10-20T13:00:00.000Z');
+    const first = await maybeRunDailyReconcile({ now, lookbackDays: 7, force: true });
+    assert.equal(first.skipped, false);
+    assert.equal(first.gaps, 2, JSON.stringify(first));
+    assert.equal(first.tasksCreated, 2, JSON.stringify(first));
+
+    // Each date unit gets season 1 + the synthetic episode number.
+    const episodes = all<{ season: number; episode: number; air_date: string | null; part: number | null }>(
+      `SELECT season_number AS season, episode_number AS episode, air_date, part
+         FROM episodes WHERE drama_id = ? ORDER BY episode_number ASC`,
+      dramaId,
+    );
+    assert.deepEqual(
+      episodes.map((row) => [row.season, row.episode, row.air_date, row.part]),
+      [
+        [1, dateEpisodeKey(AIR_DATE, 1), AIR_DATE, 1],
+        [1, dateEpisodeKey(AIR_DATE, 2), AIR_DATE, 2],
+      ],
+    );
+
+    // Date identity reaches the task key (same shape as the scan path).
+    assert.deepEqual(
+      all<{ idempotency_key: string }>(
+        'SELECT idempotency_key FROM download_tasks WHERE drama_id = ? ORDER BY id ASC',
+        dramaId,
+      ).map((row) => row.idempotency_key),
+      [
+        `subscription:${subscriptionId}:date:${AIR_DATE}:1`,
+        `subscription:${subscriptionId}:date:${AIR_DATE}:2`,
+      ],
+    );
+
+    // Gap events carry the synthetic episode number instead of being skipped.
+    const gaps = all<{ data_json: string }>(
+      "SELECT data_json FROM events WHERE category = 'reconcile.gap_found' ORDER BY id ASC",
+    );
+    assert.equal(gaps.length, 2);
+    assert.deepEqual(
+      gaps.map((row) => {
+        const data = JSON.parse(row.data_json) as { season: number; episode: number };
+        return [data.season, data.episode];
+      }),
+      [
+        [1, dateEpisodeKey(AIR_DATE, 1)],
+        [1, dateEpisodeKey(AIR_DATE, 2)],
+      ],
+    );
+
+    // Second run: the live tasks own the units, so no new gap/task.
+    const second = await maybeRunDailyReconcile({
+      now: new Date(now.getTime() + 3600_000),
+      lookbackDays: 7,
+      force: true,
+    });
+    assert.equal(second.gaps, 0, JSON.stringify(second));
+    assert.equal(second.tasksCreated, 0);
+    assert.equal(count('SELECT COUNT(*) AS n FROM download_tasks WHERE drama_id = ?', dramaId), 2);
   } finally {
     await scene.close();
   }

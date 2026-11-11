@@ -107,10 +107,6 @@ function seasonOf(candidate: CandidateRow): number {
   return candidate.season_number ?? 1;
 }
 
-function episodeKey(season: number, episode: number): string {
-  return `${season}:${episode}`;
-}
-
 interface TaskLivenessRow {
   state: TaskState;
   error_code: string | null;
@@ -139,7 +135,7 @@ function liveTaskEpisodeKeys(dramaId: number): Set<string> {
   return new Set(
     rows
       .filter((row) => row.state !== 'cancelled' && !isScanRetryableTask(row))
-      .map((row) => episodeKey(Number(row.season_number), Number(row.episode_number))),
+      .map((row) => unitKey(Number(row.season_number), Number(row.episode_number))),
   );
 }
 
@@ -321,7 +317,7 @@ export function listSizeBlockedResources(input: {
       if (episode > boundary) continue;
     }
     const season = seasonOf(row);
-    const key = episodeKey(season, episode);
+    const key = unitKey(season, episode);
     if (live.has(key)) continue;
     // Cheap negative: nothing usable is archived for this unit, so it cannot be
     // "already had". Otherwise ask the one availability rule per candidate so a
@@ -349,8 +345,8 @@ export function listSizeBlockedResources(input: {
   const episodicMediaType = drama.media_type === 'variety' ? 'variety' : 'tv';
   return [...byEpisode.entries()]
     .sort(([leftKey], [rightKey]) => {
-      const [leftSeason, leftEpisode] = leftKey.split(':').map(Number);
-      const [rightSeason, rightEpisode] = rightKey.split(':').map(Number);
+      const [leftSeason, leftEpisode] = leftKey.split('x').map(Number);
+      const [rightSeason, rightEpisode] = rightKey.split('x').map(Number);
       return (leftSeason as number) - (rightSeason as number) ||
         (leftEpisode as number) - (rightEpisode as number);
     })

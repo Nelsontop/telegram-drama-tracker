@@ -29,6 +29,7 @@ import {
 } from './scheduler.ts';
 import { requestMovie, requestUnits } from './queueing.ts';
 import { queryMultiSegmentUnits } from './coverage.ts';
+import { identify, unitKey } from './units.ts';
 import { matchMessage } from './matcher.ts';
 
 /**
@@ -841,11 +842,23 @@ function reconcileSubscriptionWindow(
         continue;
       }
 
-      if (episode === null) continue;
-      const unitKey = `${season}x${episode}`;
-      if (multiSegmentUnits.has(unitKey)) continue;
+      // Unit identity comes from `units.identify` (the single owner of the
+      // rule). A date-named variety 期 carries no 期号 in the decision, so
+      // `identify` supplies the synthetic key (`YYYYMMDD*10+part`); it must not
+      // be skipped, otherwise ADR-0001's bounded daily backfill never records a
+      // gap for date-named units. A stored candidate (ingest / human
+      // confirmation) wins over the decision when it carries the identity.
+      const identity = identify(decision, { variety: drama.media_type === 'variety' });
+      const dateUnit = identity.airDate !== null && decision.episodeNumber === null;
+      if (episode === null) {
+        if (!dateUnit) continue;
+        season = candidate?.season_number ?? identity.season;
+        episode = candidate?.episode_number ?? identity.episode;
+      }
+      const key = unitKey(season, episode);
+      if (multiSegmentUnits.has(key)) continue;
       const segment = candidate?.segment_index ?? decision.segment ?? 1;
-      const seenKey = `${unitKey}:seg${segment}`;
+      const seenKey = `${key}:seg${segment}`;
       if (seen.has(seenKey)) continue;
       seen.add(seenKey);
       if (subscription.start_episode !== null && episode < subscription.start_episode) continue;
@@ -860,6 +873,14 @@ function reconcileSubscriptionWindow(
             episode,
             segment,
             candidateId: candidate?.id ?? null,
+            // A date unit keeps its date identity downstream (task naming,
+            // idempotency key, `episodes.air_date`), exactly like the scan path.
+            ...(dateUnit
+              ? {
+                  airDate: candidate?.air_date ?? identity.airDate,
+                  part: candidate?.part ?? identity.part,
+                }
+              : {}),
           },
         ],
         {
