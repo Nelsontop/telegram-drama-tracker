@@ -26,6 +26,12 @@
  * Limitation (first version, documented in the task report): observedMax is a
  * drama-level global maximum and is not split per season; `total_episodes` is
  * treated as a single-season count. Multi-season boundary handling is future work.
+ *
+ * Entry point (S6): `coverageFor(dramaId, season?)`. Callers pass the drama id
+ * only; the drama row, the primary subscription's start episode, the aired
+ * boundary and the downloadable set are read here. `CoverageInput` /
+ * `computeCoverage` stay exported as the module-internal pure seam (tested
+ * directly, never assembled by `catalog` / `scheduler` / `archive` / `scan-run`).
  */
 
 import { all, get, run } from '../db/index.ts';
@@ -228,7 +234,7 @@ export interface CoverageInput {
   airedBoundary?: number | null;
   airedBoundarySource?: AiredBoundarySource;
   /** task-36: override; defaults to `dramas.media_type`. */
-  mediaType?: 'tv' | 'variety' | 'movie' | 'unknown';
+  mediaType?: DramaMediaType;
 }
 
 function toEpisodeCount(value: unknown, max = 9999): number | null {
@@ -238,11 +244,14 @@ function toEpisodeCount(value: unknown, max = 9999): number | null {
   return Math.min(integer, max);
 }
 
+/** `dramas.media_type` as coverage understands it (unknown = not decided). */
+type DramaMediaType = 'tv' | 'variety' | 'movie' | 'unknown';
+
 /**
  * task-36: read `dramas.media_type` so every coverage caller (catalog detail,
  * scheduler, QQ status) becomes movie-aware without changing its signature.
  */
-function resolveDramaMediaType(dramaId: number): 'tv' | 'variety' | 'movie' | 'unknown' {
+function resolveDramaMediaType(dramaId: number): DramaMediaType {
   try {
     const row = get<{ media_type: string | null }>(
       'SELECT media_type FROM dramas WHERE id = ?',
@@ -668,7 +677,23 @@ export function deriveAiredBoundary(
     airedEpisodes?: number | null;
   } = {},
 ): AiredSyncResult {
-  const drama = getDramaState(dramaId);
+  return deriveBoundary(dramaId, getDramaState(dramaId), resolveDramaMediaType(dramaId), input);
+}
+
+/**
+ * `deriveAiredBoundary` with the drama row / media type already read, so
+ * `coverageFor` does not re-query them (S6).
+ */
+function deriveBoundary(
+  dramaId: number,
+  drama: DramaStateRow | undefined,
+  mediaType: DramaMediaType,
+  input: {
+    status?: string | null;
+    totalEpisodes?: number | null;
+    airedEpisodes?: number | null;
+  } = {},
+): AiredSyncResult {
   const observed = queryObservedMaxEpisode(dramaId);
   const status = input.status !== undefined ? input.status : (drama?.status ?? null);
   const total =
@@ -676,7 +701,6 @@ export function deriveAiredBoundary(
   const aired =
     input.airedEpisodes !== undefined ? input.airedEpisodes : (drama?.aired_episodes ?? null);
   // task-37: a movie boundary is its single archived resource, not an episode count.
-  const mediaType = resolveDramaMediaType(dramaId);
   if (mediaType === 'movie') {
     return {
       statusChanged: null,
@@ -957,4 +981,41 @@ export function computeCoverage(input: CoverageInput): CoverageDTO {
     observedDates: [],
     archivedDates: [],
   };
+}
+
+/**
+ * S6: the one entry point for "what is this drama's coverage right now?".
+ *
+ * Callers pass the drama id (plus an optional season) and nothing else. Before
+ * this, four call sites (catalog detail / recompute / scan, archive) each
+ * assembled their own `CoverageInput`, so the same "missing" had four assembly
+ * paths that could — and did — drift apart (`archive` never passed the
+ * downloadable set, the movie scan passed `totalEpisodes: null`, …).
+ *
+ * Read-only. A caller that must persist the automatic completion decision runs
+ * `syncAiredCompletion()` first; the boundary derived here then reads the row it
+ * just wrote and returns the same boundary/source.
+ */
+export function coverageFor(dramaId: number, season?: number | null): CoverageDTO {
+  const drama = getDramaState(dramaId);
+  const mediaType = resolveDramaMediaType(dramaId);
+  const subscription = get<{ start_episode: number | null }>(
+    `SELECT start_episode FROM subscriptions
+      WHERE drama_id = ? AND kind = 'primary'
+      ORDER BY id ASC LIMIT 1`,
+    dramaId,
+  );
+  const boundary = deriveBoundary(dramaId, drama, mediaType);
+  return computeCoverage({
+    dramaId,
+    totalEpisodes: drama?.total_episodes ?? null,
+    startEpisode: subscription?.start_episode ?? null,
+    season: season ?? null,
+    mediaType,
+    downloadableEpisodes: queryDownloadableEpisodes(dramaId, season ?? null),
+    airedBoundary: boundary.boundary.boundary,
+    airedBoundarySource: boundary.boundary.source,
+    observedMaxEpisode: boundary.observedMaxEpisode,
+    crossObservedMaxEpisode: boundary.crossObservedMaxEpisode,
+  });
 }

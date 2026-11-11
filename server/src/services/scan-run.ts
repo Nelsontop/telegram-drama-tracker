@@ -23,7 +23,7 @@ import { getAdapter } from '../runtime.ts';
 import type { WebMessage } from '../adapters/types.ts';
 import { UNSTARTED_TASK_STATES, type RetirementInfo } from './task-queue.ts';
 import {
-  computeCoverage,
+  coverageFor,
   formatAirDateLabel,
   resolveDramaVarietyFormat,
   syncAiredCompletion,
@@ -1161,12 +1161,7 @@ async function scanOnce(
     if (settlement.catchUpToPersist !== null) {
       recordScan(subscription.id, { catchUp: settlement.catchUpToPersist, at: now });
     }
-    const coverage = computeCoverage({
-      dramaId: drama.id,
-      totalEpisodes: null,
-      startEpisode: null,
-      mediaType: 'movie',
-    });
+    const coverage = coverageFor(drama.id);
     const queued: { created: number; taskIds: number[] } =
       intent.queueMissing === false
         ? { created: 0, taskIds: [] }
@@ -1241,13 +1236,9 @@ async function scanOnce(
   // it is the single source of truth shared with VS03's coverage/recompute
   // (aired episodes in [startEpisode..totalEpisodes] without an archived file).
   // Auto tasks are filtered separately below by candidate availability.
-  const coverage = computeCoverage({
-    dramaId: drama.id,
-    totalEpisodes: drama.total_episodes,
-    startEpisode: subscription.start_episode,
-    airedBoundary,
-    airedBoundarySource: sync.boundary.source,
-  });
+  // The `syncAiredCompletion` above already persisted the decision, so
+  // `coverageFor` derives the same boundary from the stored row.
+  const coverage = coverageFor(drama.id);
   // Retryable terminal tasks re-queued in place by this scan (manual only).
   const retriedTaskIds: number[] = [];
   const units = missingUnits(subscription, drama, airedBoundary, now);

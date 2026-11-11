@@ -6,7 +6,7 @@ import { all, get, run } from '../db/index.ts';
 import { recordEvent } from '../events.ts';
 import { nowIso, newId, sha256File, safeUnlink } from '../lib/util.ts';
 import { archiveExtensionFor, probeMediaFile, resolvePathUnder } from '../lib/media.ts';
-import { computeCoverage, deriveAiredBoundary, syncAiredCompletion } from './coverage.ts';
+import { coverageFor, syncAiredCompletion } from './coverage.ts';
 import { replaceSubscriptionMissing } from './catalog.ts';
 import { getSettings, probeStorage } from './settings.ts';
 import { normalizeSegmentIndex } from './units.ts';
@@ -496,8 +496,8 @@ async function cleanupStaging(stagedPath: string): Promise<void> {
  * "缺集" view could still list an episode that had just been archived while the
  * QQ completion card said "已追平/已全部完成".
  *
- * Read-only boundary derivation (`deriveAiredBoundary`) and `computeCoverage`:
- * no events, no scheduler cycles, no status writes — unlike catalog's
+ * `coverageFor` derives the boundary and the downloadable set itself (S6): no
+ * events, no scheduler cycles, no status writes — unlike catalog's
  * `recomputeCoverage`. Primary subscription only; a drama without one (manual
  * library entries) has nothing to refresh. Best-effort: a coverage failure must
  * never turn a successful archive into an error.
@@ -507,25 +507,13 @@ async function cleanupStaging(stagedPath: string): Promise<void> {
  */
 function refreshPrimarySubscriptionMissing(dramaId: number): void {
   try {
-    const subscription = get<{ id: number; start_episode: number | null }>(
-      `SELECT id, start_episode FROM subscriptions
+    const subscription = get<{ id: number }>(
+      `SELECT id FROM subscriptions
         WHERE drama_id = ? AND kind = 'primary' ORDER BY id ASC LIMIT 1`,
       dramaId,
     );
     if (!subscription) return;
-    const drama = get<{ total_episodes: number | null }>(
-      'SELECT total_episodes FROM dramas WHERE id = ?',
-      dramaId,
-    );
-    if (!drama) return;
-    const boundary = deriveAiredBoundary(dramaId);
-    const coverage = computeCoverage({
-      dramaId,
-      totalEpisodes: drama.total_episodes,
-      startEpisode: subscription.start_episode,
-      airedBoundary: boundary.boundary.boundary,
-      airedBoundarySource: boundary.boundary.source,
-    });
+    const coverage = coverageFor(dramaId);
     replaceSubscriptionMissing(subscription.id, coverage.missingEpisodes);
   } catch {
     /* coverage refresh is best-effort; archive success must not depend on it */

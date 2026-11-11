@@ -25,10 +25,9 @@ import {
   type Verdict,
 } from './matcher.ts';
 import {
-  computeCoverage,
+  coverageFor,
   dateEpisodeKey,
   deriveAiredBoundary,
-  queryDownloadableEpisodes,
   syncAiredCompletion,
   type CoverageDTO,
 } from './coverage.ts';
@@ -1603,21 +1602,9 @@ function seasonSummaries(dramaId: number, episodes: EpisodeDTO[]): SeasonSummary
 export function computeDramaCoverage(dramaId: number, season?: number | null): CoverageDTO {
   const drama = getDramaRow(dramaId);
   if (!drama) throw errors.notFound('剧集不存在');
-  const subscription = getSubscriptionRowByDrama(dramaId);
-  // Read-only: derive the boundary (auto-completed display included) without
-  // persisting status or writing events (Lead rule v2, point 3).
-  const boundary = deriveAiredBoundary(dramaId);
-  return computeCoverage({
-    dramaId,
-    totalEpisodes: drama.total_episodes,
-    startEpisode: subscription?.start_episode ?? null,
-    season: season ?? null,
-    downloadableEpisodes: queryDownloadableEpisodes(dramaId, season ?? null),
-    airedBoundary: boundary.boundary.boundary,
-    airedBoundarySource: boundary.boundary.source,
-    observedMaxEpisode: boundary.observedMaxEpisode,
-    crossObservedMaxEpisode: boundary.crossObservedMaxEpisode,
-  });
+  // Read-only: `coverageFor` derives the boundary (auto-completed display
+  // included) without persisting status or writing events (Lead rule v2, point 3).
+  return coverageFor(dramaId, season);
 }
 
 export type CoverageHintCode = 'total_episodes_unknown' | 'no_episode_records' | 'ok';
@@ -1724,20 +1711,12 @@ export function recomputeCoverage(dramaId: number, season?: number | null): Cove
   const subscription = getSubscriptionRowByDrama(dramaId);
   if (!subscription) throw errors.conflict('该剧尚未保存订阅规则，无法计算缺集');
   // Write path: may persist `status='completed'` when the auto-completion rule fires.
-  const sync = syncAiredCompletion(dramaId);
+  syncAiredCompletion(dramaId);
   const drama = getDramaRow(dramaId);
   if (!drama) throw errors.notFound('剧集不存在');
-  const coverage = computeCoverage({
-    dramaId,
-    totalEpisodes: drama.total_episodes,
-    startEpisode: subscription.start_episode,
-    season: season ?? null,
-    downloadableEpisodes: queryDownloadableEpisodes(dramaId, season ?? null),
-    airedBoundary: sync.boundary.boundary,
-    airedBoundarySource: sync.boundary.source,
-    observedMaxEpisode: sync.observedMaxEpisode,
-    crossObservedMaxEpisode: sync.crossObservedMaxEpisode,
-  });
+  // The sync above persisted the decision; `coverageFor` now derives the same
+  // boundary from the stored row (one assembly path for every caller).
+  const coverage = coverageFor(dramaId, season);
   replaceSubscriptionMissing(subscription.id, coverage.missingEpisodes);
   const hint = buildCoverageHint(drama, coverage);
   recordEvent({
@@ -1777,16 +1756,7 @@ export function getDramaDetail(dramaId: number): DramaDetail {
     episodes,
     subscription: subscription ? toSubscriptionDto(subscription) : null,
     candidates: listCandidatesBySubscription(subscription?.id ?? -1),
-    coverage: computeCoverage({
-      dramaId,
-      totalEpisodes: row.total_episodes,
-      startEpisode: subscription?.start_episode ?? null,
-      downloadableEpisodes: queryDownloadableEpisodes(dramaId),
-      airedBoundary: boundary.boundary.boundary,
-      airedBoundarySource: boundary.boundary.source,
-      observedMaxEpisode: boundary.observedMaxEpisode,
-      crossObservedMaxEpisode: boundary.crossObservedMaxEpisode,
-    }),
+    coverage: coverageFor(dramaId),
   };
 }
 

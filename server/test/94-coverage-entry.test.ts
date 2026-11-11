@@ -1,0 +1,488 @@
+/**
+ * S6 — `coverageFor(dramaId, season?)` is the coverage module's only entry point.
+ *
+ * Before this slice every caller assembled its own 12-field `CoverageInput`
+ * (catalog detail / recompute / scan, archive), so the same "missing" had four
+ * assembly paths. These tests pin the new contract:
+ *
+ *  - `coverageFor` returns a DTO field-by-field identical to the old assembly
+ *    (`computeCoverage` fed by `deriveAiredBoundary` + `queryDownloadableEpisodes`)
+ *    for tv / variety-date / movie;
+ *  - the aired boundary keeps all sources (manual / observed / cross_observed /
+ *    auto_completed / completed);
+ *  - ADR-0007: `verify_state='missing'` never counts as available (tv missing
+ *    episode stays missing; a movie with only `missing` rows is not completed);
+ *  - ADR-0006: a movie with a usable media row is completed;
+ *  - no production caller assembles a `CoverageInput` any more (source check).
+ *
+ * Run: node --test server/test/94-coverage-entry.test.ts
+ */
+
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { get, run } from '../src/db/index.ts';
+import { nowIso } from '../src/lib/util.ts';
+import { createDrama, saveSubscription } from '../src/services/catalog.ts';
+import {
+  computeCoverage,
+  coverageFor,
+  dateEpisodeKey,
+  deriveAiredBoundary,
+  formatAirDateLabel,
+  queryDownloadableEpisodes,
+  type CoverageDTO,
+} from '../src/services/coverage.ts';
+import { createTestApp, type TestApp } from '../src/testing/harness.ts';
+
+/* ------------------------------------------------------------------ */
+/* fixtures                                                           */
+/* ------------------------------------------------------------------ */
+
+interface Scene {
+  t: TestApp;
+  sourceId: number;
+  addDrama(spec: {
+    title: string;
+    totalEpisodes: number | null;
+    mediaType?: 'tv' | 'variety' | 'movie';
+    varietyFormat?: 'date' | 'episode' | null;
+    status?: string;
+  }): { dramaId: number; subscriptionId: number };
+  close(): Promise<void>;
+}
+
+let sequence = 0;
+
+function uniqueKey(prefix: string): string {
+  sequence += 1;
+  return `${prefix}-${sequence}`;
+}
+
+function insertSource(channelKey: string, title: string): number {
+  const now = nowIso();
+  return run(
+    'INSERT INTO sources (channel_key, title, health, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    channelKey,
+    title,
+    'healthy',
+    now,
+    now,
+  ).lastInsertRowid;
+}
+
+async function createScene(): Promise<Scene> {
+  const t = await createTestApp({ initialized: true });
+  const sourceId = insertSource('s6-coverage', 'S6 覆盖频道');
+  return {
+    t,
+    sourceId,
+    addDrama(spec) {
+      const drama = createDrama({
+        title: spec.title,
+        aliases: [],
+        year: null,
+        totalEpisodes: spec.totalEpisodes,
+        status: spec.status ?? 'watching',
+        posterUrl: null,
+        notes: null,
+      });
+      if (spec.mediaType !== undefined || spec.varietyFormat !== undefined) {
+        run(
+          'UPDATE dramas SET media_type = ?, variety_format = ? WHERE id = ?',
+          spec.mediaType ?? 'tv',
+          spec.varietyFormat ?? null,
+          drama.id,
+        );
+      }
+      const subscription = saveSubscription(drama.id, {
+        sourceId,
+        include: [],
+        exclude: [],
+        qualityPref: null,
+        startEpisode: 1,
+        scheduleIntervalSeconds: 3600,
+        timezone: 'Asia/Shanghai',
+        enabled: true,
+      });
+      return { dramaId: drama.id, subscriptionId: subscription.id };
+    },
+    async close() {
+      await t.close();
+    },
+  };
+}
+
+function addEpisode(
+  dramaId: number,
+  episode: number,
+  options: { airDate?: string | null; part?: number | null; season?: number } = {},
+): number {
+  return run(
+    `INSERT INTO episodes (drama_id, season_number, episode_number, air_date, part)
+     VALUES (?, ?, ?, ?, ?)`,
+    dramaId,
+    options.season ?? 1,
+    episode,
+    options.airDate ?? null,
+    options.part ?? null,
+  ).lastInsertRowid;
+}
+
+function addMedia(
+  dramaId: number,
+  episodeId: number,
+  options: { verifyState?: string; segmentIndex?: number | null } = {},
+): number {
+  const stamp = nowIso();
+  const suffix = uniqueKey(`media-${dramaId}`);
+  return run(
+    `INSERT INTO media_files
+       (drama_id, episode_id, task_id, quality, path, size_bytes, sha256,
+        verify_state, segment_index, archived_at, created_at)
+     VALUES (?, ?, NULL, '1080p', ?, 1024, 'sha', ?, ?, ?, ?)`,
+    dramaId,
+    episodeId,
+    `media/${suffix}.mp4`,
+    options.verifyState ?? 'verified',
+    options.segmentIndex ?? null,
+    stamp,
+    stamp,
+  ).lastInsertRowid;
+}
+
+function addCandidate(
+  dramaId: number,
+  subscriptionId: number,
+  sourceId: number,
+  spec: {
+    episode: number;
+    verdict?: string;
+    reviewState?: string;
+    season?: number | null;
+    airDate?: string | null;
+    part?: number | null;
+  },
+): number {
+  const now = nowIso();
+  const key = uniqueKey(`cand-${dramaId}`);
+  return run(
+    `INSERT INTO candidates (
+       subscription_id, source_id, drama_id, message_key, message_link, raw_text,
+       quality, size_bytes, attachment_key, attachment_name, verdict, reason, review_state,
+       season_number, episode_number, air_date, part, first_seen_at, updated_at
+     ) VALUES (?, ?, ?, ?, NULL, ?, '1080p', 1024, ?, ?, ?, 'S6 测试', ?, ?, ?, ?, ?, ?, ?)`,
+    subscriptionId,
+    sourceId,
+    dramaId,
+    key,
+    `第${spec.episode}集`,
+    `${key}-att`,
+    `ep-${spec.episode}.mp4`,
+    spec.verdict ?? 'matched',
+    spec.reviewState ?? 'auto',
+    spec.season === undefined ? 1 : spec.season,
+    spec.episode,
+    spec.airDate ?? null,
+    spec.part ?? null,
+    now,
+    now,
+  ).lastInsertRowid;
+}
+
+/** Another source's subscription (models a source ahead of the subscribed one). */
+function addOtherSourceSubscription(dramaId: number, label: string): { sourceId: number; subscriptionId: number } {
+  const sourceId = insertSource(`s6-other-${label}`, `外来源 ${label}`);
+  const now = nowIso();
+  const subscriptionId = run(
+    `INSERT INTO subscriptions
+       (drama_id, source_id, kind, start_episode, schedule_interval_seconds, timezone,
+        enabled, rule_version, created_at, updated_at)
+     VALUES (?, ?, 'primary', 1, 3600, 'Asia/Shanghai', 0, 1, ?, ?)`,
+    dramaId,
+    sourceId,
+    now,
+    now,
+  ).lastInsertRowid;
+  return { sourceId, subscriptionId };
+}
+
+/**
+ * The pre-S6 assembly, verbatim: what `catalog.computeDramaCoverage`,
+ * `catalog.getDramaDetail` and `catalog.recomputeCoverage` used to pass.
+ */
+function legacyCoverage(dramaId: number, season?: number | null): CoverageDTO {
+  const drama = get<{ total_episodes: number | null }>(
+    'SELECT total_episodes FROM dramas WHERE id = ?',
+    dramaId,
+  );
+  const subscription = get<{ start_episode: number | null }>(
+    `SELECT start_episode FROM subscriptions
+      WHERE drama_id = ? AND kind = 'primary' ORDER BY id ASC LIMIT 1`,
+    dramaId,
+  );
+  const boundary = deriveAiredBoundary(dramaId);
+  return computeCoverage({
+    dramaId,
+    totalEpisodes: drama?.total_episodes ?? null,
+    startEpisode: subscription?.start_episode ?? null,
+    season: season ?? null,
+    downloadableEpisodes: queryDownloadableEpisodes(dramaId, season ?? null),
+    airedBoundary: boundary.boundary.boundary,
+    airedBoundarySource: boundary.boundary.source,
+    observedMaxEpisode: boundary.observedMaxEpisode,
+    crossObservedMaxEpisode: boundary.crossObservedMaxEpisode,
+  });
+}
+
+function episodes(items: CoverageDTO['missing']): number[] {
+  return items.map((item) => item.episode);
+}
+
+/* ------------------------------------------------------------------ */
+/* 1) tv: one algorithm for "missing", identical to the old assembly   */
+/* ------------------------------------------------------------------ */
+
+test('tv：coverageFor 与旧装配逐字段一致；missing 行不算可用（ADR-0007）', async () => {
+  const scene = await createScene();
+  try {
+    const { dramaId, subscriptionId } = scene.addDrama({ title: 'S6 剧', totalEpisodes: 12 });
+    const episodeIds = new Map<number, number>();
+    for (let episode = 1; episode <= 8; episode += 1) {
+      episodeIds.set(episode, addEpisode(dramaId, episode));
+      addCandidate(dramaId, subscriptionId, scene.sourceId, { episode });
+    }
+    addMedia(dramaId, episodeIds.get(1)!, { verifyState: 'verified' });
+    addMedia(dramaId, episodeIds.get(2)!, { verifyState: 'verified' });
+    // ADR-0007: a `missing` row is audit evidence, not "已入库".
+    addMedia(dramaId, episodeIds.get(3)!, { verifyState: 'missing' });
+
+    const coverage = coverageFor(dramaId);
+    assert.deepEqual(coverage, legacyCoverage(dramaId), 'coverageFor 必须与旧装配逐字段一致');
+    assert.equal(coverage.knownAiredEpisode, 8);
+    assert.equal(coverage.airedBoundarySource, 'observed');
+    assert.equal(coverage.observedMaxEpisode, 8);
+    assert.equal(coverage.have, 2);
+    assert.equal(coverage.missingTotal, 6);
+    assert.deepEqual(episodes(coverage.missing), [3, 4, 5, 6, 7, 8]);
+    assert.equal(coverage.downloadableMissingCount, 6);
+    assert.equal(coverage.unlocatedMissingCount, 0);
+    assert.equal(coverage.upcomingCount, 4);
+    assert.deepEqual(episodes(coverage.upcoming), [9, 10, 11, 12]);
+    assert.equal(coverage.completedAutoDetected, false);
+    assert.equal(coverage.mode, 'episode');
+
+    // Explicit season is passed through, not re-derived by the caller.
+    assert.deepEqual(coverageFor(dramaId, 1), legacyCoverage(dramaId, 1));
+    assert.equal(coverageFor(dramaId, 1).season, 1);
+  } finally {
+    await scene.close();
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* 2) aired boundary: manual / auto_completed / completed              */
+/* ------------------------------------------------------------------ */
+
+test('aired boundary：manual / auto_completed / completed 三种来源都由 coverageFor 自己算', async () => {
+  const scene = await createScene();
+  try {
+    // manual: `aired_episodes` wins over the observed max.
+    const manual = scene.addDrama({ title: 'S6 人工边界', totalEpisodes: 12 });
+    for (let episode = 1; episode <= 8; episode += 1) {
+      addEpisode(manual.dramaId, episode);
+      addCandidate(manual.dramaId, manual.subscriptionId, scene.sourceId, { episode });
+    }
+    run('UPDATE dramas SET aired_episodes = 5 WHERE id = ?', manual.dramaId);
+    const manualCoverage = coverageFor(manual.dramaId);
+    assert.deepEqual(manualCoverage, legacyCoverage(manual.dramaId));
+    assert.equal(manualCoverage.knownAiredEpisode, 5);
+    assert.equal(manualCoverage.airedBoundarySource, 'manual');
+    assert.deepEqual(episodes(manualCoverage.upcoming), [6, 7, 8, 9, 10, 11, 12]);
+
+    // auto_completed: observed max reaches `total_episodes`.
+    const auto = scene.addDrama({ title: 'S6 自动完结', totalEpisodes: 8 });
+    for (let episode = 1; episode <= 8; episode += 1) {
+      addEpisode(auto.dramaId, episode);
+      addCandidate(auto.dramaId, auto.subscriptionId, scene.sourceId, { episode });
+    }
+    const autoCoverage = coverageFor(auto.dramaId);
+    assert.deepEqual(autoCoverage, legacyCoverage(auto.dramaId));
+    assert.equal(autoCoverage.airedBoundarySource, 'auto_completed');
+    assert.equal(autoCoverage.knownAiredEpisode, 8);
+    assert.equal(autoCoverage.completedAutoDetected, true);
+    assert.equal(autoCoverage.upcomingCount, 0);
+    // The read path derives, it never persists.
+    assert.equal(
+      get<{ status: string }>('SELECT status FROM dramas WHERE id = ?', auto.dramaId)?.status,
+      'watching',
+    );
+
+    // completed: a manual completion keeps `total` as the boundary.
+    const done = scene.addDrama({
+      title: 'S6 人工完结',
+      totalEpisodes: 8,
+      status: 'completed',
+    });
+    for (let episode = 1; episode <= 4; episode += 1) addEpisode(done.dramaId, episode);
+    const doneCoverage = coverageFor(done.dramaId);
+    assert.deepEqual(doneCoverage, legacyCoverage(done.dramaId));
+    assert.equal(doneCoverage.airedBoundarySource, 'completed');
+    assert.equal(doneCoverage.knownAiredEpisode, 8);
+    assert.equal(doneCoverage.completedAutoDetected, false);
+  } finally {
+    await scene.close();
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* 3) cross-source observation marker                                  */
+/* ------------------------------------------------------------------ */
+
+test('cross_observed：外来源领先时 coverageFor 自己算标记与边界', async () => {
+  const scene = await createScene();
+  try {
+    const { dramaId, subscriptionId } = scene.addDrama({ title: 'S6 跨来源', totalEpisodes: 40 });
+    for (let episode = 1; episode <= 8; episode += 1) {
+      addEpisode(dramaId, episode);
+      addCandidate(dramaId, subscriptionId, scene.sourceId, { episode });
+    }
+    const other = addOtherSourceSubscription(dramaId, 'ahead');
+    addCandidate(dramaId, other.subscriptionId, other.sourceId, { episode: 2 });
+    // First pass: cross evidence (2) is below the owned max (8) → still observed.
+    const below = coverageFor(dramaId);
+    assert.deepEqual(below, legacyCoverage(dramaId));
+    assert.equal(below.airedBoundarySource, 'observed');
+    assert.equal(below.crossObservedMaxEpisode, 2);
+
+    addCandidate(dramaId, other.subscriptionId, other.sourceId, { episode: 9 });
+    const ahead = coverageFor(dramaId);
+    assert.deepEqual(ahead, legacyCoverage(dramaId));
+    assert.equal(ahead.airedBoundarySource, 'cross_observed');
+    assert.equal(ahead.knownAiredEpisode, 9);
+    assert.equal(ahead.crossObservedMaxEpisode, 9);
+    assert.equal(ahead.observedMaxEpisode, 9);
+    assert.ok(!ahead.upcoming.some((ref) => ref.episode === 9), JSON.stringify(ahead.upcoming));
+  } finally {
+    await scene.close();
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* 4) variety: date units                                             */
+/* ------------------------------------------------------------------ */
+
+test('variety 日期单元：mode=date，observed/missing/downloadable/archived 都由 coverageFor 算', async () => {
+  const scene = await createScene();
+  try {
+    const { dramaId, subscriptionId } = scene.addDrama({
+      title: 'S6 综艺',
+      totalEpisodes: null,
+      mediaType: 'variety',
+      varietyFormat: 'date',
+    });
+    const up = { airDate: '2026-11-05', part: 1 };
+    const down = { airDate: '2026-11-05', part: 2 };
+    const whole = { airDate: '2026-11-06', part: null };
+    const upEpisode = addEpisode(dramaId, dateEpisodeKey(up.airDate, up.part), up);
+    addEpisode(dramaId, dateEpisodeKey(down.airDate, down.part), down);
+    addEpisode(dramaId, dateEpisodeKey(whole.airDate, whole.part), whole);
+    for (const unit of [up, down, whole]) {
+      addCandidate(dramaId, subscriptionId, scene.sourceId, {
+        episode: dateEpisodeKey(unit.airDate, unit.part ?? null),
+        airDate: unit.airDate,
+        part: unit.part,
+      });
+    }
+    addMedia(dramaId, upEpisode, { verifyState: 'verified' });
+
+    const coverage = coverageFor(dramaId);
+    assert.deepEqual(coverage, legacyCoverage(dramaId), '日期模式也必须逐字段一致');
+    const upLabel = formatAirDateLabel(up.airDate, up.part);
+    const downLabel = formatAirDateLabel(down.airDate, down.part);
+    const wholeLabel = formatAirDateLabel(whole.airDate, whole.part);
+    assert.equal(coverage.mode, 'date');
+    assert.equal(coverage.mediaType, 'variety');
+    assert.equal(coverage.special, null);
+    assert.equal(coverage.knownAiredEpisode, 0);
+    assert.equal(coverage.airedBoundarySource, 'observed');
+    assert.deepEqual(coverage.observedDates, [upLabel, downLabel, wholeLabel]);
+    assert.deepEqual(coverage.archivedDates, [upLabel]);
+    assert.deepEqual(coverage.missingDates, [downLabel, wholeLabel]);
+    assert.deepEqual(coverage.downloadableMissingDates, [downLabel, wholeLabel]);
+    assert.equal(coverage.have, 1);
+    assert.equal(coverage.total, 3);
+    assert.equal(coverage.missingTotal, 2);
+    assert.deepEqual(coverage.upcoming, []);
+  } finally {
+    await scene.close();
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* 5) movie: usable media = completed (ADR-0006), `missing` is not     */
+/* ------------------------------------------------------------------ */
+
+test('电影：有可用媒体即完结；只有 missing 行不算（ADR-0006/0007）', async () => {
+  const scene = await createScene();
+  try {
+    const { dramaId } = scene.addDrama({
+      title: 'S6 电影',
+      totalEpisodes: null,
+      mediaType: 'movie',
+    });
+    const anchor = addEpisode(dramaId, 1, { season: 1 });
+    addMedia(dramaId, anchor, { verifyState: 'missing' });
+
+    const before = coverageFor(dramaId);
+    assert.deepEqual(before, legacyCoverage(dramaId));
+    assert.equal(before.special, 'movie');
+    assert.equal(before.mediaType, 'movie');
+    assert.equal(before.completedAutoDetected, false, 'only a missing row must not complete the movie');
+    assert.equal(before.airedBoundarySource, 'observed');
+    assert.equal(before.knownAiredEpisode, 0);
+    assert.deepEqual(before.missing, []);
+    assert.deepEqual(before.upcoming, []);
+
+    addMedia(dramaId, anchor, { verifyState: 'verified' });
+    const after = coverageFor(dramaId);
+    assert.deepEqual(after, legacyCoverage(dramaId));
+    assert.equal(after.completedAutoDetected, true, 'a usable media row completes the movie');
+    assert.equal(after.airedBoundarySource, 'auto_completed');
+    // Movie coverage has no episode semantics: the boundary anchor is the
+    // archived resource, so the episode counters stay zero (unchanged).
+    assert.equal(after.knownAiredEpisode, 0);
+    assert.deepEqual(after.missing, []);
+    assert.deepEqual(after.upcoming, []);
+  } finally {
+    await scene.close();
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* 6) no caller assembles a CoverageInput any more                     */
+/* ------------------------------------------------------------------ */
+
+test('调用点不再拼装 CoverageInput：catalog/scheduler/archive/scan-run 只调 coverageFor', () => {
+  const modules = ['catalog.ts', 'scheduler.ts', 'archive.ts', 'scan-run.ts'];
+  for (const module of modules) {
+    const source = readFileSync(new URL(`../src/services/${module}`, import.meta.url), 'utf8');
+    assert.equal(
+      /(?<![A-Za-z_])computeCoverage\s*\(/.test(source),
+      false,
+      `${module} 不得直接调用 computeCoverage`,
+    );
+    // The two fields the old assembly had to pre-compute and hand in.
+    for (const field of ['archivedEpisodes', 'downloadableEpisodes']) {
+      assert.equal(
+        source.includes(field),
+        false,
+        `${module} 不得再拼装 CoverageInput 字段 ${field}`,
+      );
+    }
+  }
+  for (const module of ['catalog.ts', 'archive.ts', 'scan-run.ts']) {
+    const source = readFileSync(new URL(`../src/services/${module}`, import.meta.url), 'utf8');
+    assert.ok(source.includes('coverageFor('), `${module} 应通过 coverageFor 取覆盖`);
+  }
+});
