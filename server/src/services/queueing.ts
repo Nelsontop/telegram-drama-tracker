@@ -12,9 +12,11 @@
  *    subscription. It never writes a task (no retry, no retire).
  *  - `queueUnit()` is THE decision for one unit: availability, candidate pick,
  *    size floor, aired boundary, idempotency key, liveness, `ensureEpisode` +
- *    `createTask`, and the retry/retire policy for existing tasks. Routes and
- *    the scheduler call it and only translate the outcome (HTTP status/message,
- *    gap event, scan counter) — none of them re-implements a gate.
+ *    `createTask`, and the retry/retire policy for existing tasks. The policy's
+ *    mechanics are `task-queue.rebuildOrEscalate` / `retireExhausted`; this module
+ *    only turns their answer into `retried` / `retired` / `live` / `duplicate`.
+ *    Routes and the scheduler call it and only translate the outcome (HTTP
+ *    status/message, gap event, scan counter) — none of them re-implements a gate.
  *  - `requestUnits()` is `queueUnit()` in a loop over a scan's gap list (same
  *    `QueueOutcome` shape: `created`/`taskIds`/`retried`/`retired`/`blocked`/
  *    `units`).
@@ -37,10 +39,7 @@
  *    below-floor fallback and the candidate-scoped idempotency key.
  */
 
-import { rmSync } from 'node:fs';
-import path from 'node:path';
-import { all, get, run, transaction } from '../db/index.ts';
-import { recordEvent } from '../events.ts';
+import { all, get, run } from '../db/index.ts';
 import { normalizeSegmentIndex } from './archive.ts';
 import { subscriptionFallbackEpisodes } from './catalog.ts';
 import {
@@ -56,7 +55,6 @@ import {
   type DramaRow,
 } from './download.ts';
 import { compareCandidatesByPreference, normalizeQuality, type Quality } from './matcher.ts';
-import { getSettings } from './settings.ts';
 import {
   isSizeBlockedCandidate,
   pickSizeBlockedCandidateForEpisode,
@@ -64,13 +62,16 @@ import {
   sizeFloorBytesForSubscription,
 } from './size-blocked.ts';
 import {
+  REBUILD_HARD_CAP,
   createTask,
   getTaskByIdempotencyKey,
   isRevivableTask,
   isScanRetryableTask,
+  rebuildOrEscalate,
+  retireExhausted,
   retryTask,
   taskToDto,
-  transitionTask,
+  type RetirementInfo,
   type TaskDTO,
   type TaskRow,
 } from './task-queue.ts';
@@ -184,14 +185,6 @@ export interface QueueSubscription {
   allow_small_files: number;
 }
 
-export interface RetirementInfo {
-  task: TaskRow;
-  candidate: CandidateRow | undefined;
-  season: number | null;
-  episode: number | null;
-  now: Date;
-}
-
 export interface QueueOptions {
   mode?: QueueMode;
   now?: Date;
@@ -263,168 +256,12 @@ function resolveOptions(options: QueueOptions): ResolvedOptions {
 /* ------------------------------------------------ task policy (retry/retire) */
 
 /**
- * Package 1 (robustness review 风险 2): failed tasks must not permanently block
- * automatic rebuilding. Each rebuild is scheduled with exponential backoff; once
- * the budget is exhausted the task leaves the automatic loop and becomes
- * `awaiting_manual` (distinct from `needs_review`, which stays archive-conflict).
+ * This module owns the *decision* (retried / retired / live / duplicate); the
+ * mechanics it delegates to are `task-queue.rebuildOrEscalate` (backoff, hard cap,
+ * escalation) and `task-queue.retireExhausted` (delete row, tombstone candidate,
+ * drop staging). Keeping the verbs with the states they manipulate means the
+ * retirement budget has exactly one owner.
  */
-export const SCHEDULER_REBUILD_BACKOFF_MS = [10 * 60_000, 60 * 60_000, 6 * 60 * 60_000] as const;
-export const SCHEDULER_REBUILD_HARD_CAP = SCHEDULER_REBUILD_BACKOFF_MS.length;
-
-/** Candidate reason written when an exhausted task's auto candidate is retired. */
-export const RETIRED_CANDIDATE_REASON = '自动重试 3 次仍失败，已停用该候选（等待新的候选/来源）';
-
-function taskEpisodeRef(task: TaskRow): { season: number | null; episode: number | null } {
-  if (task.episode_id === null) return { season: null, episode: null };
-  const row = get<{ season_number: number; episode_number: number }>(
-    'SELECT season_number, episode_number FROM episodes WHERE id = ?',
-    task.episode_id,
-  );
-  return row
-    ? { season: Number(row.season_number), episode: Number(row.episode_number) }
-    : { season: null, episode: null };
-}
-
-/**
- * Retire a task whose scheduler rebuild budget is exhausted.
- *
- * User policy (2026-10-29): an automatically-managed task that failed more than
- * `SCHEDULER_REBUILD_HARD_CAP` times is deleted so it can never block the
- * episode forever, and the candidate that fed it is disabled so the next scan
- * does not immediately rebuild the same bad attachment.
- *
- * Human decisions win: a candidate the operator confirmed (`review_state` other
- * than `auto`) is never disabled and the task keeps the `awaiting_manual` path.
- * Returns `true` when the task was retired.
- */
-export function retireExhaustedTask(
-  task: TaskRow,
-  now: Date,
-  onRetired?: (info: RetirementInfo) => void,
-): boolean {
-  const candidate =
-    task.candidate_id === null
-      ? undefined
-      : get<CandidateRow>('SELECT * FROM candidates WHERE id = ?', task.candidate_id);
-  if (candidate && candidate.review_state !== 'auto') return false;
-  const ref = taskEpisodeRef(task);
-  const rebuilds = task.scheduler_rebuilds ?? 0;
-  const deleted = transaction(() => {
-    if (candidate) {
-      run(
-        `UPDATE candidates
-            SET verdict = 'excluded', review_state = 'rejected', reason = ?, updated_at = ?
-          WHERE id = ? AND review_state = 'auto'`,
-        RETIRED_CANDIDATE_REASON,
-        now.toISOString(),
-        candidate.id,
-      );
-    }
-    return run('DELETE FROM download_tasks WHERE id = ? AND state = ?', task.id, task.state);
-  });
-  if (deleted.changes !== 1) return false;
-  // The staging directory belongs to the task; its removal is best-effort (an
-  // operator may have mounted it read-only) and must never fail the scan.
-  try {
-    rmSync(path.join(getSettings().downloadsDir, `task-${task.id}`), {
-      recursive: true,
-      force: true,
-    });
-  } catch {
-    /* best effort */
-  }
-  recordEvent({
-    category: 'task.retired',
-    severity: 'warning',
-    refType: 'task',
-    refId: task.id,
-    message: candidate
-      ? `任务 #${task.id} 自动重试 ${rebuilds} 次仍失败，已自动删除并停用候选（等待新的候选/来源）`
-      : `任务 #${task.id} 自动重试 ${rebuilds} 次仍失败，已自动删除（无候选，等待新的候选/来源）`,
-    data: {
-      taskId: task.id,
-      dramaId: task.drama_id,
-      season: ref.season,
-      episode: ref.episode,
-      rebuilds,
-      candidateId: candidate?.id ?? null,
-      candidateRetired: candidate !== undefined,
-    },
-  });
-  // Per-episode fallback (migration 015): a retired TV episode is retried from
-  // other configured sources; the primary subscription stays untouched.
-  onRetired?.({ task, candidate, season: ref.season, episode: ref.episode, now });
-  return true;
-}
-
-/**
- * Re-queue one `failed` task with backoff, or escalate it to `awaiting_manual`
- * once the rebuild budget is exhausted. An exhausted task with an auto candidate
- * is retired instead (see `retireExhaustedTask`); one with a human-confirmed
- * candidate is intentionally left in manual handling.
- */
-export function rebuildFailedTaskOrEscalate(
-  task: TaskRow,
-  now: Date,
-  onRetired?: (info: RetirementInfo) => void,
-): void {
-  // `failed` and `needs_review(media_invalid)` are safe to rebuild: the staged
-  // bytes are gone/useless. Other review codes stay out of the automatic loop.
-  if (!isScanRetryableTask(task)) return;
-  const rebuilds = task.scheduler_rebuilds ?? 0;
-  if (rebuilds >= SCHEDULER_REBUILD_HARD_CAP) {
-    if (retireExhaustedTask(task, now, onRetired)) return;
-    const ref = taskEpisodeRef(task);
-    const row = transitionTask(task, {
-      state: 'awaiting_manual',
-      nextRetryAt: null,
-      leaseOwner: null,
-      leaseExpiresAt: null,
-    });
-    if (!row) return;
-    recordEvent({
-      category: 'task.awaiting_manual',
-      severity: 'warning',
-      refType: 'task',
-      refId: task.id,
-      message: `任务 #${task.id} 自动重建次数用尽（${rebuilds} 次），转人工处理`,
-      data: {
-        taskId: task.id,
-        dramaId: task.drama_id,
-        season: ref.season,
-        episode: ref.episode,
-        attempts: row.attempts,
-        rebuilds,
-      },
-    });
-    return;
-  }
-  const delayMs = SCHEDULER_REBUILD_BACKOFF_MS[rebuilds] as number;
-  const nextRetryAt = new Date(now.getTime() + delayMs).toISOString();
-  const row = transitionTask(task, {
-    state: 'retry_scheduled',
-    nextRetryAt,
-    // A rebuild gets a fresh per-attempt failure budget; the rebuild counter is
-    // the outer hard cap. The previous attempt's error no longer applies.
-    errorCode: null,
-    errorMessage: null,
-    hardFailures: 0,
-    networkRetries: 0,
-    recoveryRetries: 0,
-    schedulerRebuilds: rebuilds + 1,
-    leaseOwner: null,
-    leaseExpiresAt: null,
-  });
-  if (!row) return;
-  recordEvent({
-    category: 'scheduler',
-    severity: 'warning',
-    refType: 'task',
-    refId: task.id,
-    message: `任务 #${task.id} 失败后自动重建（第 ${rebuilds + 1}/${SCHEDULER_REBUILD_HARD_CAP} 次），计划于 ${nextRetryAt} 重试`,
-    data: { taskId: task.id, rebuilds: rebuilds + 1 },
-  });
-}
 
 /* ------------------------------------------------------- unit read helpers */
 
@@ -889,11 +726,13 @@ function resolveExistingTask(input: {
       }
       return { status: 'duplicate', taskId: existing.id };
     }
-    rebuildFailedTaskOrEscalate(existing, options.now, options.onRetired);
-    const after = get<{ id: number }>('SELECT id FROM download_tasks WHERE id = ?', existing.id);
-    return after
-      ? { status: 'retried', taskId: existing.id }
-      : { status: 'retired', taskId: existing.id };
+    // `rebuildOrEscalate` answers with the branch it took: a retirement deletes
+    // the row, every other outcome leaves it in the automatic/manual loop.
+    const outcome = rebuildOrEscalate(existing, options.now, options.onRetired);
+    return {
+      status: outcome === 'retired' ? 'retired' : 'retried',
+      taskId: existing.id,
+    };
   }
   // Legacy cleanup (plan §3.2): liveness counts `awaiting_manual` as live, so an
   // exhausted legacy task would keep the episode tracked forever. Retire it once
@@ -905,9 +744,9 @@ function resolveExistingTask(input: {
     !options.revive &&
     options.retry !== 'none' &&
     existing?.state === 'awaiting_manual' &&
-    (existing.scheduler_rebuilds ?? 0) >= SCHEDULER_REBUILD_HARD_CAP
+    (existing.scheduler_rebuilds ?? 0) >= REBUILD_HARD_CAP
   ) {
-    const retired = retireExhaustedTask(existing, options.now, options.onRetired);
+    const retired = retireExhausted(existing, options.now, options.onRetired);
     return retired
       ? { status: 'retired', taskId: existing.id }
       : { status: 'duplicate', taskId: existing.id, task: existing };
@@ -920,7 +759,7 @@ function resolveExistingTask(input: {
     // `failed` is retryable now; every other state (queued/downloading/...)
     // already represents a tracked episode.
     if (!options.revive && options.retry !== 'none') {
-      rebuildFailedTaskOrEscalate(existing, options.now, options.onRetired);
+      rebuildOrEscalate(existing, options.now, options.onRetired);
     }
     return { status: 'duplicate', taskId: existing.id, task: existing };
   }

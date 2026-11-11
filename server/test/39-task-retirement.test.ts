@@ -27,14 +27,19 @@ import { test } from 'node:test';
 import { getDb } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
 import { replaceSubscriptionKeywords } from '../src/services/catalog.ts';
+import { ensureEpisode } from '../src/services/download.ts';
 import { maybeRunDailyReconcile } from '../src/services/reconcile.ts';
-import {
-  RETIRED_CANDIDATE_REASON,
-  SCHEDULER_REBUILD_BACKOFF_MS,
-  SCHEDULER_REBUILD_HARD_CAP,
-  tickScheduler,
-} from '../src/services/scheduler.ts';
+import { tickScheduler } from '../src/services/scheduler.ts';
 import { updateSettings } from '../src/services/settings.ts';
+import {
+  REBUILD_BACKOFF_MS,
+  REBUILD_HARD_CAP,
+  RETIRED_CANDIDATE_REASON,
+  createTask,
+  rebuildOrEscalate,
+  retireExhausted,
+  type TaskRow,
+} from '../src/services/task-queue.ts';
 import {
   createTestApp,
   makeMp4,
@@ -268,7 +273,7 @@ test('退休: failed 达上限 + auto 候选 → 删除任务/停用候选/清�
       .run(task.id, nowIso());
     assert.equal(existsSync(staging), true);
 
-    failTask(task.id, SCHEDULER_REBUILD_HARD_CAP);
+    failTask(task.id, REBUILD_HARD_CAP);
     const scanAt = new Date(base.getTime() + 60_000);
     scene.setNextRun(subscriptionId, new Date(scanAt.getTime() - 60_000));
     await scene.tick(scanAt);
@@ -336,7 +341,7 @@ test('退休: 同集不同 attachment_key 的新候选仍可建任务', async ()
     const task = taskRow(dramaId);
     assert.ok(task);
 
-    failTask(task.id, SCHEDULER_REBUILD_HARD_CAP);
+    failTask(task.id, REBUILD_HARD_CAP);
     const scanAt = new Date(base.getTime() + 60_000);
     scene.setNextRun(subscriptionId, new Date(scanAt.getTime() - 60_000));
     await scene.tick(scanAt);
@@ -386,7 +391,7 @@ test('退休: 重建次数未达上限仍按 10m/1h/6h 退避重建', async () =
     assert.equal(rebuilt.hard_failures, 0, 'a rebuild gets a fresh failure budget');
     assert.equal(
       rebuilt.next_retry_at,
-      new Date(scanAt.getTime() + SCHEDULER_REBUILD_BACKOFF_MS[0]!).toISOString(),
+      new Date(scanAt.getTime() + REBUILD_BACKOFF_MS[0]!).toISOString(),
       'first backoff is 10 minutes',
     );
     assert.equal(candidateRow(subscriptionId)?.review_state, 'auto', 'candidate stays usable');
@@ -411,7 +416,7 @@ test('退休: 人工 confirmed 候选达上限仍转 awaiting_manual，不自动
     getDb()
       .prepare("UPDATE candidates SET review_state = 'confirmed' WHERE id = ?")
       .run(candidate.id);
-    failTask(task.id, SCHEDULER_REBUILD_HARD_CAP);
+    failTask(task.id, REBUILD_HARD_CAP);
     const scanAt = new Date(base.getTime() + 60_000);
     scene.setNextRun(subscriptionId, new Date(scanAt.getTime() - 60_000));
     await scene.tick(scanAt);
@@ -419,7 +424,7 @@ test('退休: 人工 confirmed 候选达上限仍转 awaiting_manual，不自动
     const manual = taskRow(dramaId);
     assert.ok(manual, 'a human-confirmed candidate is never auto-retired');
     assert.equal(manual.state, 'awaiting_manual');
-    assert.equal(manual.scheduler_rebuilds, SCHEDULER_REBUILD_HARD_CAP);
+    assert.equal(manual.scheduler_rebuilds, REBUILD_HARD_CAP);
     const candidateAfter = candidateRow(subscriptionId);
     assert.equal(candidateAfter?.review_state, 'confirmed');
     assert.equal(candidateAfter?.verdict, 'matched');
@@ -463,7 +468,7 @@ test('退休: 存量 awaiting_manual 达上限时 auto 候选清理，confirmed 
               SET state = 'awaiting_manual', scheduler_rebuilds = ?, next_retry_at = NULL, updated_at = ?
             WHERE id = ?`,
         )
-        .run(SCHEDULER_REBUILD_HARD_CAP, nowIso(), taskId);
+        .run(REBUILD_HARD_CAP, nowIso(), taskId);
     };
     markAwaitingManual(taskA.id);
     markAwaitingManual(taskB.id);
@@ -513,7 +518,7 @@ test('退休: 无候选任务达上限 → 删除任务并记录事件，不改�
                 hard_failures = max_attempts, next_retry_at = NULL, updated_at = ?
           WHERE id = ?`,
       )
-      .run(SCHEDULER_REBUILD_HARD_CAP, nowIso(), task.id);
+      .run(REBUILD_HARD_CAP, nowIso(), task.id);
 
     const scanAt = new Date(base.getTime() + 60_000);
     scene.setNextRun(subscriptionId, new Date(scanAt.getTime() - 60_000));
@@ -551,7 +556,7 @@ test('退休: 每日对账不复活已退休候选；同集新 attachment_key �
     assert.ok(task);
 
     // Retire the task: the auto candidate becomes a rejected tombstone.
-    failTask(task.id, SCHEDULER_REBUILD_HARD_CAP);
+    failTask(task.id, REBUILD_HARD_CAP);
     const scanAt = new Date(base.getTime() + 60_000);
     scene.setNextRun(subscriptionId, new Date(scanAt.getTime() - 60_000));
     await scene.tick(scanAt);
@@ -599,6 +604,199 @@ test('退休: 每日对账不复活已退休候选；同集新 attachment_key �
     assert.ok(newCandidate, 'the new attachment must be ingested as a fresh candidate');
     assert.equal(newCandidate.review_state, 'auto');
     assert.equal(rebuilt.candidate_id, newCandidate.id);
+  } finally {
+    await scene.close();
+  }
+});
+
+/* ------------------------------- retirement / rebuild verbs (task-queue) */
+
+/** Fresh row: the verbs transition on the current generation. */
+function fullTask(taskId: number): TaskRow {
+  const task = row<TaskRow>('SELECT * FROM download_tasks WHERE id = ?', taskId);
+  assert.ok(task, `task ${taskId} must exist`);
+  return task;
+}
+
+function candidateById(candidateId: number): CandidateSubset | undefined {
+  return row<CandidateSubset>(
+    'SELECT id, verdict, review_state, reason FROM candidates WHERE id = ?',
+    candidateId,
+  );
+}
+
+test('退休动词: retireExhausted 删行 + 墓碑候选 + 清理暂存，onRetired 恰好一次', async () => {
+  const scene = await createScene([episodeMessage('v1', '动词剧', 1)]);
+  try {
+    const { dramaId, subscriptionId } = scene.addDrama('动词剧');
+    const base = new Date('2026-10-29T00:00:00.000Z');
+    scene.setNextRun(subscriptionId, new Date(base.getTime() - 60_000));
+    await scene.tick(base);
+    const scanned = taskRow(dramaId);
+    assert.ok(scanned);
+    const candidate = candidateRow(subscriptionId);
+    assert.ok(candidate);
+    failTask(scanned.id, REBUILD_HARD_CAP);
+
+    const staging = path.join(scene.t.downloadsDir, `task-${scanned.id}`);
+    await mkdir(path.join(staging, 'attempt-1'), { recursive: true });
+    await writeFile(path.join(staging, 'attempt-1', 'payload.tmp'), 'partial payload');
+    assert.equal(existsSync(staging), true);
+
+    const stale = fullTask(scanned.id);
+    const now = new Date('2026-10-29T01:00:00.000Z');
+    const hook: {
+      taskId: number;
+      season: number | null;
+      episode: number | null;
+      candidateId: number | null;
+      now: Date;
+    }[] = [];
+    const retired = retireExhausted(stale, now, (info) => {
+      hook.push({
+        taskId: info.task.id,
+        season: info.season,
+        episode: info.episode,
+        candidateId: info.candidate?.id ?? null,
+        now: info.now,
+      });
+    });
+
+    assert.equal(retired, true);
+    assert.equal(
+      count('SELECT COUNT(*) AS n FROM download_tasks WHERE id = ?', scanned.id),
+      0,
+      'the retired row is deleted',
+    );
+    assert.equal(existsSync(staging), false, 'the staging directory is removed');
+    const tombstone = candidateById(candidate.id);
+    assert.equal(tombstone?.verdict, 'excluded');
+    assert.equal(tombstone?.review_state, 'rejected');
+    assert.equal(tombstone?.reason, RETIRED_CANDIDATE_REASON);
+    assert.deepEqual(hook, [
+      { taskId: scanned.id, season: 1, episode: 1, candidateId: candidate.id, now },
+    ]);
+
+    // An already-deleted row is not retired twice and fires no side effect.
+    assert.equal(
+      retireExhausted(stale, now, () => {
+        throw new Error('onRetired must not fire for an already-gone row');
+      }),
+      false,
+    );
+  } finally {
+    await scene.close();
+  }
+});
+
+test('重建动词: rebuildOrEscalate 返回 rebuild / escalate / retired / skipped', async () => {
+  const scene = await createScene([]);
+  try {
+    const { dramaId, subscriptionId } = scene.addDrama('动词剧');
+    const sourceId = scene.sourceId;
+    const now = new Date('2026-10-29T02:00:00.000Z');
+    let seq = 0;
+    const makeTask = (input: {
+      episode: number;
+      state: string;
+      errorCode?: string | null;
+      rebuilds?: number;
+    }): { taskId: number; candidateId: number } => {
+      seq += 1;
+      const messageKey = `verb-${seq}`;
+      const candidateId = insertCandidate({
+        subscriptionId,
+        sourceId,
+        dramaId,
+        messageKey,
+        attachmentKey: `att-${messageKey}`,
+        episode: input.episode,
+      });
+      const episode = ensureEpisode(dramaId, 1, input.episode);
+      const created = createTask({
+        idempotencyKey: `verb:${dramaId}:${seq}`,
+        candidateId,
+        episodeId: episode.id,
+        dramaId,
+        targetPath: `动词剧/verb-${seq}.mp4`,
+      });
+      getDb()
+        .prepare(
+          `UPDATE download_tasks
+              SET state = ?, error_code = ?, scheduler_rebuilds = ?, updated_at = ?
+            WHERE id = ?`,
+        )
+        .run(input.state, input.errorCode ?? null, input.rebuilds ?? 0, nowIso(), created.task.id);
+      return { taskId: created.task.id, candidateId };
+    };
+
+    // (a) Below the cap: one backoff step of the 10m/1h/6h ladder.
+    const rebuilt = makeTask({ episode: 1, state: 'failed', errorCode: 'attempts_exhausted' });
+    assert.equal(rebuildOrEscalate(fullTask(rebuilt.taskId), now), 'rebuild');
+    const scheduled = fullTask(rebuilt.taskId);
+    assert.equal(scheduled.state, 'retry_scheduled');
+    assert.equal(scheduled.scheduler_rebuilds, 1);
+    assert.equal(scheduled.hard_failures, 0);
+    assert.equal(
+      scheduled.next_retry_at,
+      new Date(now.getTime() + REBUILD_BACKOFF_MS[0]!).toISOString(),
+    );
+    assert.equal(
+      eventRows('scheduler').filter((event) => event.message.includes(`任务 #${rebuilt.taskId} 失败后自动重建`))
+        .length,
+      1,
+    );
+
+    // (b) At the cap with a human-confirmed candidate: no retirement, manual path.
+    const escalated = makeTask({
+      episode: 2,
+      state: 'failed',
+      errorCode: 'attempts_exhausted',
+      rebuilds: REBUILD_HARD_CAP,
+    });
+    getDb()
+      .prepare("UPDATE candidates SET review_state = 'confirmed' WHERE id = ?")
+      .run(escalated.candidateId);
+    assert.equal(rebuildOrEscalate(fullTask(escalated.taskId), now), 'escalate');
+    const escalatedRow = fullTask(escalated.taskId);
+    assert.equal(escalatedRow.state, 'awaiting_manual');
+    assert.equal(escalatedRow.next_retry_at, null);
+    const confirmedCandidate = candidateById(escalated.candidateId);
+    assert.equal(confirmedCandidate?.review_state, 'confirmed', 'human decisions win');
+    assert.equal(confirmedCandidate?.verdict, 'matched');
+    assert.equal(
+      eventRows('task.awaiting_manual').filter((event) =>
+        event.message.includes(`任务 #${escalated.taskId} 自动重建次数用尽`),
+      ).length,
+      1,
+    );
+
+    // (c) At the cap with the auto candidate: the task is retired.
+    const exhausted = makeTask({
+      episode: 3,
+      state: 'failed',
+      errorCode: 'attempts_exhausted',
+      rebuilds: REBUILD_HARD_CAP,
+    });
+    assert.equal(rebuildOrEscalate(fullTask(exhausted.taskId), now), 'retired');
+    assert.equal(
+      count('SELECT COUNT(*) AS n FROM download_tasks WHERE id = ?', exhausted.taskId),
+      0,
+    );
+    assert.equal(candidateById(exhausted.candidateId)?.review_state, 'rejected');
+
+    // (d) A review code the scan must not touch: no state write at all.
+    const skipped = makeTask({
+      episode: 4,
+      state: 'needs_review',
+      errorCode: 'archive_conflict',
+    });
+    assert.equal(rebuildOrEscalate(fullTask(skipped.taskId), now), 'skipped');
+    const untouched = fullTask(skipped.taskId);
+    assert.equal(untouched.state, 'needs_review');
+    assert.equal(untouched.error_code, 'archive_conflict');
+    assert.equal(untouched.scheduler_rebuilds, 0);
+    assert.equal(untouched.next_retry_at, null);
   } finally {
     await scene.close();
   }

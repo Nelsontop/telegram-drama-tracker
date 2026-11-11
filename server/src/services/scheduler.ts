@@ -3,7 +3,13 @@ import { recordEvent } from '../events.ts';
 import { nowIso } from '../lib/util.ts';
 import { getAdapter } from '../runtime.ts';
 import { isAdapterError, type WebAdapter, type WebMessage } from '../adapters/types.ts';
-import { isMaintenanceActive, type TaskDTO, type TaskRow } from './task-queue.ts';
+import {
+  isMaintenanceActive,
+  rebuildOrEscalate,
+  type RetirementInfo,
+  type TaskDTO,
+  type TaskRow,
+} from './task-queue.ts';
 import {
   computeCoverage,
   formatAirDateLabel,
@@ -42,11 +48,9 @@ import {
   missingUnits,
   pickBestCandidate,
   pickMovieCandidate,
-  rebuildFailedTaskOrEscalate,
   requestMovie,
   requestUnits,
   type MissingEpisode,
-  type RetirementInfo,
 } from './queueing.ts';
 import {
   cursorState,
@@ -60,9 +64,6 @@ import {
 // Re-exported for existing importers (routes, reconcile, tests). The module that
 // owns these decisions is `./queueing.ts`; nothing here re-implements them.
 export {
-  RETIRED_CANDIDATE_REASON,
-  SCHEDULER_REBUILD_BACKOFF_MS,
-  SCHEDULER_REBUILD_HARD_CAP,
   pickBestCandidate,
   pickMovieCandidate,
   unitTaskIdempotencyKey,
@@ -1767,7 +1768,7 @@ function sweepDisabledFallbackTasks(now: Date): void {
       ORDER BY t.id ASC
       LIMIT 20`,
   );
-  for (const task of rows) rebuildFailedTaskOrEscalate(task, now, advanceFallbackAfterRetire);
+  for (const task of rows) rebuildOrEscalate(task, now, advanceFallbackAfterRetire);
 }
 
 /**

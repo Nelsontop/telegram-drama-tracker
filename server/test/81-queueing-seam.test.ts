@@ -19,13 +19,14 @@
  */
 
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { mkdir, writeFile } from 'node:fs/promises';
+import path from 'node:path';
 import { test } from 'node:test';
 import { all, get, getDb } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
 import { ensureEpisode, type DramaRow } from '../src/services/download.ts';
 import {
-  RETIRED_CANDIDATE_REASON,
-  SCHEDULER_REBUILD_HARD_CAP,
   missingUnits,
   queueUnit,
   requestMovie,
@@ -33,7 +34,16 @@ import {
 } from '../src/services/queueing.ts';
 import { unitTaskIdempotencyKey, type SubscriptionRow } from '../src/services/scheduler.ts';
 import { updateSettings } from '../src/services/settings.ts';
-import type { TaskRow } from '../src/services/task-queue.ts';
+import { listSizeBlockedResources } from '../src/services/size-blocked.ts';
+import {
+  REBUILD_BACKOFF_MS,
+  REBUILD_HARD_CAP,
+  RETIRED_CANDIDATE_REASON,
+  createTask,
+  rebuildOrEscalate,
+  retireExhausted,
+  type TaskRow,
+} from '../src/services/task-queue.ts';
 import { createTestApp, type TestApp } from '../src/testing/harness.ts';
 
 const SMALL_BYTES = 4096;
@@ -489,7 +499,7 @@ test('81: retry(immediate) 与 retire 在 outcome 中可见', async () => {
       .prepare(
         "UPDATE download_tasks SET state = 'awaiting_manual', scheduler_rebuilds = ? WHERE id = ?",
       )
-      .run(SCHEDULER_REBUILD_HARD_CAP, exhausted.id);
+      .run(REBUILD_HARD_CAP, exhausted.id);
 
     const retriedIds: number[] = [];
     const retried = requestUnits(subscription, drama, [{ season: 1, episode: 1 }], {
@@ -541,7 +551,7 @@ test('81: retry:none（对账）不退休耗尽 awaiting_manual 任务，schedul
       .prepare(
         "UPDATE download_tasks SET state = 'awaiting_manual', scheduler_rebuilds = ?, next_retry_at = NULL WHERE id = ?",
       )
-      .run(SCHEDULER_REBUILD_HARD_CAP, task.id);
+      .run(REBUILD_HARD_CAP, task.id);
 
     // Daily reconcile: `retry: 'none'` resolves the row as live/manual and must
     // never delete it or tombstone its candidate.
@@ -555,7 +565,7 @@ test('81: retry:none（对账）不退休耗尽 awaiting_manual 任务，schedul
     const still = get<TaskRow>('SELECT * FROM download_tasks WHERE id = ?', task.id);
     assert.ok(still, 'retry:none must not delete the exhausted row');
     assert.equal(still.state, 'awaiting_manual');
-    assert.equal(still.scheduler_rebuilds, SCHEDULER_REBUILD_HARD_CAP);
+    assert.equal(still.scheduler_rebuilds, REBUILD_HARD_CAP);
     const untouchedCandidate = get<{ review_state: string; verdict: string }>(
       'SELECT review_state, verdict FROM candidates WHERE id = ?',
       candidateId,
@@ -1163,6 +1173,67 @@ test('81: episodeOverride 把钉住的候选排进指定集；缺省时集号不
     );
     assert.equal(taskRows(subscriptionId).length, 2);
   } finally {
+    await scene.close();
+  }
+});
+
+/* --------------------- 10. size-blocked liveness uses the shared vocabulary */
+
+test('81: size-blocked 救护清单与队列同一条 live 规则（needs_review(media_invalid) 不压住）', async () => {
+  const scene = await createScene();
+  try {
+    const { dramaId, subscriptionId, sourceId } = scene.addDrama({ totalEpisodes: 2 });
+    const candidateId = scene.addCandidate({
+      subscriptionId,
+      sourceId,
+      dramaId,
+      episode: 1,
+      sizeBytes: SMALL_BYTES,
+    });
+    updateSettings({ minDownloadSizeMb: 1 });
+
+    const episode = ensureEpisode(dramaId, 1, 1);
+    const created = createTask({
+      idempotencyKey: `size-blocked:${dramaId}:1x1`,
+      candidateId,
+      episodeId: episode.id,
+      dramaId,
+      targetPath: '体积门槛/1x1.mp4',
+    });
+    const setState = (state: string, errorCode: string | null): void => {
+      getDb()
+        .prepare('UPDATE download_tasks SET state = ?, error_code = ? WHERE id = ?')
+        .run(state, errorCode, created.task.id);
+    };
+    const rescues = (): number[] =>
+      listSizeBlockedResources({ dramaId, subscriptionId, airedBoundary: 1 }).map(
+        (resource) => resource.candidateId,
+      );
+
+    // A live task still owns the unit: nothing to rescue.
+    setState('queued', null);
+    assert.deepEqual(rescues(), []);
+
+    // The fix: a scan-retryable row no longer counts as live, so the below-floor
+    // resource is offered again (before it was masked by `state NOT IN (...)`).
+    setState('needs_review', 'media_invalid');
+    assert.deepEqual(rescues(), [candidateId]);
+
+    setState('failed', 'attempts_exhausted');
+    assert.deepEqual(rescues(), [candidateId]);
+
+    // Review codes that need a human are not scan-retryable → still live
+    // (unchanged).
+    setState('needs_review', 'archive_conflict');
+    assert.deepEqual(rescues(), []);
+
+    // `cancelled` is a user decision that does not own the unit either (the scan
+    // may record it again), exactly like `queueing.findLiveTask` — the rescue
+    // stays on offer (unchanged behaviour).
+    setState('cancelled', null);
+    assert.deepEqual(rescues(), [candidateId]);
+  } finally {
+    updateSettings({ minDownloadSizeMb: 0 });
     await scene.close();
   }
 });

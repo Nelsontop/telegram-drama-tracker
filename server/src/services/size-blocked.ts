@@ -14,6 +14,7 @@
 import { all, get } from '../db/index.ts';
 import { minDownloadSizeBytes } from './settings.ts';
 import type { CandidateRow } from './download.ts';
+import { isScanRetryableTask, type TaskState } from './task-queue.ts';
 import { alreadyHave, archivedSegmentsByUnit, unitKey } from './units.ts';
 
 /** Matcher reason fragment for "below the size floor" exclusions. */
@@ -109,26 +110,45 @@ function episodeKey(season: number, episode: number): string {
   return `${season}:${episode}`;
 }
 
-/** Episode keys that already have a live (non failed/cancelled) task. */
-function liveTaskEpisodeKeys(dramaId: number): Set<string> {
-  const rows = all<{ season_number: number; episode_number: number }>(
-    `SELECT e.season_number, e.episode_number
-       FROM download_tasks t
-       JOIN episodes e ON e.id = t.episode_id
-      WHERE t.drama_id = ? AND t.state NOT IN ('failed', 'cancelled')`,
-    dramaId,
-  );
-  return new Set(rows.map((row) => episodeKey(Number(row.season_number), Number(row.episode_number))));
+interface TaskLivenessRow {
+  state: TaskState;
+  error_code: string | null;
 }
 
-function hasLiveMovieTask(dramaId: number): boolean {
-  const row = get<{ id: number }>(
-    `SELECT id FROM download_tasks
-      WHERE drama_id = ? AND state NOT IN ('failed', 'cancelled')
-      LIMIT 1`,
+/**
+ * Episode keys that already have a live task.
+ *
+ * Liveness uses the shared `task-queue.isScanRetryableTask` rule — the same one
+ * `queueing.findLiveTask` applies — instead of a private `state NOT IN (...)`:
+ * a `failed` or `needs_review(media_invalid)` task no longer owns its unit (the
+ * scan may rebuild it), so it must not suppress the rescue offer either.
+ * `cancelled` is a user decision the next scan may queue again, so it never owns
+ * the unit either.
+ */
+function liveTaskEpisodeKeys(dramaId: number): Set<string> {
+  const rows = all<
+    TaskLivenessRow & { season_number: number; episode_number: number }
+  >(
+    `SELECT e.season_number, e.episode_number, t.state, t.error_code
+       FROM download_tasks t
+       JOIN episodes e ON e.id = t.episode_id
+      WHERE t.drama_id = ?`,
     dramaId,
   );
-  return row !== undefined;
+  return new Set(
+    rows
+      .filter((row) => row.state !== 'cancelled' && !isScanRetryableTask(row))
+      .map((row) => episodeKey(Number(row.season_number), Number(row.episode_number))),
+  );
+}
+
+/** Same liveness rule for the single movie unit (no episode ladder). */
+function hasLiveMovieTask(dramaId: number): boolean {
+  const rows = all<TaskLivenessRow>(
+    'SELECT state, error_code FROM download_tasks WHERE drama_id = ?',
+    dramaId,
+  );
+  return rows.some((row) => row.state !== 'cancelled' && !isScanRetryableTask(row));
 }
 
 /** Largest first, then newest row (ISO timestamps compare lexicographically). */

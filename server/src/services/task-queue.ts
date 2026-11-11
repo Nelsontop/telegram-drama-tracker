@@ -1,9 +1,10 @@
 import path from 'node:path';
 import { rmSync } from 'node:fs';
 import { rm, stat } from 'node:fs/promises';
-import { all, get, run } from '../db/index.ts';
+import { all, get, run, transaction } from '../db/index.ts';
 import { publishEvent, recordEvent } from '../events.ts';
 import { nowIso, pathExists, safeUnlink } from '../lib/util.ts';
+import type { CandidateRow } from './download.ts';
 import { getSettings } from './settings.ts';
 
 /**
@@ -645,6 +646,188 @@ export function transitionTask(
     });
   }
   return row;
+}
+
+/* --------------------------------------------- retry / retire lifecycle policy */
+
+/**
+ * A failed task must not permanently block automatic rebuilding. Each rebuild is
+ * scheduled with exponential backoff; once the budget is exhausted the task
+ * leaves the automatic loop and becomes `awaiting_manual` (distinct from
+ * `needs_review`, which stays archive-conflict) or is retired outright.
+ */
+export const REBUILD_BACKOFF_MS = [10 * 60_000, 60 * 60_000, 6 * 60 * 60_000] as const;
+
+/** Number of backoff steps = hard cap of automatic scheduler rebuilds. */
+export const REBUILD_HARD_CAP: number = REBUILD_BACKOFF_MS.length;
+
+/** Candidate reason written when an exhausted task's auto candidate is retired. */
+export const RETIRED_CANDIDATE_REASON = '自动重试 3 次仍失败，已停用该候选（等待新的候选/来源）';
+
+/** Everything a retirement side effect needs (episode identity is resolved here). */
+export interface RetirementInfo {
+  task: TaskRow;
+  candidate: CandidateRow | undefined;
+  season: number | null;
+  episode: number | null;
+  now: Date;
+}
+
+function taskEpisodeRef(task: TaskRow): { season: number | null; episode: number | null } {
+  if (task.episode_id === null) return { season: null, episode: null };
+  const row = get<{ season_number: number; episode_number: number }>(
+    'SELECT season_number, episode_number FROM episodes WHERE id = ?',
+    task.episode_id,
+  );
+  return row
+    ? { season: Number(row.season_number), episode: Number(row.episode_number) }
+    : { season: null, episode: null };
+}
+
+/**
+ * Retire a task whose scheduler rebuild budget is exhausted: delete the row,
+ * tombstone the auto candidate that fed it and drop its staging directory.
+ *
+ * User policy (2026-10-29): an automatically-managed task that failed more than
+ * `REBUILD_HARD_CAP` times is deleted so it can never block the episode forever,
+ * and the candidate that fed it is disabled so the next scan does not immediately
+ * rebuild the same bad attachment.
+ *
+ * Human decisions win: a candidate the operator confirmed (`review_state` other
+ * than `auto`) is never disabled and the task keeps the `awaiting_manual` path.
+ * Returns `true` when the task was retired.
+ */
+export function retireExhausted(
+  task: TaskRow,
+  now: Date,
+  onRetired?: (info: RetirementInfo) => void,
+): boolean {
+  const candidate =
+    task.candidate_id === null
+      ? undefined
+      : get<CandidateRow>('SELECT * FROM candidates WHERE id = ?', task.candidate_id);
+  if (candidate && candidate.review_state !== 'auto') return false;
+  const ref = taskEpisodeRef(task);
+  const rebuilds = task.scheduler_rebuilds ?? 0;
+  const deleted = transaction(() => {
+    if (candidate) {
+      run(
+        `UPDATE candidates
+            SET verdict = 'excluded', review_state = 'rejected', reason = ?, updated_at = ?
+          WHERE id = ? AND review_state = 'auto'`,
+        RETIRED_CANDIDATE_REASON,
+        now.toISOString(),
+        candidate.id,
+      );
+    }
+    return run('DELETE FROM download_tasks WHERE id = ? AND state = ?', task.id, task.state);
+  });
+  if (deleted.changes !== 1) return false;
+  // The staging directory belongs to the task; its removal is best-effort (an
+  // operator may have mounted it read-only) and must never fail the scan.
+  try {
+    rmSync(path.join(getSettings().downloadsDir, `task-${task.id}`), {
+      recursive: true,
+      force: true,
+    });
+  } catch {
+    /* best effort */
+  }
+  recordEvent({
+    category: 'task.retired',
+    severity: 'warning',
+    refType: 'task',
+    refId: task.id,
+    message: candidate
+      ? `任务 #${task.id} 自动重试 ${rebuilds} 次仍失败，已自动删除并停用候选（等待新的候选/来源）`
+      : `任务 #${task.id} 自动重试 ${rebuilds} 次仍失败，已自动删除（无候选，等待新的候选/来源）`,
+    data: {
+      taskId: task.id,
+      dramaId: task.drama_id,
+      season: ref.season,
+      episode: ref.episode,
+      rebuilds,
+      candidateId: candidate?.id ?? null,
+      candidateRetired: candidate !== undefined,
+    },
+  });
+  // Per-episode fallback (migration 015): a retired TV episode is retried from
+  // other configured sources; the primary subscription stays untouched.
+  onRetired?.({ task, candidate, season: ref.season, episode: ref.episode, now });
+  return true;
+}
+
+/** How `rebuildOrEscalate` left the task. */
+export type RebuildOutcome = 'rebuild' | 'escalate' | 'retired' | 'skipped';
+
+/**
+ * Re-queue one `failed` task with backoff, or escalate it to `awaiting_manual`
+ * once the rebuild budget is exhausted. An exhausted task with an auto candidate
+ * is retired instead (see `retireExhausted`); one with a human-confirmed
+ * candidate is intentionally left in manual handling.
+ */
+export function rebuildOrEscalate(
+  task: TaskRow,
+  now: Date,
+  onRetired?: (info: RetirementInfo) => void,
+): RebuildOutcome {
+  // `failed` and `needs_review(media_invalid)` are safe to rebuild: the staged
+  // bytes are gone/useless. Other review codes stay out of the automatic loop.
+  if (!isScanRetryableTask(task)) return 'skipped';
+  const rebuilds = task.scheduler_rebuilds ?? 0;
+  if (rebuilds >= REBUILD_HARD_CAP) {
+    if (retireExhausted(task, now, onRetired)) return 'retired';
+    const ref = taskEpisodeRef(task);
+    const row = transitionTask(task, {
+      state: 'awaiting_manual',
+      nextRetryAt: null,
+      leaseOwner: null,
+      leaseExpiresAt: null,
+    });
+    if (!row) return 'skipped';
+    recordEvent({
+      category: 'task.awaiting_manual',
+      severity: 'warning',
+      refType: 'task',
+      refId: task.id,
+      message: `任务 #${task.id} 自动重建次数用尽（${rebuilds} 次），转人工处理`,
+      data: {
+        taskId: task.id,
+        dramaId: task.drama_id,
+        season: ref.season,
+        episode: ref.episode,
+        attempts: row.attempts,
+        rebuilds,
+      },
+    });
+    return 'escalate';
+  }
+  const delayMs = REBUILD_BACKOFF_MS[rebuilds] as number;
+  const nextRetryAt = new Date(now.getTime() + delayMs).toISOString();
+  const row = transitionTask(task, {
+    state: 'retry_scheduled',
+    nextRetryAt,
+    // A rebuild gets a fresh per-attempt failure budget; the rebuild counter is
+    // the outer hard cap. The previous attempt's error no longer applies.
+    errorCode: null,
+    errorMessage: null,
+    hardFailures: 0,
+    networkRetries: 0,
+    recoveryRetries: 0,
+    schedulerRebuilds: rebuilds + 1,
+    leaseOwner: null,
+    leaseExpiresAt: null,
+  });
+  if (!row) return 'skipped';
+  recordEvent({
+    category: 'scheduler',
+    severity: 'warning',
+    refType: 'task',
+    refId: task.id,
+    message: `任务 #${task.id} 失败后自动重建（第 ${rebuilds + 1}/${REBUILD_HARD_CAP} 次），计划于 ${nextRetryAt} 重试`,
+    data: { taskId: task.id, rebuilds: rebuilds + 1 },
+  });
+  return 'rebuild';
 }
 
 /**

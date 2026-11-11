@@ -25,13 +25,17 @@ import { getDb } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
 import { replaceSubscriptionKeywords } from '../src/services/catalog.ts';
 import { candidateRelativeTargetPath, ensureEpisode } from '../src/services/download.ts';
+import { tickScheduler } from '../src/services/scheduler.ts';
 import {
-  SCHEDULER_REBUILD_BACKOFF_MS,
-  SCHEDULER_REBUILD_HARD_CAP,
-  tickScheduler,
-} from '../src/services/scheduler.ts';
+  REBUILD_BACKOFF_MS,
+  REBUILD_HARD_CAP,
+} from '../src/services/task-queue.ts';
 import { updateSettings } from '../src/services/settings.ts';
-import { createTask, isRevivableTask, isScanRetryableTask } from '../src/services/task-queue.ts';
+import {
+  createTask,
+  isRevivableTask,
+  isScanRetryableTask,
+} from '../src/services/task-queue.ts';
 import {
   createTestApp,
   listFileFacts,
@@ -361,7 +365,7 @@ test('78: needs_review(media_invalid) 定时扫描按 10m 退避重建，同一�
     assert.equal(rebuilt.scheduler_rebuilds, 1);
     assert.equal(
       rebuilt.next_retry_at,
-      new Date(scanAt.getTime() + SCHEDULER_REBUILD_BACKOFF_MS[0]!).toISOString(),
+      new Date(scanAt.getTime() + REBUILD_BACKOFF_MS[0]!).toISOString(),
       'first backoff is 10 minutes',
     );
     assert.equal(rebuilt.error_code, null, 'the previous media error is cleared on rebuild');
@@ -608,7 +612,7 @@ test('78: media_invalid 达重建上限 → 下一次扫描仍按退休策略删
     assert.equal(candidate.review_state, 'auto');
     parkTask(task.id, 'needs_review', {
       errorCode: 'media_invalid',
-      schedulerRebuilds: SCHEDULER_REBUILD_HARD_CAP,
+      schedulerRebuilds: REBUILD_HARD_CAP,
     });
 
     const scanAt = new Date('2026-11-09T00:01:00.000Z');

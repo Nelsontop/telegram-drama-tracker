@@ -10,12 +10,11 @@ import {
   maybeRunDailyReconcile,
   promoteWaitingTasks,
 } from '../src/services/reconcile.ts';
+import { scanSubscriptionNow, tickScheduler } from '../src/services/scheduler.ts';
 import {
-  SCHEDULER_REBUILD_BACKOFF_MS,
-  SCHEDULER_REBUILD_HARD_CAP,
-  scanSubscriptionNow,
-  tickScheduler,
-} from '../src/services/scheduler.ts';
+  REBUILD_BACKOFF_MS,
+  REBUILD_HARD_CAP,
+} from '../src/services/task-queue.ts';
 import {
   createTestApp,
   makeMp4,
@@ -489,7 +488,7 @@ test('包一/风险2: failed 任务按 10m→1h→6h 退避重建，超限转 aw
     };
 
     let expectedNow = base;
-    for (let index = 0; index < SCHEDULER_REBUILD_HARD_CAP; index += 1) {
+    for (let index = 0; index < REBUILD_HARD_CAP; index += 1) {
       failTask();
       expectedNow = new Date(expectedNow.getTime() + 60_000);
       scene.setNextRun(subscriptionId, new Date(expectedNow.getTime() - 60_000));
@@ -512,7 +511,7 @@ test('包一/风险2: failed 任务按 10m→1h→6h 退避重建，超限转 aw
       assert.equal(rebuilt?.hard_failures, 0, 'rebuild gets a fresh failure budget');
       assert.equal(
         rebuilt?.next_retry_at,
-        new Date(expectedNow.getTime() + SCHEDULER_REBUILD_BACKOFF_MS[index]!).toISOString(),
+        new Date(expectedNow.getTime() + REBUILD_BACKOFF_MS[index]!).toISOString(),
         `backoff #${index + 1}`,
       );
     }
@@ -533,7 +532,7 @@ test('包一/风险2: failed 任务按 10m→1h→6h 退避重建，超限转 aw
       task!.id,
     );
     assert.equal(manual?.state, 'awaiting_manual');
-    assert.equal(manual?.scheduler_rebuilds, SCHEDULER_REBUILD_HARD_CAP);
+    assert.equal(manual?.scheduler_rebuilds, REBUILD_HARD_CAP);
 
     const events = eventRows('task.awaiting_manual');
     assert.equal(events.length, 1, 'exactly one awaiting_manual event');

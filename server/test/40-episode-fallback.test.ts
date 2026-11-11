@@ -41,10 +41,10 @@ import type { DramaRow } from '../src/services/download.ts';
 import {
   computeMissingEpisodes,
   findSubscriptionByDrama,
-  SCHEDULER_REBUILD_HARD_CAP,
   tickScheduler,
   type SubscriptionRow,
 } from '../src/services/scheduler.ts';
+import { REBUILD_HARD_CAP } from '../src/services/task-queue.ts';
 import { updateSettings } from '../src/services/settings.ts';
 import {
   createTestApp,
@@ -338,7 +338,7 @@ test('补源: 主任务退休 → 为其他源创建 fallback 订阅，主订阅
     const task = taskRows(dramaId)[0];
     assert.ok(task, 'the first scan must create the primary task');
 
-    failTask(task.id, SCHEDULER_REBUILD_HARD_CAP);
+    failTask(task.id, REBUILD_HARD_CAP);
     const retireAt = new Date(base.getTime() + 60_000);
     scene.setNextRun(primaryId, new Date(retireAt.getTime() - 60_000));
     await scene.tick(retireAt);
@@ -401,7 +401,7 @@ test('补源: fallback 源回补建任务，主源不变，目标有任务后备
     const firstTask = taskRows(dramaId)[0];
     assert.ok(firstTask);
 
-    failTask(firstTask.id, SCHEDULER_REBUILD_HARD_CAP);
+    failTask(firstTask.id, REBUILD_HARD_CAP);
     const retireAt = new Date(base.getTime() + 60_000);
     scene.setNextRun(primaryId, new Date(retireAt.getTime() - 60_000));
     await scene.tick(retireAt);
@@ -474,7 +474,7 @@ test('补源: fallback 任务再退休 → 尝试下一个源；全部失败后�
     assert.ok(firstTask);
 
     process.env.FALLBACK_MAX_SOURCES = '1';
-    failTask(firstTask.id, SCHEDULER_REBUILD_HARD_CAP);
+    failTask(firstTask.id, REBUILD_HARD_CAP);
     const retireAt = new Date(base.getTime() + 60_000);
     scene.setNextRun(primaryId, new Date(retireAt.getTime() - 60_000));
     await scene.tick(retireAt);
@@ -496,7 +496,7 @@ test('补源: fallback 任务再退休 → 尝试下一个源；全部失败后�
 
     // The fallback task fails for good: the sweep retires it and the chain moves
     // to the next source even though the owning subscription no longer scans.
-    failTask(task.id, SCHEDULER_REBUILD_HARD_CAP);
+    failTask(task.id, REBUILD_HARD_CAP);
     await scene.tick(new Date(base.getTime() + 180_000));
 
     fallbacks = fallbackRows(dramaId);
@@ -527,7 +527,7 @@ test('补源: fallback 任务再退休 → 尝试下一个源；全部失败后�
     );
     assert.equal(secondCandidate?.source_id, scene.sources[ALT_C]);
 
-    failTask(task.id, SCHEDULER_REBUILD_HARD_CAP);
+    failTask(task.id, REBUILD_HARD_CAP);
     await scene.tick(new Date(base.getTime() + 300_000));
 
     assert.equal(taskRows(dramaId).length, 0, 'the exhausted fallback task is retired');
