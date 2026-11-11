@@ -15,12 +15,11 @@ import { resolvePathUnder } from '../lib/media.ts';
 import { nowIso } from '../lib/util.ts';
 import { recordEvent } from '../events.ts';
 import { getSettings } from './settings.ts';
+import { matchContextFor } from './match-context.ts';
 import {
   QUALITIES,
   matchMessage,
   parseAirDate,
-  type MatchContext,
-  type MatchRules,
   type ParsedInfo,
   type Quality,
   type Verdict,
@@ -1265,36 +1264,6 @@ function upsertCandidate(subscriptionId: number, sourceId: number, dramaId: numb
   );
 }
 
-function buildMatchContext(drama: DramaRow, subscription: SubscriptionRow): MatchContext {
-  const otherDramas = all<{ id: number; title: string }>(
-    'SELECT id, title FROM dramas WHERE id <> ? ORDER BY id ASC',
-    drama.id,
-  );
-  const otherAliases = dramaAliasesByDrama(otherDramas.map((row) => row.id));
-  const otherDramaTitles = otherDramas.flatMap((row) => [
-    row.title,
-    ...(otherAliases.get(row.id) ?? []),
-  ]);
-  const knownSeasons = all<{ number: number }>(
-    'SELECT number FROM seasons WHERE drama_id = ? ORDER BY number ASC',
-    drama.id,
-  ).map((row) => Number(row.number));
-  const rules: MatchRules = {
-    include: subscriptionKeywords(subscription.id, 'include'),
-    exclude: subscriptionKeywords(subscription.id, 'exclude'),
-    qualityPref: parseQualityValue(subscription.quality_pref),
-    startEpisode: subscription.start_episode,
-    totalEpisodes: drama.total_episodes,
-  };
-  return {
-    dramaTitle: drama.title,
-    aliases: dramaAliases(drama.id),
-    rules,
-    knownSeasons,
-    otherDramaTitles,
-  };
-}
-
 function listCandidatesBySubscription(subscriptionId: number): CandidateDTO[] {
   return all<CandidateRow>(
     'SELECT * FROM candidates WHERE subscription_id = ? ORDER BY id ASC',
@@ -1320,7 +1289,9 @@ export async function previewCandidates(
   );
   if (!source) throw errors.conflict('订阅引用的来源不存在，请重新选择来源');
 
-  const context = buildMatchContext(drama, subscription);
+  // Same context as the scan that would run this subscription: media type,
+  // global size floor and the season source are not preview-local choices.
+  const context = matchContextFor({ drama, subscription });
   const adapter = getAdapter();
   const limit = Math.max(1, Math.min(100, options.limit ?? DEFAULT_PAGE_LIMIT));
   const maxPages = Math.max(1, options.maxPages ?? MAX_PREVIEW_PAGES);

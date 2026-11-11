@@ -23,10 +23,10 @@ import {
   type CandidateRow,
 } from './download.ts';
 import {
-  buildMatchContext,
   ingestCandidateMessages,
   type SubscriptionRow,
 } from './scheduler.ts';
+import { matchContextFor } from './match-context.ts';
 import { requestMovie, requestUnits } from './queueing.ts';
 import { queryMultiSegmentUnits } from './coverage.ts';
 import { identify, unitKey } from './units.ts';
@@ -771,7 +771,7 @@ function reconcileSubscriptionWindow(
   const source = findSource(sourceId);
   if (!source) return;
   ingestCandidateMessages(subscription, source, drama, messages, now);
-  const context = buildMatchContext(subscription, drama);
+  const context = matchContextFor({ drama, subscription });
   const isMovie = drama.media_type === 'movie';
   // Split-期 variety units are completed by the scheduler tick, which knows how
   // to fan out one task per segment. The reconcile loop must not create a

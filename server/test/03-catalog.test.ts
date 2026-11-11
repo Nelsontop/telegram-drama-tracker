@@ -11,6 +11,7 @@ import { test } from 'node:test';
 import {
   createTestApp,
   seedTelegramFixtures,
+  type MockAttachmentSpec,
   type MockMessageSpec,
   type TelemetryFixtureSpec,
   type TestApp,
@@ -37,6 +38,7 @@ import type {
   SubscriptionDTO,
 } from '../src/services/catalog.ts';
 import { computeCoverage, type CoverageDTO } from '../src/services/coverage.ts';
+import { updateSettings } from '../src/services/settings.ts';
 
 /* ------------------------------------------------------------------ */
 /* fixtures                                                           */
@@ -52,6 +54,10 @@ function attachment(key: string): { attachmentKey: string; fileName: string } {
 
 function message(messageKey: string, text: string, keys: string[]): MockMessageSpec {
   return { messageKey, text, attachments: keys.map(attachment) };
+}
+
+function sizedAttachment(key: string, sizeBytes: number): MockAttachmentSpec {
+  return { attachmentKey: key, fileName: `${key}.mp4`, sizeBytes };
 }
 
 /**
@@ -122,7 +128,7 @@ interface SetupOptions {
   rules?: Record<string, unknown>;
   subscription?: boolean;
   telegram?: boolean;
-  extraDramas?: { title: string; year?: number | null }[];
+  extraDramas?: { title: string; year?: number | null; aliases?: string[] }[];
 }
 
 function insertSource(channelKey: string, title = '测试追剧频道'): number {
@@ -155,6 +161,10 @@ async function createAuthedApp(
 async function setupCatalog(options: SetupOptions = {}): Promise<CatalogHarness> {
   const fixtures = options.fixtures ?? mainFixtures();
   const t = await createAuthedApp({ telegramReady: options.telegram !== false });
+  // Preview shares the scan's global size floor. The synthetic fixtures are a
+  // few KB, so the shipped 500 MB default would exclude every message; disable
+  // the floor here and let the dedicated floor test switch it back on.
+  updateSettings({ minDownloadSizeMb: 0 });
   await seedTelegramFixtures(t.dataDir, fixtures);
   try {
     const channelKey = options.channelKey ?? Object.keys(fixtures.messages)[0] ?? CHANNEL_KEY;
@@ -163,6 +173,7 @@ async function setupCatalog(options: SetupOptions = {}): Promise<CatalogHarness>
       const created = await t.client.post('/api/dramas', {
         title: extra.title,
         year: extra.year ?? null,
+        aliases: extra.aliases ?? [],
       });
       assert.equal(created.status, 201, JSON.stringify(created.body));
     }
@@ -869,6 +880,99 @@ test('同名不同剧要求人工确认而不是自动命中', async () => {
     assert.equal(candidate.reviewState, 'needs_review');
     assert.ok((candidate.reason ?? '').includes('同名'));
     assert.equal(verdictCount(result.candidates, 'matched'), 0);
+  } finally {
+    await harness.t.close();
+  }
+});
+
+test('预览应用与扫描相同的体积下限：低于下限 excluded，高于下限 matched', async () => {
+  const harness = await setupCatalog({
+    fixtures: {
+      channels: [{ channelKey: CHANNEL_KEY, title: '测试追剧频道', username: '@dramachannel' }],
+      messages: {
+        [CHANNEL_KEY]: [
+          {
+            messageKey: 'f001',
+            text: '庆余年 第二季 第01集 1080p',
+            attachments: [sizedAttachment('tiny', 4096)],
+          },
+          {
+            messageKey: 'f002',
+            text: '庆余年 第二季 第02集 1080p',
+            attachments: [sizedAttachment('full', 2 * 1024 * 1024)],
+          },
+        ],
+      },
+    },
+  });
+  try {
+    // setupCatalog disables the floor so the tiny fixtures stay visible; switch
+    // it back on here to prove preview reads the same floor as the scan.
+    updateSettings({ minDownloadSizeMb: 1 });
+    const result = await preview(harness);
+    const belowFloor = findCandidate(result.candidates, 'f001');
+    assert.equal(belowFloor.verdict, 'excluded');
+    assert.ok((belowFloor.reason ?? '').includes('最小下载限制'), belowFloor.reason ?? '');
+    const aboveFloor = findCandidate(result.candidates, 'f002');
+    assert.equal(aboveFloor.verdict, 'matched');
+    assert.equal(verdictCount(result.candidates, 'matched'), 1);
+    assert.equal(verdictCount(result.candidates, 'excluded'), 1);
+  } finally {
+    await harness.t.close();
+  }
+});
+
+test('预览按综艺日期命名匹配（mediaType 与扫描一致）', async () => {
+  const harness = await setupCatalog({
+    fixtures: {
+      channels: [{ channelKey: CHANNEL_KEY, title: '测试追剧频道', username: '@dramachannel' }],
+      messages: {
+        [CHANNEL_KEY]: [
+          message('d001', '《你好星期六》2026.10.24-期 #4k', ['date01']),
+        ],
+      },
+    },
+    title: '你好星期六',
+    aliases: [],
+    totalEpisodes: null,
+  });
+  try {
+    // tv/unknown 不把日期当集号：预览先按 excluded 记录。
+    const before = await preview(harness);
+    assert.equal(findCandidate(before.candidates, 'd001').verdict, 'excluded');
+
+    const patched = await harness.t.client.patch(`/api/dramas/${harness.dramaId}`, {
+      mediaType: 'variety',
+    });
+    assert.equal(patched.status, 200, JSON.stringify(patched.body));
+
+    const after = await preview(harness);
+    const candidate = findCandidate(after.candidates, 'd001');
+    assert.equal(candidate.verdict, 'matched');
+    assert.ok((candidate.reason ?? '').includes('2026-10-24'), candidate.reason ?? '');
+    assert.ok((candidate.reason ?? '').includes('期'), candidate.reason ?? '');
+  } finally {
+    await harness.t.close();
+  }
+});
+
+test('其它剧只有别名重合时不误判同名不同剧（其它剧只看标题）', async () => {
+  const harness = await setupCatalog({
+    fixtures: {
+      channels: [{ channelKey: CHANNEL_KEY, title: '测试追剧频道', username: '@dramachannel' }],
+      messages: {
+        [CHANNEL_KEY]: [message('a001', '庆余年 第二季 第01集 1080p', ['alias01'])],
+      },
+    },
+    // 另一部剧的「别名」与本剧标题相同：扫描只看其它剧标题，预览必须一致。
+    extraDramas: [{ title: '权力的游戏', year: 2011, aliases: ['庆余年'] }],
+  });
+  try {
+    const result = await preview(harness);
+    const candidate = findCandidate(result.candidates, 'a001');
+    assert.equal(candidate.verdict, 'matched');
+    assert.ok(!(candidate.reason ?? '').includes('同名'), candidate.reason ?? '');
+    assert.equal(verdictCount(result.candidates, 'needs_review'), 0);
   } finally {
     await harness.t.close();
   }
