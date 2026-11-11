@@ -37,7 +37,16 @@ import {
 } from './matcher.ts';
 import { minDownloadSizeBytes } from './settings.ts';
 import { isUsable, maxUsableEpisode } from './candidates.ts';
-import { hasSegmentMedia, identify, maxLiveEpisode, unitState, type UnitSegmentState } from './units.ts';
+import {
+  alreadyHave,
+  archivedSegmentsByUnit,
+  expectedSegments,
+  identify,
+  maxLiveEpisode,
+  unitKey,
+  unitState,
+  type UnitSegmentState,
+} from './units.ts';
 import {
   findDrama,
   findSource,
@@ -1538,6 +1547,33 @@ function fallbackTargetLabel(target: FallbackEpisodeTarget): string {
 }
 
 /**
+ * `true` when the fallback target has nothing left to fetch: every expected
+ * segment of its unit is archived.
+ *
+ * ADR-0007: availability is `units.alreadyHave()`'s answer, never a media
+ * `COUNT(*)`. It answers per segment, so a 期 split into segments is only "had"
+ * when every expected segment is — asking about segment 1 alone declared a
+ * half-archived split 期 satisfied, disabled the fallback and left the remaining
+ * segments without a retry.
+ *
+ * `archivedByUnit` is the caller's bulk negative pre-check: `alreadyHave()` costs
+ * several reads when the answer is no, and a unit with no usable archive rows at
+ * all cannot be had. One grouped read covers a whole drama, so a loop over
+ * targets does not turn into a query per segment.
+ */
+function fallbackTargetArchived(
+  drama: DramaRow,
+  archivedByUnit: Map<string, Set<number>>,
+  target: FallbackEpisodeTarget,
+): boolean {
+  if ((archivedByUnit.get(unitKey(target.season, target.episode))?.size ?? 0) === 0) return false;
+  const mediaType = drama.media_type ?? 'tv';
+  return expectedSegments({ dramaId: drama.id, ...target }).every((segment) =>
+    alreadyHave({ dramaId: drama.id, mediaType, ...target, segment }),
+  );
+}
+
+/**
  * `true` when this source already failed for the episode: it has no usable
  * candidate and at least one retired (rejected/excluded) candidate. A source
  * with no candidate at all is not written off — it may simply not have been
@@ -1622,9 +1658,10 @@ function ensureFallbackSubscriptions(
   }
 
   // The episode may have been filled by another source (or a manual task) while
-  // this task was retrying: no fallback is needed then.
+  // this task was retrying: no fallback is needed then. A split 期 counts as
+  // filled only when every one of its segments is archived, not just segment 1.
   if (
-    hasSegmentMedia(drama.id, target.season, target.episode) ||
+    fallbackTargetArchived(drama, archivedSegmentsByUnit(drama.id), target) ||
     hasLiveTask(drama.id, target.season, target.episode)
   ) {
     return;
@@ -1724,8 +1761,9 @@ function ensureFallbackSubscriptions(
 }
 
 /**
- * Disable a fallback subscription once every target episode has media or a live
- * task. Tasks download independently, so a live task is a complete hand-off.
+ * Disable a fallback subscription once every target episode is archived or has a
+ * live task. Tasks download independently, so a live task is a complete
+ * hand-off; an episode is only archived once all its segments are (ADR-0007).
  */
 function completeFallbackIfSatisfied(
   subscription: SubscriptionRow,
@@ -1735,9 +1773,11 @@ function completeFallbackIfSatisfied(
   if (subscription.kind !== 'fallback') return;
   const targets = parseFallbackEpisodes(subscription.id);
   if (targets.length === 0) return;
+  // One grouped archive read for every target of this drama.
+  const archivedByUnit = archivedSegmentsByUnit(drama.id);
   const satisfied = targets.every(
     (target) =>
-      hasSegmentMedia(drama.id, target.season, target.episode) ||
+      fallbackTargetArchived(drama, archivedByUnit, target) ||
       hasLiveTask(drama.id, target.season, target.episode),
   );
   if (!satisfied) return;

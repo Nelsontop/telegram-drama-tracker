@@ -37,7 +37,7 @@ import {
   subscriptionMissing,
 } from '../src/services/catalog.ts';
 import { queryDownloadableEpisodes } from '../src/services/coverage.ts';
-import type { DramaRow } from '../src/services/download.ts';
+import { ensureEpisode, type DramaRow } from '../src/services/download.ts';
 import {
   computeMissingEpisodes,
   findSubscriptionByDrama,
@@ -72,7 +72,7 @@ interface MessageSpec {
 interface Scene {
   t: TestApp;
   sources: Record<string, number>;
-  addDrama(title: string, totalEpisodes?: number): number;
+  addDrama(title: string, totalEpisodes?: number, mediaType?: 'tv' | 'variety'): number;
   addSubscription(
     dramaId: number,
     sourceId: number,
@@ -136,15 +136,22 @@ async function createScene(messages: Record<string, MessageSpec[]>): Promise<Sce
   return {
     t,
     sources,
-    addDrama: (title, totalEpisodes = 1) => {
+    addDrama: (title, totalEpisodes = 1, mediaType = 'tv') => {
       const now = nowIso();
       return Number(
         getDb()
           .prepare(
-            `INSERT INTO dramas (title, year, total_episodes, status, media_type, created_at, updated_at)
-             VALUES (?, 2026, ?, 'watching', 'tv', ?, ?)`,
+            `INSERT INTO dramas (title, year, total_episodes, status, media_type, variety_format, created_at, updated_at)
+             VALUES (?, 2026, ?, 'watching', ?, ?, ?, ?)`,
           )
-          .run(title, totalEpisodes, now, now).lastInsertRowid,
+          .run(
+            title,
+            totalEpisodes,
+            mediaType,
+            mediaType === 'variety' ? 'episode' : null,
+            now,
+            now,
+          ).lastInsertRowid,
       );
     },
     addSubscription: (dramaId, sourceId, subOptions = {}) => {
@@ -276,6 +283,8 @@ function insertCandidate(input: {
   dramaId: number;
   episode: number;
   messageKey: string;
+  /** Split 期 segment; omitted = single-file unit (segment 1). */
+  segment?: number;
 }): number {
   const stamp = nowIso();
   return Number(
@@ -284,8 +293,8 @@ function insertCandidate(input: {
         `INSERT INTO candidates
            (subscription_id, source_id, drama_id, message_key, message_link, raw_text,
             quality, size_bytes, attachment_key, attachment_name, verdict, reason, review_state,
-            season_number, episode_number, first_seen_at, updated_at)
-         VALUES (?, ?, ?, ?, NULL, ?, '1080p', 8192, ?, ?, 'matched', 'test', 'auto', 1, ?, ?, ?)`,
+            season_number, episode_number, segment_index, first_seen_at, updated_at)
+         VALUES (?, ?, ?, ?, NULL, ?, '1080p', 8192, ?, ?, 'matched', 'test', 'auto', 1, ?, ?, ?, ?)`,
       )
       .run(
         input.subscriptionId,
@@ -296,6 +305,65 @@ function insertCandidate(input: {
         `att-${input.messageKey}`,
         `att-${input.messageKey}.mp4`,
         input.episode,
+        input.segment ?? null,
+        stamp,
+        stamp,
+      ).lastInsertRowid,
+  );
+}
+
+/** Archive one usable media row for a unit segment (split 期 fixture). */
+function archiveSegment(
+  dramaId: number,
+  season: number,
+  episode: number,
+  segment: number,
+): number {
+  const episodeRow = ensureEpisode(dramaId, season, episode);
+  const stamp = nowIso();
+  return Number(
+    getDb()
+      .prepare(
+        `INSERT INTO media_files
+           (drama_id, episode_id, task_id, quality, path, size_bytes, sha256,
+            verify_state, segment_index, archived_at, created_at)
+         VALUES (?, ?, NULL, '1080p', ?, 4096, ?, 'verified', ?, ?, ?)`,
+      )
+      .run(
+        dramaId,
+        episodeRow.id,
+        `media/${dramaId}-${season}x${episode}-seg${segment}.mp4`,
+        `sha-${dramaId}-${season}x${episode}-${segment}`,
+        segment,
+        stamp,
+        stamp,
+      ).lastInsertRowid,
+  );
+}
+
+/** A live (not revivable) task anchored to one unit segment. */
+function insertLiveTask(input: {
+  dramaId: number;
+  season: number;
+  episode: number;
+  segment?: number;
+}): number {
+  const episodeRow = ensureEpisode(input.dramaId, input.season, input.episode);
+  const stamp = nowIso();
+  const segment = input.segment ?? null;
+  return Number(
+    getDb()
+      .prepare(
+        `INSERT INTO download_tasks
+           (idempotency_key, candidate_id, drama_id, episode_id, segment_index,
+            target_path, state, created_at, updated_at)
+         VALUES (?, NULL, ?, ?, ?, 'switch/live.mp4', 'queued', ?, ?)`,
+      )
+      .run(
+        `test-live-${input.dramaId}-${input.season}x${input.episode}-seg${segment ?? 1}`,
+        input.dramaId,
+        episodeRow.id,
+        segment,
         stamp,
         stamp,
       ).lastInsertRowid,
@@ -549,6 +617,211 @@ test('补源: fallback 任务再退休 → 尝试下一个源；全部失败后�
   } finally {
     if (previousMax === undefined) delete process.env.FALLBACK_MAX_SOURCES;
     else process.env.FALLBACK_MAX_SOURCES = previousMax;
+    await scene.close();
+  }
+});
+
+/* -------------------------------------------- split 期 (multi-segment) */
+
+/**
+ * ADR-0007: a split 期 is only "already had" when every expected segment is
+ * archived. Asking about segment 1 alone disabled the fallback after the first
+ * segment landed, so the remaining segments never got another source.
+ */
+test('补源: 分段期只归档 seg1 时备用订阅保持启用，补到 seg2 才停用', async () => {
+  const scene = await createScene({});
+  try {
+    const dramaId = scene.addDrama('分段补源剧', 1, 'variety');
+    const sourceB = scene.sources[ALT_B]!;
+    const fallbackId = scene.addSubscription(dramaId, sourceB, {
+      kind: 'fallback',
+      fallback: [{ season: 1, episode: 1 }],
+    });
+    for (const segment of [1, 2]) {
+      insertCandidate({
+        subscriptionId: fallbackId,
+        sourceId: sourceB,
+        dramaId,
+        episode: 1,
+        messageKey: `split-b-${segment}`,
+        segment,
+      });
+    }
+    archiveSegment(dramaId, 1, 1, 1);
+
+    await scene.tick(new Date('2026-10-29T01:00:00.000Z'));
+
+    let fallback = fallbackRows(dramaId)[0];
+    assert.ok(fallback);
+    assert.equal(fallback.enabled, 1, 'seg2 仍缺，备用订阅不得停用');
+    assert.deepEqual(fallback.fallback, [{ season: 1, episode: 1 }], '目标集必须保留');
+    assert.equal(
+      fallbackEvents().filter((event) => /已自动停用/.test(event.message)).length,
+      0,
+      '半归档的期不得记录“已全部有任务/媒体”',
+    );
+
+    archiveSegment(dramaId, 1, 1, 2);
+    await scene.tick(new Date('2026-10-29T03:00:00.000Z'));
+
+    fallback = fallbackRows(dramaId)[0];
+    assert.ok(fallback);
+    assert.equal(fallback.enabled, 0, '两段齐全后才停用');
+    assert.deepEqual(fallback.fallback, []);
+    const disabled = fallbackEvents().filter((event) => /已自动停用/.test(event.message));
+    assert.equal(disabled.length, 1);
+    assert.match(disabled[0]!.message, /目标集已全部有任务\/媒体/);
+  } finally {
+    await scene.close();
+  }
+});
+
+test('补源: 分段期两段都归档时备用订阅扫描后立即停用', async () => {
+  const scene = await createScene({});
+  try {
+    const dramaId = scene.addDrama('整段补源剧', 1, 'variety');
+    const sourceC = scene.sources[ALT_C]!;
+    const fallbackId = scene.addSubscription(dramaId, sourceC, {
+      kind: 'fallback',
+      fallback: [{ season: 1, episode: 1 }],
+    });
+    for (const segment of [1, 2]) {
+      insertCandidate({
+        subscriptionId: fallbackId,
+        sourceId: sourceC,
+        dramaId,
+        episode: 1,
+        messageKey: `whole-c-${segment}`,
+        segment,
+      });
+      archiveSegment(dramaId, 1, 1, segment);
+    }
+
+    await scene.tick(new Date('2026-10-29T01:00:00.000Z'));
+
+    const fallback = fallbackRows(dramaId)[0];
+    assert.ok(fallback);
+    assert.equal(fallback.enabled, 0, '全部段已归档，备用订阅完成交接');
+    assert.deepEqual(fallback.fallback, []);
+    assert.equal(
+      fallbackEvents().filter((event) => /已自动停用/.test(event.message)).length,
+      1,
+    );
+  } finally {
+    await scene.close();
+  }
+});
+
+test('补源: 分段期有存活任务时备用订阅仍按交接停用', async () => {
+  const scene = await createScene({});
+  try {
+    const dramaId = scene.addDrama('任务补源剧', 1, 'variety');
+    const sourceB = scene.sources[ALT_B]!;
+    const fallbackId = scene.addSubscription(dramaId, sourceB, {
+      kind: 'fallback',
+      fallback: [{ season: 1, episode: 1 }],
+    });
+    for (const segment of [1, 2]) {
+      insertCandidate({
+        subscriptionId: fallbackId,
+        sourceId: sourceB,
+        dramaId,
+        episode: 1,
+        messageKey: `live-b-${segment}`,
+        segment,
+      });
+    }
+    insertLiveTask({ dramaId, season: 1, episode: 1, segment: 1 });
+
+    await scene.tick(new Date('2026-10-29T01:00:00.000Z'));
+
+    const fallback = fallbackRows(dramaId)[0];
+    assert.ok(fallback);
+    assert.equal(fallback.enabled, 0, '有任务在跑就是完整交接，媒体缺席不阻塞');
+    assert.deepEqual(fallback.fallback, []);
+    assert.equal(
+      fallbackEvents().filter((event) => /已自动停用/.test(event.message)).length,
+      1,
+    );
+  } finally {
+    await scene.close();
+  }
+});
+
+/**
+ * The retirement half of the same question: a retired seg2 task must still open
+ * the fallback chain when seg1 is already archived.
+ */
+test('补源: seg2 任务退休时 seg1 已归档仍开启备用源补集', async () => {
+  const scene = await createScene({});
+  try {
+    const dramaId = scene.addDrama('分段退休剧', 1, 'variety');
+    const sourceA = scene.sources[PRIMARY]!;
+    const primaryId = scene.addSubscription(dramaId, sourceA, { include: ['分段退休剧'] });
+    for (const segment of [1, 2]) {
+      insertCandidate({
+        subscriptionId: primaryId,
+        sourceId: sourceA,
+        dramaId,
+        episode: 1,
+        messageKey: `split-retire-${segment}`,
+        segment,
+      });
+    }
+    // The alternate channels carry the missing segment: that is what the
+    // fallback chain is supposed to reach for.
+    for (const [channelKey, key] of [
+      [ALT_B, 'split-alt-b'],
+      [ALT_C, 'split-alt-c'],
+    ] as const) {
+      const sourceId = scene.sources[channelKey]!;
+      const fallbackSubscriptionId = scene.addSubscription(dramaId, sourceId, {
+        kind: 'fallback',
+        enabled: false,
+      });
+      for (const segment of [1, 2]) {
+        insertCandidate({
+          subscriptionId: fallbackSubscriptionId,
+          sourceId,
+          dramaId,
+          episode: 1,
+          messageKey: `${key}-${segment}`,
+          segment,
+        });
+      }
+    }
+    archiveSegment(dramaId, 1, 1, 1);
+
+    const base = new Date('2026-10-29T00:00:00.000Z');
+    scene.setNextRun(primaryId, new Date(base.getTime() - 60_000));
+    await scene.tick(base);
+
+    const tasks = taskRows(dramaId);
+    assert.equal(tasks.length, 1, '只补未归档的 seg2');
+    const seg2Candidate = row<{ segment_index: number | null }>(
+      'SELECT segment_index FROM candidates WHERE id = ?',
+      tasks[0]!.candidate_id,
+    );
+    assert.equal(seg2Candidate?.segment_index, 2);
+
+    failTask(tasks[0]!.id, REBUILD_HARD_CAP);
+    const retireAt = new Date(base.getTime() + 60_000);
+    scene.setNextRun(primaryId, new Date(retireAt.getTime() - 60_000));
+    await scene.tick(retireAt);
+
+    const fallbacks = fallbackRows(dramaId);
+    assert.equal(fallbacks.length, 2, '其余分段仍缺，必须继续换源');
+    for (const fallback of fallbacks) {
+      assert.equal(fallback.enabled, 1);
+      assert.deepEqual(fallback.fallback, [{ season: 1, episode: 1 }]);
+    }
+    assert.match(
+      fallbackEvents()
+        .filter((event) => /已自动开启备用源补集/.test(event.message))
+        .at(-1)!.message,
+      /备用B频道\/备用C频道，目标 S01E01/,
+    );
+  } finally {
     await scene.close();
   }
 });
