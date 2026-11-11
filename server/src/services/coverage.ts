@@ -32,6 +32,11 @@ import { all, get, run } from '../db/index.ts';
 import { recordEvent } from '../events.ts';
 import { nowIso } from '../lib/util.ts';
 import {
+  maxUsableEpisode,
+  usableCandidates,
+  usableEpisodeRefs,
+} from './candidates.ts';
+import {
   completeEpisodes,
   dateEpisodeKey,
   isUnitCovered,
@@ -281,17 +286,13 @@ export function computeAiredBoundary(input: AiredBoundaryInput): AiredBoundaryIn
 }
 
 /**
- * Global max episode number observed for a drama: matched/confirmed candidates,
+ * Global max episode number observed for a drama: usable candidates,
  * `episodes` rows and archived media. Returns 0 when nothing was observed.
  * First version: not split per season (single-season semantic).
  */
 export function queryObservedMaxEpisode(dramaId: number): number {
   const row = get<{ max_ep: number | null }>(
     `SELECT MAX(ep) AS max_ep FROM (
-       SELECT episode_number AS ep FROM candidates
-        WHERE drama_id = ? AND episode_number IS NOT NULL
-          AND (verdict = 'matched' OR review_state = 'confirmed')
-       UNION ALL
        SELECT episode_number AS ep FROM episodes WHERE drama_id = ?
        UNION ALL
        SELECT e.episode_number AS ep FROM media_files m
@@ -300,10 +301,12 @@ export function queryObservedMaxEpisode(dramaId: number): number {
      )`,
     dramaId,
     dramaId,
-    dramaId,
   );
-  const value = row?.max_ep;
-  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0;
+  const stored = row?.max_ep;
+  const observed =
+    typeof stored === 'number' && Number.isFinite(stored) ? Math.max(0, Math.trunc(stored)) : 0;
+  // The candidate half of the same rule is owned by `candidates.maxUsableEpisode`.
+  return Math.max(observed, maxUsableEpisode(dramaId));
 }
 
 export interface CrossSourceEpisodeEvidence {
@@ -314,34 +317,31 @@ export interface CrossSourceEpisodeEvidence {
 }
 
 /**
- * Cross-source evidence in one pass: both maxima are computed with conditional
- * aggregation over the same `candidates` scan. Only matched/confirmed candidates
- * count (same rule as `queryObservedMaxEpisode`). Without a primary subscription
- * both values are 0 (no source to compare against).
+ * Cross-source evidence in one pass: both maxima are computed from the same
+ * usable-candidate set (`candidates.usableCandidates`), split by the drama's
+ * primary subscription source. Without a primary subscription both values are 0
+ * (no source to compare against).
  */
 export function queryCrossSourceEpisodeEvidence(dramaId: number): CrossSourceEpisodeEvidence {
-  const row = get<{ own_max: number | null; cross_max: number | null }>(
-    `SELECT
-       MAX(CASE WHEN c.source_id = ps.source_id THEN c.episode_number END) AS own_max,
-       MAX(CASE WHEN ps.source_id IS NOT NULL AND c.source_id <> ps.source_id
-                THEN c.episode_number END) AS cross_max
-     FROM candidates c
-     LEFT JOIN (
-       SELECT source_id FROM subscriptions
-        WHERE drama_id = ? AND kind = 'primary'
-        ORDER BY id ASC LIMIT 1
-     ) ps ON 1 = 1
-     WHERE c.drama_id = ? AND c.episode_number IS NOT NULL
-       AND (c.verdict = 'matched' OR c.review_state = 'confirmed')`,
-    dramaId,
+  const primary = get<{ source_id: number }>(
+    `SELECT source_id FROM subscriptions
+      WHERE drama_id = ? AND kind = 'primary'
+      ORDER BY id ASC LIMIT 1`,
     dramaId,
   );
-  const toCount = (value: unknown): number =>
-    typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0;
-  return {
-    ownSourceMaxEpisode: toCount(row?.own_max),
-    crossSourceMaxEpisode: toCount(row?.cross_max),
-  };
+  if (!primary) return { ownSourceMaxEpisode: 0, crossSourceMaxEpisode: 0 };
+  let ownSourceMaxEpisode = 0;
+  let crossSourceMaxEpisode = 0;
+  for (const row of usableCandidates(dramaId, { episodesOnly: true })) {
+    const episode = Number(row.episode_number);
+    if (!Number.isFinite(episode)) continue;
+    if (row.source_id === primary.source_id) {
+      ownSourceMaxEpisode = Math.max(ownSourceMaxEpisode, Math.trunc(episode));
+    } else {
+      crossSourceMaxEpisode = Math.max(crossSourceMaxEpisode, Math.trunc(episode));
+    }
+  }
+  return { ownSourceMaxEpisode, crossSourceMaxEpisode };
 }
 
 /** Max episode observed on sources other than the drama's primary subscription. */
@@ -350,28 +350,17 @@ export function queryCrossSourceMaxEpisode(dramaId: number): number {
 }
 
 /**
- * Unique season/episode pairs of a drama that already have a matched or
- * confirmed candidate (i.e. a download task could be built). Used to split
- * `missing` into "可补" (downloadable) and "未定位" (no candidate yet).
+ * Unique season/episode pairs of a drama that already have a usable candidate
+ * (i.e. a download task could be built). Used to split `missing` into "可补"
+ * (downloadable) and "未定位" (no candidate yet).
  */
 export function queryDownloadableEpisodes(
   dramaId: number,
   season?: number | null,
 ): CoverageEpisodeRef[] {
-  const params: number[] = [dramaId];
-  let sql = `SELECT DISTINCT COALESCE(c.season_number, 1) AS season, c.episode_number AS episode
-     FROM candidates c
-     JOIN subscriptions s ON s.id = c.subscription_id
-     WHERE s.drama_id = ? AND c.episode_number IS NOT NULL
-       AND (c.verdict = 'matched' OR c.review_state = 'confirmed')`;
-  if (season !== null && season !== undefined) {
-    sql += ' AND COALESCE(c.season_number, 1) = ?';
-    params.push(Math.trunc(season));
-  }
-  sql += ' ORDER BY season ASC, episode ASC';
-  return all<{ season: number; episode: number }>(sql, ...params).map((row) => ({
-    season: Number(row.season),
-    episode: Number(row.episode),
+  return usableEpisodeRefs(dramaId, season === undefined ? {} : { season }).map((ref) => ({
+    season: ref.season,
+    episode: ref.episode,
   }));
 }
 
@@ -768,32 +757,22 @@ function dateUnitRef(unit: DateUnit): CoverageEpisodeRef {
  * `*Dates` arrays carry the display labels.
  */
 function computeDateCoverage(dramaId: number): CoverageDTO {
-  const observed = collectDateUnits(
-    all<DateUnitRow>(
-      `SELECT air_date, part, episode_number FROM candidates
-        WHERE drama_id = ? AND air_date IS NOT NULL AND episode_number IS NOT NULL
-          AND (verdict = 'matched' OR review_state = 'confirmed')
-       UNION ALL
-       SELECT air_date, part, episode_number FROM episodes
+  // One usable-candidate read serves both sides: the observed date cells and the
+  // "already has a usable candidate" subset are the same rows.
+  const candidateDates = usableCandidates(dramaId, { dateOnly: true, episodesOnly: true });
+  const observed = collectDateUnits([
+    ...candidateDates,
+    ...all<DateUnitRow>(
+      `SELECT air_date, part, episode_number FROM episodes
         WHERE drama_id = ? AND air_date IS NOT NULL AND episode_number IS NOT NULL`,
       dramaId,
-      dramaId,
     ),
-  );
+  ]);
   // Only a date unit whose every observed segment is archived counts as 已入库;
   // a partial 期 stays in `missing` (plan §5.1).
   const segmentMaps = queryUnitSegmentMaps({ dramaId, dateOnly: true });
   const archived = observed.filter((unit) => isUnitComplete(segmentMaps, unitKey(1, unit.episode)));
-  const downloadableKeys = new Set(
-    collectDateUnits(
-      all<DateUnitRow>(
-        `SELECT DISTINCT air_date, part, episode_number FROM candidates
-          WHERE drama_id = ? AND air_date IS NOT NULL AND episode_number IS NOT NULL
-            AND (verdict = 'matched' OR review_state = 'confirmed')`,
-        dramaId,
-      ),
-    ).map((unit) => unit.episode),
-  );
+  const downloadableKeys = new Set(collectDateUnits(candidateDates).map((unit) => unit.episode));
   const archivedKeys = new Set(archived.map((unit) => unit.episode));
   const missing = observed.filter((unit) => !archivedKeys.has(unit.episode));
   const downloadableMissing = missing.filter((unit) => downloadableKeys.has(unit.episode));

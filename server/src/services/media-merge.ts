@@ -38,6 +38,7 @@ import {
   type MediaFileRow,
 } from './archive.ts';
 import { queryUnitSegmentMaps } from './coverage.ts';
+import { usableCandidates } from './candidates.ts';
 import { isMaintenanceActive } from './task-queue.ts';
 
 const RUNNING_STALE_MS = 30 * 60 * 1000;
@@ -456,17 +457,16 @@ function mergeMapsComplete(
  * concatenating them would mix two different 期. Never auto-merge such a unit.
  */
 function queryUnitSegmentBases(episode: MergeEpisodeRow): string[] {
-  return all<{ segment_base: string }>(
-    `SELECT DISTINCT TRIM(segment_base) AS segment_base
-       FROM candidates
-      WHERE drama_id = ? AND COALESCE(season_number, 1) = ? AND episode_number = ?
-        AND (verdict = 'matched' OR review_state = 'confirmed')
-        AND segment_base IS NOT NULL AND TRIM(segment_base) <> ''
-      ORDER BY segment_base ASC`,
-    episode.drama_id,
-    episode.season_number,
-    episode.episode_number,
-  ).map((row) => row.segment_base);
+  const bases = new Set<string>();
+  for (const row of usableCandidates(episode.drama_id, {
+    season: episode.season_number,
+    episode: episode.episode_number,
+  })) {
+    const base = (row.segment_base ?? '').trim();
+    if (base === '') continue;
+    bases.add(base);
+  }
+  return [...bases].sort((left, right) => left.localeCompare(right));
 }
 
 function discoverCandidateUnits(): MergeCandidateUnit[] {

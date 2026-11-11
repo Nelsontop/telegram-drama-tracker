@@ -12,6 +12,7 @@
  */
 
 import { all, get } from '../db/index.ts';
+import { isUsable } from './candidates.ts';
 import { minDownloadSizeBytes } from './settings.ts';
 import type { CandidateRow } from './download.ts';
 import { isScanRetryableTask, type TaskState } from './task-queue.ts';
@@ -66,9 +67,9 @@ export function sizeFloorBytesForSubscription(subscriptionId: number): number {
   return minDownloadSizeBytes();
 }
 
-/** `verdict='matched' OR review_state='confirmed'` — the normal download gate. */
+/** The normal download gate — owned by `candidates.isUsable`. */
 function isDownloadable(candidate: CandidateRow): boolean {
-  return candidate.verdict === 'matched' || candidate.review_state === 'confirmed';
+  return isUsable(candidate);
 }
 
 /** Matcher-excluded only because the file is below the floor. */

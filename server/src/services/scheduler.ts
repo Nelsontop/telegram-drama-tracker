@@ -35,6 +35,7 @@ import {
   type Quality,
 } from './matcher.ts';
 import { minDownloadSizeBytes } from './settings.ts';
+import { isUsable, maxUsableEpisode } from './candidates.ts';
 import { hasSegmentMedia, identify, unitState, type UnitSegmentState } from './units.ts';
 import {
   findDrama,
@@ -337,11 +338,19 @@ export function buildMatchContext(subscription: SubscriptionRow, drama: DramaRow
   };
 }
 
-/** Matched candidate rows for one subscription (event wording, task-12). */
+/**
+ * Matched candidate rows for one subscription (event wording, task-12).
+ *
+ * Counts the matcher's own `matched` verdict only — a human-confirmed
+ * `needs_review` row is usable for downloading but was not "matched" by the
+ * scan, so it must not change the scan's event wording. The download gate lives
+ * in `candidates.isUsable`.
+ */
 function countMatchedCandidates(subscriptionId: number): number {
   const row = get<{ n: number }>(
-    "SELECT COUNT(*) AS n FROM candidates WHERE subscription_id = ? AND verdict = 'matched'",
+    'SELECT COUNT(*) AS n FROM candidates WHERE subscription_id = ? AND verdict = ?',
     subscriptionId,
+    'matched',
   );
   return Number(row?.n ?? 0);
 }
@@ -532,7 +541,7 @@ export function relinkSegmentContinuations(
   const anchors = new Map<string, Map<string, SegmentIdentity>>();
   for (const entry of entries) {
     if (entry.segment !== 1 || entry.group === null) continue;
-    if (entry.row.verdict !== 'matched' && entry.row.review_state !== 'confirmed') continue;
+    if (!isUsable(entry.row)) continue;
     // An anchor without any identity cannot help a continuation.
     if (entry.row.episode_number === null && entry.row.air_date === null) continue;
     const identity: SegmentIdentity = {
@@ -561,9 +570,10 @@ export function relinkSegmentContinuations(
     const anchor = bucket.values().next().value as SegmentIdentity;
     const updated = run(
       `UPDATE candidates
-          SET verdict = 'matched', season_number = ?, episode_number = ?, air_date = ?,
+          SET verdict = ?, season_number = ?, episode_number = ?, air_date = ?,
               part = ?, segment_index = ?, segment_base = ?, reason = ?, updated_at = ?
         WHERE id = ? AND verdict = 'excluded' AND review_state = 'auto'`,
+      'matched',
       anchor.seasonNumber,
       anchor.episodeNumber,
       anchor.airDate,
@@ -1549,8 +1559,7 @@ function sourceExhaustedForTarget(
     target.season,
   );
   if (rows.length === 0) return false;
-  const usable = rows.some((row) => row.verdict === 'matched' || row.review_state === 'confirmed');
-  if (usable) return false;
+  if (rows.some((row) => isUsable(row))) return false;
   return rows.some((row) => row.review_state === 'rejected' || row.verdict === 'excluded');
 }
 
@@ -2067,17 +2076,13 @@ export async function autoSwitchLaggingSource(
   }
 }
 
-/** Highest episode of one source for this subscription (matched/confirmed only). */
-function maxMatchedEpisodeOfSource(subscriptionId: number, sourceId: number): number {
-  const row = get<{ ep: number | null }>(
-    `SELECT MAX(episode_number) AS ep FROM candidates
-      WHERE subscription_id = ? AND source_id = ? AND episode_number IS NOT NULL
-        AND (verdict = 'matched' OR review_state = 'confirmed')`,
-    subscriptionId,
-    sourceId,
-  );
-  const value = row?.ep ?? null;
-  return typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : 0;
+/** Highest usable episode of one source for one subscription (gate: `candidates.ts`). */
+function maxUsableEpisodeOfSource(
+  dramaId: number,
+  subscriptionId: number,
+  sourceId: number,
+): number {
+  return maxUsableEpisode(dramaId, { subscriptionId, sourceId });
 }
 
 /**
@@ -2411,7 +2416,11 @@ async function checkAndSwitchLaggingSource(
     return emptyAutoSwitchResult('not_eligible');
   }
 
-  const currentMax = maxMatchedEpisodeOfSource(subscription.id, subscription.source_id);
+  const currentMax = maxUsableEpisodeOfSource(
+    drama.id,
+    subscription.id,
+    subscription.source_id,
+  );
   // Monotonic history (plan §2). Written on every scan so `stalled` compares
   // against the last observation, not against whatever is currently stored.
   const seenMax = Number(subscription.auto_switch_seen_max ?? 0);

@@ -36,6 +36,7 @@
  */
 
 import { all, get } from '../db/index.ts';
+import { usableCandidates } from './candidates.ts';
 import type { CandidateRow } from './download.ts';
 import type { MatchDecision } from './matcher.ts';
 
@@ -195,35 +196,28 @@ function addSegment(map: Map<string, Set<number>>, key: string, segment: number)
   bucket.add(segment);
 }
 
-/** Expected segments per unit (matched/confirmed candidates). */
+/** Expected segments per unit (usable candidates; the gate is `candidates.ts`). */
 function expectedRows(scope: SegmentScope, subscriptionId?: number): Map<string, Set<number>> {
-  const params: number[] = [scope.dramaId];
-  let sql = `SELECT COALESCE(c.season_number, 1) AS season, c.episode_number AS episode,
-                    COALESCE(c.segment_index, 1) AS segment
-               FROM candidates c
-              WHERE c.drama_id = ? AND c.episode_number IS NOT NULL
-                AND (c.verdict = 'matched' OR c.review_state = 'confirmed')`;
-  if (subscriptionId !== undefined) {
-    sql += ' AND c.subscription_id = ?';
-    params.push(subscriptionId);
-  }
-  if (scope.dateOnly === true) sql += ' AND c.air_date IS NOT NULL';
-  if (scope.season !== null && scope.season !== undefined) {
-    sql += ' AND COALESCE(c.season_number, 1) = ?';
-    params.push(Math.trunc(scope.season));
-  }
-  if (scope.episode !== null && scope.episode !== undefined) {
-    sql += ' AND c.episode_number = ?';
-    params.push(Math.trunc(scope.episode));
-  }
-  sql += ' GROUP BY season, episode, segment';
+  const candidateScope = {
+    episodesOnly: true,
+    ...(subscriptionId === undefined ? {} : { subscriptionId }),
+    ...(scope.dateOnly === true ? { dateOnly: true } : {}),
+  };
   const map: Map<string, Set<number>> = new Map();
-  for (const row of all<{ season: number; episode: number; segment: number }>(sql, ...params)) {
-    addSegment(
-      map,
-      unitKey(Number(row.season), Number(row.episode)),
-      normalizeSegmentIndex(Number(row.segment)),
-    );
+  for (const row of usableCandidates(scope.dramaId, candidateScope)) {
+    const season = row.season_number ?? 1;
+    const episode = Number(row.episode_number);
+    if (scope.season !== null && scope.season !== undefined && season !== Math.trunc(scope.season)) {
+      continue;
+    }
+    if (
+      scope.episode !== null &&
+      scope.episode !== undefined &&
+      episode !== Math.trunc(scope.episode)
+    ) {
+      continue;
+    }
+    addSegment(map, unitKey(season, episode), normalizeSegmentIndex(row.segment_index));
   }
   return map;
 }
@@ -490,16 +484,16 @@ export function alreadyHave(input: AlreadyHaveInput): boolean {
 
 /** Unit keys (`${season}x${episode}`) with more than one expected segment. */
 export function multiSegmentUnits(dramaId: number): Set<string> {
-  const rows = all<{ season: number; episode: number }>(
-    `SELECT COALESCE(c.season_number, 1) AS season, c.episode_number AS episode
-       FROM candidates c
-      WHERE c.drama_id = ? AND c.episode_number IS NOT NULL
-        AND (c.verdict = 'matched' OR c.review_state = 'confirmed')
-      GROUP BY season, episode
-     HAVING COUNT(DISTINCT COALESCE(c.segment_index, 1)) > 1`,
-    dramaId,
-  );
-  return new Set(rows.map((row) => unitKey(Number(row.season), Number(row.episode))));
+  const segmentsByUnit = new Map<string, Set<number>>();
+  for (const row of usableCandidates(dramaId, { episodesOnly: true })) {
+    const key = unitKey(row.season_number ?? 1, Number(row.episode_number));
+    addSegment(segmentsByUnit, key, normalizeSegmentIndex(row.segment_index));
+  }
+  const units = new Set<string>();
+  for (const [key, segments] of segmentsByUnit) {
+    if (segments.size > 1) units.add(key);
+  }
+  return units;
 }
 
 /**

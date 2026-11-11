@@ -42,6 +42,7 @@
 import { all, get, run } from '../db/index.ts';
 import { normalizeSegmentIndex } from './archive.ts';
 import { subscriptionFallbackEpisodes } from './catalog.ts';
+import { isUsable, usableCandidates } from './candidates.ts';
 import {
   alreadyHave,
   archivedSegmentsByUnit,
@@ -360,14 +361,11 @@ export function missingUnits(
   _now: Date = new Date(),
   _options: MissingUnitsOptions = {},
 ): MissingEpisode[] {
-  const rows = all<CandidateRow>(
-    `SELECT * FROM candidates
-     WHERE subscription_id = ?
-       AND episode_number IS NOT NULL
-       AND (verdict = 'matched' OR review_state = 'confirmed')
-     ORDER BY season_number ASC, episode_number ASC`,
-    subscription.id,
-  );
+  // Usable rows only; the gate itself is `candidates.ts` (never re-written here).
+  const rows = usableCandidates(drama.id, {
+    subscriptionId: subscription.id,
+    episodesOnly: true,
+  });
   // A fallback subscription exists only for the episodes recorded on it: any
   // other candidate it happens to ingest must never become a task.
   const fallbackTargets =
@@ -464,32 +462,39 @@ function isBelowFloor(candidate: CandidateRow, floorBytes: number): boolean {
   return size < floorBytes;
 }
 
+/** Rows the ranker looks at: newest first, the historical 100-row window. */
+const PICK_WINDOW = 100;
+
+/** `candidates.drama_id` of a subscription — the scope every candidate read needs. */
+function dramaIdOfSubscription(subscriptionId: number): number | null {
+  const row = get<{ drama_id: number }>(
+    'SELECT drama_id FROM subscriptions WHERE id = ?',
+    subscriptionId,
+  );
+  const value = row?.drama_id;
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/** Newest first; ties keep the unit order of `usableCandidates`. */
+function byUpdatedAtDesc(left: CandidateRow, right: CandidateRow): number {
+  if (left.updated_at !== right.updated_at) return left.updated_at < right.updated_at ? 1 : -1;
+  return right.id - left.id;
+}
+
 /**
- * Best candidate for one episode. Ordering (see `compareCandidatesByPreference`):
+ * Quality ranking shared by every picker (see `compareCandidatesByPreference`):
  * preferred quality → downgrade chain (2160p → 1080p → 720p → 480p) → upgrades →
  * unlabelled; ties go to the **largest file**, then the newest post.
  *
- * The window is deliberately wide (100 rows): ranking happens in JS because the
- * preference order is not expressible as a simple SQL sort, and a small LIMIT
- * would silently hide the 4K post behind newer 1080p ones.
+ * Ranking happens in JS because the preference order is not expressible as a
+ * SQL sort; the window stays wide (100 rows) so a 4K post is never hidden behind
+ * newer 1080p ones. Below-floor rows are dropped with the subscription's
+ * *effective* floor (`allow_small_files=1` gives 0), never the bare global value.
  */
-export function pickBestCandidate(
+function rankCandidates(
+  rows: readonly CandidateRow[],
   subscriptionId: number,
-  item: MissingEpisode,
 ): CandidateRow | null {
-  const segment = normalizeSegmentIndex(item.segment);
-  const rows = all<CandidateRow>(
-    `SELECT * FROM candidates
-     WHERE subscription_id = ? AND season_number = ? AND episode_number = ?
-       AND COALESCE(segment_index, 1) = ?
-       AND (verdict = 'matched' OR review_state = 'confirmed')
-     ORDER BY updated_at DESC
-     LIMIT 100`,
-    subscriptionId,
-    item.season,
-    item.episode,
-    segment,
-  );
   if (rows.length === 0) return null;
   const pref = subscriptionQualityPref(subscriptionId);
   const floorBytes = sizeFloorBytesForSubscription(subscriptionId);
@@ -497,38 +502,57 @@ export function pickBestCandidate(
     (row) => floorBytes <= 0 || row.size_bytes === null || row.size_bytes >= floorBytes,
   );
   if (eligible.length === 0) return null;
-  return eligible.sort((a, b) =>
-    compareCandidatesByPreference(
-      { quality: a.quality, sizeBytes: a.size_bytes, updatedAt: a.updated_at },
-      { quality: b.quality, sizeBytes: b.size_bytes, updatedAt: b.updated_at },
-      pref,
-    ),
-  )[0] as CandidateRow;
-}
-
-/** Best matched/confirmed movie candidate of a subscription (no episode number). */
-export function pickMovieCandidate(subscriptionId: number): CandidateRow | null {
-  const rows = all<CandidateRow>(
-    `SELECT * FROM candidates
-     WHERE subscription_id = ? AND (verdict = 'matched' OR review_state = 'confirmed')
-     ORDER BY updated_at DESC
-     LIMIT 100`,
-    subscriptionId,
-  );
-  if (rows.length === 0) return null;
-  const pref = subscriptionQualityPref(subscriptionId);
-  const floorBytes = sizeFloorBytesForSubscription(subscriptionId);
-  const eligible = rows.filter(
-    (row) => floorBytes <= 0 || row.size_bytes === null || row.size_bytes >= floorBytes,
-  );
-  if (eligible.length === 0) return null;
-  return eligible.sort((left, right) =>
+  const best = eligible.sort((left, right) =>
     compareCandidatesByPreference(
       { quality: left.quality, sizeBytes: left.size_bytes, updatedAt: left.updated_at },
       { quality: right.quality, sizeBytes: right.size_bytes, updatedAt: right.updated_at },
       pref,
     ),
-  )[0] as CandidateRow;
+  )[0];
+  return best ?? null;
+}
+
+/**
+ * Newest usable rows of one subscription at one unit (season column and segment
+ * exact, as the historical per-unit query was).
+ */
+function unitCandidateWindow(
+  dramaId: number,
+  subscriptionId: number,
+  item: { season: number; episode: number; segment?: number | null },
+): CandidateRow[] {
+  const season = Math.trunc(item.season);
+  const segment = normalizeSegmentIndex(item.segment);
+  return usableCandidates(dramaId, {
+    subscriptionId,
+    episode: Math.trunc(item.episode),
+    episodesOnly: true,
+  })
+    .filter(
+      (row) => row.season_number === season && normalizeSegmentIndex(row.segment_index) === segment,
+    )
+    .sort(byUpdatedAtDesc)
+    .slice(0, PICK_WINDOW);
+}
+
+/** Best candidate for one episode (quality preference, subscription floor). */
+export function pickBestCandidate(
+  subscriptionId: number,
+  item: MissingEpisode,
+): CandidateRow | null {
+  const dramaId = dramaIdOfSubscription(subscriptionId);
+  if (dramaId === null) return null;
+  return rankCandidates(unitCandidateWindow(dramaId, subscriptionId, item), subscriptionId);
+}
+
+/** Best usable movie candidate of a subscription (no episode filter, as before). */
+export function pickMovieCandidate(subscriptionId: number): CandidateRow | null {
+  const dramaId = dramaIdOfSubscription(subscriptionId);
+  if (dramaId === null) return null;
+  const rows = usableCandidates(dramaId, { subscriptionId })
+    .sort(byUpdatedAtDesc)
+    .slice(0, PICK_WINDOW);
+  return rankCandidates(rows, subscriptionId);
 }
 
 interface CandidateChoice {
@@ -538,6 +562,8 @@ interface CandidateChoice {
 
 interface CandidateContext {
   subscription: QueueSubscription;
+  /** The subscription's drama — the scope every candidate read needs. */
+  dramaId: number;
   mode: QueueMode;
   season: number;
   episode: number;
@@ -592,7 +618,7 @@ function chooseCandidate(context: CandidateContext, unit: QueueUnit): CandidateC
       // download route has always reported (excluded / not-yet-confirmed), then
       // the subscription's own floor (`allow_small_files=1` = no floor).
       if (row.verdict === 'excluded') return { candidate: null, reason: 'candidate_excluded' };
-      if (row.verdict === 'needs_review' && row.review_state !== 'confirmed') {
+      if (row.verdict === 'needs_review' && !isUsable(row)) {
         return { candidate: null, reason: 'candidate_needs_confirmation' };
       }
       if (isBelowFloor(row, sizeFloorBytesForSubscription(context.subscription.id))) {
@@ -602,35 +628,15 @@ function chooseCandidate(context: CandidateContext, unit: QueueUnit): CandidateC
     return { candidate: row };
   }
 
-  const rows = all<CandidateRow>(
-    `SELECT * FROM candidates
-     WHERE subscription_id = ? AND season_number = ? AND episode_number = ?
-       AND COALESCE(segment_index, 1) = ?
-       AND (verdict = 'matched' OR review_state = 'confirmed')
-     ORDER BY updated_at DESC LIMIT 100`,
+  const picked = rankCandidates(
+    unitCandidateWindow(context.dramaId, context.subscription.id, {
+      season: context.season,
+      episode: context.episode,
+      segment: context.segment,
+    }),
     context.subscription.id,
-    context.season,
-    context.episode,
-    context.segment,
   );
-  const pref = subscriptionQualityPref(context.subscription.id);
-  // One floor source in every mode: the subscription's effective floor
-  // (`allow_small_files=1` gives 0), never the bare global setting.
-  const floorBytes = sizeFloorBytesForSubscription(context.subscription.id);
-  const eligible = rows.filter(
-    (row) => floorBytes <= 0 || row.size_bytes === null || row.size_bytes >= floorBytes,
-  );
-  if (eligible.length > 0) {
-    return {
-      candidate: eligible.sort((left, right) =>
-        compareCandidatesByPreference(
-          { quality: left.quality, sizeBytes: left.size_bytes, updatedAt: left.updated_at },
-          { quality: right.quality, sizeBytes: right.size_bytes, updatedAt: right.updated_at },
-          pref,
-        ),
-      )[0] as CandidateRow,
-    };
-  }
+  if (picked) return { candidate: picked };
   if (context.mode === 'forced') {
     // Below-floor rescue resource for one unit (largest first, then newest).
     const forced = pickSizeBlockedEpisodeCandidate(context);
@@ -966,6 +972,7 @@ function requestUnitInto(
   const choice = chooseCandidate(
     {
       subscription,
+      dramaId: drama.id,
       mode: options.mode,
       season,
       episode,
