@@ -5,16 +5,20 @@
  * so every command answers "was the final reply sent" from `qq_commands` data
  * (migration 012) instead of from memory. This module is the only owner of that
  * knowledge: the eligibility predicate, the claim-before-send guard, `sending`
- * recovery, attempts/next-at bookkeeping, the terminal failure state and the
- * delivery counters read by `/api/qq/status`.
+ * recovery, the settlement of a transport outcome, the attempt cap, every retry
+ * timestamp (including the quota backoff) and the delivery counters read by
+ * `/api/qq/status`.
  *
  * What stays outside: the transport (`sendActive`) and the per-group
- * active-message quota/cooldown live in `active-message.ts`; the retry cap and
- * the deferral timing live in `workflow.ts`, which drives this module and never
- * writes these columns itself. `scripts/dev-finalizer.mjs` cannot import
- * TypeScript (it must survive a broken app build) and therefore mirrors the
- * predicate in `FINAL_REPLY_ELIGIBLE`; `server/test/88-final-reply.test.ts`
- * asserts the two literals are identical.
+ * active-message quota/cooldown live in `active-message.ts`. `workflow.ts`
+ * drives this module and only reports what the transport did — `sent`, a real
+ * `failed` attempt, a `quota_deferred` refusal (plus the cooldown it must wait)
+ * or a `deferred` policy wait. It never computes attempts, the attempt cap or a
+ * `next_at`; `settleFinalReply` decides `sent` / `pending(nextAt)` / `failed`.
+ *
+ * The eligibility predicate itself lives in `final-reply-predicate.mjs` so that
+ * `scripts/dev-finalizer.mjs` imports the same binding instead of mirroring the
+ * literal.
  *
  * Outcome vocabulary (one row): `none` → `pending` → `sending` → `sent`, with
  * `pending` + `next_at` for a scheduled retry/quota backoff, `failed` once the
@@ -23,11 +27,17 @@
 
 import { all, get, run } from '../../db/index.ts';
 
+// Plain ESM, shared verbatim with `scripts/dev-finalizer.mjs`. The project
+// tsconfig has no `allowJs`, so the value has no declaration file; the only
+// thing this module needs from it is the string below.
+// @ts-expect-error TS7016: dependency-free .mjs constant, deliberately not compiled.
+import { FINAL_REPLY_ELIGIBLE as FINAL_REPLY_ELIGIBLE_PREDICATE } from './final-reply-predicate.mjs';
+
 /**
  * The one eligibility predicate: only an unsent row may be (re)written or
  * claimed. Kept as an SQL fragment so every statement shares the same wording.
  */
-export const FINAL_REPLY_ELIGIBLE = 'final_reply_sent = 0';
+export const FINAL_REPLY_ELIGIBLE: string = FINAL_REPLY_ELIGIBLE_PREDICATE;
 
 /**
  * A claim older than this belongs to a sender that no longer exists (crash,
@@ -36,17 +46,67 @@ export const FINAL_REPLY_ELIGIBLE = 'final_reply_sent = 0';
 export const FINAL_REPLY_SENDING_RECOVERY_MS = 5 * 60 * 1000;
 
 const FINAL_REPLY_RETRY_MS_DEFAULT = 30_000;
+const FINAL_REPLY_MAX_ATTEMPTS_DEFAULT = 5;
 
 function nowIso(): string {
   return new Date().toISOString();
 }
 
 /** Positive integer env override (tests use tiny values); blank/invalid keeps default. */
-function retryDelayMs(): number {
-  const raw = process.env.QQ_FINAL_REPLY_RETRY_MS;
-  if (raw === undefined || raw.trim() === '') return FINAL_REPLY_RETRY_MS_DEFAULT;
+function envMs(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return fallback;
   const value = Number(raw);
-  return Number.isFinite(value) && value >= 0 ? Math.trunc(value) : FINAL_REPLY_RETRY_MS_DEFAULT;
+  return Number.isFinite(value) && value >= 0 ? Math.trunc(value) : fallback;
+}
+
+/** Spacing between two real delivery attempts (`QQ_FINAL_REPLY_RETRY_MS`). */
+function retryDelayMs(): number {
+  return envMs('QQ_FINAL_REPLY_RETRY_MS', FINAL_REPLY_RETRY_MS_DEFAULT);
+}
+
+/** How many real delivery attempts a command may burn (`QQ_FINAL_REPLY_MAX_ATTEMPTS`). */
+function maxAttempts(): number {
+  return Math.max(1, envMs('QQ_FINAL_REPLY_MAX_ATTEMPTS', FINAL_REPLY_MAX_ATTEMPTS_DEFAULT));
+}
+
+/** `ms` from now; 0 keeps the row due immediately (tests), never in the past. */
+function dueAt(ms: number): string {
+  return new Date(Date.now() + Math.max(0, Math.trunc(ms))).toISOString();
+}
+
+/** A compare-and-swap condition appended to the eligibility predicate. */
+interface ExtraWhere {
+  sql: string;
+  params: (string | number | null)[];
+}
+
+/**
+ * The only way this module writes a `qq_commands` row.
+ *
+ * Every transition carries `FINAL_REPLY_ELIGIBLE`, so a delivered row
+ * (`final_reply_sent = 1`) can never be rewritten back to `pending`/`sending`,
+ * no matter which function is called. `extraWhere` adds an atomic
+ * compare-and-swap for the claim hand-over. Returns the number of rows changed;
+ * 0 means the guard lost and nothing was written.
+ */
+function writeEligible(
+  commandId: number,
+  sets: string[],
+  params: (string | number | null)[],
+  extraWhere?: ExtraWhere,
+): number {
+  const where = extraWhere
+    ? `${FINAL_REPLY_ELIGIBLE} AND ${extraWhere.sql}`
+    : FINAL_REPLY_ELIGIBLE;
+  return run(
+    `UPDATE qq_commands SET ${sets.join(', ')}, updated_at = ?
+      WHERE id = ? AND ${where}`,
+    ...params,
+    nowIso(),
+    commandId,
+    ...(extraWhere?.params ?? []),
+  ).changes;
 }
 
 /** Everything the delivery orchestrator may read; no other shape is exposed. */
@@ -73,14 +133,32 @@ export interface FinalReplyDeliveryStats {
   oldestPendingAt: string | null;
 }
 
-/** Exhausted-vs-retry distinction for a failed send: see the two verbs below. */
-export interface FinalReplyDeferral {
-  /** Earliest retry time (ISO). */
-  nextAt: string;
-  /** Produced attempts after this send; omitted when no send was made. */
-  attempts?: number;
-  /** Sanitized failure text for the audit column. */
-  error?: string;
+/**
+ * What actually happened, reported by the delivery orchestrator. Facts only:
+ * no attempt counts, no timestamps, no cap — those are this module's job.
+ *
+ *  - `sent`: the transport delivered the message;
+ *  - `failed`: a real attempt was made and failed;
+ *  - `quota_deferred`: a real attempt was refused by the group quota; the
+ *    cooldown it has to wait is `backoffMs` (counts as an attempt);
+ *  - `deferred`: nothing was attempted because the shared policy asked to wait
+ *    `backoffMs` (cooldown / throttle / daily cap) — no attempt is spent.
+ */
+export type FinalReplyOutcome =
+  | { status: 'sent' }
+  | { status: 'failed'; error: string }
+  | { status: 'quota_deferred'; backoffMs: number; error: string }
+  | { status: 'deferred'; backoffMs: number };
+
+/**
+ * How a settlement left the row. `unchanged` means the guard won because the
+ * row was already finalised (`final_reply_sent = 1`), `missing` that the
+ * command row does not exist; neither writes anything.
+ */
+export interface FinalReplySettlement {
+  status: 'sent' | 'pending' | 'failed' | 'unchanged' | 'missing';
+  attempts: number;
+  nextAt: string | null;
 }
 
 export function readFinalReply(commandId: number): FinalReplySnapshot | null {
@@ -134,23 +212,16 @@ export function enqueueFinalReply(
   text: string,
   options: FinalReplyEnqueueOptions = {},
 ): boolean {
-  const reset = options.resetAttempts === true;
   const sets = [
     'final_reply_text = ?',
     "final_reply_state = 'pending'",
     'final_reply_next_at = NULL',
   ];
   const params: (string | number | null)[] = [text];
-  if (reset) {
+  if (options.resetAttempts === true) {
     sets.push('final_reply_attempts = 0', 'final_reply_error = NULL');
   }
-  sets.push('updated_at = ?');
-  params.push(nowIso(), commandId);
-  const result = run(
-    `UPDATE qq_commands SET ${sets.join(', ')} WHERE id = ? AND ${FINAL_REPLY_ELIGIBLE}`,
-    ...params,
-  );
-  return result.changes === 1;
+  return writeEligible(commandId, sets, params) === 1;
 }
 
 /**
@@ -181,105 +252,148 @@ export function claimFinalReply(
     const heldMs = Date.now() - updatedAt;
     if (!Number.isFinite(updatedAt) || heldMs < FINAL_REPLY_SENDING_RECOVERY_MS) return 'busy';
     // Compare-and-swap on the stale timestamp: only one flusher takes it over.
-    const takeover = run(
-      `UPDATE qq_commands SET final_reply_state = 'sending', updated_at = ?
-        WHERE id = ? AND ${FINAL_REPLY_ELIGIBLE} AND final_reply_state = 'sending'
-          AND updated_at = ?`,
-      nowIso(),
+    const takeover = writeEligible(
       commandId,
-      row.updated_at,
+      ["final_reply_state = 'sending'"],
+      [],
+      { sql: "final_reply_state = 'sending' AND updated_at = ?", params: [row.updated_at] },
     );
-    return takeover.changes === 1 ? 'claimed' : 'busy';
+    return takeover === 1 ? 'claimed' : 'busy';
   }
 
-  const claimed = run(
-    `UPDATE qq_commands SET final_reply_state = 'sending', updated_at = ?
-      WHERE id = ? AND ${FINAL_REPLY_ELIGIBLE} AND final_reply_state != 'sending'`,
-    nowIso(),
+  const claimed = writeEligible(
     commandId,
+    ["final_reply_state = 'sending'"],
+    [],
+    { sql: "final_reply_state != 'sending'", params: [] },
   );
-  return claimed.changes === 1 ? 'claimed' : 'busy';
-}
-
-/** Final delivery succeeded: `sent=1`, attempts recorded, retry cleared. */
-export function markFinalReplySent(commandId: number, attempts: number): void {
-  run(
-    `UPDATE qq_commands
-        SET final_reply_sent = 1, final_reply_state = 'sent', final_reply_attempts = ?,
-            final_reply_error = NULL, final_reply_at = ?, final_reply_next_at = NULL, updated_at = ?
-      WHERE id = ?`,
-    attempts,
-    nowIso(),
-    nowIso(),
-    commandId,
-  );
+  return claimed === 1 ? 'claimed' : 'busy';
 }
 
 /**
- * A failed attempt that still has budget: keep `pending` and schedule the retry
- * `QQ_FINAL_REPLY_RETRY_MS` from now (0 = due immediately, used by tests).
+ * Settle one transport outcome — the single entry point of the state machine.
+ *
+ * The caller reports only what happened (`sent` / `failed` / `quota_deferred` /
+ * `deferred`); this function decides the row:
+ *
+ *  - `sent` → `final_reply_sent = 1`, `state = 'sent'`, retry cleared;
+ *  - a real attempt (`failed`, `quota_deferred`) increments `attempts`; a
+ *    `failed` attempt that reaches the cap becomes the terminal `failed` state
+ *    with `next_at = NULL`, every other real attempt stays `pending` with
+ *    `next_at = now + QQ_FINAL_REPLY_RETRY_MS` (or the reported quota backoff);
+ *  - `deferred` moves `next_at` out by the reported horizon without spending an
+ *    attempt.
+ *
+ * Every branch writes through `writeEligible`, so a row that is already
+ * finalised is left byte-identical (`status: 'unchanged'`).
  */
-export function markFinalReplyFailed(commandId: number, attempts: number, error: string): void {
-  run(
-    `UPDATE qq_commands
-        SET final_reply_state = 'pending', final_reply_attempts = ?, final_reply_error = ?,
-            final_reply_next_at = ?, updated_at = ?
-      WHERE id = ?`,
-    attempts,
-    error,
-    new Date(Date.now() + retryDelayMs()).toISOString(),
-    nowIso(),
-    commandId,
-  );
-}
-
-/**
- * The attempt cap is reached: observable terminal `failed` state with no
- * `next_at`, so the flusher never picks the row again.
- */
-export function markFinalReplyExhausted(commandId: number, attempts: number, error: string): void {
-  run(
-    `UPDATE qq_commands
-        SET final_reply_state = 'failed', final_reply_attempts = ?, final_reply_error = ?,
-            final_reply_next_at = NULL, updated_at = ?
-      WHERE id = ?`,
-    attempts,
-    error,
-    nowIso(),
-    commandId,
-  );
-}
-
-/**
- * Keep the row `pending` and push its earliest retry time out. Used for the
- * pre-claim wait (already scheduled / group backoff) and for a quota backoff
- * after a failed active send, which also records the attempt.
- */
-export function deferFinalReply(commandId: number, deferral: FinalReplyDeferral): void {
-  const sets = ["final_reply_state = 'pending'"];
-  const params: (string | number | null)[] = [];
-  if (deferral.attempts !== undefined) {
-    sets.push('final_reply_attempts = ?');
-    params.push(deferral.attempts);
+export function settleFinalReply(
+  commandId: number,
+  outcome: FinalReplyOutcome,
+): FinalReplySettlement {
+  const row = readFinalReply(commandId);
+  if (row === null) return { status: 'missing', attempts: 0, nextAt: null };
+  if (row.sent !== 0) {
+    return { status: 'unchanged', attempts: row.attempts, nextAt: row.nextAt };
   }
-  if (deferral.error !== undefined) {
-    sets.push('final_reply_error = ?');
-    params.push(deferral.error);
+
+  const unsettled = (): FinalReplySettlement => {
+    // The guard lost (a concurrent settlement finalised the row first).
+    const current = readFinalReply(commandId);
+    return current === null
+      ? { status: 'missing', attempts: 0, nextAt: null }
+      : { status: 'unchanged', attempts: current.attempts, nextAt: current.nextAt };
+  };
+
+  if (outcome.status === 'sent') {
+    const attempts = row.attempts + 1;
+    const changed = writeEligible(
+      commandId,
+      [
+        'final_reply_sent = 1',
+        "final_reply_state = 'sent'",
+        'final_reply_attempts = ?',
+        'final_reply_error = NULL',
+        'final_reply_at = ?',
+        'final_reply_next_at = NULL',
+      ],
+      [attempts, nowIso()],
+    );
+    return changed === 1
+      ? { status: 'sent', attempts, nextAt: null }
+      : unsettled();
   }
-  sets.push('final_reply_next_at = ?', 'updated_at = ?');
-  params.push(deferral.nextAt, nowIso(), commandId);
-  run(`UPDATE qq_commands SET ${sets.join(', ')} WHERE id = ?`, ...params);
+
+  if (outcome.status === 'deferred') {
+    const nextAt = dueAt(outcome.backoffMs);
+    const changed = writeEligible(
+      commandId,
+      ["final_reply_state = 'pending'", 'final_reply_next_at = ?'],
+      [nextAt],
+    );
+    return changed === 1
+      ? { status: 'pending', attempts: row.attempts, nextAt }
+      : unsettled();
+  }
+
+  const attempts = row.attempts + 1;
+  if (outcome.status === 'quota_deferred') {
+    // A refused attempt still spent one: record it, but the quota backoff (not
+    // the retry interval, not the cap) decides when to try again.
+    const nextAt = dueAt(outcome.backoffMs);
+    const changed = writeEligible(
+      commandId,
+      [
+        "final_reply_state = 'pending'",
+        'final_reply_attempts = ?',
+        'final_reply_error = ?',
+        'final_reply_next_at = ?',
+      ],
+      [attempts, outcome.error, nextAt],
+    );
+    return changed === 1
+      ? { status: 'pending', attempts, nextAt }
+      : unsettled();
+  }
+
+  if (attempts >= maxAttempts()) {
+    const changed = writeEligible(
+      commandId,
+      [
+        "final_reply_state = 'failed'",
+        'final_reply_attempts = ?',
+        'final_reply_error = ?',
+        'final_reply_next_at = NULL',
+      ],
+      [attempts, outcome.error],
+    );
+    return changed === 1
+      ? { status: 'failed', attempts, nextAt: null }
+      : unsettled();
+  }
+
+  const nextAt = dueAt(retryDelayMs());
+  const changed = writeEligible(
+    commandId,
+    [
+      "final_reply_state = 'pending'",
+      'final_reply_attempts = ?',
+      'final_reply_error = ?',
+      'final_reply_next_at = ?',
+    ],
+    [attempts, outcome.error, nextAt],
+  );
+  return changed === 1
+    ? { status: 'pending', attempts, nextAt }
+    : unsettled();
 }
 
 /** Nothing to say: mark the command finalised without touching the transport. */
 export function skipFinalReply(commandId: number): void {
-  run(
-    `UPDATE qq_commands
-        SET final_reply_sent = 1, final_reply_state = 'skipped', final_reply_at = ?, updated_at = ?
-      WHERE id = ? AND ${FINAL_REPLY_ELIGIBLE}`,
-    nowIso(),
-    nowIso(),
+  writeEligible(
     commandId,
+    ['final_reply_sent = 1', "final_reply_state = 'skipped'", 'final_reply_at = ?'],
+    [nowIso()],
   );
 }
 

@@ -79,22 +79,18 @@ import {
 } from './active-message.ts';
 import {
   claimFinalReply,
-  deferFinalReply,
   dueFinalReplyIds,
   enqueueFinalReply,
   finalReplyStats,
-  markFinalReplyExhausted,
-  markFinalReplyFailed,
-  markFinalReplySent,
   readFinalReply,
   recoverSendingFinalReplies,
+  settleFinalReply,
   skipFinalReply,
   type FinalReplyDeliveryStats,
 } from './final-reply.ts';
 
 const PASSIVE_REPLY_LIMIT = 5;
 const COMMAND_WINDOW_MS = 60_000;
-const FINAL_REPLY_MAX_ATTEMPTS_DEFAULT = 5;
 const FINAL_REPLY_FLUSH_MS_DEFAULT = 30_000;
 const PENDING_CHOICE_STATES = ['awaiting_choice', 'awaiting_source_choice'];
 /** A size-floor question stays answerable for 30 minutes (plan §4.1). */
@@ -135,10 +131,6 @@ function envMs(name: string, fallback: number): number {
   if (raw === undefined || raw.trim() === '') return fallback;
   const value = Number(raw);
   return Number.isFinite(value) && value >= 0 ? Math.trunc(value) : fallback;
-}
-
-function finalReplyMaxAttempts(): number {
-  return Math.max(1, envMs('QQ_FINAL_REPLY_MAX_ATTEMPTS', FINAL_REPLY_MAX_ATTEMPTS_DEFAULT));
 }
 
 /**
@@ -642,12 +634,14 @@ function noteFinalReplyDeferred(groupOpenId: string): void {
 /**
  * Deliver the single final reply for a command. Idempotent: a command whose
  * `final_reply_sent` is 1 (or whose row is already in `sending`) is never sent
- * again. Failures stay `pending` with bounded attempts, or become `failed`
- * (observable + event) once the cap is reached.
+ * again.
  *
- * This function owns the retry cap and the deferral timing; `final-reply.ts` owns
- * every `final_reply_*` state transition (ADR-0002) and `active-message.ts` owns
- * the shared quota/cooldown and the audit row.
+ * This function only reports transport facts to `settleFinalReply`: `sent`, a
+ * real `failed` attempt, a `quota_deferred` refusal (with the cooldown it has
+ * to wait) or a `deferred` policy wait. `final-reply.ts` owns every
+ * `final_reply_*` state write, the attempt cap and every retry timestamp
+ * (ADR-0002); `active-message.ts` owns the shared quota/cooldown and the audit
+ * row.
  */
 export async function deliverFinalReply(commandId: number): Promise<
   'sent' | 'deferred' | 'retry' | 'failed' | 'skipped' | 'busy' | 'missing'
@@ -665,7 +659,8 @@ export async function deliverFinalReply(commandId: number): Promise<
   if (Number.isFinite(nextAt) && nextAt > now) return 'deferred';
   const backoffMs = activeCooldownRemaining(row.groupOpenId);
   if (backoffMs > 0) {
-    deferFinalReply(commandId, { nextAt: new Date(now + backoffMs).toISOString() });
+    // Nothing attempted: the shared cooldown asks us to wait.
+    settleFinalReply(commandId, { status: 'deferred', backoffMs });
     return 'deferred';
   }
 
@@ -673,7 +668,6 @@ export async function deliverFinalReply(commandId: number): Promise<
   const claim = claimFinalReply(commandId);
   if (claim !== 'claimed') return claim;
 
-  const attempts = row.attempts + 1;
   const result = await sendActiveOnce({
     groupOpenId: row.groupOpenId,
     text,
@@ -683,22 +677,17 @@ export async function deliverFinalReply(commandId: number): Promise<
     },
   });
   if (result.outcome === 'sent') {
-    markFinalReplySent(commandId, attempts);
+    settleFinalReply(commandId, { status: 'sent' });
     activeBackoffNoted.delete(row.groupOpenId);
     return 'sent';
   }
 
-  const error =
-    result.outcome === 'quota' || result.outcome === 'failed'
-      ? result.failure.error
-      : '发送失败';
   if (result.outcome === 'quota') {
     noteFinalReplyDeferred(row.groupOpenId);
-    const cooldownMs = Math.max(1, activeCooldownRemaining(row.groupOpenId));
-    deferFinalReply(commandId, {
-      attempts,
-      error,
-      nextAt: new Date(Date.now() + cooldownMs).toISOString(),
+    settleFinalReply(commandId, {
+      status: 'quota_deferred',
+      backoffMs: Math.max(1, activeCooldownRemaining(row.groupOpenId)),
+      error: result.failure.error,
     });
     return 'deferred';
   }
@@ -713,36 +702,31 @@ export async function deliverFinalReply(commandId: number): Promise<
         ? Math.max(1, activeCooldownRemaining(row.groupOpenId))
         : activeDeferHorizonMs(reason);
     noteFinalReplyDeferred(row.groupOpenId);
-    deferFinalReply(commandId, {
-      nextAt: new Date(Date.now() + horizon).toISOString(),
-    });
+    settleFinalReply(commandId, { status: 'deferred', backoffMs: horizon });
     return 'deferred';
   }
 
-  if (attempts >= finalReplyMaxAttempts()) {
-    markFinalReplyExhausted(commandId, attempts, error);
-    try {
-      recordEvent({
-        severity: 'error',
-        category: 'qq',
-        refType: 'qq_command',
-        refId: commandId,
-        message: 'qq.final_reply_failed',
-        data: {
-          type: 'qq.final_reply_failed',
-          commandId,
-          attempts,
-          groupOpenId: row.groupOpenId,
-        },
-      });
-    } catch {
-      /* observability must never break delivery */
-    }
-    return 'failed';
+  const error = result.outcome === 'failed' ? result.failure.error : '发送失败';
+  const settlement = settleFinalReply(commandId, { status: 'failed', error });
+  if (settlement.status !== 'failed') return 'retry';
+  try {
+    recordEvent({
+      severity: 'error',
+      category: 'qq',
+      refType: 'qq_command',
+      refId: commandId,
+      message: 'qq.final_reply_failed',
+      data: {
+        type: 'qq.final_reply_failed',
+        commandId,
+        attempts: settlement.attempts,
+        groupOpenId: row.groupOpenId,
+      },
+    });
+  } catch {
+    /* observability must never break delivery */
   }
-
-  markFinalReplyFailed(commandId, attempts, error);
-  return 'retry';
+  return 'failed';
 }
 
 /** Persist the collected background replies as this command's final message. */

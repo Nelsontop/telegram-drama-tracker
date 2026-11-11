@@ -74,12 +74,16 @@ export function redactSensitive(value) {
 }
 
 /**
- * Mirror of `FINAL_REPLY_ELIGIBLE` in `server/src/services/qq/final-reply.ts`.
- * This script cannot import TypeScript — it must survive a broken application
- * build — so the predicate is duplicated exactly once here; the test
- * `server/test/88-final-reply.test.ts` asserts both literals are identical.
+ * The finalizer's terminal-notification UPDATE is guarded by the same
+ * eligibility predicate the application uses. It is imported — not mirrored —
+ * from `server/src/services/qq/final-reply-predicate.mjs`: a dependency-free
+ * plain-ESM file, so importing it cannot take the finalizer down with a broken
+ * application build (the reason this script imports nothing from `server/src`
+ * TypeScript).
  */
-export const FINAL_REPLY_ELIGIBLE = 'final_reply_sent = 0';
+import { FINAL_REPLY_ELIGIBLE } from '../server/src/services/qq/final-reply-predicate.mjs';
+
+export { FINAL_REPLY_ELIGIBLE };
 
 function tail(value, max = 2_000) {
   const text = String(value ?? '').trim();
