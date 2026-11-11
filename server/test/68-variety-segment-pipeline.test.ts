@@ -7,7 +7,7 @@
  *   (empty text)                    + ..._seg3.mp4
  *
  * Covers:
- *  - `computeMissingEpisodes` returns one item per observed segment, 3 tasks are
+ *  - `missingUnits` returns one item per observed segment, 3 tasks are
  *    created (keys `:seg2/3`, names ` - seg2/3`), rescans create none;
  *  - coverage counts a 期 only when every observed segment is archived;
  *  - manual episode download after seg1 is archived only queues seg2/seg3;
@@ -34,8 +34,8 @@ import {
   queryArchivedEpisodeNumbers,
 } from '../src/services/coverage.ts';
 import { ensureEpisode } from '../src/services/download.ts';
+import { missingUnits } from '../src/services/queueing.ts';
 import {
-  computeMissingEpisodes,
   scanSubscriptionNow,
   type SubscriptionRow,
 } from '../src/services/scheduler.ts';
@@ -264,7 +264,7 @@ const DOWN_LABEL = formatAirDateLabel(AIR_DATE, PART_DOWN);
 /* 1. 3 segments → missing items → 3 tasks → idempotent rescan         */
 /* ------------------------------------------------------------------ */
 
-test('三段综艺：computeMissingEpisodes 返回 1/2/3，建 3 个任务，重扫幂等', async () => {
+test('三段综艺：missingUnits 返回 1/2/3，建 3 个任务，重扫幂等', async () => {
   const scene = await createSchedulerScene(SEGMENT_MESSAGES);
   try {
     const { dramaId, subscriptionId } = scene.addVarietyDrama();
@@ -281,7 +281,7 @@ test('三段综艺：computeMissingEpisodes 返回 1/2/3，建 3 个任务，重
       ],
     );
 
-    const missing = computeMissingEpisodes(
+    const missing = missingUnits(
       subscriptionRow(subscriptionId),
       dramaRow(dramaId),
       0,

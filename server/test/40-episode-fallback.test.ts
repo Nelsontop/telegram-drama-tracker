@@ -38,8 +38,8 @@ import {
 } from '../src/services/catalog.ts';
 import { queryDownloadableEpisodes } from '../src/services/coverage.ts';
 import { ensureEpisode, type DramaRow } from '../src/services/download.ts';
+import { missingUnits } from '../src/services/queueing.ts';
 import {
-  computeMissingEpisodes,
   findSubscriptionByDrama,
   tickScheduler,
   type SubscriptionRow,
@@ -902,7 +902,7 @@ test('补源: 主订阅查找仍返回 primary；备用候选计入可补；只�
     assert.ok(subscription);
     assert.ok(drama);
     assert.deepEqual(
-      computeMissingEpisodes(subscription, drama, 3, new Date('2026-10-29T00:00:00.000Z')),
+      missingUnits(subscription, drama, 3, new Date('2026-10-29T00:00:00.000Z')),
       [{ season: 1, episode: 2 }],
       'a fallback only queues the episode recorded on it',
     );

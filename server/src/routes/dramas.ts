@@ -31,15 +31,18 @@ import { minDownloadSizeBytes } from '../services/settings.ts';
 import { findCandidate, findDrama, type CandidateRow } from '../services/download.ts';
 import {
   findSubscriptionByDrama,
-  pickCandidateForEpisode,
   refreshCrossSourceCandidates,
   scanSubscriptionNow,
   startMovieDownload,
-  unitSegmentDemand,
   type ManualScanResult,
 } from '../services/scheduler.ts';
-import { requestMovie, requestUnits, type QueueUnit } from '../services/queueing.ts';
-import { isUnitCovered } from '../services/units.ts';
+import {
+  pickBestCandidate,
+  requestMovie,
+  requestUnits,
+  type QueueUnit,
+} from '../services/queueing.ts';
+import { isUnitCovered, unitState } from '../services/units.ts';
 import { normalizeSegmentIndex } from '../services/archive.ts';
 import {
   deriveAiredBoundary,
@@ -817,14 +820,18 @@ export function register(app: FastifyInstance): void {
             ]
           : (missing.length > 0 ? missing : [1]).map((segment) => ({ season, episode, segment }));
 
-      let demand = unitSegmentDemand(subscription.id, dramaId, season, episode);
+      let demand = unitState({ subscriptionId: subscription.id, dramaId, season, episode });
       let units = unitsFor(demand.missing);
       // Refresh the source once when nothing downloadable is observed yet, then
       // replay the same demand (the scan may just have persisted the candidates
       // and the auto-completed boundary).
       const hasPick = units.some(
         (unit) =>
-          pickCandidateForEpisode(subscription.id, season, episode, unit.segment ?? 1) !== null,
+          pickBestCandidate(subscription.id, {
+            season,
+            episode,
+            segment: unit.segment ?? 1,
+          }) !== null,
       );
       let scanResult: ManualScanResult | null = null;
       let scanError: string | null = null;
@@ -834,7 +841,7 @@ export function register(app: FastifyInstance): void {
         } catch (error) {
           scanError = (error as Error).message;
         }
-        demand = unitSegmentDemand(subscription.id, dramaId, season, episode);
+        demand = unitState({ subscriptionId: subscription.id, dramaId, season, episode });
         units = unitsFor(demand.missing);
       }
 

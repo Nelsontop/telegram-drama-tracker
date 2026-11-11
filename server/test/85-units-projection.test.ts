@@ -28,7 +28,7 @@ import {
 import { ensureEpisode, type CandidateRow, type DramaRow } from '../src/services/download.ts';
 import type { MatchDecision } from '../src/services/matcher.ts';
 import { missingUnits } from '../src/services/queueing.ts';
-import { unitSegmentDemand, type SubscriptionRow } from '../src/services/scheduler.ts';
+import type { SubscriptionRow } from '../src/services/scheduler.ts';
 import { updateSettings } from '../src/services/settings.ts';
 import { createTestApp } from '../src/testing/harness.ts';
 import {
@@ -722,7 +722,8 @@ test('85: expected 的订阅维度——订阅只看自己的候选，coverage �
       'the manual download route only demands its own subscription segments',
     );
     assert.deepEqual(
-      unitSegmentDemand(scene.subscriptionId, scene.dramaId, 1, 1).missing,
+      unitState({ subscriptionId: scene.subscriptionId, dramaId: scene.dramaId, season: 1, episode: 1 })
+        .missing,
       [1, 2],
       'a fallback-only segment is not demanded by the primary subscription',
     );
@@ -739,7 +740,7 @@ test('85: expected 的订阅维度——订阅只看自己的候选，coverage �
 
 /* ------------------------------------------------------------- delegations */
 
-test('85: 委派壳与投影同源（queryUnitSegmentState / isUnitArchived / unitSegmentDemand）', async () => {
+test('85: 委派壳与投影同源（queryUnitSegmentState / isUnitArchived / unitState）', async () => {
   const scene = await createScene({ mediaType: 'variety', totalEpisodes: 2, airedEpisodes: 2 });
   try {
     for (const segment of [1, 2]) {
@@ -754,7 +755,10 @@ test('85: 委派壳与投影同源（queryUnitSegmentState / isUnitArchived / un
       expected: state.expected,
       archived: state.archived,
     });
-    assert.deepEqual(unitSegmentDemand(scene.subscriptionId, scene.dramaId, 1, 1), state);
+    assert.deepEqual(
+      unitState({ subscriptionId: scene.subscriptionId, dramaId: scene.dramaId, season: 1, episode: 1 }),
+      state,
+    );
     assert.equal(
       isUnitArchived(scene.dramaId, 1, 1),
       isUnitCovered({ dramaId: scene.dramaId, season: 1, episode: 1 }),

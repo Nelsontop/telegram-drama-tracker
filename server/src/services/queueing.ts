@@ -3,7 +3,7 @@
  * not, why".
  *
  * Before this module the same question was answered three times with three
- * different liveness vocabularies: `computeMissingEpisodes` + `hasLiveTask` in
+ * different liveness vocabularies: the scheduler's downloadable-gap scan + `hasLiveTask` in
  * the scheduler scan, a hand-rolled guard ladder in the manual download route,
  * and `isTrackedTask` in the daily reconcile. The interface here is intent
  * (`QueueMode`) and blocked reasons (`BlockedReason`), not SQL patches:
@@ -701,8 +701,8 @@ type TaskResolution =
   | { status: 'none' };
 
 /**
- * Existing-task policy for every mode. Mirrors the historical order of
- * `computeMissingEpisodes`: retryable terminal row → exhausted `awaiting_manual`
+ * Existing-task policy for every mode. Mirrors the historical order of the
+ * scheduler's gap scan: retryable terminal row → exhausted `awaiting_manual`
  * retirement → liveness → orphan row.
  *
  * An explicit click (`options.revive`) short-circuits the *policy* branches: a

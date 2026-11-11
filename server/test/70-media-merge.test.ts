@@ -25,7 +25,8 @@ import { buildMediaRelativePath, resolveMediaAbsolutePath } from '../src/service
 import { computeCoverage, dateEpisodeKey, queryArchivedEpisodeNumbers } from '../src/services/coverage.ts';
 import { ensureEpisode, type DramaRow } from '../src/services/download.ts';
 import { runMergeTick } from '../src/services/media-merge.ts';
-import { computeMissingEpisodes, type SubscriptionRow } from '../src/services/scheduler.ts';
+import { missingUnits } from '../src/services/queueing.ts';
+import type { SubscriptionRow } from '../src/services/scheduler.ts';
 import { updateSettings } from '../src/services/settings.ts';
 import { registeredWorkerNames } from '../src/workers/registry.ts';
 import {
@@ -423,7 +424,7 @@ test('三段合并：canonical 单文件、media 只剩合并行、coverage have
     assert.equal(coverage.missingTotal, 0);
     assert.deepEqual(queryArchivedEpisodeNumbers(scene.dramaId), [EPISODE]);
     assert.deepEqual(
-      computeMissingEpisodes(subscriptionRow(scene), dramaRow(scene) as unknown as DramaRow, 1),
+      missingUnits(subscriptionRow(scene), dramaRow(scene) as unknown as DramaRow, 1),
       [],
       '合并完成后不得再为已覆盖分段建任务',
     );
@@ -510,7 +511,7 @@ test('ffmpeg 不可用：分段保留、job failed 带退避、coverage 仍完�
     });
     assert.equal(coverage.have, 1, '分段齐全时失败不能把该期变成缺期');
     assert.equal(coverage.missingTotal, 0);
-    assert.deepEqual(computeMissingEpisodes(subscriptionRow(scene), dramaRow(scene) as unknown as DramaRow, 1), []);
+    assert.deepEqual(missingUnits(subscriptionRow(scene), dramaRow(scene) as unknown as DramaRow, 1), []);
   } finally {
     if (previousFfmpeg === undefined) delete process.env.FFMPEG_PATH;
     else process.env.FFMPEG_PATH = previousFfmpeg;
@@ -552,7 +553,7 @@ test('合并后追加 seg4：merged_segment_count=4，最终仍只有一个文�
     assert.equal(rows[0]?.merged_segment_count, 4);
     assert.ok(rows[0]?.merged_at);
     assert.equal(mergeJob(scene)?.state, 'done');
-    assert.deepEqual(computeMissingEpisodes(subscriptionRow(scene), dramaRow(scene) as unknown as DramaRow, 1), []);
+    assert.deepEqual(missingUnits(subscriptionRow(scene), dramaRow(scene) as unknown as DramaRow, 1), []);
     assert.equal(
       computeCoverage({
         dramaId: scene.dramaId,
@@ -733,7 +734,7 @@ test('D1 崩溃：append 已发布但合并行未更新 → 认领 canonical，�
       [canonicalRelativePath()],
     );
     assert.equal(mergeJob(scene)?.state, 'done');
-    assert.deepEqual(computeMissingEpisodes(subscriptionRow(scene), dramaRow(scene) as unknown as DramaRow, 1), []);
+    assert.deepEqual(missingUnits(subscriptionRow(scene), dramaRow(scene) as unknown as DramaRow, 1), []);
   } finally {
     if (previousFfmpeg === undefined) delete process.env.FFMPEG_PATH;
     else process.env.FFMPEG_PATH = previousFfmpeg;
@@ -1123,7 +1124,7 @@ test('legacy 旧标题合并行：残留分段清理仍作用于旧路径，cano
 /* 8. merged unit yields no duplicate/extra missing-episode task       */
 /* ------------------------------------------------------------------ */
 
-test('合并单元不重复建任务：computeMissingEpisodes 连续两次为空，任务表无新增', { skip: SKIP }, async () => {
+test('合并单元不重复建任务：missingUnits 连续两次为空，任务表无新增', { skip: SKIP }, async () => {
   const scene = await createScene();
   try {
     for (const segment of [1, 2, 3]) addCandidate(scene, segment);
@@ -1134,8 +1135,8 @@ test('合并单元不重复建任务：computeMissingEpisodes 连续两次为空
 
     const subscription = subscriptionRow(scene);
     const drama = dramaRow(scene) as unknown as DramaRow;
-    assert.deepEqual(computeMissingEpisodes(subscription, drama, 1), []);
-    assert.deepEqual(computeMissingEpisodes(subscription, drama, 1), []);
+    assert.deepEqual(missingUnits(subscription, drama, 1), []);
+    assert.deepEqual(missingUnits(subscription, drama, 1), []);
     assert.equal(
       get<{ n: number }>('SELECT COUNT(*) AS n FROM download_tasks')?.n,
       0,

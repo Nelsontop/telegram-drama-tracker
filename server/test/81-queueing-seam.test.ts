@@ -28,11 +28,14 @@ import { nowIso } from '../src/lib/util.ts';
 import { ensureEpisode, type DramaRow } from '../src/services/download.ts';
 import {
   missingUnits,
+  pickBestCandidate,
+  pickMovieCandidate,
   queueUnit,
   requestMovie,
   requestUnits,
+  unitTaskIdempotencyKey,
 } from '../src/services/queueing.ts';
-import { unitTaskIdempotencyKey, type SubscriptionRow } from '../src/services/scheduler.ts';
+import type { SubscriptionRow } from '../src/services/scheduler.ts';
 import { updateSettings } from '../src/services/settings.ts';
 import { listSizeBlockedResources } from '../src/services/size-blocked.ts';
 import {

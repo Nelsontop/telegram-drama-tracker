@@ -37,12 +37,8 @@ import {
   type QqTransport,
   type QqTransportStatus,
 } from '../src/services/qq/transport.ts';
-import {
-  buildMatchContext,
-  pickBestCandidate,
-  pickMovieCandidate,
-  type SubscriptionRow,
-} from '../src/services/scheduler.ts';
+import { buildMatchContext, type SubscriptionRow } from '../src/services/scheduler.ts';
+import { pickBestCandidate, pickMovieCandidate } from '../src/services/queueing.ts';
 import type { DramaRow } from '../src/services/download.ts';
 import { updateSettings } from '../src/services/settings.ts';
 import { createTestApp, makeMp4, seedTelegramFixtures, type TestApp } from '../src/testing/harness.ts';
