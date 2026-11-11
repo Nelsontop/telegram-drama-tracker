@@ -15,6 +15,7 @@ import { nowIso } from '../../lib/util.ts';
 import type { QqIncomingMessage } from './transport.ts';
 import { getQqTransport } from './transport.ts';
 import { getSettings } from '../settings.ts';
+import { IN_FLIGHT_TASK_STATES } from '../task-queue.ts';
 import { computeDramaCoverage, getSubscriptionForDrama } from '../catalog.ts';
 import { formatAirDateLabel } from '../coverage.ts';
 import { getDramaById, resolveDramaTitle } from './resolve.ts';
@@ -73,7 +74,6 @@ import {
   activeCooldownRemaining,
   activeDeferHorizonMs,
   appendQqReply,
-  captureActiveSend,
   resetActiveMessageStateForTests,
   sendActiveOnce,
 } from './active-message.ts';
@@ -215,17 +215,6 @@ const UNSUPPORTED_REPLY =
   '这个追剧操作暂不支持。QQ 群只开放：想看 <剧名> / 状态 [剧名] / 选 N / 帮助；其它追剧操作请到网页端处理。';
 const REJECT_REPLY =
   '我只处理追剧相关的操作，不做其它事情。\n可以发「想看 <剧名>」「状态 [剧名]」「选 N」或「帮助」。';
-
-const LIVE_QUEUE_STATES = [
-  'queued',
-  'downloading',
-  'verifying',
-  'archiving',
-  'waiting_network',
-  'waiting_storage',
-  'waiting_auth',
-  'retry_scheduled',
-];
 
 export interface QqCommandRow {
   id: number;
@@ -558,17 +547,17 @@ async function reply(ctx: CommandContext, text: string): Promise<boolean> {
     // Passive window exhausted: fall back to one throttled active message. The
     // 60s window is now the shared per-group throttle of the active-message
     // policy, so a progress push in the same minute also defers this reply.
-    const outcome = await sendActiveOnce({
+    const result = await sendActiveOnce({
       groupOpenId: ctx.msg.groupOpenId,
       text: clean,
       commandId: ctx.command.id,
       policy: { throttleMs: COMMAND_WINDOW_MS },
     });
-    if (outcome === 'sent') {
+    if (result.outcome === 'sent') {
       ctx.replies.push(clean);
       return true;
     }
-    if (outcome === 'deferred') {
+    if (result.outcome === 'deferred') {
       recordReply(ctx.command.id, 'active', clean, false, '主动消息节流');
     }
     return false;
@@ -685,26 +674,25 @@ export async function deliverFinalReply(commandId: number): Promise<
   if (claim !== 'claimed') return claim;
 
   const attempts = row.attempts + 1;
-  const capture = captureActiveSend();
-  const outcome = await sendActiveOnce({
+  const result = await sendActiveOnce({
     groupOpenId: row.groupOpenId,
     text,
     commandId,
     policy: {
       quotaCooldownMs: activeBackoffOverrideMs(),
-      onFailure: capture.onFailure,
-      onDeferred: capture.onDeferred,
     },
   });
-  if (outcome === 'sent') {
+  if (result.outcome === 'sent') {
     markFinalReplySent(commandId, attempts);
     activeBackoffNoted.delete(row.groupOpenId);
     return 'sent';
   }
 
-  const failure = capture.failure();
-  const error = failure === null ? '发送失败' : failure.error;
-  if (outcome === 'quota') {
+  const error =
+    result.outcome === 'quota' || result.outcome === 'failed'
+      ? result.failure.error
+      : '发送失败';
+  if (result.outcome === 'quota') {
     noteFinalReplyDeferred(row.groupOpenId);
     const cooldownMs = Math.max(1, activeCooldownRemaining(row.groupOpenId));
     deferFinalReply(commandId, {
@@ -714,12 +702,12 @@ export async function deliverFinalReply(commandId: number): Promise<
     });
     return 'deferred';
   }
-  if (outcome === 'deferred') {
+  if (result.outcome === 'deferred') {
     // Deferred by policy: keep the reply queued until the suppression lifts
     // (another sender burned the shared quota, the throttle is still warm, or
     // the daily cap only returns at UTC midnight) instead of counting it as a
     // delivery attempt — and never re-poll every flush tick.
-    const reason = capture.deferred() ?? 'cooldown';
+    const reason = result.reason;
     const horizon =
       reason === 'cooldown'
         ? Math.max(1, activeCooldownRemaining(row.groupOpenId))
@@ -1200,7 +1188,10 @@ async function handleStatus(ctx: CommandContext, parsed: ParsedQqCommand): Promi
     dramaId,
   );
   const counts = new Map(taskRows.map((row) => [row.state, Number(row.n)]));
-  const active = LIVE_QUEUE_STATES.reduce((total, state) => total + (counts.get(state) ?? 0), 0);
+  const active = IN_FLIGHT_TASK_STATES.reduce(
+    (total, state) => total + (counts.get(state) ?? 0),
+    0,
+  );
   const failed = counts.get('failed') ?? 0;
   const review = counts.get('needs_review') ?? 0;
   const latest = get<{
@@ -1472,12 +1463,12 @@ async function sendImmediateReply(
   if (!result.ok && isPassiveExpiredResult(result)) {
     // Expired msg_id: an active message is the only way to reach the group. The
     // ack has no extra policy, but it still respects the shared cooldown/quotas.
-    const outcome = await sendActiveOnce({
+    const active = await sendActiveOnce({
       groupOpenId: message.groupOpenId,
       text: clean,
       commandId,
     });
-    return outcome === 'sent';
+    return active.outcome === 'sent';
   }
   const seq = recordReply(
     commandId,

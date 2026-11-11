@@ -48,10 +48,7 @@ import {
   validateQqLlmBaseUrl,
   type QqLlmStatus,
 } from '../services/qq/llm.ts';
-import {
-  captureActiveSend,
-  sendActiveOnce,
-} from '../services/qq/active-message.ts';
+import { sendActiveOnce } from '../services/qq/active-message.ts';
 import {
   credentialsSummary,
   saveQqCredentials,
@@ -565,25 +562,19 @@ export function register(app: FastifyInstance): void {
       });
     }
     const content = text ?? `【追剧机器人】测试消息 ${nowIso()}`;
-    const capture = captureActiveSend();
-    let messageId: string | undefined;
-    const outcome = await sendActiveOnce({
+    const result = await sendActiveOnce({
       groupOpenId,
       text: content,
-      policy: {
-        probe: true,
-        onFailure: capture.onFailure,
-        onSent: (id) => {
-          messageId = id;
-        },
-      },
+      policy: { probe: true },
     });
-    const failure = capture.failure();
+    const failure =
+      result.outcome === 'quota' || result.outcome === 'failed' ? result.failure : null;
     const spec = failure?.spec ?? null;
     const errorCode = failure?.code ?? null;
     const errorKind = spec?.kind ?? failure?.kind ?? null;
     const actionable = spec?.actionable ?? failure?.actionable ?? null;
-    const ok = outcome === 'sent';
+    const ok = result.outcome === 'sent';
+    const messageId = result.outcome === 'sent' ? result.messageId : undefined;
     recordEvent({
       severity: ok ? 'info' : 'warning',
       category: 'qq',
@@ -591,7 +582,7 @@ export function register(app: FastifyInstance): void {
       data: {
         groupOpenId,
         ok,
-        outcome,
+        outcome: result.outcome,
         errorCode: errorCode ?? null,
         error: failure?.error ?? null,
       },
@@ -608,7 +599,7 @@ export function register(app: FastifyInstance): void {
       return {
         ...base,
         ok: false,
-        outcome,
+        outcome: result.outcome,
         ...(errorCode === null ? {} : { errorCode: String(errorCode) }),
         error: isActiveNoPermission ? '主动消息无权限' : (failure?.error ?? '发送失败'),
         hint: isActiveNoPermission

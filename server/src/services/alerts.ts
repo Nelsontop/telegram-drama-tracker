@@ -15,29 +15,30 @@
  * carry aggregate counts/ids only (robustness review §4).
  */
 
-import { hostname } from 'node:os';
-import { all, get, getDb, isDbInitialized, run } from '../db/index.ts';
+import { all, get, isDbInitialized, run } from '../db/index.ts';
 import { recordEvent, subscribeEvents, type AppEvent } from '../events.ts';
-import { formatEpisodeRanges } from '../lib/episodes.ts';
-import { newId } from '../lib/util.ts';
 import { getSettings } from './settings.ts';
 import { sanitizeReplyText } from './qq/commands.ts';
+import { sendActiveOnce, type ActiveDeferralReason } from './qq/active-message.ts';
+import { recentGroups } from './qq/audience.ts';
 import {
-  captureActiveSend,
-  sendActiveOnce,
-  type ActiveDeferralReason,
-  type ActiveSendOutcome,
-} from './qq/active-message.ts';
-import { formatAirDateLabel } from './coverage.ts';
+  buildDailySummary,
+  buildDailySummaryContent,
+  DAILY_SUMMARY_HOUR,
+  localDateKey,
+  localHour,
+  type DailySummary,
+} from './daily-report.ts';
+import {
+  heartbeatInstanceLock,
+  INSTANCE_LOCK_HEARTBEAT_MS,
+  type InstanceLockInfo,
+} from './process-lock.ts';
 
 export const ALERT_RETRY_DELAYS_MS = [0, 5_000, 10_000] as const;
 export const ALERT_DEDUPE_WINDOW_MS = 60 * 60 * 1000;
 export const ALERT_PENDING_RETRY_MS = 5 * 60 * 1000;
 export const ALERT_QUOTA_BACKOFF_MS = 30 * 60 * 1000;
-export const ALERT_TARGET_GROUP_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
-export const INSTANCE_LOCK_HEARTBEAT_MS = 30_000;
-export const INSTANCE_LOCK_TTL_MS = 90_000;
-export const DAILY_SUMMARY_HOUR = 19;
 
 export type AlertLevel = 'P0' | 'P1';
 export type AlertState = 'pending' | 'sent' | 'skipped';
@@ -117,64 +118,9 @@ export interface AlertGroupResult {
   deferReason?: ActiveDeferralReason;
 }
 
-export interface DailySummary {
-  dateKey: string;
-  addedEpisodes: number;
-  retries: number;
-  failures: number;
-  awaitingManual: number;
-  needsReview: number;
-  /** task-26: what was archived today, grouped per drama (for the daily card). */
-  additions: DailyAddition[];
-}
-
-/** One drama's additions today: episodes are 1-based numbers, sorted+unique. */
-export interface DailyAddition {
-  dramaId: number;
-  title: string;
-  mediaType: 'tv' | 'variety' | 'movie' | 'unknown';
-  /** Empty for movies (they have no episode number) and date-named variety. */
-  episodes: number[];
-  /** Date-named variety units (`2026-11-05`, `2026-11-05 上`); empty otherwise. */
-  dates: string[];
-}
-
-export interface InstanceLockInfo {
-  ownerId: string;
-  pid: number;
-  hostname: string;
-  startedAt: string;
-  heartbeatAt: string;
-}
-
-export interface AcquireInstanceLockOptions {
-  now?: () => Date;
-  ttlMs?: number;
-  ownerId?: string;
-}
-
-export interface AcquireInstanceLockResult {
-  acquired: boolean;
-  ownerId?: string;
-  tookOver?: boolean;
-  /** Why a stale lock was taken over (test/diagnostics aid). */
-  reason?: 'holder_pid_dead' | 'heartbeat_expired';
-  current?: InstanceLockInfo;
-}
-
 /* ------------------------------------------------------------------ */
 /* Delivery                                                           */
 /* ------------------------------------------------------------------ */
-
-function recentTargetGroups(now: Date): string[] {
-  const since = new Date(now.getTime() - ALERT_TARGET_GROUP_WINDOW_MS).toISOString();
-  return all<{ group_openid: string }>(
-    `SELECT DISTINCT group_openid FROM qq_commands
-      WHERE created_at >= ? AND group_openid <> ''
-      ORDER BY group_openid ASC`,
-    since,
-  ).map((row) => row.group_openid);
-}
 
 export function sanitizeAlertText(value: string | null | undefined, maxLength: number): string {
   const redacted = String(value ?? '')
@@ -206,28 +152,28 @@ async function sendToGroups(
 ): Promise<AlertGroupResult[]> {
   const results: AlertGroupResult[] = [];
   for (const groupOpenId of groups) {
-    const capture = captureActiveSend();
-    const outcome: ActiveSendOutcome = await sendActiveOnce({
+    const result = await sendActiveOnce({
       groupOpenId,
       text,
       policy: {
         // Alert scheduling may run in a simulated clock (tests); the shared
         // cooldown must be armed and read in that same domain.
         now: () => now.getTime(),
-        onFailure: capture.onFailure,
-        onDeferred: capture.onDeferred,
       },
     });
-    const failure = capture.failure();
-    const deferReason = capture.deferred();
+    const failure =
+      result.outcome === 'quota' || result.outcome === 'failed' ? result.failure : null;
     results.push({
       groupOpenId,
-      ok: outcome === 'sent',
+      ok: result.outcome === 'sent',
       errorCode: failure === null ? null : failure.code,
-      error: outcome === 'sent' ? null : sanitizeError(failure === null ? null : failure.error),
-      quota: outcome === 'quota',
-      deferred: outcome === 'deferred',
-      ...(deferReason === null ? {} : { deferReason }),
+      error:
+        result.outcome === 'sent'
+          ? null
+          : sanitizeError(failure === null ? null : failure.error),
+      quota: result.outcome === 'quota',
+      deferred: result.outcome === 'deferred',
+      ...(result.outcome === 'deferred' ? { deferReason: result.reason } : {}),
     });
   }
   return results;
@@ -257,7 +203,7 @@ async function deliverAlert(
   const row = get<AlertMessageRow>('SELECT * FROM alert_messages WHERE id = ?', id);
   if (!row || row.state !== 'pending') return { ok: false, skipped: true };
 
-  const groups = recentTargetGroups(now);
+  const groups = recentGroups(now);
   if (groups.length === 0) {
     run(
       `UPDATE alert_messages
@@ -677,306 +623,13 @@ export async function runAlertMaintenance(
 }
 
 /* ------------------------------------------------------------------ */
-/* Timezone helpers (no external dependencies)                        */
-/* ------------------------------------------------------------------ */
-
-interface TzParts {
-  year: number;
-  month: number;
-  day: number;
-  hour: number;
-  minute: number;
-  second: number;
-}
-
-function partsInTz(date: Date, timeZone: string): TzParts {
-  const formatter = new Intl.DateTimeFormat('en-US', {
-    timeZone,
-    hourCycle: 'h23',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  });
-  const values: Record<string, number> = {};
-  for (const part of formatter.formatToParts(date)) {
-    if (part.type !== 'literal') values[part.type] = Number(part.value);
-  }
-  return {
-    year: values.year ?? 1970,
-    month: values.month ?? 1,
-    day: values.day ?? 1,
-    hour: values.hour ?? 0,
-    minute: values.minute ?? 0,
-    second: values.second ?? 0,
-  };
-}
-
-function tzOffsetMs(date: Date, timeZone: string): number {
-  const parts = partsInTz(date, timeZone);
-  const asUtc = Date.UTC(
-    parts.year,
-    parts.month - 1,
-    parts.day,
-    parts.hour,
-    parts.minute,
-    parts.second,
-  );
-  return asUtc - Math.floor(date.getTime() / 1000) * 1000;
-}
-
-function zonedDateTimeToUtc(
-  year: number,
-  month: number,
-  day: number,
-  hour: number,
-  minute: number,
-  timeZone: string,
-): Date {
-  const guess = Date.UTC(year, month - 1, day, hour, minute, 0);
-  const offset = tzOffsetMs(new Date(guess), timeZone);
-  return new Date(guess - offset);
-}
-
-export function localDateKey(date: Date, timeZone: string): string {
-  const parts = partsInTz(date, timeZone);
-  return `${parts.year}-${String(parts.month).padStart(2, '0')}-${String(parts.day).padStart(2, '0')}`;
-}
-
-export function startOfLocalDayUtc(date: Date, timeZone: string): Date {
-  const parts = partsInTz(date, timeZone);
-  return zonedDateTimeToUtc(parts.year, parts.month, parts.day, 0, 0, timeZone);
-}
-
-function startOfNextLocalDayUtc(date: Date, timeZone: string): Date {
-  const start = startOfLocalDayUtc(date, timeZone);
-  const noon = new Date(start.getTime() + 12 * 60 * 60 * 1000);
-  const nextNoon = new Date(noon.getTime() + 24 * 60 * 60 * 1000);
-  const next = partsInTz(nextNoon, timeZone);
-  return zonedDateTimeToUtc(next.year, next.month, next.day, 0, 0, timeZone);
-}
-
-/** Next occurrence of the daily window (default 19:00 local time). */
-export function nextDailyRunAt(
-  date: Date,
-  timeZone: string,
-  hour = DAILY_SUMMARY_HOUR,
-): Date {
-  const parts = partsInTz(date, timeZone);
-  const today = zonedDateTimeToUtc(parts.year, parts.month, parts.day, hour, 0, timeZone);
-  if (today.getTime() > date.getTime()) return today;
-  const next = partsInTz(startOfNextLocalDayUtc(date, timeZone), timeZone);
-  return zonedDateTimeToUtc(next.year, next.month, next.day, hour, 0, timeZone);
-}
-
-function localHour(date: Date, timeZone: string): number {
-  return partsInTz(date, timeZone).hour;
-}
-
-/* ------------------------------------------------------------------ */
 /* Daily P1 summary + retention                                       */
 /* ------------------------------------------------------------------ */
 
-/**
- * task-26: per-drama additions archived inside one local day. Movies carry no
- * episode number (showing "第 1 集" for a film would be wrong); TV episodes are
- * de-duplicated and sorted so the card can compress runs into `8-10`.
+/*
+ * Timezone math and the daily summary builders live in `daily-report.ts`; they
+ * never touch alert tables. This module only queues/delivers the report.
  */
-export function buildDailyAdditions(
-  startIso: string,
-  endIso: string,
-): DailyAddition[] {
-  const rows = all<{
-    drama_id: number;
-    title: string;
-    media_type: string | null;
-    variety_format: string | null;
-    episode_number: number | null;
-    air_date: string | null;
-    part: number | null;
-  }>(
-    `SELECT mf.drama_id AS drama_id, d.title AS title, d.media_type AS media_type,
-            d.variety_format AS variety_format,
-            e.episode_number AS episode_number, e.air_date AS air_date, e.part AS part
-       FROM media_files mf
-       JOIN dramas d ON d.id = mf.drama_id
-       LEFT JOIN episodes e ON e.id = mf.episode_id
-      WHERE mf.archived_at >= ? AND mf.archived_at < ?
-        AND mf.verify_state != 'missing'
-      ORDER BY d.title ASC, d.id ASC, e.episode_number ASC`,
-    startIso,
-    endIso,
-  );
-  const byDrama = new Map<
-    number,
-    {
-      title: string;
-      mediaType: DailyAddition['mediaType'];
-      varietyFormat: string | null;
-      episodes: Set<number>;
-      dates: Set<string>;
-    }
-  >();
-  for (const row of rows) {
-    const dramaId = Number(row.drama_id);
-    if (!Number.isFinite(dramaId)) continue;
-    let entry = byDrama.get(dramaId);
-    if (!entry) {
-      // variety is episodic; date-named variety lists air dates instead of 期号.
-      const mediaType =
-        row.media_type === 'movie' || row.media_type === 'tv' || row.media_type === 'variety'
-          ? row.media_type
-          : 'unknown';
-      entry = {
-        title: String(row.title ?? ''),
-        mediaType,
-        varietyFormat: row.variety_format ?? null,
-        episodes: new Set<number>(),
-        dates: new Set<string>(),
-      };
-      byDrama.set(dramaId, entry);
-    }
-    const episode = row.episode_number === null ? null : Number(row.episode_number);
-    // Movies carry no episode number in the card even if a placeholder episode row
-    // exists (media_files.episode_id is NOT NULL in the schema).
-    if (entry.mediaType === 'movie') continue;
-    if (entry.varietyFormat === 'date' && row.air_date) {
-      entry.dates.add(formatAirDateLabel(row.air_date, row.part));
-      continue;
-    }
-    if (episode !== null && Number.isFinite(episode) && episode > 0) entry.episodes.add(episode);
-  }
-  // Deterministic ordering (code-unit compare + drama id tie-break): locale-aware
-  // collation depends on ICU data and could reorder the card between environments.
-  return [...byDrama.entries()]
-    .sort((left, right) => {
-      const leftTitle = left[1].title;
-      const rightTitle = right[1].title;
-      if (leftTitle < rightTitle) return -1;
-      if (leftTitle > rightTitle) return 1;
-      return left[0] - right[0];
-    })
-    .map(([dramaId, entry]) => ({
-      dramaId,
-      title: entry.title,
-      mediaType: entry.mediaType,
-      episodes: [...entry.episodes].sort((a, b) => a - b),
-      dates: [...entry.dates].sort(),
-    }));
-}
-
-/**
- * `formatEpisodeRanges` moved to `lib/episodes.ts` (shared with the QQ progress
- * notifier); re-exported here so existing callers/tests keep their import path.
- */
-export { formatEpisodeRanges } from '../lib/episodes.ts';
-
-/**
- * One card line for a drama: movie → `《X》电影`, tv → `《X》第 3、5-7 集`,
- * date-named variety → `《X》2026-11-05 上、2026-11-05 下`.
- */
-export function formatDailyAdditionLine(addition: DailyAddition): string {
-  const title = addition.title.trim() === '' ? '未知剧名' : addition.title;
-  if (addition.mediaType === 'movie') return `《${title}》电影`;
-  if (addition.dates.length > 0) return `《${title}》${addition.dates.join('、')}`;
-  const ranges = formatEpisodeRanges(addition.episodes);
-  return ranges === '' ? `《${title}》` : `《${title}》第 ${ranges} 集`;
-}
-
-const DAILY_ADDITION_LINE_LIMIT = 5;
-
-export function buildDailySummary(now: Date = new Date()): DailySummary {
-  const settings = getSettings();
-  const timeZone = settings.timezone || 'Asia/Shanghai';
-  const start = startOfLocalDayUtc(now, timeZone);
-  const end = startOfNextLocalDayUtc(now, timeZone);
-  const startIso = start.toISOString();
-  const endIso = end.toISOString();
-  const additions = buildDailyAdditions(startIso, endIso);
-  const added = get<{ n: number }>(
-    'SELECT COUNT(*) AS n FROM media_files WHERE archived_at >= ? AND archived_at < ?',
-    startIso,
-    endIso,
-  );
-  const retries = get<{ n: number }>(
-    `SELECT COUNT(*) AS n FROM task_attempts
-      WHERE started_at >= ? AND started_at < ? AND attempt_no > 1`,
-    startIso,
-    endIso,
-  );
-  const failures = get<{ n: number }>(
-    `SELECT COUNT(*) AS n FROM download_tasks
-      WHERE state = 'failed' AND updated_at >= ? AND updated_at < ?`,
-    startIso,
-    endIso,
-  );
-  // `awaiting_manual` and `needs_review` are different states: retries are
-  // exhausted vs. an archive/media conflict needs a human. Never merge them.
-  const awaiting = get<{ n: number }>(
-    "SELECT COUNT(*) AS n FROM download_tasks WHERE state = 'awaiting_manual'",
-  );
-  const review = get<{ n: number }>(
-    "SELECT COUNT(*) AS n FROM download_tasks WHERE state = 'needs_review'",
-  );
-  return {
-    dateKey: localDateKey(now, timeZone),
-    addedEpisodes: Number(added?.n ?? 0),
-    retries: Number(retries?.n ?? 0),
-    failures: Number(failures?.n ?? 0),
-    awaitingManual: Number(awaiting?.n ?? 0),
-    needsReview: Number(review?.n ?? 0),
-    additions,
-  };
-}
-
-/**
- * Plain-text card layout for the daily summary (delivery channels are plain text,
- * so markdown emphasis shows up as literal asterisks). Kept as a pure function so
- * the wording can be asserted exactly and future layout changes stay testable.
- *
- * Shape:
- * ```
- * 📺 今日补集
- * · 《繁花》第 8-10 集
- * · 《空枪》电影
- *
- * ✅ 无异常
- * 📋 待处理 0 项
- * ```
- */
-export function buildDailySummaryContent(summary: DailySummary): string {
-  const retries = Math.max(0, Math.trunc(summary.retries));
-  const failures = Math.max(0, Math.trunc(summary.failures));
-  const awaiting = Math.max(0, Math.trunc(summary.awaitingManual));
-  const review = Math.max(0, Math.trunc(summary.needsReview));
-  const health =
-    retries === 0 && failures === 0 ? '✅ 无异常' : `⚠️ 重试 ${retries} · 失败 ${failures}`;
-  const pending =
-    awaiting === 0 && review === 0 ? '📋 待处理 0 项' : `📋 待人工 ${awaiting} · 待核对 ${review}`;
-
-  // Sort a copy so the card is deterministic even if a caller passes unsorted
-  // facts (same rule as `buildDailyAdditions`).
-  const additions = [...(summary.additions ?? [])].sort((left, right) => {
-    if (left.title < right.title) return -1;
-    if (left.title > right.title) return 1;
-    return left.dramaId - right.dramaId;
-  });
-  let headline: string;
-  if (additions.length === 0) {
-    headline = '📺 今日无补集';
-  } else {
-    const lines = additions
-      .slice(0, DAILY_ADDITION_LINE_LIMIT)
-      .map((addition) => `· ${formatDailyAdditionLine(addition)}`);
-    const hidden = additions.length - DAILY_ADDITION_LINE_LIMIT;
-    if (hidden > 0) lines.push(`· 等 ${additions.length} 部`);
-    headline = ['📺 今日补集', ...lines].join('\n');
-  }
-  return `${headline}\n\n${health}\n${pending}`;
-}
-
 export async function sendDailySummary(
   options: AlertSendOptions = {},
 ): Promise<{ summary: DailySummary; queued: boolean; id?: number }> {
@@ -1093,143 +746,13 @@ export async function runDailyMaintenance(
 }
 
 /* ------------------------------------------------------------------ */
-/* Instance lock (database-backed, survives port/container changes)   */
+/* Instance lock notifications                                        */
 /* ------------------------------------------------------------------ */
 
-interface InstanceLockDbRow {
-  owner_id: string;
-  pid: number;
-  hostname: string;
-  started_at: string;
-  heartbeat_at: string;
-}
-
-function toLockInfo(row: InstanceLockDbRow): InstanceLockInfo {
-  return {
-    ownerId: row.owner_id,
-    pid: Number(row.pid),
-    hostname: row.hostname,
-    startedAt: row.started_at,
-    heartbeatAt: row.heartbeat_at,
-  };
-}
-
-/**
- * Liveness probe for a lock holder on this host.
- *
- * `process.kill(pid, 0)` throws ESRCH only when the PID does not exist. EPERM
- * means it exists but we may not signal it, and anything else is treated
- * conservatively as alive. Invalid PIDs are "unknown" and never trigger a
- * takeover.
+/*
+ * The lock itself (`acquireInstanceLock` / heartbeat / release / info) lives in
+ * `process-lock.ts`. Startup only needs the two notifications below.
  */
-function isHolderProcessAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return true;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
-  }
-}
-
-/**
- * Acquire the single-instance lock. A fresh heartbeat means another process
- * owns the data directory: the caller must fail startup and must not run
- * workers. Takeover is allowed when either:
- *  - the heartbeat is stale (TTL expired), or
- *  - the holder is on this host and its PID no longer exists (crashed or was
- *    force-killed without running shutdown handlers).
- * A different hostname always waits for the TTL: a shared data directory may be
- * mounted in another container where a local PID says nothing.
- */
-export function acquireInstanceLock(
-  options: AcquireInstanceLockOptions = {},
-): AcquireInstanceLockResult {
-  const db = getDb();
-  const now = options.now?.() ?? new Date();
-  const ttlMs = options.ttlMs ?? INSTANCE_LOCK_TTL_MS;
-  const currentHost = hostname();
-  const ownerId = options.ownerId ?? `${currentHost}:${process.pid}:${newId()}`;
-  const timestamp = now.toISOString();
-
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const row = db
-      .prepare('SELECT * FROM instance_lock WHERE id = 1')
-      .get() as InstanceLockDbRow | undefined;
-    if (!row) {
-      db.prepare(
-        `INSERT INTO instance_lock (id, owner_id, pid, hostname, started_at, heartbeat_at)
-         VALUES (1, ?, ?, ?, ?, ?)`,
-      ).run(ownerId, process.pid, currentHost, timestamp, timestamp);
-      db.exec('COMMIT');
-      return { acquired: true, ownerId, tookOver: false };
-    }
-    const heartbeatMs = Date.parse(row.heartbeat_at);
-    const fresh = Number.isFinite(heartbeatMs) && now.getTime() - heartbeatMs < ttlMs;
-    let reason: 'holder_pid_dead' | 'heartbeat_expired';
-    if (fresh) {
-      const holderPid = Number(row.pid);
-      const holderDead =
-        row.hostname === currentHost && !isHolderProcessAlive(holderPid);
-      if (!holderDead) {
-        db.exec('ROLLBACK');
-        return { acquired: false, current: toLockInfo(row) };
-      }
-      reason = 'holder_pid_dead';
-    } else {
-      reason = 'heartbeat_expired';
-    }
-    db.prepare(
-      `UPDATE instance_lock
-          SET owner_id = ?, pid = ?, hostname = ?, started_at = ?, heartbeat_at = ?
-        WHERE id = 1`,
-    ).run(ownerId, process.pid, currentHost, timestamp, timestamp);
-    db.exec('COMMIT');
-    recordEvent({
-      severity: 'warning',
-      category: 'instance.lock_takeover',
-      message:
-        reason === 'holder_pid_dead'
-          ? `实例锁持有进程已不存在（PID ${Number(row.pid)}），PID ${process.pid} 已接管`
-          : `实例锁心跳已过期，PID ${process.pid} 已接管`,
-      data: {
-        reason,
-        previousOwner: row.owner_id,
-        previousPid: Number(row.pid),
-        previousHost: row.hostname,
-        previousHeartbeatAt: row.heartbeat_at,
-      },
-    });
-    return { acquired: true, ownerId, tookOver: true, reason };
-  } catch (error) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      /* already rolled back */
-    }
-    throw error;
-  }
-}
-
-export function getInstanceLock(): InstanceLockInfo | null {
-  const row = get<InstanceLockDbRow>('SELECT * FROM instance_lock WHERE id = 1');
-  return row ? toLockInfo(row) : null;
-}
-
-/** Refresh the heartbeat only when this process still owns the lock. */
-export function heartbeatInstanceLock(ownerId: string, now: Date = new Date()): boolean {
-  const result = run(
-    'UPDATE instance_lock SET heartbeat_at = ? WHERE id = 1 AND owner_id = ?',
-    now.toISOString(),
-    ownerId,
-  );
-  return result.changes > 0;
-}
-
-export function releaseInstanceLock(ownerId: string): void {
-  run('DELETE FROM instance_lock WHERE id = 1 AND owner_id = ?', ownerId);
-}
 
 export async function notifyLockConflict(current?: InstanceLockInfo): Promise<void> {
   try {
@@ -1279,38 +802,27 @@ export async function notifyStartupFailure(error: unknown): Promise<void> {
 /* Event bridge: contract event types become P0 alerts                */
 /* ------------------------------------------------------------------ */
 
-const ALERT_EVENT_MAP: Record<string, { level: AlertLevel; title: string }> = {
-  'reconcile.gap_found': { level: 'P0', title: '对账发现缺口' },
-  'task.awaiting_manual': { level: 'P0', title: '任务转人工' },
-  'qq.gateway_disconnected': { level: 'P0', title: 'QQ 网关断开' },
-  'instance.lock_conflict': { level: 'P0', title: '实例锁冲突' },
+/**
+ * One table per bridged event: level + push title + card emoji (task-26).
+ * Adding an event type must not require editing two parallel maps.
+ */
+const ALERT_EVENT_TABLE: Record<string, { level: AlertLevel; title: string; emoji: string }> = {
+  'reconcile.gap_found': { level: 'P0', title: '对账发现缺口', emoji: '⚠️' },
+  'task.awaiting_manual': { level: 'P0', title: '任务转人工', emoji: '⚠️' },
+  'qq.gateway_disconnected': { level: 'P0', title: 'QQ 网关断开', emoji: '🔌' },
+  'instance.lock_conflict': { level: 'P0', title: '实例锁冲突', emoji: '🔒' },
   // incident-alerts: process-level failures and permanently failed business work.
-  'incident.uncaught_exception': { level: 'P0', title: '进程未捕获异常' },
-  'incident.unhandled_rejection': { level: 'P0', title: '未处理的 Promise 异常' },
-  'incident.http_5xx': { level: 'P0', title: '接口请求异常' },
-  'incident.worker_tick_failed': { level: 'P0', title: '后台任务异常' },
-  'incident.alert_maintenance_failed': { level: 'P0', title: '告警维护异常' },
-  'task.failed_permanently': { level: 'P0', title: '任务永久失败' },
-  'recovery.failed_permanently': { level: 'P0', title: '中断恢复失败' },
-};
-
-/** Plain-text card emoji per alert category (task-26). */
-const ALERT_EVENT_EMOJI: Record<string, string> = {
-  'reconcile.gap_found': '⚠️',
-  'task.awaiting_manual': '⚠️',
-  'qq.gateway_disconnected': '🔌',
-  'instance.lock_conflict': '🔒',
-  'incident.uncaught_exception': '💥',
-  'incident.unhandled_rejection': '💥',
-  'incident.http_5xx': '🌐',
-  'incident.worker_tick_failed': '⚙️',
-  'incident.alert_maintenance_failed': '🔔',
-  'task.failed_permanently': '❌',
-  'recovery.failed_permanently': '♻️',
+  'incident.uncaught_exception': { level: 'P0', title: '进程未捕获异常', emoji: '💥' },
+  'incident.unhandled_rejection': { level: 'P0', title: '未处理的 Promise 异常', emoji: '💥' },
+  'incident.http_5xx': { level: 'P0', title: '接口请求异常', emoji: '🌐' },
+  'incident.worker_tick_failed': { level: 'P0', title: '后台任务异常', emoji: '⚙️' },
+  'incident.alert_maintenance_failed': { level: 'P0', title: '告警维护异常', emoji: '🔔' },
+  'task.failed_permanently': { level: 'P0', title: '任务永久失败', emoji: '❌' },
+  'recovery.failed_permanently': { level: 'P0', title: '中断恢复失败', emoji: '♻️' },
 };
 
 function alertEventEmoji(category: string): string {
-  return ALERT_EVENT_EMOJI[category] ?? '🔔';
+  return ALERT_EVENT_TABLE[category]?.emoji ?? '🔔';
 }
 
 /**
@@ -1332,7 +844,7 @@ let eventBridgeUnsubscribe: (() => void) | null = null;
 export function installAlertEventBridge(): void {
   if (eventBridgeUnsubscribe) return;
   eventBridgeUnsubscribe = subscribeEvents((event) => {
-    const mapping = ALERT_EVENT_MAP[event.category];
+    const mapping = ALERT_EVENT_TABLE[event.category];
     if (!mapping) return;
     const data = event.data as { alerted?: unknown; signature?: unknown } | null | undefined;
     // `reportIncident` records the event and queues its own P0: never alert twice.

@@ -6,23 +6,26 @@ import { getDb } from '../src/db/index.ts';
 import { recordEvent } from '../src/events.ts';
 import {
   alertStatus,
-  buildDailyAdditions,
-  buildDailySummary,
-  buildDailySummaryContent,
-  DAILY_SUMMARY_HOUR,
   enqueueAlert,
   formatAlertEvent,
-  formatEpisodeRanges,
   installAlertEventBridge,
-  nextDailyRunAt,
   notifyLockConflict,
   runAlertMaintenance,
   runRetentionCleanup,
   sendDailySummary,
   uninstallAlertEventBridge,
+} from '../src/services/alerts.ts';
+import { formatEpisodeRanges } from '../src/lib/episodes.ts';
+import {
+  buildDailyAdditions,
+  buildDailySummary,
+  buildDailySummaryContent,
+  DAILY_SUMMARY_HOUR,
+  nextDailyRunAt,
   type DailyAddition,
   type DailySummary,
-} from '../src/services/alerts.ts';
+} from '../src/services/daily-report.ts';
+import { recentGroupCommands, recentGroups } from '../src/services/qq/audience.ts';
 import {
   resetQqTransportForTests,
   setQqTransportForTests,
@@ -417,14 +420,12 @@ test('混合一轮：一个群冷却、另一个群真失败 → 保留真实错
           } as QqSendResult),
     );
     // Arm the shared cooldown for group-cool in the alert clock domain.
-    assert.equal(
-      await sendActiveOnce({
-        groupOpenId: 'group-cool',
-        text: '预热：消耗配额',
-        policy: { now: () => now.getTime() },
-      }),
-      'quota',
-    );
+    const preheat = await sendActiveOnce({
+      groupOpenId: 'group-cool',
+      text: '预热：消耗配额',
+      policy: { now: () => now.getTime() },
+    });
+    assert.equal(preheat.outcome, 'quota');
 
     const queued = await enqueueAlert(
       {
@@ -1228,5 +1229,139 @@ test('readiness 使用设置中的有效媒体目录', async () => {
     assert.equal(checks.mediaVisible, true);
   } finally {
     await t.close();
+  }
+});
+
+/* ------------------ slice 07: alerts split / module seams ------------------ */
+
+test('日报纯函数在没有 alert 表时仍可用：daily-report 不依赖投递', async () => {
+  const t = await createTestApp({ initialized: true });
+  try {
+    getDb().exec('DROP TABLE alert_messages');
+    assert.equal(
+      nextDailyRunAt(new Date('2026-10-27T10:00:00.000Z'), 'Asia/Shanghai').toISOString(),
+      '2026-10-27T11:00:00.000Z',
+    );
+    assert.equal(
+      buildDailySummaryContent({
+        dateKey: '2026-10-27',
+        addedEpisodes: 0,
+        retries: 0,
+        failures: 0,
+        awaitingManual: 0,
+        needsReview: 0,
+        additions: [],
+      }),
+      '📺 今日无补集\n\n✅ 无异常\n📋 待处理 0 项',
+    );
+    const summary = buildDailySummary(new Date('2026-10-27T09:00:00.000Z'));
+    assert.equal(summary.dateKey, '2026-10-27');
+    assert.deepEqual(summary.additions, []);
+  } finally {
+    await t.close();
+  }
+});
+
+test('受众查询只有一份实现：recentGroups 与告警目标一致，且不依赖 alert 表', async () => {
+  const { t, fake } = await setupAlerts(['group-new']);
+  try {
+    seedRecentGroups(['group-new']);
+    seedRecentGroups(
+      ['group-old'],
+      new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString(),
+    );
+    assert.deepEqual(recentGroups(), ['group-new'], '去重且只取 7 天窗口内的群');
+    assert.deepEqual(
+      recentGroupCommands().map((command) => command.groupOpenId),
+      recentGroups(),
+      'progress 的目标群与告警受众来自同一次查询',
+    );
+    assert.ok(
+      recentGroupCommands().every((command) => Number.isInteger(command.id) && command.id > 0),
+      '每条目标群都带着最新的指令 id（审计行挂靠）',
+    );
+    assert.deepEqual(
+      recentGroups(new Date('2030-01-01T00:00:00.000Z')),
+      [],
+      '窗口是参数，不是硬编码',
+    );
+
+    // Alert delivery consumes the very same audience.
+    await enqueueAlert(
+      {
+        level: 'P0',
+        eventType: 'reconcile.gap_found',
+        title: '对账发现缺口',
+        content: '缺口 1 集',
+      },
+      FAST,
+    );
+    assert.deepEqual(
+      [...new Set(fake.sent.map((message) => message.groupOpenId))],
+      recentGroups(),
+    );
+
+    // The audience query must not read alert tables at all.
+    getDb().exec('DROP TABLE alert_messages');
+    assert.deepEqual(recentGroups(), ['group-new']);
+  } finally {
+    await teardown(t);
+  }
+});
+
+test('事件桥接与卡片 emoji 共用一张表：桥接标题与推送首行同源', async () => {
+  const { t, fake } = await setupAlerts(['group-a']);
+  try {
+    installAlertEventBridge();
+    recordEvent({
+      severity: 'error',
+      category: 'incident.http_5xx',
+      message: '接口 /api/x 返回 500',
+      data: {},
+    });
+    await waitFor(async () => fake.sent.length >= 1, {
+      timeoutMs: 15_000,
+      label: 'http 5xx alert',
+    });
+    const row = getDb()
+      .prepare(
+        "SELECT title FROM alert_messages WHERE event_type = 'incident.http_5xx' ORDER BY id DESC LIMIT 1",
+      )
+      .get() as { title: string } | undefined;
+    assert.equal(row?.title, '接口请求异常', 'the bridge title comes from the shared table');
+    assert.equal(fake.sent[0]?.text, '🌐 接口请求异常\n\n接口 /api/x 返回 500');
+  } finally {
+    uninstallAlertEventBridge();
+    await teardown(t);
+  }
+});
+
+test('task26 每个契约事件的 emoji 都能解析（合并后的单表无遗漏）', () => {
+  const expected: ReadonlyArray<readonly [string, string]> = [
+    ['reconcile.gap_found', '⚠️'],
+    ['task.awaiting_manual', '⚠️'],
+    ['qq.gateway_disconnected', '🔌'],
+    ['instance.lock_conflict', '🔒'],
+    ['incident.uncaught_exception', '💥'],
+    ['incident.unhandled_rejection', '💥'],
+    ['incident.http_5xx', '🌐'],
+    ['incident.worker_tick_failed', '⚙️'],
+    ['incident.alert_maintenance_failed', '🔔'],
+    ['task.failed_permanently', '❌'],
+    ['recovery.failed_permanently', '♻️'],
+  ];
+  for (const [category, emoji] of expected) {
+    const text = formatAlertEvent(
+      {
+        id: 0,
+        createdAt: new Date().toISOString(),
+        severity: 'error',
+        category,
+        message: '正文',
+        data: {},
+      } as Parameters<typeof formatAlertEvent>[0],
+      '标题',
+    );
+    assert.equal(text, `${emoji} 标题\n\n正文`, `${category} must map to ${emoji}`);
   }
 });

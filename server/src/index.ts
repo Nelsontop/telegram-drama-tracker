@@ -6,14 +6,13 @@ import { restoreTelegramSessionOnStartup } from './services/telegram-restore.ts'
 import { startQqRuntime, stopQqRuntime } from './services/qq/runtime.ts';
 import { installProcessGuards } from './services/incident.ts';
 import {
-  acquireInstanceLock,
   installAlertEventBridge,
   notifyLockConflict,
   notifyStartupFailure,
-  releaseInstanceLock,
   startAlertScheduler,
   stopAlertScheduler,
 } from './services/alerts.ts';
+import { acquireInstanceLock, releaseInstanceLock } from './services/process-lock.ts';
 
 /** Set once graceful shutdown begins; process guards stop alerting afterwards. */
 let shuttingDown = false;

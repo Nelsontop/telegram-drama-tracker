@@ -20,9 +20,10 @@
  *  - `failed`: anything else.
  *
  * Alerts must treat `deferred` / `quota` as "keep it queued", never as a final
- * failure (ADR-0005). A failure detail (platform code + documented spec) is
- * handed to the caller through `policy.onFailure`, because the outcome itself is
- * deliberately coarse.
+ * failure (ADR-0005). Everything a caller needs to persist, log or render is in
+ * the single `ActiveSendResult` value: the platform failure detail (code +
+ * documented spec), the deferral reason and the accepted message id. There is no
+ * callback bag to read afterwards.
  */
 
 import { get, run } from '../../db/index.ts';
@@ -36,8 +37,6 @@ import {
   type QqFailureKind,
 } from './official.ts';
 import { getQqTransport, type QqSendResult } from './transport.ts';
-
-export type ActiveSendOutcome = 'sent' | 'deferred' | 'quota' | 'failed';
 
 /** Why a policy suppressed a send (callers pick a retry horizon per reason). */
 export type ActiveDeferralReason = 'cooldown' | 'throttle' | 'daily_cap' | 'duplicate';
@@ -58,6 +57,16 @@ export interface ActiveSendFailure {
   actionable: string | null;
 }
 
+/**
+ * One value for one send attempt. `deferred` never touched the transport and
+ * spends no quota; `quota` is a documented active-message rejection that armed
+ * the shared cooldown; `failed` is any other error.
+ */
+export type ActiveSendResult =
+  | { outcome: 'sent'; messageId?: string }
+  | { outcome: 'deferred'; reason: ActiveDeferralReason }
+  | { outcome: 'quota' | 'failed'; failure: ActiveSendFailure };
+
 export interface ActiveSendPolicy {
   /** Minimum gap between two sends to the same group (default 0 = no throttle). */
   throttleMs?: number;
@@ -76,12 +85,6 @@ export interface ActiveSendPolicy {
    * cooldown must be armed and read in that same domain.
    */
   now?: () => number;
-  /** Receives the classified failure for `quota` / `failed` outcomes. */
-  onFailure?: (failure: ActiveSendFailure) => void;
-  /** Receives the policy reason when the outcome is `deferred`. */
-  onDeferred?: (reason: ActiveDeferralReason) => void;
-  /** Receives the platform message id of an accepted send (diagnostics only). */
-  onSent?: (messageId: string | undefined) => void;
   /**
    * Diagnostic probe (settings page "发送测试消息"): skip the suppression checks
    * (cooldown, throttle, cap, dedupe) but still classify the result, arm the
@@ -89,33 +92,6 @@ export interface ActiveSendPolicy {
    * platform after fixing a permission problem.
    */
   probe?: boolean;
-}
-
-/**
- * Second return channel for the coarse outcome: `sendActiveOnce` stays a string
- * union, and callers that must persist or render the reason collect it here
- * (failure detail for `quota`/`failed`, deferral reason for `deferred`).
- */
-export interface ActiveSendCapture {
-  readonly onFailure: (failure: ActiveSendFailure) => void;
-  readonly onDeferred: (reason: ActiveDeferralReason) => void;
-  failure(): ActiveSendFailure | null;
-  deferred(): ActiveDeferralReason | null;
-}
-
-export function captureActiveSend(): ActiveSendCapture {
-  let capturedFailure: ActiveSendFailure | null = null;
-  let capturedDeferral: ActiveDeferralReason | null = null;
-  return {
-    onFailure: (failure: ActiveSendFailure): void => {
-      capturedFailure = failure;
-    },
-    onDeferred: (reason: ActiveDeferralReason): void => {
-      capturedDeferral = reason;
-    },
-    failure: (): ActiveSendFailure | null => capturedFailure,
-    deferred: (): ActiveDeferralReason | null => capturedDeferral,
-  };
 }
 
 /** Per-group daily quota fallback (the platform limit is not published). */
@@ -358,42 +334,50 @@ async function postActive(groupOpenId: string, text: string): Promise<QqSendResu
 
 /**
  * Send one active message through the shared policy. Never throws: transport and
- * audit failures are reported through the outcome so a milestone, an alert or a
- * final reply can never break the caller's pipeline.
+ * audit failures are reported through the result value so a milestone, an alert
+ * or a final reply can never break the caller's pipeline.
  */
 export async function sendActiveOnce(input: {
   groupOpenId: string;
   text: string;
   commandId?: number | null;
   policy?: ActiveSendPolicy;
-}): Promise<ActiveSendOutcome> {
+}): Promise<ActiveSendResult> {
   const policy = input.policy ?? {};
   const groupOpenId = String(input.groupOpenId ?? '');
   const text = String(input.text ?? '');
   const commandId = input.commandId ?? null;
   const nowMs = policy.now?.() ?? Date.now();
-  if (groupOpenId === '' || text.trim() === '') return 'failed';
+  if (groupOpenId === '' || text.trim() === '') {
+    return {
+      outcome: 'failed',
+      failure: {
+        code: null,
+        error: '发送目标或内容为空',
+        spec: null,
+        kind: null,
+        actionable: null,
+      },
+    };
+  }
   const probe = policy.probe === true;
 
   // One shared quota: an armed cooldown defers every sender (ADR-0005).
   if (!probe && cooldownRemainingAt(groupOpenId, nowMs) > 0) {
-    policy.onDeferred?.('cooldown');
-    return 'deferred';
+    return { outcome: 'deferred', reason: 'cooldown' };
   }
 
   const throttleMs = Math.max(0, policy.throttleMs ?? 0);
   if (!probe && throttleMs > 0) {
     const last = lastSentAt.get(groupOpenId);
     if (last !== undefined && nowMs - last < throttleMs) {
-      policy.onDeferred?.('throttle');
-      return 'deferred';
+      return { outcome: 'deferred', reason: 'throttle' };
     }
   }
 
   const dailyLimit = Math.max(0, policy.dailyLimit ?? DEFAULT_DAILY_LIMIT);
   if (!probe && dailyLimit > 0 && activeSentToday(groupOpenId, nowMs) >= dailyLimit) {
-    policy.onDeferred?.('daily_cap');
-    return 'deferred';
+    return { outcome: 'deferred', reason: 'daily_cap' };
   }
 
   if (
@@ -401,19 +385,16 @@ export async function sendActiveOnce(input: {
     policy.dedupeText === true &&
     textAlreadyDelivered(groupOpenId, text, commandId, nowMs)
   ) {
-    policy.onDeferred?.('duplicate');
-    return 'deferred';
+    return { outcome: 'deferred', reason: 'duplicate' };
   }
 
   const result = await postActive(groupOpenId, text);
   const failure = result.ok === true ? null : classifyFailure(result);
-  if (failure !== null) policy.onFailure?.(failure);
 
   if (failure === null) {
     lastSentAt.set(groupOpenId, nowMs);
     cooldowns.delete(groupOpenId);
     cooldownAudited.delete(groupOpenId);
-    policy.onSent?.(result.messageId);
     if (commandId === null) {
       rememberAnonymousSend(groupOpenId, utcDay(nowMs), text);
     } else {
@@ -425,7 +406,9 @@ export async function sendActiveOnce(input: {
         error: null,
       });
     }
-    return 'sent';
+    return result.messageId === undefined
+      ? { outcome: 'sent' }
+      : { outcome: 'sent', messageId: result.messageId };
   }
 
   if (commandId !== null) {
@@ -433,9 +416,9 @@ export async function sendActiveOnce(input: {
   }
   if (failure.code !== null && isActiveBackoffCode(failure.code)) {
     armCooldown(groupOpenId, nowMs, failure, policy.quotaCooldownMs);
-    return 'quota';
+    return { outcome: 'quota', failure };
   }
-  return 'failed';
+  return { outcome: 'failed', failure };
 }
 
 /** Audit rows are diagnostics: a write failure must not change the outcome. */

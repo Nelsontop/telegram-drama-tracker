@@ -13,7 +13,7 @@ import {
   getInstanceLock,
   heartbeatInstanceLock,
   releaseInstanceLock,
-} from '../src/services/alerts.ts';
+} from '../src/services/process-lock.ts';
 import { createTestApp } from '../src/testing/harness.ts';
 
 const repoRoot = path.resolve(import.meta.dirname, '..', '..');
@@ -110,6 +110,36 @@ test('实例锁：同主机持锁 PID 已死立即接管；跨主机与非法 PI
     assert.equal(invalidPid.current?.ownerId, 'invalid-pid-holder');
 
     releaseInstanceLock('invalid-pid-holder');
+  } finally {
+    await t.close();
+  }
+});
+
+test('实例锁可在没有告警表时工作：process-lock 不再依赖 alerts', async () => {
+  const t = await createTestApp();
+  try {
+    getDb().exec('DROP TABLE alert_messages');
+    const now = new Date('2026-10-27T12:00:00.000Z');
+
+    const first = acquireInstanceLock({ ownerId: 'owner-lone', now: () => now });
+    assert.equal(first.acquired, true);
+    assert.equal(getInstanceLock()?.ownerId, 'owner-lone');
+    assert.equal(
+      heartbeatInstanceLock('owner-lone', new Date(now.getTime() + 10_000)),
+      true,
+    );
+
+    // Takeover only records an `events` row; it must not need an alert table.
+    const takeover = acquireInstanceLock({
+      ownerId: 'owner-next',
+      now: () => new Date(now.getTime() + 200_000),
+    });
+    assert.equal(takeover.acquired, true);
+    assert.equal(takeover.tookOver, true);
+    assert.equal(takeover.reason, 'heartbeat_expired');
+
+    releaseInstanceLock('owner-next');
+    assert.equal(getInstanceLock(), null);
   } finally {
     await t.close();
   }

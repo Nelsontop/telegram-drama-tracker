@@ -20,10 +20,11 @@
 import { all, get } from '../../db/index.ts';
 import { subscribeEvents, type AppEvent } from '../../events.ts';
 import { formatEpisodeRanges } from '../../lib/episodes.ts';
-import { ALERT_TARGET_GROUP_WINDOW_MS } from '../alerts.ts';
 import { computeDramaCoverage } from '../catalog.ts';
 import { queryArchivedEpisodeNumbers, type CoverageDTO } from '../coverage.ts';
 import { getSettings } from '../settings.ts';
+import { IN_FLIGHT_TASK_STATES } from '../task-queue.ts';
+import { recentGroupCommands } from './audience.ts';
 import { truncateReplyText, sanitizeReplyText } from './commands.ts';
 import {
   resetActiveMessageStateForTests,
@@ -32,16 +33,6 @@ import {
 
 /** Default "no throttle": consecutive episodes each get their own message. */
 const DEFAULT_THROTTLE_MS = 0;
-const LIVE_TASK_STATES = [
-  'queued',
-  'downloading',
-  'verifying',
-  'archiving',
-  'waiting_network',
-  'waiting_storage',
-  'waiting_auth',
-  'retry_scheduled',
-];
 
 type Milestone = 'completed' | 'failed' | 'needs_review';
 
@@ -225,9 +216,9 @@ function milestoneText(
   if (milestone === 'completed') {
     const live = get<{ n: number }>(
       `SELECT COUNT(*) AS n FROM download_tasks
-       WHERE drama_id = ? AND state IN (${LIVE_TASK_STATES.map(() => '?').join(',')})`,
+       WHERE drama_id = ? AND state IN (${IN_FLIGHT_TASK_STATES.map(() => '?').join(',')})`,
       task.drama_id,
-      ...LIVE_TASK_STATES,
+      ...IN_FLIGHT_TASK_STATES,
     );
     const remaining = Number(live?.n ?? 0);
     const coverage = task.drama_id === null ? null : computeDramaCoverage(task.drama_id);
@@ -282,15 +273,12 @@ function resolveTargetGroups(dramaId: number): TrackedCommand[] {
   );
   if (tracked.length > 0) return tracked;
 
-  const since = new Date(Date.now() - ALERT_TARGET_GROUP_WINDOW_MS).toISOString();
-  return latestCommandPerGroup(
-    all<TrackedCommand>(
-      `SELECT id, group_openid FROM qq_commands
-       WHERE created_at >= ? AND group_openid <> ''
-       ORDER BY id DESC`,
-      since,
-    ),
-  );
+  // Same 7-day audience the alerts deliver to (`qq/audience.ts`): one query,
+  // newest command per group, so audit rows still attach to a real command.
+  return recentGroupCommands().map((row) => ({
+    id: row.id,
+    group_openid: row.groupOpenId,
+  }));
 }
 
 export async function processProgressEventForTests(event: AppEvent): Promise<void> {

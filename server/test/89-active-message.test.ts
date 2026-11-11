@@ -25,7 +25,6 @@ import { createTestApp, type TestApp } from '../src/testing/harness.ts';
 import {
   activeCooldownRemaining,
   activeDeferHorizonMs,
-  captureActiveSend,
   resetActiveMessageStateForTests,
   sendActiveOnce,
 } from '../src/services/qq/active-message.ts';
@@ -186,7 +185,8 @@ test('冷却对所有发送者生效：配额失败后同一群的最终回复�
       text: '最终回复',
       commandId: finalReplyCommand,
     });
-    assert.equal(first, 'quota');
+    assert.equal(first.outcome, 'quota');
+    assert.equal(first.outcome === 'quota' ? first.failure.code : null, 40034100);
     assert.ok(activeCooldownRemaining('group-cool') > 0, 'quota must arm the shared cooldown');
     assert.equal(fake.sent.length, 1);
 
@@ -197,12 +197,13 @@ test('冷却对所有发送者生效：配额失败后同一群的最终回复�
       commandId: progressCommand,
       policy: { throttleMs: 0 },
     });
-    assert.equal(second, 'deferred');
+    assert.equal(second.outcome, 'deferred');
+    assert.equal(second.outcome === 'deferred' ? second.reason : null, 'cooldown');
     assert.equal(fake.sent.length, 1, 'cooldown must suppress the transport call');
 
     // 3) The alert path (no command row) shares the same cooldown.
     const third = await sendActiveOnce({ groupOpenId: 'group-cool', text: '告警' });
-    assert.equal(third, 'deferred');
+    assert.equal(third.outcome, 'deferred');
     assert.equal(fake.sent.length, 1);
 
     // The quota failure is audited, the deferred attempts are not.
@@ -214,8 +215,47 @@ test('冷却对所有发送者生效：配额失败后同一群的最终回复�
 
     // Another group is unaffected: the quota is per group.
     const otherGroup = await sendActiveOnce({ groupOpenId: 'group-other', text: '告警' });
-    assert.equal(otherGroup, 'sent');
+    assert.equal(otherGroup.outcome, 'sent');
     assert.equal(fake.sent.length, 2);
+  });
+});
+
+test('一次发送只有一个结果值：sent 带 messageId，quota/failed 带失败详情，deferred 带原因', async () => {
+  await withApp(async ({ fake }) => {
+    const commandId = seedCommand('group-single', 'single');
+
+    const sent = await sendActiveOnce({
+      groupOpenId: 'group-single',
+      text: '一',
+      commandId,
+    });
+    assert.deepEqual(sent, { outcome: 'sent', messageId: 'fake-active' });
+
+    // Cooldown: the reason is on the value, no callback bag to read.
+    fake.pushResult(QUOTA_FAILURE);
+    const quota = await sendActiveOnce({ groupOpenId: 'group-single', text: '二' });
+    assert.equal(quota.outcome, 'quota');
+    assert.equal(quota.outcome === 'quota' ? quota.failure.code : null, 40034100);
+    assert.match(
+      quota.outcome === 'quota' ? quota.failure.error : '',
+      /40034100/,
+      'the sanitized platform text is part of the result',
+    );
+
+    const deferred = await sendActiveOnce({ groupOpenId: 'group-single', text: '三' });
+    assert.deepEqual(deferred, { outcome: 'deferred', reason: 'cooldown' });
+
+    // Unknown transport errors keep the failure detail too.
+    fake.pushResult({ ok: false, passive: false, error: '网络不可用' });
+    const failed = await sendActiveOnce({ groupOpenId: 'group-single-3', text: '五' });
+    assert.equal(failed.outcome, 'failed');
+    assert.equal(failed.outcome === 'failed' ? failed.failure.error : null, '网络不可用');
+    assert.equal(failed.outcome === 'failed' ? failed.failure.code : 0, null);
+
+    // Empty input is a failed send with a value, not a silent string union.
+    const empty = await sendActiveOnce({ groupOpenId: 'group-single-4', text: '   ' });
+    assert.equal(empty.outcome, 'failed');
+    assert.match(empty.outcome === 'failed' ? empty.failure.error : '', /为空/);
   });
 });
 
@@ -225,26 +265,35 @@ test('配额码只审计一次退避事件，冷却结束后恢复发送', async
     // 20ms cooldown so the test can wait it out (production uses the per-code value).
     const policy = { quotaCooldownMs: 20 };
     fake.pushResult({ ...QUOTA_FAILURE });
-    assert.equal(
-      await sendActiveOnce({ groupOpenId: 'group-audit', text: '一', commandId, policy }),
-      'quota',
-    );
+    const quota = await sendActiveOnce({
+      groupOpenId: 'group-audit',
+      text: '一',
+      commandId,
+      policy,
+    });
+    assert.equal(quota.outcome, 'quota');
     assert.equal(quotaEventCount('group-audit'), 1);
 
     // Still cooling down: deferred, and no second event.
-    assert.equal(
-      await sendActiveOnce({ groupOpenId: 'group-audit', text: '二', commandId, policy }),
-      'deferred',
-    );
+    const cooling = await sendActiveOnce({
+      groupOpenId: 'group-audit',
+      text: '二',
+      commandId,
+      policy,
+    });
+    assert.equal(cooling.outcome, 'deferred');
     assert.equal(quotaEventCount('group-audit'), 1);
     assert.equal(fake.sent.length, 1);
 
     await new Promise((resolve) => setTimeout(resolve, 40));
     assert.equal(activeCooldownRemaining('group-audit'), 0);
-    assert.equal(
-      await sendActiveOnce({ groupOpenId: 'group-audit', text: '三', commandId, policy }),
-      'sent',
-    );
+    const recovered = await sendActiveOnce({
+      groupOpenId: 'group-audit',
+      text: '三',
+      commandId,
+      policy,
+    });
+    assert.equal(recovered.outcome, 'sent');
     assert.equal(fake.sent.length, 2);
   });
 });
@@ -257,35 +306,36 @@ test('每日上限：同群第 N+1 条 deferred，另一个群不受影响', asy
   await withApp(async ({ fake }) => {
     const commandId = seedCommand('group-cap', 'cap');
     const policy = { dailyLimit: 2 };
-    assert.equal(
-      await sendActiveOnce({ groupOpenId: 'group-cap', text: '一', commandId, policy }),
-      'sent',
-    );
-    assert.equal(
-      await sendActiveOnce({ groupOpenId: 'group-cap', text: '二', commandId, policy }),
-      'sent',
-    );
-    const capture = captureActiveSend();
-    assert.equal(
-      await sendActiveOnce({
-        groupOpenId: 'group-cap',
-        text: '三',
-        commandId,
-        policy: { ...policy, onDeferred: capture.onDeferred },
-      }),
-      'deferred',
-    );
-    assert.equal(capture.deferred(), 'daily_cap', 'the cap is distinguishable from a cooldown');
+    const first = await sendActiveOnce({
+      groupOpenId: 'group-cap',
+      text: '一',
+      commandId,
+      policy,
+    });
+    assert.equal(first.outcome, 'sent');
+    const second = await sendActiveOnce({
+      groupOpenId: 'group-cap',
+      text: '二',
+      commandId,
+      policy,
+    });
+    assert.equal(second.outcome, 'sent');
+    const capped = await sendActiveOnce({
+      groupOpenId: 'group-cap',
+      text: '三',
+      commandId,
+      policy,
+    });
+    assert.equal(capped.outcome, 'deferred');
+    assert.equal(capped.outcome === 'deferred' ? capped.reason : null, 'daily_cap');
     assert.ok(
       activeDeferHorizonMs('daily_cap') > 60_000,
       'a cap deferral must not be re-polled within a minute',
     );
     assert.equal(fake.sent.length, 2, 'the daily cap must suppress the transport call');
 
-    assert.equal(
-      await sendActiveOnce({ groupOpenId: 'group-cap-2', text: '一', policy }),
-      'sent',
-    );
+    const other = await sendActiveOnce({ groupOpenId: 'group-cap-2', text: '一', policy });
+    assert.equal(other.outcome, 'sent');
     assert.equal(fake.sent.length, 3);
   });
 });
@@ -294,19 +344,28 @@ test('文本去重：同一指令同一文本只发一次，新文本照常发�
   await withApp(async ({ fake }) => {
     const commandId = seedCommand('group-dedupe', 'dedupe');
     const policy = { dedupeText: true };
-    assert.equal(
-      await sendActiveOnce({ groupOpenId: 'group-dedupe', text: '✅ 已入库', commandId, policy }),
-      'sent',
-    );
-    assert.equal(
-      await sendActiveOnce({ groupOpenId: 'group-dedupe', text: '✅ 已入库', commandId, policy }),
-      'deferred',
-    );
+    const first = await sendActiveOnce({
+      groupOpenId: 'group-dedupe',
+      text: '✅ 已入库',
+      commandId,
+      policy,
+    });
+    assert.equal(first.outcome, 'sent');
+    const duplicate = await sendActiveOnce({
+      groupOpenId: 'group-dedupe',
+      text: '✅ 已入库',
+      commandId,
+      policy,
+    });
+    assert.deepEqual(duplicate, { outcome: 'deferred', reason: 'duplicate' });
     assert.equal(fake.sent.length, 1);
-    assert.equal(
-      await sendActiveOnce({ groupOpenId: 'group-dedupe', text: '✅ 已追平', commandId, policy }),
-      'sent',
-    );
+    const fresh = await sendActiveOnce({
+      groupOpenId: 'group-dedupe',
+      text: '✅ 已追平',
+      commandId,
+      policy,
+    });
+    assert.equal(fresh.outcome, 'sent');
     assert.equal(fake.sent.length, 2);
   });
 });
@@ -322,8 +381,8 @@ test('msg_seq 单写者：两个并发调用者拿到不同序号', async () => 
       sendActiveOnce({ groupOpenId: 'group-seq', text: '并发一', commandId }),
       sendActiveOnce({ groupOpenId: 'group-seq', text: '并发二', commandId }),
     ]);
-    assert.equal(left, 'sent');
-    assert.equal(right, 'sent');
+    assert.equal(left.outcome, 'sent');
+    assert.equal(right.outcome, 'sent');
     assert.equal(fake.sent.length, 2);
 
     const rows = replyRows(commandId);
@@ -345,10 +404,8 @@ test('生产停止路径只清 notifier 自己的状态，共享冷却保留到�
   await withApp(async ({ fake }) => {
     const commandId = seedCommand('group-stop', 'stop');
     fake.pushResult({ ...QUOTA_FAILURE });
-    assert.equal(
-      await sendActiveOnce({ groupOpenId: 'group-stop', text: '一', commandId }),
-      'quota',
-    );
+    const first = await sendActiveOnce({ groupOpenId: 'group-stop', text: '一', commandId });
+    assert.equal(first.outcome, 'quota');
     assert.ok(activeCooldownRemaining('group-stop') > 0);
 
     // `runtime.ts` calls this when notifications are disabled or the bot stops.
@@ -357,10 +414,8 @@ test('生产停止路径只清 notifier 自己的状态，共享冷却保留到�
       activeCooldownRemaining('group-stop') > 0,
       'a notifier stop must not wipe the shared cooldown',
     );
-    assert.equal(
-      await sendActiveOnce({ groupOpenId: 'group-stop', text: '二', commandId }),
-      'deferred',
-    );
+    const second = await sendActiveOnce({ groupOpenId: 'group-stop', text: '二', commandId });
+    assert.equal(second.outcome, 'deferred');
 
     // Only the explicit test reset clears the shared policy state.
     resetProgressNotifierForTests();
@@ -405,14 +460,12 @@ test('告警被共享冷却延迟：保留队列条目（待补发），冷却�
 
     // Arm the shared cooldown in the same clock domain the alert scheduler uses.
     fake.pushResult(QUOTA_FAILURE);
-    assert.equal(
-      await sendActiveOnce({
-        groupOpenId: 'group-alert',
-        text: '预热：消耗配额',
-        policy: { now: () => now.getTime() },
-      }),
-      'quota',
-    );
+    const preheat = await sendActiveOnce({
+      groupOpenId: 'group-alert',
+      text: '预热：消耗配额',
+      policy: { now: () => now.getTime() },
+    });
+    assert.equal(preheat.outcome, 'quota');
 
     // An alert in the cooldown window: queued as pending, never failed.
     fake.setDefault({ ok: true, messageId: 'alert-ok', passive: false });
@@ -462,19 +515,15 @@ test('未知失败不占用冷却：保持 failed，冷却时间仍为 0', async
   await withApp(async ({ fake }) => {
     const commandId = seedCommand('group-fail', 'fail');
     fake.pushResult({ ok: false, passive: false, error: '网络不可用' });
-    assert.equal(
-      await sendActiveOnce({ groupOpenId: 'group-fail', text: '文本', commandId }),
-      'failed',
-    );
+    const failed = await sendActiveOnce({ groupOpenId: 'group-fail', text: '文本', commandId });
+    assert.equal(failed.outcome, 'failed');
     assert.equal(activeCooldownRemaining('group-fail'), 0);
     assert.deepEqual(
       replyRows(commandId).map((row) => ({ ok: row.ok, error: row.error })),
       [{ ok: 0, error: '网络不可用' }],
     );
     // The channel is still usable right away.
-    assert.equal(
-      await sendActiveOnce({ groupOpenId: 'group-fail', text: '文本二', commandId }),
-      'sent',
-    );
+    const retried = await sendActiveOnce({ groupOpenId: 'group-fail', text: '文本二', commandId });
+    assert.equal(retried.outcome, 'sent');
   });
 });
