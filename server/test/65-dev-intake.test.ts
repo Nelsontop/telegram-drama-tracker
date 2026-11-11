@@ -21,9 +21,9 @@ import {
   parseDevCommand,
 } from '../src/services/qq/dev-command.ts';
 import {
-  handleIncomingMessage,
+  drainQqQueueForTests,
+  enqueueIncomingMessage,
   resetQqWorkflowStateForTests,
-  type QqWorkflowResult,
 } from '../src/services/qq/workflow.ts';
 import {
   resetQqTransportForTests,
@@ -178,12 +178,21 @@ function unclearJson(questions: string[]): string {
 
 /* ------------------------------------------------------------------ scene */
 
+interface DispatchResult {
+  kind: string;
+  commandId: number | null;
+  ignored?: string;
+  state: string | null;
+  replies: string[];
+}
+
 interface Scene {
   t: TestApp;
   fake: FakeTransport;
   llm: FakeLlm;
   message(text: string, overrides?: Partial<QqIncomingMessage>): QqIncomingMessage;
-  dispatch(text: string, overrides?: Partial<QqIncomingMessage>): Promise<QqWorkflowResult>;
+  dispatch(text: string, overrides?: Partial<QqIncomingMessage>): Promise<DispatchResult>;
+  dispatchMessage(message: QqIncomingMessage): Promise<DispatchResult>;
   close(): Promise<void>;
 }
 
@@ -239,12 +248,34 @@ async function createScene(
   setQqTransportForTests(fake);
   const llm = createFakeLlm();
   setQqLlmFetchForTests(llm.fetchImpl);
+  async function dispatchMessage(message: QqIncomingMessage): Promise<DispatchResult> {
+    const before = fake.sent.length;
+    const dispatched = await enqueueIncomingMessage(message);
+    const immediate = fake.sent.slice(before).map((item) => item.text);
+    await drainQqQueueForTests();
+    const row =
+      dispatched.commandId === null
+        ? null
+        : get<{ state: string | null; intent_kind: string | null; final_reply_text: string | null }>(
+            'SELECT state, intent_kind, final_reply_text FROM qq_commands WHERE id = ?',
+            dispatched.commandId,
+          );
+    const finalText = row?.final_reply_text ?? null;
+    return {
+      kind: row?.intent_kind ?? dispatched.kind,
+      commandId: dispatched.commandId,
+      ignored: dispatched.ignored,
+      state: row?.state ?? null,
+      replies: finalText === null || finalText === '' ? immediate : [...immediate, finalText],
+    };
+  }
   return {
     t,
     fake,
     llm,
     message: nextMessage,
-    dispatch: (text, overrides) => handleIncomingMessage(nextMessage(text, overrides)),
+    dispatch: (text, overrides) => dispatchMessage(nextMessage(text, overrides)),
+    dispatchMessage,
     async close() {
       resetQqWorkflowStateForTests();
       resetQqLlmForTests();
@@ -747,9 +778,9 @@ test('重复 message_id 只建 1 个 dev job', async () => {
   try {
     const message = scene.message('/dev 加导出');
     scene.llm.push({ kind: 'content', content: clearJson() });
-    const first = await handleIncomingMessage(message);
+    const first = await scene.dispatchMessage(message);
     assert.equal(first.kind, 'dev');
-    const duplicate = await handleIncomingMessage(message);
+    const duplicate = await scene.dispatchMessage(message);
     assert.equal(duplicate.ignored, 'duplicate');
     assert.equal(jobCount(), 1);
   } finally {

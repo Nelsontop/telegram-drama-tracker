@@ -582,6 +582,38 @@ async function reply(ctx: CommandContext, text: string): Promise<boolean> {
   return result.ok === true;
 }
 
+/**
+ * Test-only seam for the passive-reply window (S7). The production entry point
+ * always collects replies and delivers them as one active final message, so the
+ * `PASSIVE_REPLY_LIMIT` → active fallback branch can only be exercised directly.
+ * It shares the exact `reply()` implementation (transport, audit, fallback).
+ */
+export async function sendPassiveReplyForTests(
+  commandId: number,
+  groupOpenId: string,
+  messageId: string,
+  text: string,
+): Promise<boolean> {
+  const command = get<QqCommandRow>('SELECT * FROM qq_commands WHERE id = ?', commandId);
+  if (!command) return false;
+  const ctx: CommandContext = {
+    msg: {
+      provider: command.provider as QqIncomingMessage['provider'],
+      groupOpenId,
+      memberOpenId: command.member_openid ?? '',
+      memberRole: (command.member_role as QqIncomingMessage['memberRole'] | null) ?? 'member',
+      messageId,
+      text: '',
+      receivedAt: nowIso(),
+      raw: {},
+    },
+    command,
+    settings: getSettings(),
+    replies: [],
+  };
+  return reply(ctx, text);
+}
+
 /* ------------------------------------------------ final reply delivery (P3) */
 
 /**
@@ -812,6 +844,17 @@ export function pendingCommandsForGroup(groupOpenId: string): number {
 /** Wait until every queued background command of a group has finished. */
 export async function waitForGroupIdle(groupOpenId: string): Promise<void> {
   await (groupQueues.get(groupOpenId) ?? Promise.resolve());
+}
+
+/**
+ * Deterministic drain for tests: wait until every per-group background queue
+ * has finished (including the final-reply delivery its task awaits). Queues may
+ * chain while waiting, so this loops until the registry is empty. No timers.
+ */
+export async function drainQqQueueForTests(): Promise<void> {
+  while (groupQueues.size > 0) {
+    await Promise.all([...groupQueues.values()].map((tail) => tail.catch(() => undefined)));
+  }
 }
 
 /** Reset in-memory delivery/queue state between tests. */
@@ -1218,13 +1261,6 @@ async function handleStatus(ctx: CommandContext, parsed: ParsedQqCommand): Promi
 
 /* --------------------------------------------------------------- entry */
 
-function emptyResult(
-  kind: QqCommandKind,
-  ignored: QqWorkflowResult['ignored'],
-): QqWorkflowResult {
-  return { kind, commandId: null, ignored, state: null, replies: [] };
-}
-
 /**
  * Execute one validated intent through the existing whitelist. Only the six
  * intent kinds below are reachable: a malicious/incorrect model output cannot
@@ -1315,7 +1351,7 @@ type PreparedCommand =
       settings: ReturnType<typeof getSettings>;
     };
 
-/** Shared validation for both the direct and the async entry points. */
+/** Validation shared by every production message before any work starts. */
 function prepareCommand(message: QqIncomingMessage): PreparedCommand {
   const settings = getSettings();
   if (!settings.qqBotEnabled) return { kind: 'disabled' };
@@ -1452,82 +1488,6 @@ async function sendImmediateReply(
   );
   updateCommand(commandId, { replyCount: seq });
   return result.ok === true;
-}
-
-export async function handleIncomingMessage(message: QqIncomingMessage): Promise<QqWorkflowResult> {
-  const prepared = prepareCommand(message);
-  if (prepared.kind === 'disabled') return emptyResult('unknown', 'disabled');
-  if (prepared.kind === 'duplicate') return emptyResult('unknown', 'duplicate');
-  if (prepared.kind === 'ignored') {
-    return {
-      kind: prepared.parsed.kind,
-      commandId: prepared.command.id,
-      ignored: prepared.ignored,
-      state: prepared.state,
-      replies: [],
-    };
-  }
-  if (prepared.kind === 'rate_limited') {
-    const ctx: CommandContext = {
-      msg: message,
-      command: prepared.command,
-      settings: prepared.settings,
-      replies: [],
-    };
-    await reply(ctx, '操作太快了，请稍后再试。');
-    updateCommand(prepared.command.id, {
-      command: prepared.parsed.kind,
-      state: 'rate_limited',
-      error: 'rate_limited',
-    });
-    return {
-      kind: prepared.parsed.kind,
-      commandId: prepared.command.id,
-      ignored: 'rate_limited',
-      state: 'rate_limited',
-      replies: ctx.replies,
-    };
-  }
-
-  if (prepared.kind === 'dev') {
-    // Dev requests return immediately: no per-group queue, no scan/LLM intent,
-    // no final reply. The handler only acks and updates dev_jobs.
-    const ctx: CommandContext = {
-      msg: message,
-      command: prepared.command,
-      settings: prepared.settings,
-      replies: [],
-    };
-    const intake = await runDevIntake({
-      message,
-      commandId: prepared.command.id,
-      parsed: prepared.dev,
-      settings: prepared.settings,
-    });
-    await reply(ctx, intake.reply);
-    updateCommand(prepared.command.id, { command: 'dev', state: 'done', error: null });
-    return {
-      kind: 'dev',
-      commandId: prepared.command.id,
-      state: 'done',
-      replies: ctx.replies,
-    };
-  }
-
-  const ctx: CommandContext = {
-    msg: message,
-    command: prepared.command,
-    settings: prepared.settings,
-    replies: [],
-  };
-  const kind = await processCommand(ctx, prepared.parsed);
-  const fresh = get<QqCommandRow>('SELECT * FROM qq_commands WHERE id = ?', prepared.command.id);
-  return {
-    kind,
-    commandId: prepared.command.id,
-    state: fresh?.state ?? null,
-    replies: ctx.replies,
-  };
 }
 
 /**

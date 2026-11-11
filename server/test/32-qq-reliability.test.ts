@@ -23,9 +23,9 @@ import {
   type QqLlmFetch,
 } from '../src/services/qq/llm.ts';
 import {
+  drainQqQueueForTests,
   enqueueIncomingMessage,
   flushPendingFinalReplies,
-  handleIncomingMessage,
   qqFinalReplyStats,
   resetQqWorkflowStateForTests,
   waitForGroupIdle,
@@ -192,6 +192,43 @@ function commandRow(messageId: string): Record<string, unknown> | undefined {
   return getDb()
     .prepare('SELECT * FROM qq_commands WHERE message_id = ?')
     .get(messageId) as Record<string, unknown> | undefined;
+}
+
+interface DispatchResult {
+  kind: string;
+  commandId: number | null;
+  ignored?: string;
+  state: string | null;
+  replies: string[];
+}
+
+/** Drive the production entry point and wait for its per-group queue to drain. */
+async function dispatchIncoming(
+  message: QqIncomingMessage,
+  fake: FakeTransport,
+): Promise<DispatchResult> {
+  const before = fake.sent.length;
+  const dispatched = await enqueueIncomingMessage(message);
+  const immediate = fake.sent.slice(before).map((item) => item.text);
+  await drainQqQueueForTests();
+  const row =
+    dispatched.commandId === null
+      ? null
+      : (getDb()
+          .prepare(
+            'SELECT state, intent_kind, final_reply_text FROM qq_commands WHERE id = ?',
+          )
+          .get(dispatched.commandId) as
+          | { state: string | null; intent_kind: string | null; final_reply_text: string | null }
+          | undefined);
+  const finalText = row?.final_reply_text ?? null;
+  return {
+    kind: row?.intent_kind ?? dispatched.kind,
+    commandId: dispatched.commandId,
+    ignored: dispatched.ignored,
+    state: row?.state ?? null,
+    replies: finalText === null || finalText === '' ? immediate : [...immediate, finalText],
+  };
 }
 
 let messageCounter = 0;
@@ -584,7 +621,7 @@ test('P3-06: 0 命中不建剧/订阅/任务；已有剧再次 watch 行为不�
       subscriptions: count('SELECT COUNT(*) AS n FROM subscriptions'),
       tasks: count('SELECT COUNT(*) AS n FROM download_tasks'),
     };
-    const missing = await handleIncomingMessage(nextMessage('想看 不存在的剧'));
+    const missing = await dispatchIncoming(nextMessage('想看 不存在的剧'), scene.fake);
     assert.equal(missing.state, 'no_match', JSON.stringify(missing));
     assert.match(missing.replies.join('\n'), /没找到《不存在的剧》/);
     assert.deepEqual(
@@ -637,7 +674,7 @@ test('P3-06: 0 命中不建剧/订阅/任务；已有剧再次 watch 行为不�
       timezone: 'Asia/Shanghai',
       enabled: true,
     });
-    const existing = await handleIncomingMessage(nextMessage('想看 测试剧'));
+    const existing = await dispatchIncoming(nextMessage('想看 测试剧'), scene.fake);
     assert.equal(existing.state, 'done', JSON.stringify(existing));
     assert.match(existing.replies.join('\n'), /《测试剧》找到了|正在下载|已经/);
     assert.equal(count('SELECT COUNT(*) AS n FROM dramas'), 1);
@@ -881,7 +918,7 @@ test('P3-10: LLM 500 / 非 JSON → 规则回退，回复不含技术术语、�
   try {
     // HTTP 500: rules still parse「帮我追一下繁花」and the fixture has resources.
     installLlm(() => ({ status: 500 }));
-    const watch = await handleIncomingMessage(nextMessage('帮我追一下繁花'));
+    const watch = await dispatchIncoming(nextMessage('帮我追一下繁花'), scene.fake);
     assert.equal(watch.kind, 'watch');
     assert.equal(watch.state, 'done', JSON.stringify(watch));
     const watchText = watch.replies.join('\n');
@@ -893,7 +930,7 @@ test('P3-10: LLM 500 / 非 JSON → 规则回退，回复不含技术术语、�
 
     // Non-JSON output: retried once, then the deterministic fallback wording.
     installLlm(() => ({ content: 'RAW-MODEL-MARKER not json at all' }));
-    const unknown = await handleIncomingMessage(nextMessage('随便说点什么'));
+    const unknown = await dispatchIncoming(nextMessage('随便说点什么'), scene.fake);
     const unknownText = unknown.replies.join('\n');
     assert.match(unknownText, /没听清楚|没听清/);
     assert.doesNotMatch(unknownText, /RAW-MODEL-MARKER|json|HTTP|sk-/i);

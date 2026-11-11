@@ -26,7 +26,7 @@ import {
 import { bindSourceForDrama, type BindInput } from '../src/services/qq/bind.ts';
 import { resetQqLlmForTests } from '../src/services/qq/llm.ts';
 import { resetTitleTranslationCacheForTests } from '../src/services/qq/translate.ts';
-import { handleIncomingMessage } from '../src/services/qq/workflow.ts';
+import { drainQqQueueForTests, enqueueIncomingMessage } from '../src/services/qq/workflow.ts';
 import {
   resetQqTransportForTests,
   setQqTransportForTests,
@@ -476,11 +476,19 @@ function createFakeTransport(): FakeTransport {
   };
 }
 
+interface DispatchResult {
+  kind: string;
+  commandId: number | null;
+  ignored?: string;
+  state: string | null;
+  replies: string[];
+}
+
 interface Scene {
   t: TestApp;
   fake: FakeTransport;
   sourceIds: Record<string, number>;
-  dispatch(text: string): Promise<Awaited<ReturnType<typeof handleIncomingMessage>>>;
+  dispatch(text: string): Promise<DispatchResult>;
   close(): Promise<void>;
 }
 
@@ -518,6 +526,27 @@ async function createScene(spec: FixtureSpec): Promise<Scene> {
   });
   const sourceIds = { [spec.channelKey]: insertSource(spec.channelKey, '综艺频道') };
   let counter = 0;
+  async function dispatchMessage(message: QqIncomingMessage): Promise<DispatchResult> {
+    const before = fake.sent.length;
+    const dispatched = await enqueueIncomingMessage(message);
+    const immediate = fake.sent.slice(before).map((item) => item.text);
+    await drainQqQueueForTests();
+    const row =
+      dispatched.commandId === null
+        ? null
+        : get<{ state: string | null; intent_kind: string | null; final_reply_text: string | null }>(
+            'SELECT state, intent_kind, final_reply_text FROM qq_commands WHERE id = ?',
+            dispatched.commandId,
+          );
+    const finalText = row?.final_reply_text ?? null;
+    return {
+      kind: row?.intent_kind ?? dispatched.kind,
+      commandId: dispatched.commandId,
+      ignored: dispatched.ignored,
+      state: row?.state ?? null,
+      replies: finalText === null || finalText === '' ? immediate : [...immediate, finalText],
+    };
+  }
   return {
     t,
     fake,
@@ -534,7 +563,7 @@ async function createScene(spec: FixtureSpec): Promise<Scene> {
         receivedAt: nowIso(),
         raw: {},
       };
-      return handleIncomingMessage(incoming);
+      return dispatchMessage(incoming);
     },
     async close() {
       resetQqTransportForTests();

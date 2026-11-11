@@ -45,7 +45,7 @@ import {
   type QqReplyFacts,
 } from '../src/services/qq/llm.ts';
 import { resetTitleTranslationCacheForTests } from '../src/services/qq/translate.ts';
-import { handleIncomingMessage } from '../src/services/qq/workflow.ts';
+import { drainQqQueueForTests, enqueueIncomingMessage } from '../src/services/qq/workflow.ts';
 import {
   resetQqTransportForTests,
   setQqTransportForTests,
@@ -736,8 +736,13 @@ test('QQ 工作流：想看日期型综艺 → 两个日期任务，回复用「
       receivedAt: nowIso(),
       raw: {},
     };
-    const result = await handleIncomingMessage(incoming);
-    assert.equal(result.state, 'done', JSON.stringify(result));
+    const result = await enqueueIncomingMessage(incoming);
+    await drainQqQueueForTests();
+    const commandState = get<{ state: string | null }>(
+      'SELECT state FROM qq_commands WHERE id = ?',
+      result.commandId,
+    );
+    assert.equal(commandState?.state, 'done', JSON.stringify({ result, commandState }));
     const drama = listDramas().find((item) => item.title === TITLE);
     assert.ok(drama, '应创建剧集');
     assert.equal(dramaVarietyFormat(drama.id), 'date');

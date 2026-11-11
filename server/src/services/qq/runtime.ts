@@ -47,7 +47,6 @@ export interface QqRuntimeStatus {
 }
 
 interface WorkflowModule {
-  handleIncomingMessage?: (message: QqIncomingMessage) => unknown;
   /** Package 3 production entry: ack now, final active reply in the background. */
   enqueueIncomingMessage?: (message: QqIncomingMessage) => unknown;
   startFinalReplyFlusher?: () => unknown;
@@ -138,11 +137,7 @@ async function loadWorkflowModule(): Promise<void> {
   try {
     const loaded = await importOptional<WorkflowModule>('workflow.ts');
     workflow =
-      loaded &&
-      (typeof loaded.enqueueIncomingMessage === 'function' ||
-        typeof loaded.handleIncomingMessage === 'function')
-        ? loaded
-        : null;
+      loaded && typeof loaded.enqueueIncomingMessage === 'function' ? loaded : null;
     modules.workflow = workflow !== null;
     if (!modules.workflow) {
       recordQqEvent('warning', 'QQ 指令工作流模块未就绪（QQ02 尚未交付），群消息暂不处理');
@@ -161,9 +156,7 @@ async function loadWorkflowModule(): Promise<void> {
 }
 
 function forwardToWorkflow(message: QqIncomingMessage): void {
-  const asyncHandler = workflow?.enqueueIncomingMessage;
-  const syncHandler = workflow?.handleIncomingMessage;
-  const handler = typeof asyncHandler === 'function' ? asyncHandler : syncHandler;
+  const handler = workflow?.enqueueIncomingMessage;
   if (typeof handler !== 'function') {
     if (!workflowMissingWarned) {
       workflowMissingWarned = true;

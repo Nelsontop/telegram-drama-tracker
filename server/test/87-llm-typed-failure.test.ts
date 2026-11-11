@@ -41,7 +41,8 @@ import {
   type QqTransportStatus,
 } from '../src/services/qq/transport.ts';
 import {
-  handleIncomingMessage,
+  drainQqQueueForTests,
+  enqueueIncomingMessage,
   resetQqWorkflowStateForTests,
 } from '../src/services/qq/workflow.ts';
 
@@ -187,14 +188,19 @@ function createFakeLlm(): FakeLlm {
 
 /* ------------------------------------------------------------------------ scene */
 
+interface DispatchResult {
+  kind: string;
+  commandId: number | null;
+  ignored?: string;
+  state: string | null;
+  replies: string[];
+}
+
 interface Scene {
   t: Awaited<ReturnType<typeof createTestApp>>;
   fake: FakeTransport;
   llm: FakeLlm;
-  dispatch(
-    text: string,
-    overrides?: Partial<QqIncomingMessage>,
-  ): Promise<Awaited<ReturnType<typeof handleIncomingMessage>>>;
+  dispatch(text: string, overrides?: Partial<QqIncomingMessage>): Promise<DispatchResult>;
   close(): Promise<void>;
 }
 
@@ -247,8 +253,28 @@ async function createScene(options: SceneOptions = {}): Promise<Scene> {
     t,
     fake,
     llm,
-    dispatch: (text, overrides = {}) =>
-      handleIncomingMessage(nextMessage(text, { groupOpenId: LLM_GROUP, ...overrides })),
+    dispatch: async (text, overrides = {}) => {
+      const message = nextMessage(text, { groupOpenId: LLM_GROUP, ...overrides });
+      const before = fake.sent.length;
+      const dispatched = await enqueueIncomingMessage(message);
+      const immediate = fake.sent.slice(before);
+      await drainQqQueueForTests();
+      const row =
+        dispatched.commandId === null
+          ? null
+          : get<{ state: string | null; intent_kind: string | null; final_reply_text: string | null }>(
+              'SELECT state, intent_kind, final_reply_text FROM qq_commands WHERE id = ?',
+              dispatched.commandId,
+            );
+      const finalText = row?.final_reply_text ?? null;
+      return {
+        kind: row?.intent_kind ?? dispatched.kind,
+        commandId: dispatched.commandId,
+        ignored: dispatched.ignored,
+        state: row?.state ?? null,
+        replies: finalText === null || finalText === '' ? immediate : [...immediate, finalText],
+      };
+    },
     async close() {
       resetQqWorkflowStateForTests();
       resetQqLlmForTests();

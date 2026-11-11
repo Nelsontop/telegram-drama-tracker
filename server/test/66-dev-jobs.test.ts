@@ -23,11 +23,10 @@ import {
   type QqLlmFetch,
 } from '../src/services/qq/llm.ts';
 import {
+  drainQqQueueForTests,
   enqueueIncomingMessage,
-  handleIncomingMessage,
   pendingCommandsForGroup,
   resetQqWorkflowStateForTests,
-  type QqWorkflowResult,
 } from '../src/services/qq/workflow.ts';
 import {
   resetQqTransportForTests,
@@ -142,10 +141,18 @@ function unclearJson(): string {
 
 /* ------------------------------------------------------------------ scene */
 
+interface DispatchResult {
+  kind: string;
+  commandId: number | null;
+  ignored?: string;
+  state: string | null;
+  replies: string[];
+}
+
 interface Scene {
   t: TestApp;
   fake: FakeTransport;
-  dispatch(text: string, overrides?: Partial<QqIncomingMessage>): Promise<QqWorkflowResult>;
+  dispatch(text: string, overrides?: Partial<QqIncomingMessage>): Promise<DispatchResult>;
   close(): Promise<void>;
 }
 
@@ -193,7 +200,28 @@ async function createScene(options: { owners?: string[]; content?: string } = {}
   return {
     t,
     fake,
-    dispatch: (text, overrides) => handleIncomingMessage(nextMessage(text, overrides)),
+    dispatch: async (text, overrides) => {
+      const message = nextMessage(text, overrides);
+      const before = fake.sent.length;
+      const dispatched = await enqueueIncomingMessage(message);
+      const immediate = fake.sent.slice(before).map((item) => item.text);
+      await drainQqQueueForTests();
+      const row =
+        dispatched.commandId === null
+          ? null
+          : get<{ state: string | null; intent_kind: string | null; final_reply_text: string | null }>(
+              'SELECT state, intent_kind, final_reply_text FROM qq_commands WHERE id = ?',
+              dispatched.commandId,
+            );
+      const finalText = row?.final_reply_text ?? null;
+      return {
+        kind: row?.intent_kind ?? dispatched.kind,
+        commandId: dispatched.commandId,
+        ignored: dispatched.ignored,
+        state: row?.state ?? null,
+        replies: finalText === null || finalText === '' ? immediate : [...immediate, finalText],
+      };
+    },
     async close() {
       resetQqWorkflowStateForTests();
       resetQqLlmForTests();

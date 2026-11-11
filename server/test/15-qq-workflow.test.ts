@@ -16,8 +16,14 @@ import {
 } from '../src/services/qq/llm.ts';
 import { parseQqCommand, sanitizeReplyText, QQ_HELP_TEXT } from '../src/services/qq/commands.ts';
 import { normalizeDramaTitle, resolveDramaTitle } from '../src/services/qq/resolve.ts';
-import { handleIncomingMessage } from '../src/services/qq/workflow.ts';
-import { commandTaskIds, setCommandTaskIdsForTests } from '../src/services/qq/workflow.ts';
+import {
+  commandTaskIds,
+  drainQqQueueForTests,
+  enqueueIncomingMessage,
+  resetQqWorkflowStateForTests,
+  sendPassiveReplyForTests,
+  setCommandTaskIdsForTests,
+} from '../src/services/qq/workflow.ts';
 import { clearMetadataCache } from '../src/services/metadata/cache.ts';
 import { configureMetadataDeps, resetMetadataDeps } from '../src/services/metadata/deps.ts';
 import { resetMetadataRuntimeForTests } from '../src/services/metadata/index.ts';
@@ -113,8 +119,18 @@ interface Scene {
   t: TestApp;
   fake: FakeTransport;
   sourceIds: Record<string, number>;
-  dispatch(text: string, overrides?: Partial<QqIncomingMessage>): Promise<Awaited<ReturnType<typeof handleIncomingMessage>>>;
+  dispatch(text: string, overrides?: Partial<QqIncomingMessage>): Promise<DispatchResult>;
+  dispatchMessage(message: QqIncomingMessage): Promise<DispatchResult>;
   close(): Promise<void>;
+}
+
+/** What the production entry point produced, reconstructed for assertions. */
+interface DispatchResult {
+  kind: string;
+  commandId: number | null;
+  ignored?: string;
+  state: string | null;
+  replies: string[];
 }
 
 let messageCounter = 0;
@@ -197,11 +213,36 @@ async function createScene(fixtures: FixtureSpec): Promise<Scene> {
   for (const channel of fixtures.channels) {
     sourceIds[channel.channelKey] = insertSource(channel.channelKey, channel.title);
   }
+  async function dispatchMessage(message: QqIncomingMessage): Promise<DispatchResult> {
+    const before = fake.sent.length;
+    const dispatched = await enqueueIncomingMessage(message);
+    const immediate = fake.sent.slice(before).map((item) => item.text);
+    await drainQqQueueForTests();
+    const row =
+      dispatched.commandId === null
+        ? null
+        : (getDb()
+            .prepare(
+              'SELECT command, state, intent_kind, final_reply_text FROM qq_commands WHERE id = ?',
+            )
+            .get(dispatched.commandId) as
+            | { command: string | null; state: string | null; intent_kind: string | null; final_reply_text: string | null }
+            | undefined);
+    const finalText = row?.final_reply_text ?? null;
+    return {
+      kind: row?.intent_kind ?? dispatched.kind,
+      commandId: dispatched.commandId,
+      ignored: dispatched.ignored,
+      state: row?.state ?? null,
+      replies: finalText === null || finalText === '' ? immediate : [...immediate, finalText],
+    };
+  }
   return {
     t,
     fake,
     sourceIds,
-    dispatch: (text, overrides) => handleIncomingMessage(nextMessage(text, overrides)),
+    dispatch: (text, overrides) => dispatchMessage(nextMessage(text, overrides)),
+    dispatchMessage,
     async close() {
       resetProgressNotifierForTests();
       resetQqTransportForTests();
@@ -640,10 +681,10 @@ test('QQ02: 幂等（同一 message_id 只处理一次）与未知指令提示',
   const scene = await createScene(standardFixtures());
   try {
     const message = nextMessage('想看 测试剧');
-    const first = await handleIncomingMessage(message);
+    const first = await scene.dispatchMessage(message);
     assert.equal(first.ignored, undefined);
     const sentAfterFirst = scene.fake.sent.length;
-    const second = await handleIncomingMessage(message);
+    const second = await scene.dispatchMessage(message);
     assert.equal(second.ignored, 'duplicate');
     assert.equal(scene.fake.sent.length, sentAfterFirst);
     assert.equal(count('SELECT COUNT(*) AS n FROM qq_commands'), 1);
@@ -959,6 +1000,43 @@ test('QQ02: 限流（成员/群每分钟）', async () => {
   }
 });
 
+test('QQ02: 被动回复用尽后回退为主动消息（PASSIVE_REPLY_LIMIT）', async () => {
+  const scene = await createScene(standardFixtures());
+  try {
+    const first = await scene.dispatch('想看 测试剧');
+    const commandId = first.commandId;
+    assert.ok(typeof commandId === 'number', JSON.stringify(first));
+    // The command already burned its five passive replies (only one is real:
+    // the ack). The next send must go out as one active message instead.
+    const insert = getDb().prepare(
+      `INSERT INTO qq_replies (command_id, msg_seq, kind, text, ok, error, sent_at)
+       VALUES (?, ?, 'passive', ?, 1, NULL, ?)`,
+    );
+    for (let seq = 100; seq < 105; seq += 1) {
+      insert.run(commandId, seq, `历史被动回复 ${seq}`, nowIso());
+    }
+    const passiveBefore = scene.fake.sent.filter((item) => item.kind === 'passive').length;
+    const activeBefore = scene.fake.sent.filter((item) => item.kind === 'active').length;
+    resetQqWorkflowStateForTests();
+    const sent = await sendPassiveReplyForTests(commandId, 'group-main', 'msg-limit', '补充一条');
+    assert.equal(sent, true);
+    const last = scene.fake.sent.at(-1);
+    assert.equal(last?.kind, 'active', JSON.stringify(last));
+    assert.equal(last?.text, '补充一条');
+    assert.equal(
+      scene.fake.sent.filter((item) => item.kind === 'passive').length,
+      passiveBefore,
+      '上限后不得再走被动通道',
+    );
+    assert.equal(
+      scene.fake.sent.filter((item) => item.kind === 'active').length,
+      activeBefore + 1,
+    );
+  } finally {
+    await scene.close();
+  }
+});
+
 test('QQ02: 入库进展主动消息（单集/全部完成）+ 去重与节流', async () => {
   const scene = await createScene(standardFixtures());
   try {
@@ -966,13 +1044,18 @@ test('QQ02: 入库进展主动消息（单集/全部完成）+ 去重与节流',
     await scene.dispatch('想看 测试剧');
     const drama = listDramas()[0]!;
     getDb().prepare('UPDATE dramas SET total_episodes = 2 WHERE id = ?').run(drama.id);
+    // The watch command already produced its own final active reply; progress
+    // assertions must start after that baseline.
+    const activeBaseline = scene.fake.sent.filter((item) => item.kind === 'active').length;
 
     await scene.t.client.post('/api/_test/tick');
     await waitFor(async () => scene.fake.sent.some((item) => item.kind === 'active'), {
       timeoutMs: 3000,
       label: 'first progress message',
     });
-    const firstActive = scene.fake.sent.filter((item) => item.kind === 'active');
+    const firstActive = scene.fake.sent
+      .filter((item) => item.kind === 'active')
+      .slice(activeBaseline);
     assert.ok(firstActive.length >= 1);
     // task-26: 卡片式纯文本「✅ 《X》第 N 集已入库」。
     assert.equal(
