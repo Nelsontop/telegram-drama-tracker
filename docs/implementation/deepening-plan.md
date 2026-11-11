@@ -22,8 +22,8 @@ Lead 只判定与提交。
 | --- | --- | --- | --- | --- |
 | S1 | `candidates` owner | M | — | `services/candidates.ts`(新)、`coverage.ts`、`queueing.ts`、`media-merge.ts`、`scheduler.ts`、`units.ts`、`size-blocked.ts`、`test/90-candidates-gate.test.ts`(新) |
 | S7 | 测生产那道门 | M | — | `services/qq/workflow.ts`、`test/{15,21,32-qq-reliability,35,50,51,52}.*` |
-| S2 | unit 状态唯一答案 | M | S1 | `services/units.ts`、`queueing.ts`、`scheduler.ts`、`size-blocked.ts`、`task-queue.ts`、`qq/progress.ts`、`qq/watch-plan.ts`、`qq/workflow.ts`、`routes/home.ts`、`test/91-unit-status.test.ts`(新) |
-| S3 | `scan-run` interface | M/L | S1,S2 | `services/scan-run.ts`(新)、`scheduler.ts`、`test/92-scan-run.test.ts`(新) |
+| S2 | unit 状态唯一答案 | M | S1 | `services/units.ts`、`queueing.ts`、`scheduler.ts`、`size-blocked.ts`、`task-queue.ts`、`qq/progress.ts`、`qq/watch-plan.ts`、`qq/workflow.ts`、`routes/home.ts`、`test/92-unit-status.test.ts`(新) |
+| S3 | `scan-run` interface | M/L | S1,S2 | `services/scan-run.ts`(新)、`scheduler.ts`、`test/93-scan-run.test.ts`(新) |
 | S4 | `WatchPlan` 到出口仍是联合 | M | S7 | `services/qq/watch-plan.ts`、`services/qq/workflow.ts`、`test/84-watch-plan.test.ts`、`test/15-qq-workflow.test.ts` |
 | S5 | `final-reply` 全权 | M | S7 | `services/qq/final-reply.ts`、`services/qq/workflow.ts`、`scripts/dev-finalizer.mjs`、`test/88-final-reply.test.ts` |
 | S6 | `coverage` 自己算输入 | M | S1,S2 | `services/coverage.ts`、`services/catalog.ts`、`services/scheduler.ts`、`services/archive.ts` |
@@ -97,36 +97,56 @@ node --test server/test/{15-qq-workflow,21-qq-llm-intent,32-qq-reliability,35-qq
 
 ### S2 · unit 状态唯一答案
 
-`units.ts` 增加唯一读模型：
+**不新增 `unitStatus`**：`units.unitState()` 已经回答「这个 unit 有多少段、归档了几段、缺几段」。
+把「有没有人在处理它」并进同一个 interface，才是「一个答案」：
 
 ```ts
-export function unitStatus(dramaId: number, season: number, episode: number,
-  segment?: number): { archived: boolean; owner: 'live' | 'retryable' | 'none' };
+export type UnitOwner = 'live' | 'retryable' | 'none';
+
+export interface UnitSegmentState {
+  expected: number[];
+  archived: number[];
+  missing: number[];
+  owner: UnitOwner;            // 新增
+}
+
+export function unitState(input: UnitStateInput): UnitSegmentState;      // 既有，加 owner
+export function unitOwners(dramaId: number): Map<string, UnitOwner>;     // 新增，一次查询
+export function maxLiveEpisode(dramaId: number, season?: number | null): number; // 新增
 ```
 
-实现语义（已按现有代码核对，避免实现期再发明）：
+实现语义（已按现有代码核对）：
 
-- `archived` = `alreadyHave({dramaId, season, episode, segment})` 的同一判定（ADR-0007：
-  `verify_state='missing'` 不算；合并产物与分段折叠照旧）。
-- `owner` 按 unit 汇总所有分段：任一分段有 `state !== 'cancelled' && !isScanRetryableTask(row)`
-  的任务即 `'live'`；否则若有 `isRevivableTask` 的行则 `'retryable'`；否则 `'none'`。
-  规则本体只引用 `task-queue.ts` 的 `isScanRetryableTask` / `isRevivableTask`，不再重写状态字符串。
-- 电影单元（`media_type='movie'`）：`archived` = 存在可用 `media_files` 行；
-  `owner` 汇总该剧全部任务（现 `size-blocked.hasLiveMovieTask` 的规则）。
-- `scheduler.maxActiveTaskEpisode` 改为「最高 `owner !== 'none'` 的集号」，与覆盖率同一答案；
-  `needs_review(media_invalid)` 不再被算作覆盖（这是一处**允许的行为变化**，见 §0）。
-- 六份 in-flight 词表：`workflow.LIVE_QUEUE_STATES`、`watch-plan.ACTIVE_DOWNLOAD_STATES`、
-  `progress.LIVE_TASK_STATES`、`scheduler.CANCELLABLE_UPCOMING_TASK_STATES`、
-  `routes/home.HOME_ACTIVE_STATES/HOME_ATTENTION_STATES` 改为引用 `task-queue.ts` 的唯一导出
-  （`ACTIVE_TASK_STATES` / `RETRYABLE_TASK_STATES` / `isTaskActive` 等）；
-  `size-blocked.liveTaskEpisodeKeys` / `hasLiveMovieTask` 改调 `unitStatus`/同一 owner 查询，
-  删除本地复制的 liveness 查询。
+- `owner` 按 unit 汇总**所有分段**：任一分段有 `state !== 'cancelled' && !isScanRetryableTask(row)`
+  的任务即 `'live'`；否则有 `isRevivableTask` 的行则 `'retryable'`；否则 `'none'`。
+  规则本体只引用 `task-queue.ts` 的 `isScanRetryableTask` / `isRevivableTask`，不重写状态字符串。
+- `archived` 沿用现有 `missing.length === 0` / `alreadyHave` 的判定（ADR-0007：`missing` 不算）。
+- 电影单元：`archived` = 存在可用 `media_files` 行；`owner` 汇总该剧全部任务
+  （现 `size-blocked.hasLiveMovieTask` 的规则）。
+- **`unitState` 会被逐 unit 调用**（`coverage.ts:425`、`scheduler.ts:2738`）：单条 `owner` 必须走一次
+  带索引的查询；批量场景（整部剧遍历）必须用 `unitOwners(dramaId)` 的一次查询版本，
+  禁止在循环里逐集调用 `unitState`。验收会检查循环调用点。
+- `scheduler.maxActiveTaskEpisode` 换成 `maxLiveEpisode`：最高 `owner === 'live'` 的集号
+  （`retryable` 不算覆盖，否则「media_invalid 不再算覆盖」这条修复自我否定），
+  与覆盖率同一答案；`needs_review(media_invalid)` 不再被算作覆盖
+  （**允许的行为变化**，见 §0；`test/54` 若因此需要改断言，必须在回报里逐条列出）。
+- 词表收敛：
+  - `task-queue.ts` 增加 `isTaskInFlight(state)`（= 非 `TERMINAL_TASK_STATES`，并核对与现有
+    `ACTIVE_TASK_STATES` 的差别）；
+  - `workflow.LIVE_QUEUE_STATES`、`watch-plan.ACTIVE_DOWNLOAD_STATES`、`progress.LIVE_TASK_STATES`、
+    `scheduler.CANCELLABLE_UPCOMING_TASK_STATES`、`routes/home.HOME_ACTIVE_STATES` /
+    `HOME_ATTENTION_STATES` 改为引用 `task-queue.ts` 的唯一导出，**逐条核对映射前后语义一致**；
+  - `size-blocked.liveTaskEpisodeKeys` / `hasLiveMovieTask` 改为 `unitOwners` / 同一 owner 查询，
+    删除本地复制的 liveness 查询。
 
+必须覆盖：live / retryable / cancelled / failed / `needs_review(media_invalid)` 五态；
+`segment` 维度；多季；电影；**同 tick 两个读方一致**的回归用例（同一 fixture 下
+`unitState().owner` 与覆盖率/自动换源的「是否覆盖」必须给出同一答案）。
 验收命令：
 
 ```
 npx tsc -p tsconfig.json --noEmit
-node --test server/test/{05-schedule,13-manual-tasks,17-coverage-feedback,39-task-retirement,54-auto-switch-source,59-size-blocked-prompt,32-missing-episode-governance,85-units-projection,04-download,91-unit-status}.test.ts
+node --test server/test/{05-schedule,13-manual-tasks,17-coverage-feedback,39-task-retirement,54-auto-switch-source,59-size-blocked-prompt,32-missing-episode-governance,85-units-projection,04-download,92-unit-status}.test.ts
 ```
 
 ### S3 · `scan-run` interface
@@ -247,8 +267,29 @@ node --test server/test/{17-coverage-feedback,20-aired-boundary,28-movie-mode,37
 
 | 切片 | 实现 | 独立验收 | 证据 | 提交 |
 | --- | --- | --- | --- | --- |
-| S1 | 完成（`s1-candidates-20261111-163145`） | **PASS WITH CAVEATS**（134/134，tsc 0） | `artifacts/lead-acceptance/verify-20261111-164808/` | **阻塞**：`media-merge.ts`、`size-blocked.ts` 混有另一会话未提交的 units 投影 hunk |
-| S7 | 完成（`s7-qq-seam-20261111-163954`） | **PASS WITH CAVEATS**（193/193，tsc 0） | 同上 | **阻塞**：`test/64` 混有另一会话的日期对账用例 |
+| S1 | 完成（`s1-candidates-20261111-163145`） | **PASS WITH CAVEATS**（134/134，tsc 0） | `artifacts/lead-acceptance/verify-20261111-164808/` | 已提交 **`aa29daf`**，已推送 |
+| S7 | 完成（`s7-qq-seam-20261111-163954`） | **PASS WITH CAVEATS**（193/193，tsc 0） | 同上 | 已提交 **`1a4c889`**，已推送 |
+| S2 | 完成（`s2-unit-status-20261111-175233`） | **PASS WITH CAVEATS**（99/99 + QQ 90/90，tsc 0） | `artifacts/lead-acceptance/verify-s2-180542/` | 已提交 **`94cbe4b`** |
+
+提交后的独立复跑（在各自 worktree 上）：S1 133/133、S7 192/192，tsc 0。比验收时的
+134/193 各少 1 个用例，原因是另一会话当时未提交的两个新用例（`85: unitComplete…`、
+`64: 日期对账…`）按「不夹带」被剔出提交；该会话随后自行提交为 `47504d7`，现已在
+`47504d7` 上补齐。两个 commit 的 `media-merge.ts` / `size-blocked.ts` 改动经
+`git show` 复核，只含本切片的 `usableCandidates` / `isUsable`，无外来 hunk。
+提交证据：`artifacts/lead-acceptance/commit-20261111-173239/`。
+
+S2 验收时接受的 caveat（记录在案）：
+
+1. `task-queue.ts:594` 的 `state NOT IN ('failed','cancelled')` 是**另一个问题**（同一 `target_path`
+   的跨幂等键防重，`96b19cf` 引入），不按 `isRevivableTask` 是有意的，保留。
+2. owner 查询在 `download_tasks` 上仍是 `SCAN t`（该表无 `episode_id` 索引）；与切片前同形，
+   无回归。补索引需要迁移，本轮 §0 冻结，列为后续项。
+3. `scheduler` 的自动换源调用点目前只有单测守护（`test/92` 的一致性用例走的是
+   `maxLiveEpisode` + `findLiveTask` 同一 fixture），没有 `checkAndSwitchLaggingSource` 端到端用例。
+4. `test/85` 的 3 行 `deepEqual` 补 `owner: 'none'` 是 `UnitSegmentState` 新增必填字段的被动更新。
+5. 理论漂移：不在 `TASK_STATES` 内的历史状态字符串现在算「在跑」（schema 无 CHECK，
+   应用自身不写这类值）；电影 liveness 现在排除 `episode_id IS NULL` 的任务行
+   （生产电影任务一律锚定 `(1,1)`）。
 
 Lead 判定（记录在案，避免重复讨论）：
 
