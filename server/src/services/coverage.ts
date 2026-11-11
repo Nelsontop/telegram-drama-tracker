@@ -53,6 +53,7 @@ import {
   unitState,
   type SegmentMaps,
 } from './units.ts';
+import type { WireCoverage } from '../../../shared/wire.ts';
 
 export interface CoverageEpisodeRef {
   season: number;
@@ -134,75 +135,12 @@ export interface AiredBoundaryInput {
   ownSourceMaxEpisode?: number | null;
 }
 
-export interface CoverageDTO {
-  /** Episodes with an archived file within the aired range. */
-  have: number;
-  /** Missing *aired* episodes (empty when the total is unknown, per VS05). */
-  missing: CoverageEpisodeRef[];
-  /** Convenience count of `missing` for list/summary UIs. */
-  missingTotal: number;
-  /** Missing episodes that already have a matched/confirmed candidate. */
-  downloadableMissing: CoverageEpisodeRef[];
-  /** Count of `downloadableMissing`. */
-  downloadableMissingCount: number;
-  /** Missing episodes without any candidate (`missingTotal - downloadableMissingCount`). */
-  unlocatedMissingCount: number;
-  /** Total episodes of the tracked season; equals `have` when unknown. */
-  total: number;
-  /** False when `dramas.total_episodes` is NULL: callers must not invent gaps. */
-  totalKnown: boolean;
-  /** Season this coverage refers to. */
-  season: number;
-  /** Alias of `missing`, kept explicit for API consumers. */
-  missingEpisodes: CoverageEpisodeRef[];
-  /** Aired boundary used for this calculation (`0` = nothing aired yet). */
-  knownAiredEpisode: number;
-  /**
-   * How the boundary was derived: manual / completed / auto_completed / observed.
-   * `cross_observed` means another source's matched/confirmed candidate is ahead
-   * of the drama's own subscription source and therefore raised the boundary.
-   */
-  airedBoundarySource: AiredBoundarySource;
-  /** Global max episode number observed (candidates/episodes/media); movie = 0. */
-  observedMaxEpisode: number;
-  /** Max episode number observed on sources other than the primary one; movie = 0. */
-  crossObservedMaxEpisode: number;
-  /**
-   * True only when the boundary came from the *automatic* completion rule
-   * (tv: observedMax >= totalEpisodes; movie: a usable archived media row exists,
-   * i.e. `verify_state <> 'missing'`). The web UI shows an "自动判定" badge for it.
-   */
-  completedAutoDetected: boolean;
-  /** Episodes beyond the aired boundary but within the total (未播出，不建任务). */
-  upcoming: CoverageEpisodeRef[];
-  upcomingCount: number;
-  /** Aired-but-not-archived episodes. Unlike `missing` this is also populated when
-   * `total_episodes` is unknown (so the UI can show "已播到第 N 集，已知缺集").
-   */
-  airedMissing: CoverageEpisodeRef[];
-  airedMissingCount: number;
-  /** task-36: tv/variety/movie/unknown (movie coverage has no episode semantics). */
-  mediaType: 'tv' | 'variety' | 'movie' | 'unknown';
-  /**
-   * task-36: `'movie'` marks the single-resource mode — `missing`/`upcoming` are
-   * always empty and episode counters must not be shown by the UI.
-   */
-  special: 'movie' | null;
-  /**
-   * Date-named variety (`variety_format='date'`) counts 期 instead of 集.
-   * `'date'` means the four `*Dates` arrays are authoritative; the episode
-   * counters stay zero/empty so old clients never invent gaps.
-   */
-  mode: 'episode' | 'date';
-  /** Observed-but-unarchived date units (`2026-11-05 上`); empty in episode mode. */
-  missingDates: string[];
-  /** Subset of `missingDates` that already has a matched/confirmed candidate. */
-  downloadableMissingDates: string[];
-  /** Every date unit ever observed (candidate/episode), by date+part. */
-  observedDates: string[];
-  /** Date units with a usable archived media row (`verify_state <> 'missing'`). */
-  archivedDates: string[];
-}
+/**
+ * Wire shape of a coverage payload. Declared once in `shared/wire.ts` so the web
+ * client and `computeCoverage` cannot drift; kept under the historical name for
+ * existing importers.
+ */
+export type CoverageDTO = WireCoverage;
 
 export interface CoverageInput {
   dramaId: number;
@@ -780,7 +718,7 @@ function dateUnitRef(unit: DateUnit): CoverageEpisodeRef {
  * `subscription_missing` and old clients still count correctly), while the
  * `*Dates` arrays carry the display labels.
  */
-function computeDateCoverage(dramaId: number): CoverageDTO {
+function computeDateCoverage(dramaId: number): WireCoverage {
   // One usable-candidate read serves both sides: the observed date cells and the
   // "already has a usable candidate" subset are the same rows.
   const candidateDates = usableCandidates(dramaId, { dateOnly: true, episodesOnly: true });
@@ -832,7 +770,7 @@ function computeDateCoverage(dramaId: number): CoverageDTO {
   };
 }
 
-export function computeCoverage(input: CoverageInput): CoverageDTO {
+export function computeCoverage(input: CoverageInput): WireCoverage {
   const season = input.season ?? primarySeason(input.dramaId);
   const archived = input.archivedEpisodes
     ? new Set(input.archivedEpisodes.map((episode) => Math.trunc(episode)))

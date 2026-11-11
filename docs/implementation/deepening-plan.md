@@ -24,11 +24,14 @@ Lead 只判定与提交。
 | S7 | 测生产那道门 | M | — | `services/qq/workflow.ts`、`test/{15,21,32-qq-reliability,35,50,51,52}.*` |
 | S2 | unit 状态唯一答案 | M | S1 | `services/units.ts`、`queueing.ts`、`scheduler.ts`、`size-blocked.ts`、`task-queue.ts`、`qq/progress.ts`、`qq/watch-plan.ts`、`qq/workflow.ts`、`routes/home.ts`、`test/92-unit-status.test.ts`(新) |
 | S3 | `scan-run` interface | M/L | S1,S2 | `services/scan-run.ts`(新)、`scheduler.ts`、`test/93-scan-run.test.ts`(新) |
-| S4 | `WatchPlan` 到出口仍是联合 | M | S7 | `services/qq/watch-plan.ts`、`services/qq/workflow.ts`、`test/84-watch-plan.test.ts`、`test/15-qq-workflow.test.ts` |
+| S4 | `WatchPlan` 到出口仍是联合 | M | S7 | `services/qq/watch-plan.ts`、`services/qq/workflow.ts`、`test/84-watch-plan.test.ts` |
 | S5 | `final-reply` 全权 | M | S7 | `services/qq/final-reply.ts`、`services/qq/workflow.ts`、`scripts/dev-finalizer.mjs`、`test/88-final-reply.test.ts` |
-| S6 | `coverage` 自己算输入 | M | S1,S2 | `services/coverage.ts`、`services/catalog.ts`、`services/scheduler.ts`、`services/archive.ts` |
+| S6 | `coverage` 自己算输入 | M | S1,S2 | `services/coverage.ts`、`services/catalog.ts`、`services/archive.ts`、`services/scan-run.ts`、`test/94-coverage-entry.test.ts`(新) |
 
 S1 与 S7 写域互斥，可并行起跑；其余串行。
+后续修正（执行期实际写域，契约以此为准）：S3 把 scheduler 的 coverage 装配搬进了
+`scan-run.ts`，因此 S6 实际改的是 `scan-run.ts` 而非 `scheduler.ts`（后者零改动）；
+S4 最终没有改 `test/15`。
 
 ## 2. 各片契约
 
@@ -270,6 +273,10 @@ node --test server/test/{17-coverage-feedback,20-aired-boundary,28-movie-mode,37
 | S1 | 完成（`s1-candidates-20261111-163145`） | **PASS WITH CAVEATS**（134/134，tsc 0） | `artifacts/lead-acceptance/verify-20261111-164808/` | 已提交 **`aa29daf`**，已推送 |
 | S7 | 完成（`s7-qq-seam-20261111-163954`） | **PASS WITH CAVEATS**（193/193，tsc 0） | 同上 | 已提交 **`1a4c889`**，已推送 |
 | S2 | 完成（`s2-unit-status-20261111-175233`） | **PASS WITH CAVEATS**（99/99 + QQ 90/90，tsc 0） | `artifacts/lead-acceptance/verify-s2-180542/` | 已提交 **`94cbe4b`** |
+| S3 | 完成（`s3-scan-run-20261111-184313`） | **PASS WITH CAVEATS**（117/117 + 追加 126/126，tsc 0） | `artifacts/lead-acceptance/verify-s3s5-184803/`、`verify-head-217bfaf/` | 已提交 **`217bfaf`**，已推送 |
+| S5 | 完成（`s5-final-reply-20261111-182657`） | **PASS**（117/118，1 条既有冷却 flaky，单跑 10/10） | 同上 | 已提交 **`f42d7e7`** |
+| S4 | 完成（`s4-watch-outcome-20261111-191852`） | **PASS WITH CAVEATS**（159/159，tsc 0） | `artifacts/lead-acceptance/verify-s4s6-193255/` | 已提交 **`e705d19`**，已推送 |
+| S6 | 完成（`s6-coverage-20261111-191634`） | **PASS WITH CAVEATS**（111/111；全量 1076 pass / 0 fail / 1 skipped） | 同上 | 已提交 **`b8d1be7`**，已推送 |
 
 提交后的独立复跑（在各自 worktree 上）：S1 133/133、S7 192/192，tsc 0。比验收时的
 134/193 各少 1 个用例，原因是另一会话当时未提交的两个新用例（`85: unitComplete…`、
@@ -290,6 +297,49 @@ S2 验收时接受的 caveat（记录在案）：
 5. 理论漂移：不在 `TASK_STATES` 内的历史状态字符串现在算「在跑」（schema 无 CHECK，
    应用自身不写这类值）；电影 liveness 现在排除 `episode_id IS NULL` 的任务行
    （生产电影任务一律锚定 `(1,1)`）。
+
+S3 验收时接受的 caveat：
+
+1. `ScanOutcome.scanned` 比契约多几个字段（`ManualScanResult` 需要，否则又造第二份私有结果）。
+2. 白名单外被迫改动：`test/{40,51,68,70,81,85}` 直接 import 被删符号，只做 import/调用名等价替换；
+   `queueing.ts` 仅两行注释提到旧名。
+3. **口径变化**：`test/40/68/70` 里的 `computeMissingEpisodes`（= `missingUnits` 再按
+   `requestUnits(create:false)` 过滤）换成 `missingUnits`（原始缺口）。断言值与数量未变、全绿；
+   策略过滤仍由 `test/59/37/51` 守护。若以后要恢复「过滤后」口径，在这三个测试里本地组合
+   `missingUnits` + `requestUnits(create:false)` 即可，不必恢复生产兼容层。
+4. `scan-run.ts` 用注入的 `hooks` 承接补源副作用，避免与 `scheduler` 环形 import；
+   补源判定本体（`f8c857e` 的 `fallbackTargetArchived`）仍在 `scheduler` 并被 `test/40` 守护。
+
+S5 验收时接受的 caveat：
+
+1. 代码里是 **10 条**逻辑写语句（不是 11 条），逐条核对全部带 `final_reply_sent = 0` 守卫，无裸写。
+2. `attempts` 是「读-算-写」而非原子自增；双发送仍由 `claim` 的 CAS 拦住（与改前一致）。
+3. `settle(deferred)` 释放 `sending` 时不校验 claim 归属（与改前 `deferFinalReply` 同形）。
+4. 终态 `failed`（`sent=0`）仍可被显式 `deliverFinalReply` 重新 claim（flusher 只查 `pending`）。
+5. 谓词文件被两个运行时消费，`final-reply.ts` 侧用一行 `@ts-expect-error TS7016` 说明
+   「无 `allowJs`，刻意不编译」；若以后开 `allowJs`，改成 `.d.mts` 声明即可。
+6. `test/89` 的 20ms 冷却用例是既有 wall-clock flaky，与本切片无关（单跑 10/10）。
+
+S4 验收时接受的 caveat：
+
+1. `asked_size` 载荷用 `sourceId` 而不是契约里的 `candidateId`：此刻还没有 `candidates` 行，
+   唯一候选身份是 bind 的来源 id，叫 candidateId 会误导。
+2. `WatchOutcome.state` 删除：唯一写入路径是 `WatchCommandPatch`，生产无消费者。
+3. `no_match.reason='bind'` 即使命令已绑定剧集也报 `dramaId: null`——出口只描述本次执行，
+   不描述命令已有绑定；`rebind` 才带真实 id。
+4. legacy `awaiting_source_choice` 读路径（`选 N`）保留：生产已不再写入，但 `test/50`/`test/21`
+   仍覆盖它，删除需要另开切片。
+
+S6 验收时接受的 caveat：
+
+1. fallback 订阅扫描的 `start_episode` 现在取**主订阅**（原来取被扫订阅）；仅当主订阅后来改过
+   `start_episode` 时影响该次 fallback 扫描的事件计数，无用例。
+2. 查询次数：`recomputeCoverage` +4、电影扫描 +7、日期综艺扫描 +6（每次同剧一次调用，非循环内）；
+   换来 6 个调用点不再各自拼装。
+3. `ScanOutcome.coverage` 的 `downloadableMissing*` 由空变真实：不进路由响应；电影扫描事件内嵌的
+   coverage 值与改前逐字段相同，TV/期号事件不含这三个字段。
+4. e2e 在 pristine HEAD 上同样是 3/9（VS03 `matchedEpisodes: []` + Node v25.8.2 与要求 v24 不符），
+   本次 e2e 失败集与基线一致，非 S6 引入。
 
 Lead 判定（记录在案，避免重复讨论）：
 

@@ -33,6 +33,7 @@ import {
 } from './coverage.ts';
 import { cursorState, resetForSourceChange } from './scan-plan.ts';
 import { unitKey } from './units.ts';
+import type { WireDrama, WireDramaProgress } from '../../../shared/wire.ts';
 
 export const DRAMA_STATUSES = ['watching', 'completed', 'paused', 'dropped', 'planned'] as const;
 export type DramaStatus = (typeof DRAMA_STATUSES)[number];
@@ -153,35 +154,17 @@ interface EpisodeRow {
  * `have` is the number of distinct episodes with an archived media file and
  * `missing` sums the `subscription_missing` rows of the drama's enabled
  * primary subscriptions.
+ *
+ * Declared in `shared/wire.ts` so the web client reads the same shape.
  */
-export interface DramaProgressDTO {
-  have: number;
-  /** `total_episodes`; movies without a total count as a single resource (1); else null. */
-  total: number | null;
-  /** `MAX(media_files.archived_at)` — null when nothing is archived yet. */
-  latestArchivedAt: string | null;
-  /** Missing-episode count of enabled subscriptions; 0 without a subscription. */
-  missing: number;
-}
+export type DramaProgressDTO = WireDramaProgress;
 
-export interface DramaDTO {
-  id: number;
-  title: string;
-  year: number | null;
-  aliases: string[];
-  totalEpisodes: number | null;
-  /** Manually known aired episodes; NULL = server derives it (task-21). */
-  airedEpisodes: number | null;
-  status: string;
-  posterUrl: string | null;
-  notes: string | null;
-  /** Present on list responses; null when the path does not aggregate media. */
-  progress: DramaProgressDTO | null;
-  /** Variety naming mode (migration 025): `date` means the UI counts 期. */
-  varietyFormat: 'episode' | 'date' | null;
-  createdAt: string;
-  updatedAt: string;
-}
+/**
+ * Wire shape of a drama. Declared once in `shared/wire.ts` so the web client and
+ * `toDramaDto` cannot drift; kept under the historical name for existing
+ * importers.
+ */
+export type DramaDTO = WireDrama;
 
 export interface SubscriptionDTO {
   id: number;
@@ -612,7 +595,7 @@ function toDramaDto(
   row: DramaRow,
   aliases: string[],
   progress: DramaProgressDTO | null = null,
-): DramaDTO {
+): WireDrama {
   return {
     id: row.id,
     title: row.title,

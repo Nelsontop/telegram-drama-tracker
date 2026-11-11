@@ -9,7 +9,13 @@
 
 import type { DevJobStatus } from './devStatus.ts';
 import type { TaskState } from './taskStatus.ts';
-import type { WireTask, WireTaskAttempt } from '../../shared/wire.ts';
+import type {
+  WireCoverage,
+  WireDrama,
+  WireDramaProgress,
+  WireTask,
+  WireTaskAttempt,
+} from '../../shared/wire.ts';
 
 /* ------------------------------------------------------------------ */
 /* §1 public infrastructure                                            */
@@ -322,40 +328,19 @@ export interface CoverageMissing {
   episodeNumber?: number;
 }
 
-export interface CoverageDTO {
-  /** Date-named variety coverage; old backends omit it and behave as `episode`. */
-  mode?: 'episode' | 'date' | string;
-  /**
-   * Date-mode cell labels: `YYYY-MM-DD`, `YYYY-MM-DD 上`, `YYYY-MM-DD 下`.
-   * A 上/下 pair is two separate cells. Empty in episode mode.
-   */
-  missingDates?: string[];
-  downloadableMissingDates?: string[];
-  observedDates?: string[];
-  archivedDates?: string[];
-  have?: number;
+/**
+ * Coverage of one drama/season. Every field (counts, boundary evidence, date
+ * arrays) comes from `shared/wire.ts`; only the three episode lists keep the
+ * web-side legacy tolerance for backends that sent bare episode numbers. The
+ * helpers in `dto.ts` and the drama grid still branch on `typeof item === 'number'`.
+ */
+export interface CoverageDTO
+  extends Omit<WireCoverage, 'missing' | 'downloadableMissing' | 'upcoming'> {
   missing?: Array<number | CoverageMissing>;
-  total?: number | null;
-  missingTotal?: number;
   /** Missing episodes that already have a matched/confirmed candidate. */
   downloadableMissing?: CoverageMissing[];
-  downloadableMissingCount?: number;
-  /** Missing episodes without any candidate (`missingTotal - downloadable`). */
-  unlocatedMissingCount?: number;
   /** Episodes beyond the known-aired boundary: not downloadable yet. */
   upcoming?: Array<number | CoverageMissing>;
-  upcomingCount?: number;
-  knownAiredEpisode?: number | null;
-  /** How the backend derived the boundary; old backends omit it. */
-  airedBoundarySource?: 'manual' | 'completed' | 'auto_completed' | 'observed' | 'cross_observed' | string;
-  /** Global max episode observed by the backend (additive; old backends omit). */
-  observedMaxEpisode?: number;
-  /** Max episode observed on sources other than the primary subscription. */
-  crossObservedMaxEpisode?: number;
-  /** Backend inferred completion from total_episodes; optional display hint. */
-  completedAutoDetected?: boolean;
-  totalKnown?: boolean;
-  season?: number;
 }
 
 /** Why a coverage recompute produced no (or only partial) missing episodes. */
@@ -490,31 +475,16 @@ export interface MetadataRefreshResponse {
 }
 
 /** Library-card ingestion progress (list responses). Null = not aggregated here. */
-export interface DramaProgressDTO {
-  have: number;
-  /** Episode total; movies without one count as 1; null = unknown. */
-  total: number | null;
-  latestArchivedAt: string | null;
-  /** Missing episodes across enabled subscriptions; 0 when there is none. */
-  missing: number;
-}
+export type DramaProgressDTO = WireDramaProgress;
 
-export interface DramaDTO {
-  id: number;
-  title: string;
-  year?: number | null;
-  aliases?: string[];
-  totalEpisodes?: number | null;
-  /** Manually pinned last aired episode; null/undefined means auto-inferred. */
-  airedEpisodes?: number | null;
-  status?: DramaStatus;
+/**
+ * Drama row: the wire fields come from `shared/wire.ts` (single declaration
+ * shared with the server). The extras are metadata/joins the detail and list
+ * routes add on top of `toDramaDto` for rendering.
+ */
+export interface DramaDTO extends WireDrama {
   /** tv | variety | movie | unknown (missing on old backends → treat as tv UI). */
   mediaType?: MediaType;
-  /** Variety naming mode; null/undefined on old backends and non-variety dramas. */
-  varietyFormat?: 'episode' | 'date' | null;
-  posterUrl?: string | null;
-  /** Ingestion progress on list responses; undefined on old backends. */
-  progress?: DramaProgressDTO | null;
   metadataProvider?: MetadataProvider | null;
   metadataConfidence?: number | null;
   metadataFetchedAt?: string | null;
@@ -528,9 +498,6 @@ export interface DramaDTO {
   region?: string | null;
   language?: string | null;
   episodeRuntime?: string | null;
-  notes?: string | null;
-  createdAt?: string;
-  updatedAt?: string;
   coverage?: CoverageDTO | null;
   subscription?: SubscriptionDTO | null;
   subscriptions?: SubscriptionDTO[];

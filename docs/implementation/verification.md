@@ -2145,3 +2145,39 @@ remote + 临时 SQLite；健康服务器读取 repo `health.json` 与 `git rev-p
   `80` 默认/host-env 均 `12/12 pass`，元数据套件 `57/57 pass`，`tsc` exit 0；独立验收 PASS。
   已知非阻塞风险：详情页对 `auto_completed` 是读时派生（DB 仍可能为 watching），定时器以 DB status 为准；
   订阅禁用/无订阅且未触发任何写路径时，这类剧可能仍被重抓（仅多一次 provider 请求，不改坏数据）。
+
+## 2026-11-11 架构收深：七个切片
+
+来源：`improve-codebase-architecture` 评审（7 个候选）。契约、写域白名单与逐片接受的 caveat
+见 [`deepening-plan.md`](deepening-plan.md)。全部为内部重构：未改 `api-contract.md` 的 DTO、
+未加迁移、未改 `settings`、未改 `web/src/**`（因此本轮无 `build:web` 产物变更）。
+
+| 切片 | interface | 验收 | 提交 |
+| --- | --- | --- | --- |
+| S1 `candidates` owner | `isUsable` / `usableCandidates` / `usableEpisodeRefs` / `maxUsableEpisode` | 134/134 | `aa29daf` |
+| S7 测生产那道门 | 删 `handleIncomingMessage`，`drainQqQueueForTests()` | 193/193 | `1a4c889` |
+| S2 unit 状态唯一答案 | `unitState().owner` / `unitOwners()` / `maxLiveEpisode()` | 99/99 + QQ 90/90 | `94cbe4b` |
+| S5 `final-reply` 全权 | `settleFinalReply()` + 共享谓词 `.mjs` | 117/118（1 条既有冷却 flaky） | `f42d7e7` |
+| S3 `scan-run` interface | `runScan(intent) → ScanOutcome` | 117/117 + 追加 126/126 | `217bfaf` |
+| S4 `WatchPlan` 到出口 | `WatchOutcome` 判别联合 | 159/159 | `e705d19` |
+| S6 `coverage` 自己算输入 | `coverageFor(dramaId, season?)` | 111/111；全量 1076 pass / 0 fail / 1 skipped | `b8d1be7` |
+
+重点证据：
+
+- **S2 抓到一个真缺陷**：旧 `scheduler.maxActiveTaskEpisode` 用 `state NOT IN ('failed','cancelled')`，
+  把 `needs_review(media_invalid)` 算成「已覆盖」，而同一 tick 的 `findLiveTask` 判为可重建。
+  `test/92` 用同一 fixture 实测「旧 SQL = 5 / 新 `maxLiveEpisode` = 0 / `owner = retryable`」三方对齐。
+- **S5 抓到一个真缺陷**：`markSent/markFailed/markExhausted/defer` 四条状态写入没有
+  `final_reply_sent = 0` 守卫，失败的 defer 与并发成功发送竞争时会把 `sent=1` 的行改回 `pending`。
+  现在 10 个逻辑写入点全部带守卫，`test/88` 断言 72 → 128（行为断言 0 删除）。
+- **S3 把 scheduler 从 2827 行降到 1512 行**：`computeMissingEpisodes` 兼容层与 7 个转发 shim 删除，
+  `subscription_cursors` 写语句仍只在 `scan-plan.ts`；`f8c857e` 的补源整期可用性判定原样保留并被 `test/40` 守护。
+- **S6** 用 `test/94` 的 `deepEqual` 证明 `coverageFor(dramaId, season?)` 与旧「调用方拼装 12 字段 input」
+  逐字段一致（tv / 日期综艺 / 电影三类），6 个调用点不再各自拼装。
+- push 前额外在 detached worktree 上验证「已提交的 HEAD 自身」可编译、两片测试全绿
+  （此前 `fd984d7` 曾把 tsc 不过的 HEAD 推上去过一次，`217bfaf` 起改为提交前验证）。
+
+已知未覆盖：`download_tasks` 缺 `episode_id`/`drama_id` 索引（owner 查询在任务表侧仍是扫描，
+与改前同形；补索引需要迁移，本轮冻结）；`scheduler` 的自动换源调用点只有单测守护，
+没有 `checkAndSwitchLaggingSource` 端到端用例；`test/40/68/70` 的缺口断言口径由「策略过滤后」
+改为「原始缺口」（策略过滤仍由 `test/59/37/51` 守护）。
