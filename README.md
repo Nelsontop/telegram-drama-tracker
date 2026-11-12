@@ -1,232 +1,156 @@
-# 《尚公主》Telegram 自动追剧
+# Telegram 追剧与入库
 
-通过已扫码登录的 **Chrome / Telegram Web K** 读取频道，无需申请 API ID、API hash，也不需要每次收验证码。
+用浏览器自动化读取 Telegram 频道里的影视资源，按订阅规则自动匹配、下载、校验并归档到本地/NAS 的常驻服务。自带网页管理端和 QQ 群机器人入口：你在群里说「想看某部剧」，它就去找来源、建订阅、补齐缺集。
 
-## 新系统：NAS Telegram 追剧与入库（VS01–VS09，实施中）
+- **不需要** Telegram API ID / API hash，也不收验证码：登录一次官方 Web K，profile 持久化后重启免扫码。
+- **不做** 云端依赖：业务数据在 SQLite，视频在你自己的媒体目录；备份不含视频。
+- **有据可查**：每条候选都有中文判定理由与原消息链接，每次下载、归档、校验都留库表记录与日志。
 
-> 本仓库正在把旧的 Windows 单剧脚本改造成「NAS 常驻 + 网页管理」的新系统。本节是新系统的
-> 运行方式；**再往下的章节是旧 Windows 脚本的历史说明（旧脚本已于 2026-10-27 移除，仅作迁移对照）**，
-> 新系统验收前不要让两个执行器同时写同一个媒体目录。
+## 功能
 
-### 组成
+| 模块 | 能力 |
+| --- | --- |
+| 追剧库 | 剧集 / 季 / 综艺期 / 电影统一按 unit 管理；订阅规则、候选预览、人工确认、完结与覆盖率 |
+| 来源 | Telegram Web K 扫码授权、频道增删、两套游标（最新位 + 补集位）、手动扫描与回补 |
+| 任务 | 下载队列、重试预算、断网/媒体不可用/同名冲突分类、失败任务重新下载、自动换源 |
+| 媒体库 | 已归档媒体清单、SHA-256 校验、同名不同内容保护、相邻分段合并（需 ffmpeg） |
+| 备份 | 维护态 + `VACUUM INTO` 快照 + manifest 哈希校验 + 空目录恢复脚本 |
+| 设置 | 管理员、时区、目录与存储诊断、网络代理、画质与体积下限、告警、QQ 机器人、自动开发 |
+| QQ 机器人 | 群内自然语言或固定指令追剧、查进度、选候选；指令与回复全量审计 |
+| 自动开发 | QQ 群提需求 → 沙箱内 OpenCode 执行 → 出分支 → 确定性验收 → 自动合并/重启/失败回滚 |
 
-- 后端 `server/src/`：Fastify 5 + Node 24 原生 TypeScript（strip-only）+ `node:sqlite`；API、下载 worker、
-  调度、备份/恢复。默认端口 `8787`。
-- 前端 `web/src/`：React 19 + Vite，iOS 风格；构建产物输出 `public/`，生产模式由后端同源提供并做 SPA 回退。
-- Telegram 接入：Playwright + 专用无头 Chromium 承载官方 Web K（受控测试用 mock 适配器；真实扫码仍需人工验收）。
-- 存储：SQLite 业务库在数据目录（本地文件系统），视频在媒体目录；二者分离，备份不含视频。
+## 快速开始（本机）
 
-### 本机开发
-
-```powershell
-npm ci
-npm run build:web                 # 生成 public/（生产模式前端）
-npm run dev                       # http://127.0.0.1:8787 ，首次打开进入初始化
-npm test                          # node --test server/test/**/*.test.ts
-npm run typecheck
-node scripts/e2e-controlled.mjs   # 受控应用 E2E：mock Telegram + 真实 SQLite/HTTP/文件
-```
-
-首次初始化（也可用 API）：设置管理员用户名/密码（≥8 位）、时区、下载目录与媒体目录；
-媒体目录必须是已存在且可写的路径（应用不会为媒体目录自动创建同名回退目录）。
-
-### Telegram 真实扫码（本机/非 Docker）
-
-默认 `TELEGRAM_ADAPTER=mock` 时，来源页的二维码是测试夹具画的占位图，**手机扫不出内容**（页面会显示黄色提示）。
-要真实扫码，用 Playwright 适配器启动，并确保服务器能访问 `web.telegram.org`。
-
-网络代理有两种配置方式，**应用内设置优先于环境变量**：
-
-- 推荐：登录网页 →「设置 → 网络代理」→ 打开开关，填 `IP:端口`（例如 `127.0.0.1:3067`），协议默认 `socks5`；
-  保存后到「来源」页重新连接 Telegram 即生效（无需重启服务）。
-- 或者部署时用环境变量（Docker/Compose 常用）：`TELEGRAM_PROXY_SERVER=socks5://127.0.0.1:3067`，
-  可选 `TELEGRAM_PROXY_USERNAME` / `TELEGRAM_PROXY_PASSWORD` / `TELEGRAM_PROXY_BYPASS`。
-
-```powershell
-# 本机示例：Chromium 与 Playwright 适配器，代理在网页设置里填 127.0.0.1:3067
-$env:CHROMIUM_EXECUTABLE = 'C:\Users\<你>\AppData\Local\ms-playwright\chromium-1234\chrome-win64\chrome.exe'
-$env:TELEGRAM_ADAPTER = 'playwright'
-node server/src/index.ts
-```
-
-打开「来源」页点「连接 Telegram」：后端会启动无头 Chromium → 打开官方 Web K → 把真实登录二维码
-转成 PNG 交给前端；二维码会随官方页面轮转，前端每 3 秒刷新，用手机 Telegram
-「设置 → 设备 → 扫描二维码」在有效期内扫码即可。若账号开启两步验证，会再要求输入密码。
-授权成功后完整 profile 持久化在 `data/browser-profile`（Docker 中为 `/browser-profile` 卷），
-重启服务无需重新扫码。
-
-排错：若页面提示“页面已打开但未能提取登录二维码”，先确认服务器到 Telegram 的连通性（直连被墙时
-必须配代理）；代理不可用时连接会失败关闭并给出中文原因，不会伪装登录成功。`GET /api/diagnostics`
-的 `networkProxy` 字段会显示当前生效的代理来源（设置/环境变量）。
-
-### Docker（NAS 部署）
+要求 **Node.js ≥ 24**（使用原生 TypeScript strip-only 与 `node:sqlite`，没有构建步骤）。
 
 ```bash
-# 先准备宿主路径；/media 必须是已存在的 NAS 共享或已由宿主挂载的路径
-CONFIG_DIR=/volume1/docker/drama/config \
-BROWSER_PROFILE_DIR=/volume1/docker/drama/browser-profile \
-DOWNLOADS_DIR=/volume1/docker/drama/downloads \
-MEDIA_DIR=/volume1/media/drama \
-docker compose up -d --build
+npm ci
+npm run build:web        # 生成 public/，生产模式由后端同源提供
+npm run dev              # http://127.0.0.1:8787 ，首次打开进入初始化
 ```
 
-四卷与容器内目录约定见 [方案 §10](docs/nas-drama-system-plan.md)；镜像内以非 root `node`
-（uid 1000）运行，共享目录需给该 UID/GID 写权限（或用 `user:` 覆盖）。业务库与浏览器 profile
-不能放在远程 SMB/NFS 上。**注意：当前未在真实 Docker/NAS 上构建验证**，状态见
-[验证记录](docs/implementation/verification.md)。
+首次初始化要设置管理员账号（密码 ≥ 8 位）、时区、下载暂存目录与媒体目录。媒体目录必须**已存在且可写**——应用不会自动创建同名回退目录。
 
-### 旧项目导入（已移除，2026-11-01）
+前端改动用 `npm run dev:web`（Vite 5173，`/api` 代理到 8787）。
 
-旧版 JSON 一次性迁移（VS08 的 `/import` 页面与 `/api/import/*` 接口）已随导入场景下线一起删除：
-当前部署没有历史数据需要导入。`import_batches` / `import_mappings` 表结构保留，仅用于只读保留既有
-批次记录；如将来仍要迁移旧项目，需要从 git 历史恢复该切片后重新接入。
+## 目录结构
 
-### 备份 / 恢复（VS09）
+```
+server/src/         Fastify 5 + node:sqlite：路由、worker、调度、归档、备份
+  adapters/         Telegram：playwright（官方 Web K）与 mock（受控测试）
+  routes/           HTTP 接口
+  services/         领域逻辑（matcher / scan-plan / coverage / queueing / qq / dev …）
+  db/migrations/    只增不改的迁移
+web/src/            React 19 + Vite 管理端（构建产物进 public/）
+shared/             前后端共享的线格式与默认值
+scripts/            e2e、备份恢复、日志轮转、开发任务 finalizer
+deploy/systemd/     日志轮转等 systemd 单元样例
+docs/               方案、契约、验证记录
+```
 
-- 网页「备份」页或 `POST /api/backup`：进入维护态 → `VACUUM INTO` 一致性快照 → 生成
-  `manifest.json`（版本、schema、文件清单 + SHA-256、是否含 profile、恢复步骤）→ 写 `backups` 行。
-  浏览器 profile 为**冷备**，必须已停止 Chromium。
-- `GET /api/backups` 列表；`POST /api/backups/:id/verify` 逐文件校验哈希。
-- 恢复到空数据目录：
-  `node scripts/restore-backup.mjs --backup <id|备份目录> --data-dir <空目录>`；
-  非空目录需 `--force`（覆盖前把已有 `app.db` 另存为 `app.db.pre-restore-<时间戳>`）。
-  恢复后按输出提示重新登录；浏览器授权可能需要重新扫码。
-- 备份**不含**媒体视频；恢复前确认 `/media`、`/downloads` 绑定路径仍正确。
+业务库、浏览器 profile、下载暂存都属于**本地磁盘**；只有媒体目录可以放 SMB/NFS 网络盘（SQLite/WAL 与浏览器 profile 在远端不安全）。改目录后需重启服务生效。
 
-### Windows UNC / SMB 媒体目录（NAS 网络共享）
+## 环境变量
 
-媒体目录可以直接使用 Windows 网络共享（UNC），例如 `\\jingqi-nas\影视\电视剧`（本机已实测可达、
-可写、可读、可建身份标识）。**只有媒体目录可以放网络盘**：
-
-- ✅ 可放网络盘：媒体目录 `mediaDir`（归档最终文件）。
-- ❌ 必须留在本地磁盘：业务数据库 `app.db`（SQLite/WAL 在 SMB/NFS 上不安全）、浏览器 profile、
-  下载暂存 `downloadsDir`（归档前的大量写入不应走网络盘）。应用不会自动把这三者放到网络盘。
-- 设置路径后**需要重启应用**才生效（设置行落库即可，内存缓存随重启刷新）。保存时页面会做真实
-  写入/读取探针；网络路径的剩余空间通过 `fs.statfs`（`bavail × bsize`）读取，取不到时显示“—/未知”
-  而不是 0。
-- 媒体目录根会写一个 `.drama-storage-id` 身份标识文件，`settings.mediaIdentityLabel` 必须与它一致；
-  页面显示“目录标识不匹配”说明两者不一致（换盘/重装/未写标识），修复方式见下。
-
-迁移与回退（保守做法，已用于 2026-10-27 的 NAS 切换）：
-
-1. 先备份本地业务库：`VACUUM INTO` 生成一致性快照（不要直接复制运行中的 `app.db`+WAL）。
-2. 对 `media_files` 的每条相对路径核对 NAS 上是否已有同名文件：存在且 `size`+`sha256` 与库一致
-   → 不复制；不一致 → **禁止覆盖**，停止切换并排查；缺失 → 复制后逐个校验 SHA-256，本地文件保留。
-3. 在 NAS 根写 `.drama-storage-id`（新 label），只把 `settings` 行里的 `mediaDir` /
-   `mediaIdentityLabel` 改为新值，`downloadsDir` 保持本地；重启应用后在设置页确认探针全绿。
-4. 回退：把 `settings.mediaDir`/`mediaIdentityLabel` 改回原本地目录与旧 label 并重启即可——本地媒体
-   文件在切换时未删除，可直接回退。
-5. 风险：SMB 断连/延迟会让归档进入 `waiting_storage`（保留暂存、不会静默写本地回退目录），恢复连接
-   后由调度/对账继续；大文件归档耗时取决于网络带宽；NAS 端权限/凭据（Win32 53/1326）需先解决。
-
-### QQ 群机器人（指令触发）
-
-`server/src/services/qq/` 提供官方 QQ 机器人入口：群里 @机器人 发送纯文本即可触发追剧流程。
-默认只用固定指令规则解析；在网页端开启「自然语言指令（LLM）」后，每条消息会先由 LLM 做
-**意图分类**，再落到同一套白名单（追剧 / 查进度 / 选候选 / 帮助），白名单之外一律拒绝且不写业务数据。
-
-- `想看 <剧名>` / `追 <剧名>` / `订阅 <剧名>`：复用或创建剧集 → 自动绑定现有来源频道（优先「默认来源」，
-  否则按命中集数打分）→ 建订阅并立即扫描下载；出现多个候选剧集或候选来源时回复 `选 N`。
-- `状态 [剧名]`：覆盖率、缺集、下载中/失败、最近入库；不写剧名则看本群最近一次追剧。
-- `帮助`：指令说明与权限说明。
-- 自然语言（需先启用 LLM 并保存 API Key）：如「我想追庆余年」「帮我看看更新到哪了」会被分类成
-  `watch/status/choose/help/unsupported/reject`；属于追剧但系统暂未开放的操作（停止追剧、列表、
-  补单集等）回复「暂不支持」，闲聊/写代码/系统操作等一律拒绝。LLM 未配置、超时、报错或输出非法
-  JSON 时**自动回退规则解析**，机器人不会因此不可用。LLM 只输出一个受校验的 JSON 意图，不执行
-  工具、不访问数据库/文件/网络，执行层只认 6 种意图（提示注入最多导致误判，不会越权操作）。
-- 其它文本在 LLM 关闭时按「未识别指令」回复用法提示，不产生业务副作用。
-- 每条指令都会记录意图来源（`llm` / `rules` / `fallback`）与脱敏后的意图 JSON，网页「指令日志」可查。
-
-配置在网页「设置 → QQ 机器人」：启用开关、AppID/AppSecret（Secret 只存 AES-256-GCM 密文，接口只返回掩码）、
-群白名单（留空表示任意群可用）、默认来源频道、默认画质（默认 4K，无 4K 时自动降级到可用画质并说明）、
-主动通知开关与成员/群限流；以及「自然语言指令（LLM）」分区：启用开关、接口地址、模型、API Key
-（password 输入，留空保持既有密文，接口只返回 `****abcd` 掩码）、超时（毫秒）、清除已保存 Key、
-「测试解析」（只分析不执行，不写指令/业务表）。指令与回复均落 `qq_commands`/`qq_replies` 供网页审计。
-真实 QQ 平台接入（AppID/AppSecret + 机器人进群 @ 测试）与真实公网 LLM 调用属待验收项。
-
-LLM 相关环境变量（仅作为**设置默认值**，网页保存后以设置为准）：
+网页「设置」保存后以数据库设置为准；环境变量主要用于首次部署与默认值。
 
 | 变量 | 说明 | 默认 |
 | --- | --- | --- |
-| `QQ_LLM_ENABLED` | 默认是否启用自然语言意图分析（`1/true/yes/on`） | 关闭 |
-| `QQ_LLM_BASE_URL` | OpenAI 兼容接口地址（请求发往 `<baseUrl>/chat/completions`） | `https://api.deepseek.com/v1` |
-| `QQ_LLM_MODEL` | 模型名 | `deepseek-chat` |
-| `QQ_LLM_TIMEOUT_MS` | 单次请求超时毫秒（1000–15000） | `6000` |
-| `QQ_LLM_API_KEY` | API Key 回退来源；网页保存的 Key 只以 AES-256-GCM 密文存于 `qq_llm_credentials` | 无 |
+| `APP_HOST` / `APP_PORT` | 监听地址与端口 | `0.0.0.0` / `8787` |
+| `APP_DATA_DIR` | 持久数据目录（库、会话密钥、profile） | `<repo>/data` |
+| `APP_DOWNLOADS_DIR` / `APP_MEDIA_DIR` | 下载暂存 / 媒体根目录 | `<data>/downloads`、`<data>/media` |
+| `APP_TIMEZONE` | 调度时区默认值 | `Asia/Shanghai` |
+| `APP_LOG_LEVEL` | `fatal`…`silent` | `info` |
+| `APP_WORKER_ENABLED` / `APP_WORKER_INTERVAL_MS` | 后台 tick 开关与间隔 | `true` / `1000` |
+| `APP_SESSION_SECRET` | 会话密钥；不设则生成并写 `<data>/session-secret.key`（0600） | 自动 |
+| `APP_ALLOW_TEST_ROUTES` | 暴露 `/api/_test/*` | 仅 mock 适配器下开启 |
+| `APP_METADATA_ENRICH` | 元数据自动补全；生产默认开，mock/测试模式默认关 | 自动 |
+| `TELEGRAM_ADAPTER` | `mock` / `playwright` | `mock` |
+| `CHROMIUM_EXECUTABLE` | Chromium 路径；默认依次找 playwright 缓存与系统浏览器 | 自动发现 |
+| `CHROMIUM_NO_SANDBOX` | 容器/受限环境下关闭沙箱 | 关闭 |
+| `TELEGRAM_PROXY_SERVER` | `socks5://host:port` 或 `http://host:port` | 无 |
+| `TELEGRAM_PROXY_USERNAME` / `_PASSWORD` / `_BYPASS` | 代理凭据与绕过列表 | 无 |
+| `FFMPEG_PATH` / `FFPROBE_PATH` | 分段合并所需二进制 | 走 `PATH` |
+| `MEDIA_MERGE_ENABLED` | 设为 `0` 关闭分段合并 worker | 开启 |
 
-如果使用 **OpenCode Go**：在「自然语言指令（LLM）」里把接口地址填
-`https://opencode.ai/inference/go/openai/v1`、模型填 `deepseek-v4.1-flash`。服务端检测到
-`opencode.ai` 域名时会自动附加 `x-opencode-session` 请求头（按 QQ 群稳定派生，避免网关返回
-`400 MissingSessionID`），并对所有 LLM 请求发送固定 `User-Agent: drama-tracker-qq-bot/1.0`。
-其它 OpenAI 兼容服务（DeepSeek 官方 / OpenAI / 本地 Ollama 等）照常填接口地址与模型即可，不会附加
-该自定义头。
+网络代理也可以直接在网页「设置 → 网络代理」里填 `IP:端口`，应用内设置优先于环境变量，保存后到「来源」页重新连接即可生效（无需重启）。
 
-契约与实现细节见 [QQ 自然语言指令契约](docs/implementation/qq-llm-intent.md)；
-真实端到端仍待（真实 QQ 群 / 真实公网 LLM Key）。
+## 部署（Linux / NAS 常驻）
 
-### 关键文档
+服务是单进程 Node 应用，推荐用 systemd 用户级单元托管，`Restart=always`：
+
+```ini
+# ~/.config/systemd/user/drama-tracker.service
+[Unit]
+Description=Telegram Drama Tracker
+After=network-online.target
+
+[Service]
+WorkingDirectory=/srv/drama-tracker
+Environment=APP_DATA_DIR=/srv/drama-tracker/data
+Environment=APP_HOST=0.0.0.0
+Environment=APP_PORT=8787
+Environment=APP_TIMEZONE=Asia/Shanghai
+Environment=TELEGRAM_ADAPTER=playwright
+Environment=CHROMIUM_EXECUTABLE=/usr/bin/chromium
+Environment=CHROMIUM_NO_SANDBOX=1
+ExecStart=/usr/bin/node server/src/index.ts
+Restart=always
+RestartSec=5
+StandardOutput=append:/srv/drama-tracker/logs/app.log
+StandardError=append:/srv/drama-tracker/logs/app.log
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now drama-tracker
+loginctl enable-linger "$USER"     # 未登录也常驻
+```
+
+- 部署机需要能访问 `web.telegram.org`，并自备 Chromium（`playwright-core` 不下载浏览器）。
+- 日志轮转：`deploy/systemd/drama-log-rotate.{service,timer}` + `scripts/rotate-logs.mjs`（按周 copy+truncate，运行中的服务不丢行）。
+- 健康检查：`GET /api/health`（含 schema 版本、build commit、worker 最后 tick）、`GET /api/health/ready`。
+- 浏览器 profile 首次扫码后持久化在数据目录，重启服务无需重新扫码；换机/恢复备份后可能需要重新扫码。
+
+## QQ 机器人
+
+默认只解析固定指令（`想看 <剧名>` / `状态 [剧名]` / `选 N` / `帮助`）；在网页开启「自然语言指令（LLM）」后，先由 LLM 做意图分类，再落到同一套白名单，白名单外一律拒绝且不写业务数据。LLM 未配置、超时或输出非法 JSON 时自动回退规则解析。
+
+- AppID / AppSecret 只有 AES-256-GCM 密文入库，接口只返回掩码。
+- 指令与回复落 `qq_commands` / `qq_replies`，网页可查意图来源（`llm` / `rules` / `fallback`）与脱敏后的意图 JSON。
+- 告警与每日汇总（默认 19:00）通过 QQ 主动消息推送，队列化、去重、失败退避，不丢消息。
+
+真实 QQ 平台接入与真实公网 LLM 调用属待验收项，详见 [验证记录](docs/implementation/verification.md)。
+
+## 自动开发（可选）
+
+在设置里开启后，群主在 QQ 群提需求即可生成开发任务：独立 clone + bwrap 沙箱 + 模型凭据代理执行，产出分支后跑确定性验收；通过则自动合并、重启、校验健康，失败按原 SHA 回滚，连续失败可用 kill switch 关闭。所有步骤写 `dev_jobs` / `dev_job_events`，网页「开发任务」页可看状态、日志与暂停/重试。
+
+前提是 Linux + `bwrap` + systemd 用户级单元（finalizer 用 `systemd-run --user` 启动）+ 可执行的 `opencode`（`OPENCODE_BIN` 指定）。高风险路径（`services/qq/**`、`services/dev/**`、认证、设置、依赖、迁移）只出分支，不自动合并。
+
+## 测试与验证
+
+```bash
+npm run typecheck                 # tsc --noEmit
+npm run build:web                 # 前端构建 + 预压缩
+npm test                          # node --test，全量约 260s
+node scripts/e2e-controlled.mjs   # 受控应用 E2E：mock Telegram + 真实 SQLite/HTTP/文件
+```
+
+受控 E2E 会启动真实服务进程与临时数据目录，用只读 SQL 与文件哈希独立断言结果（最近一次 9/9 片、239 条断言）。它**不**覆盖真实 Telegram 扫码、真实 NAS 语义、ARM64 原生与大文件表现——这些仍是待验收项。
+
+`npm test` 默认不必全量：按 [AGENTS.md](AGENTS.md) §7 的模块 → 测试集合映射选择。
+
+## 关键文档
 
 - [实施契约](docs/implementation/api-contract.md)：API、数据与文件所有权
 - [系统方案](docs/nas-drama-system-plan.md)、[垂直任务与逐片验收](docs/vertical-delivery-plan.md)
 - [验证记录与证据矩阵](docs/implementation/verification.md)：已通过项、待验收项与外部条件
+- [领域词汇](CONTEXT.md)、[术语表](GLOSSARY.md)、[架构决策](docs/adr/)
 
-## 已启用的配置
+## 历史
 
-> **历史说明（2026-10-27）**：以下章节描述的旧 Windows 脚本（`tracker.mjs`、`archive.mjs`、
-> `check_startup.mjs`、`install_task.ps1`、`run.ps1`、`立即检查.cmd` 及其测试）以及旧状态 JSON
-> 样本已于 2026-10-27 移除，**相关命令/路径不再存在，仅作历史迁移参考**。新系统请使用上面的
-> 「新系统」章节。
-
-| 项目 | 设置 |
-|---|---|
-| 频道 | https://t.me/tengxun4k （4K影视剧场） |
-| 话题 | `#尚公主` |
-| 画质 | `4K` |
-| 首次运行 | 补齐第 1–8 集，约 9.0 GB |
-| 后续运行 | 每天北京时间 **22:30** 检查新增集数 |
-| 本地下载暂存 | `D:\电视剧\尚公主` |
-| NAS 保存目录 | `\\jingqi-nas\影视\电视剧\尚公主` |
-| Windows 任务名 | `TelegramDramaTracker-ShangGongZhu` |
-
-2026-10-25 已在登录后的频道验证：第 1–8 集均为 Telegram 视频附件，尺寸为 3840×2160，无需进入评论区寻找网盘。程序排除同集的 `#1080` 版本和没有视频的合集消息。
-
-## 使用
-
-- 自动执行：Windows 任务计划程序每天 22:30 启动。
-- 手动执行：双击本目录的 `立即检查.cmd`。
-- 查看进度：`status.json` 和 `tracker.log`；视频目录中的 `.part` 表示尚未完成。
-- 查看已完成集数：`state.json`。
-- 当前批次 NAS 迁移进度：`archive.log`、`archive-state.json`。
-- 查看最近搜索结果：`episodes.json`。
-- 停用：在 Windows 任务计划程序中禁用上述任务，已下载的视频会保留。
-- 重新安装任务：在 PowerShell 7 中运行 `./install_task.ps1`。
-
-电脑需要开机且 Windows 用户保持登录，锁屏可以。Chrome 未运行时会尝试启动它。请保留此次扫码使用的 Chrome 用户配置、Telegram 登录状态和远程调试开关；运行时不要关闭程序创建的 Telegram 标签页。网络需要能够连接 Telegram。
-
-关机或未登录时无法下载，错过执行时间后会在设备恢复可运行状态时补跑。网页登录过期会在 `last_error.json` 和日志中记录“请重新扫码”，届时打开 https://web.telegram.org/k/ 再登录。
-
-调试连接会复用常驻的 web-access Proxy。新建 Telegram 标签页也使用同一条已授权连接，不再额外建立激活标签页的调试连接。日常保持 Chrome 与 Proxy 运行时，无需为每次检查重新确认。按照用户选择保留当前浏览器；Chrome 重启、Proxy 重启或连接断开后，Chrome 仍可能要求重新确认调试权限。
-
-## 下载与去重
-
-按集数从小到大下载，文件名如 `尚公主.E01.4K.mp4`。完整接收、MP4 文件头有效且字节数与 Telegram 声明一致后，才移除 `.part` 后缀并记录成功。已完整保存的剧集会跳过，同集同画质重发只排队一次。
-
-下载完成后自动迁移到 NAS 的剧名子目录。先复制为临时文件，核对源文件与 NAS 文件的大小及 SHA-256，一致后发布正式文件并删除本地副本。NAS 同名文件内容不符时不会覆盖，本地副本会保留。下一次检查会识别 NAS 中已有的完整剧集，不会因本地文件已迁走而重复下载。Windows 当前用户需要保有该 SMB 共享的访问权限。
-
-2026-10-25 正在运行的旧下载进程由独立迁移进程逐集处理，无需中断或重新下载当前剧集。迁移进程仅在原下载进程结束后合并它的状态文件，避免覆盖正在下载的进度。后续每日任务直接在每集下载完成后迁移。
-
-单集失败尝试三次，仍失败则记录错误并继续其它集数，下次运行重新尝试未完成的集数。**目前不支持断点续传**，重试会重新下载该集，已完成的其它集不会重下。首次补齐耗时取决于 Telegram 和本机网络速度。
-
-`config.json` 只含频道、话题、画质、目录等设置，不保存 Telegram API 凭据。程序通过本机 web-access CDP Proxy 复用浏览器会话，登录凭据留在 Chrome，不会发送消息或自动关注其它频道。
-
-## 验证
-
-```powershell
-node --test tracker.test.mjs archive.test.mjs
-node tracker.mjs --scan
-node check_startup.mjs
-```
-
-已验证话题和画质筛选、同集去重、排序、文件名和不完整文件校验；真实频道扫描找到 8 集。已检查真实视频流的 HTTP 200、`video/mp4`、声明长度及 MP4 文件头。新标签页后台初始化问题已复现，激活标签页后初始化及真实搜索的回归检查通过。
-
-依据：[Telegram Web K 官方源码](https://github.com/morethanwords/tweb)、[Windows 每日触发器](https://learn.microsoft.com/en-us/powershell/module/scheduledtasks/new-scheduledtasktrigger)。Telegram 网页升级可能改变内部接口，届时程序会记录失败，需要更新适配代码。
+2026-10-27 之前的实现是一套 Windows 单剧脚本（`tracker.mjs`、`archive.mjs`、任务计划程序、`state.json` 等），已全部移除；如需对照，见 git 历史与 `docs/nas-drama-system-plan.md`。旧项目 JSON 导入（VS08）也于 2026-11-01 随导入场景下线删除，`import_batches` / `import_mappings` 表仅保留既有批次记录。
