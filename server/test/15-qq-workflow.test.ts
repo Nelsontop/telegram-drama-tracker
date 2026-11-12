@@ -27,7 +27,7 @@ import {
 import { clearMetadataCache } from '../src/services/metadata/cache.ts';
 import { configureMetadataDeps, resetMetadataDeps } from '../src/services/metadata/deps.ts';
 import { resetMetadataRuntimeForTests } from '../src/services/metadata/index.ts';
-import { metadataQueueIdle, resetMetadataQueueForTests } from '../src/services/metadata/queue.ts';
+import { metadataQueueIdle, metadataQueueSize, resetMetadataQueueForTests } from '../src/services/metadata/queue.ts';
 import type { MetadataDeps, MetadataFetcher, MetadataFetchResponse } from '../src/services/metadata/types.ts';
 import {
   processProgressEventForTests,
@@ -1552,8 +1552,21 @@ test('元数据永不返回（超时上限 50ms）→ 不卡死，回退 tv 后�
     const startedAt = Date.now();
     const result = await scene.dispatch('想看 空枪');
     const elapsed = Date.now() - startedAt;
-    assert.ok(elapsed < 3000, `元数据挂起不得阻塞 watch（实际 ${elapsed}ms）`);
+    // `dispatch` waits for the whole production queue to drain (scan + bind +
+    // download), so this number is a throughput figure, not a latency budget —
+    // it reached 4864ms on a loaded machine. What this line guards is "a hung
+    // metadata provider cannot block the watch flow forever": the wait must
+    // lapse and the flow must continue. The 50ms bound itself is proven by the
+    // `neverResolve` fake set up above (the provider promise never settles) and
+    // by the 500ms-delay test above; 15s stays far below "permanently stuck".
+    assert.ok(elapsed < 15_000, `元数据挂起不得阻塞 watch（实际 ${elapsed}ms）`);
     assert.equal(result.state, 'done', JSON.stringify(result));
+    // Load-independent form of the same property: the provider job is still
+    // unresolved (the fake never answers) yet dispatch has already returned.
+    assert.ok(
+      metadataQueueSize() >= 1,
+      '元数据任务仍挂起时 watch 必须已经返回',
+    );
     const drama = listDramas().find((item) => item.title === '空枪');
     assert.ok(drama);
     assert.equal(dramaMediaType(drama.id), 'movie');

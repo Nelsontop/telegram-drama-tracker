@@ -383,9 +383,11 @@ test('P3-01: 指令立即 ack，后台完成后只收到一条主动最终回复
     assert.match(passiveAfterAck[0]?.text ?? '', /收到：想看《测试剧》/);
     assert.equal(scene.fake.sent.filter((item) => item.kind === 'active').length, 0);
 
+    // 最终一致性预算（不是延迟断言）：定点实测 638–720ms，60s 只在极端并行负载下兜底；
+    // 失败仍然意味着「后台扫描/绑定/最终回复真的没发生」。
     await waitFor(
       async () => Number(commandRow(message.messageId)?.final_reply_sent ?? 0) === 1,
-      { timeoutMs: 5000, label: 'final reply sent' },
+      { timeoutMs: 60_000, label: 'final reply sent' },
     );
     const active = scene.fake.sent.filter((item) => item.kind === 'active');
     assert.equal(active.length, 1, 'exactly one final active reply');
@@ -434,9 +436,10 @@ test('P3-02: msg_id 已过期（40034005）时，最终结果仍通过主动消�
       'expired passive ack must fall back to active',
     );
 
+    // 最终一致性等待：msg_id 过期后靠主动消息补发落地，不是延迟断言。
     await waitFor(
       async () => Number(commandRow(message.messageId)?.final_reply_sent ?? 0) === 1,
-      { timeoutMs: 5000, label: 'expired msg_id final reply' },
+      { timeoutMs: 30_000, label: 'expired msg_id final reply' },
     );
     const finals = scene.fake.sent.filter(
       (item) => item.kind === 'active' && item.text.includes('找到了'),
@@ -475,12 +478,13 @@ test('P3-03: 主动消息频控按退避补发；补发有上限并可从状态�
 
     const message = nextMessage('想看 测试剧');
     await enqueueIncomingMessage(message);
+    // 最终一致性等待：等频控失败被记账并进入 pending 补发调度，不是延迟断言。
     await waitFor(
       async () => {
         const row = commandRow(message.messageId);
         return row?.final_reply_state === 'pending' && String(row?.final_reply_error ?? '').includes('40034100');
       },
-      { timeoutMs: 5000, label: 'active quota backoff' },
+      { timeoutMs: 30_000, label: 'active quota backoff' },
     );
     // Observable through the admin status endpoint (no message text).
     const status = await scene.t.client.get('/api/qq/status');
@@ -490,9 +494,11 @@ test('P3-03: 主动消息频控按退避补发；补发有上限并可从状态�
 
     await sleep(60);
     await flushPendingFinalReplies();
+    // 显式 flush 后等最终回复落地；退避节奏由 QQ_ACTIVE_BACKOFF_MS=40 + sleep(60) 决定，
+    // 不由这个超时决定，所以这里也是最终一致性等待。
     await waitFor(
       async () => Number(commandRow(message.messageId)?.final_reply_sent ?? 0) === 1,
-      { timeoutMs: 2000, label: 'retried final reply' },
+      { timeoutMs: 30_000, label: 'retried final reply' },
     );
     assert.equal(commandRow(message.messageId)?.final_reply_state, 'sent');
     const successfulFinal = getDb()
@@ -527,13 +533,13 @@ test('P3-04: 活跃补发达到上限后标记 failed 并记录事件，不无�
     }
     const message = nextMessage('想看 测试剧');
     await enqueueIncomingMessage(message);
-    // No flusher is running in this test: drive the bounded retries explicitly.
+    // 最终一致性等待：轮询里显式驱动 flush，等补发次数到上限并标记 failed，不是延迟断言。
     await waitFor(
       async () => {
         await flushPendingFinalReplies();
         return commandRow(message.messageId)?.final_reply_state === 'failed';
       },
-      { timeoutMs: 5000, intervalMs: 10, label: 'final reply delivery cap' },
+      { timeoutMs: 30_000, intervalMs: 10, label: 'final reply delivery cap' },
     );
     // Flushing again must not exceed the cap.
     await flushPendingFinalReplies();
@@ -577,12 +583,14 @@ test('P3-05: 同群指令串行处理，不同群可并行', async () => {
       waitForGroupIdle('group-a'),
       waitForGroupIdle('group-b'),
     ]);
+    // 最终一致性等待：等 4 条最终回复全部落地；同群串行/跨群并行由下面的
+    // startedAt/finishedAt 断言证明，不由这个超时决定。
     await waitFor(
       async () =>
         ['serial-a1', 'serial-a2', 'serial-a3', 'serial-b1'].every(
           (id) => Number(commandRow(id)?.final_reply_sent ?? 0) === 1,
         ),
-      { timeoutMs: 5000, label: 'all final replies' },
+      { timeoutMs: 30_000, label: 'all final replies' },
     );
 
     const callFor = (text: string): LlmCall => {
@@ -637,9 +645,10 @@ test('P3-06: 0 命中不建剧/订阅/任务；已有剧再次 watch 行为不�
     // Async production path has the same zero-side-effect guarantee.
     const asyncMissing = nextMessage('想看 也不存在的剧');
     await enqueueIncomingMessage(asyncMissing);
+    // 最终一致性等待：等零命中最终回复落地，不是延迟断言。
     await waitFor(
       async () => Number(commandRow(asyncMissing.messageId)?.final_reply_sent ?? 0) === 1,
-      { timeoutMs: 5000, label: 'zero-hit final reply' },
+      { timeoutMs: 30_000, label: 'zero-hit final reply' },
     );
     assert.match(
       String(commandRow(asyncMissing.messageId)?.final_reply_text ?? ''),

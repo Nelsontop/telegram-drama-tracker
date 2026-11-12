@@ -21,7 +21,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { all, get, getDb, run } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
-import { createTestApp, type TestApp } from '../src/testing/harness.ts';
+import { createTestApp, waitFor, type TestApp } from '../src/testing/harness.ts';
 import {
   activeCooldownRemaining,
   activeDeferHorizonMs,
@@ -262,8 +262,11 @@ test('一次发送只有一个结果值：sent 带 messageId，quota/failed 带�
 test('配额码只审计一次退避事件，冷却结束后恢复发送', async () => {
   await withApp(async ({ fake }) => {
     const commandId = seedCommand('group-audit', 'audit');
-    // 20ms cooldown so the test can wait it out (production uses the per-code value).
-    const policy = { quotaCooldownMs: 20 };
+    // Production uses the per-code value; here a 1s cooldown is short enough to
+    // wait out and long enough that a single in-process call can never outlive
+    // it. With 20ms the window expired between two awaits on a loaded machine,
+    // which turned the "still cooling" step into a false `sent`.
+    const policy = { quotaCooldownMs: 1000 };
     fake.pushResult({ ...QUOTA_FAILURE });
     const quota = await sendActiveOnce({
       groupOpenId: 'group-audit',
@@ -285,7 +288,14 @@ test('配额码只审计一次退避事件，冷却结束后恢复发送', async
     assert.equal(quotaEventCount('group-audit'), 1);
     assert.equal(fake.sent.length, 1);
 
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    // Bounded poll instead of a fixed sleep: the cooldown is wall-clock, so the
+    // test observes its lapse rather than guessing a duration. A regression that
+    // never releases the cooldown fails here on the label, not as a race.
+    await waitFor(async () => activeCooldownRemaining('group-audit') === 0, {
+      timeoutMs: 10_000,
+      intervalMs: 10,
+      label: 'quota cooldown must lapse',
+    });
     assert.equal(activeCooldownRemaining('group-audit'), 0);
     const recovered = await sendActiveOnce({
       groupOpenId: 'group-audit',
