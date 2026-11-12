@@ -20,6 +20,8 @@ export type AdapterErrorCode =
   | 'web_changed'
   | 'unsupported'
   | 'storage'
+  /** 页面最新页与服务端头部不一致且本轮无法自愈：拒绝把旧页当成扫描成功。 */
+  | 'stale_history'
   | 'unknown';
 
 export class AdapterError extends Error {

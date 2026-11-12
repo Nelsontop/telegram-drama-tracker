@@ -113,6 +113,18 @@ export type ListChannelsResult =
   | { ok: true; channels: ChannelRow[]; source: 'dialogs' | 'dom' }
   | PageFailure;
 
+export interface PeerHeadArg {
+  peerId: number;
+}
+
+/**
+ * 服务端对话头部（`messages.getPeerDialogs`）。探针不得抛异常：能力缺失、超时、
+ * 返回形状不认识一律 `{ok:false}`，由调用方保持旧行为。
+ */
+export type PeerHeadResult =
+  | { ok: true; topMessage: number | null; pts: number | null; reason?: undefined }
+  | { ok: false; reason: string; topMessage?: undefined; pts?: undefined };
+
 export interface ScanArg {
   peerId: string;
   limit: number;
@@ -710,6 +722,145 @@ export async function listChannelsInPage(): Promise<ListChannelsResult> {
     );
   }
   return { ok: true, channels, source: 'dom' };
+}
+
+/**
+ * Read the server-side dialog head for one peer.
+ *
+ * The page's `appMessagesManager.getHistory` serves a local view that can stop
+ * advancing while the account and the server are healthy (2026-11-12 `luolimeimei`
+ * freeze). `messages.getPeerDialogs.top_message` is the authoritative head, so the
+ * scanner compares the two before trusting an `offsetId: 0` page.
+ *
+ * Call shape is taken from the measured probe (`artifacts/diagnosis/head-freeze-20261112-190451/probe.mjs`):
+ * `access_hash` comes from the awaited `appChatsManager.getChat` (thenable in this
+ * build) and the peer is wrapped as `{_: 'inputDialogPeer', peer: inputPeerChannel}`.
+ * The raw `inputPeerChannel` form is kept as a fallback because the wrapper is not
+ * part of a documented contract.
+ *
+ * Never throws: any missing capability, timeout or unrecognised shape is `ok:false`.
+ */
+export async function readPeerHeadInPage(arg: PeerHeadArg): Promise<PeerHeadResult> {
+  const isObj = (value: unknown): value is Record<string, unknown> =>
+    typeof value === 'object' && value !== null;
+  const fail = (reason: string): PeerHeadResult => ({ ok: false, reason });
+  const callWithTimeout = (run: () => Promise<unknown>, ms: number): Promise<unknown> =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`页面调用超时（${ms}ms）`)), ms);
+      run().then(
+        (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      );
+    });
+
+  try {
+    const w = window as unknown as {
+      appImManager?: { managers?: Record<string, unknown> };
+    };
+    const managers = w.appImManager?.managers;
+    if (!isObj(managers)) {
+      return fail('页面管理器 appImManager.managers 尚未就绪，无法读取频道头部');
+    }
+    const api = isObj(managers.apiManager) ? managers.apiManager : undefined;
+    const invokeApi =
+      api && typeof api.invokeApi === 'function'
+        ? (api.invokeApi as unknown as (
+            method: string,
+            params: Record<string, unknown>,
+          ) => unknown)
+        : undefined;
+    if (!api || !invokeApi) {
+      return fail('页面缺少 managers.apiManager.invokeApi，无法读取服务端频道头部');
+    }
+
+    const peerId = Number(arg.peerId);
+    if (!Number.isFinite(peerId) || peerId === 0) {
+      return fail(`无法识别的频道 peerId：${String(arg.peerId)}`);
+    }
+    const channelId = Math.abs(peerId);
+
+    const chatsManager = isObj(managers.appChatsManager) ? managers.appChatsManager : undefined;
+    const peersManager = isObj(managers.appPeersManager) ? managers.appPeersManager : undefined;
+    let chat: unknown = null;
+    const getChat =
+      chatsManager && typeof chatsManager.getChat === 'function'
+        ? (chatsManager.getChat as unknown as (id: string) => unknown)
+        : undefined;
+    if (getChat) {
+      try {
+        // Worker-proxied manager: the return value is a thenable in this build.
+        chat = await getChat.call(chatsManager, String(channelId));
+      } catch {
+        chat = null;
+      }
+    }
+    if (!isObj(chat)) {
+      const getPeer =
+        peersManager && typeof peersManager.getPeer === 'function'
+          ? (peersManager.getPeer as unknown as (peerIdValue: number) => unknown)
+          : undefined;
+      if (getPeer) {
+        try {
+          chat = await getPeer.call(peersManager, peerId);
+        } catch {
+          chat = null;
+        }
+      }
+    }
+    if (!isObj(chat)) {
+      return fail(`页面会话中读不到频道 chat 对象（peerId=${peerId}）`);
+    }
+    const accessHash = chat.access_hash;
+    if (accessHash === undefined || accessHash === null || accessHash === '') {
+      return fail(`频道 chat 对象缺少 access_hash（peerId=${peerId}）`);
+    }
+
+    const inputPeer = { _: 'inputPeerChannel', channel_id: channelId, access_hash: accessHash };
+    const peerForms: Record<string, unknown>[][] = [
+      [{ _: 'inputDialogPeer', peer: inputPeer }],
+      [inputPeer],
+    ];
+    let lastError = '';
+    for (const peers of peerForms) {
+      let result: unknown;
+      try {
+        result = await callWithTimeout(
+          () => invokeApi.call(api, 'messages.getPeerDialogs', { peers }) as Promise<unknown>,
+          8000,
+        );
+      } catch (error) {
+        lastError = `messages.getPeerDialogs 调用失败：${String((error as Error)?.message ?? error)}`;
+        continue;
+      }
+      if (!isObj(result)) {
+        lastError = 'messages.getPeerDialogs 返回了无法识别的结果';
+        continue;
+      }
+      const dialogs = Array.isArray(result.dialogs) ? (result.dialogs as unknown[]) : [];
+      const dialog = dialogs.find((item) => isObj(item));
+      if (!isObj(dialog)) {
+        lastError = `messages.getPeerDialogs 未返回该频道的 dialog（peerId=${peerId}）`;
+        continue;
+      }
+      const topMessage = Number(dialog.top_message);
+      const pts = Number(dialog.pts);
+      return {
+        ok: true,
+        // top_message = 0 表示空对话，等同于「头部未知」，交由判定层保持旧行为。
+        topMessage: Number.isFinite(topMessage) && topMessage > 0 ? topMessage : null,
+        pts: Number.isFinite(pts) ? pts : null,
+      };
+    }
+    return fail(lastError || 'messages.getPeerDialogs 调用失败');
+  } catch (error) {
+    return fail(`读取服务端频道头部失败：${String((error as Error)?.message ?? error)}`);
+  }
 }
 
 /** Page one screen of channel history and cache the raw messages for downloads. */

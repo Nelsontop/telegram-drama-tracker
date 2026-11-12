@@ -41,6 +41,7 @@ import {
   readAuthErrorInPage,
   readBuildAssets,
   readDownloadBatchInPage,
+  readPeerHeadInPage,
   readWebCapabilities,
   resolveChannelInPage,
   scanMessagesInPage,
@@ -62,6 +63,7 @@ import {
   type ScanResult,
   type StartDownloadResult,
 } from './playwright/web-state.ts';
+import { HEAD_RELOAD_COOLDOWN_MS, decideHeadAction } from './playwright/head-guard.ts';
 
 /**
  * Playwright driver for the official Telegram Web K inside a dedicated Linux
@@ -142,12 +144,36 @@ interface CachedChannel {
   info: ChannelInfo;
 }
 
+/** 成功页的结果形状（`readScanPage` 已把失败映射成 AdapterError）。 */
+type ScanPageResult = Extract<ScanResult, { ok: true }>;
+
 function truncate(text: string, limit = 300): string {
   return text.length <= limit ? text : `${text.slice(0, limit)}…`;
 }
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** 事件与错误文案里的 mid 展示（未知时不要输出 null）。 */
+function formatHead(value: number | null): string {
+  return value === null || !Number.isFinite(value) ? '未知' : String(value);
+}
+
+/** 页面 history mid 的命名空间：实测为 `2^32 + mid`，个别条目带浮点尾数。 */
+const PAGE_MID_NAMESPACE = 2 ** 32;
+
+/**
+ * 把页面 mid 归一成 Telegram 原始 mid 再与服务端 `top_message` 比较。
+ *
+ * 页面 `getHistory` 返回的 mid 在高 32 位带命名空间（实测 `4294987487.0001` = 20191），
+ * 直接比较会让「永远同步」掩盖头部冻结。低位即消息 id；本身已是原始 mid 的构建
+ * 经过同一取模不变。
+ */
+function normalizePageMid(value: number | null): number | null {
+  if (value === null || !Number.isFinite(value)) return null;
+  const low = Math.trunc(Math.abs(value) % PAGE_MID_NAMESPACE);
+  return low > 0 ? low : null;
 }
 
 function qrTtlMs(): number {
@@ -212,6 +238,8 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
 
   private readonly messageMeta = new Map<string, MessageMeta>();
   private readonly channelCache = new Map<string, CachedChannel>();
+  /** 每频道最近一次「头部落后重载页面」的时间戳（ms），共用 5 分钟冷却。 */
+  private readonly headReloadAt = new Map<string, number>();
   private activeDownload = false;
 
   constructor(config: AppConfig) {
@@ -338,6 +366,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     this.qrObservedAt = 0;
     this.messageMeta.clear();
     this.channelCache.clear();
+    this.headReloadAt.clear();
     this.setState('disconnected', null);
     return this.toStatus();
   }
@@ -361,6 +390,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     this.accountLabel = null;
     this.messageMeta.clear();
     this.channelCache.clear();
+    this.headReloadAt.clear();
     this.setState('disconnected', null);
   }
 
@@ -618,6 +648,37 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     const peerId = await this.resolvePeerForScan(request.channelKey);
     const cachePrefix = request.channelKey;
 
+    let result = await this.readScanPage({ page, peerId, limit, offsetId, cachePrefix });
+    if (offsetId === 0) {
+      // 只有最新页参与头部校验；回补页/搜索页按原样返回。
+      result = await this.guardLatestPage({
+        page,
+        channelKey: request.channelKey,
+        peerId,
+        limit,
+        cachePrefix,
+        result,
+      });
+    }
+
+    return this.toScanPage({
+      page,
+      channelKey: request.channelKey,
+      cachePrefix,
+      cursor: request.cursor,
+      result,
+    });
+  }
+
+  /** 读一页历史，并把页面失败映射成 AdapterError（扫描与重载后重读共用）。 */
+  private async readScanPage(options: {
+    page: Page;
+    peerId: string;
+    limit: number;
+    offsetId: number;
+    cachePrefix: string;
+  }): Promise<ScanPageResult> {
+    const { page, peerId, limit, offsetId, cachePrefix } = options;
     let result: ScanResult;
     try {
       result = await this.withTimeout(
@@ -629,15 +690,167 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
       throw this.classify(error, 'scan');
     }
     if (!result.ok) throw this.mapPageFailure(result, { context: '扫描频道消息' });
-
-    return this.toScanPage({
-      page,
-      channelKey: request.channelKey,
-      cachePrefix,
-      cursor: request.cursor,
-      result,
-    });
+    return result;
   }
+
+  /**
+   * 最新页头部校验：页面本地头部落后于服务端 dialog 头部时，重载页面后重读一次；
+   * 重载后仍落后（或在冷却内/有下载在飞）则明确失败，不允许把旧页当成成功。
+   *
+   * 探针不可用（能力缺失/超时/形状不认识）不重载、不失败，保持既有行为。
+   */
+  private async guardLatestPage(options: {
+    page: Page;
+    channelKey: string;
+    peerId: string;
+    limit: number;
+    cachePrefix: string;
+    result: ScanPageResult;
+  }): Promise<ScanPageResult> {
+    const { page, channelKey, peerId, limit, cachePrefix } = options;
+    const head = await this.readPeerHead(page, peerId);
+    if (!head) return options.result;
+
+    const serverHead = head.topMessage;
+    const cooldownKey = this.headCooldownKey(channelKey);
+    const localHead = normalizePageMid(options.result.firstMid);
+    const decision = decideHeadAction({
+      localHead,
+      serverHead,
+      lastReloadAt: this.headReloadAt.get(cooldownKey) ?? null,
+      now: Date.now(),
+      cooldownMs: HEAD_RELOAD_COOLDOWN_MS,
+    });
+    if (decision.action === 'ok') return options.result;
+
+    const detail = `本地 ${formatHead(localHead)} / 服务端 ${formatHead(serverHead)}`;
+    if (decision.action === 'fail' || this.activeDownload) {
+      const reason = this.activeDownload
+        ? `来源「${channelKey}」最新页落后（${detail}），当前有下载任务在飞，本轮不重载页面`
+        : `来源「${channelKey}」最新页落后（${detail}），距上次重载不足 ${Math.round(
+            HEAD_RELOAD_COOLDOWN_MS / 60_000,
+          )} 分钟（冷却中）`;
+      const message = `${reason}，本轮扫描拒绝把旧页当成成功`;
+      this.recordHeadGuardEvent('warning', channelKey, message, {
+        channelKey,
+        localHead,
+        serverHead,
+        action: 'fail',
+        reason: decision.reason,
+        downloadInFlight: this.activeDownload,
+      });
+      throw new AdapterError('stale_history', message, 60);
+    }
+
+    this.headReloadAt.set(cooldownKey, Date.now());
+    this.recordHeadGuardEvent(
+      'warning',
+      channelKey,
+      `来源「${channelKey}」最新页落后（${detail}），已重载页面后重读`,
+      { channelKey, localHead, serverHead, action: 'reload', reason: decision.reason },
+    );
+
+    await this.reloadForHeadGuard(page);
+    // 重载后页面内的 peer 缓存与频道缓存都可能失效，重新解析后再读。
+    this.channelCache.clear();
+    const freshPeerId = await this.resolvePeerForScan(channelKey);
+    const rescanned = await this.readScanPage({
+      page,
+      peerId: freshPeerId,
+      limit,
+      offsetId: 0,
+      cachePrefix,
+    });
+
+    const localAfter = normalizePageMid(rescanned.firstMid);
+    const recheck = decideHeadAction({
+      localHead: localAfter,
+      serverHead,
+      lastReloadAt: this.headReloadAt.get(cooldownKey) ?? null,
+      now: Date.now(),
+      cooldownMs: HEAD_RELOAD_COOLDOWN_MS,
+    });
+    if (recheck.action === 'ok') return rescanned;
+
+    const afterDetail = `本地 ${formatHead(localAfter)} / 服务端 ${formatHead(serverHead)}`;
+    const message =
+      `来源「${channelKey}」最新页落后（${detail}），重载后仍落后（${afterDetail}），` +
+      '本轮扫描拒绝把旧页当成成功';
+    this.recordHeadGuardEvent('warning', channelKey, message, {
+      channelKey,
+      localHead,
+      serverHead,
+      localHeadAfterReload: localAfter,
+      action: 'reload_still_behind',
+      reason: recheck.reason,
+    });
+    throw new AdapterError('stale_history', message, 60);
+  }
+
+  /** 读服务端对话头部；探针任何失败都折叠成 null（保持旧行为，不制造线上回归）。 */
+  private async readPeerHead(page: Page, peerId: string): Promise<{ topMessage: number | null } | null> {
+    try {
+      const head = await this.withTimeout(
+        page.evaluate(readPeerHeadInPage, { peerId: Number(peerId) }),
+        20_000,
+        '读取频道服务端头部超时',
+      );
+      return head.ok ? head : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** 重载页面并等待回到可用登录界面（同级于 connect 的就绪等待）。 */
+  private async reloadForHeadGuard(page: Page): Promise<void> {
+    try {
+      await page.reload({ waitUntil: 'domcontentloaded', timeout: 45_000 });
+    } catch (error) {
+      throw this.classify(error, 'scan');
+    }
+    const snapshot = await this.waitForLoginSurface(60_000);
+    this.applySnapshot(snapshot);
+    if (snapshot.kind !== 'ready') {
+      throw new AdapterError(
+        'not_connected',
+        `重载 Telegram Web 页面后未回到已登录主界面（识别为 ${snapshot.kind}），本轮扫描未继续`,
+      );
+    }
+  }
+
+  /** 冷却键按频道归一：同一频道的不同写法共用一次冷却。 */
+  private headCooldownKey(channelKey: string): string {
+    const trimmed = channelKey.trim();
+    const target = normalizeChannelQuery(trimmed);
+    const lookupKey =
+      target.username !== null
+        ? `username:${target.username.toLowerCase()}`
+        : `id:${target.numericId}`;
+    const cached = this.channelCache.get(`key:${trimmed}`) ?? this.channelCache.get(lookupKey);
+    return cached?.info.channelKey ?? trimmed;
+  }
+
+  /** 头部事件审计失败不影响扫描判定，且文案/数据不含路径与密钥。 */
+  private recordHeadGuardEvent(
+    severity: 'warning',
+    channelKey: string,
+    message: string,
+    data: Record<string, unknown>,
+  ): void {
+    try {
+      recordEvent({
+        severity,
+        category: 'adapter',
+        refType: 'channel',
+        refId: channelKey,
+        message,
+        data,
+      });
+    } catch {
+      /* 事件审计是尽力而为 */
+    }
+  }
+
 
   /**
    * Keyword search inside one channel.
