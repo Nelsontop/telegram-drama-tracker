@@ -13,6 +13,10 @@
  * The catalog and coverage shapes follow the same rule: the server builder
  * (`catalog.ts` `toDramaDto`, `coverage.ts` `computeCoverage`) names them as its
  * return type, and the web tree re-uses them instead of restating the fields.
+ *
+ * The dev-job and QQ-audit shapes do the same: `dev/jobs.ts` `mapRow` and
+ * `routes/qq.ts` `commandDto` name these interfaces as their return types, so a
+ * field added to either producer without the key list stops `tsc`.
  */
 
 /** Task states as they appear on the wire (mirrors `TASK_STATES`). */
@@ -287,6 +291,249 @@ export const WIRE_COVERAGE_KEYS = [
   'archivedDates',
 ] as const satisfies readonly (keyof WireCoverage)[];
 
+/** Dev job states as they appear on the wire (mirrors `DEV_JOB_STATUSES`). */
+export type WireDevJobStatus =
+  | 'received'
+  | 'clarifying'
+  | 'queued'
+  | 'provisioning'
+  | 'running'
+  | 'testing'
+  | 'merging'
+  | 'restarting'
+  | 'verifying'
+  | 'pushing'
+  | 'succeeded'
+  | 'push_failed'
+  | 'deploy_failed'
+  | 'branch_ready'
+  | 'blocked'
+  | 'superseded'
+  | 'cancelled'
+  | 'timed_out'
+  | 'failed'
+  | 'paused'
+  | 'rolling_back'
+  | 'rolled_back'
+  | 'rollback_failed'
+  | 'interrupted'
+  | 'deploy_interrupted';
+
+/** Structured brief of a dev job (`dev_jobs.brief_json` after parsing). */
+export interface WireDevBrief {
+  /** 目标 */
+  goal: string;
+  /** 现状 */
+  current: string;
+  /** 期望行为 */
+  expected: string;
+  /** 验收标准 */
+  acceptance: string;
+  /** 范围外 */
+  outOfScope: string;
+  /** 风险 */
+  risk: string;
+}
+
+/** One clarification question of a dev job (`dev_job_questions` row). */
+export interface WireDevJobQuestion {
+  sortOrder: number;
+  question: string;
+  answer: string | null;
+  answeredAt: string | null;
+}
+
+/** One dev-job timeline entry (`dev_job_events` row). */
+export interface WireDevJobEvent {
+  id: number;
+  jobId: number;
+  kind: string;
+  message: string;
+  data: unknown;
+  createdAt: string;
+}
+
+/** One dev job (`dev_jobs` row) as `dev/jobs.ts` `mapRow` exposes it. */
+export interface WireDevJob {
+  id: number;
+  groupOpenId: string;
+  requesterOpenId: string;
+  requesterRole: string;
+  sourceMessageId: string;
+  commandId: number | null;
+  title: string;
+  requestText: string;
+  brief: WireDevBrief | null;
+  risk: string | null;
+  status: WireDevJobStatus;
+  clarifyRound: number;
+  clarifyExpiresAt: string | null;
+  branch: string | null;
+  worktreePath: string | null;
+  baseSha: string | null;
+  headSha: string | null;
+  prevMainSha: string | null;
+  mergeSha: string | null;
+  opencodeSessionId: string | null;
+  opencodePid: number | null;
+  attempt: number;
+  leaseOwner: string | null;
+  leaseExpiresAt: string | null;
+  heartbeatAt: string | null;
+  deadlineAt: string | null;
+  verifyLevel: string | null;
+  logPath: string | null;
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
+}
+
+/** One QQ audit reply (`qq_replies` row) as `routes/qq.ts` `replyDto` exposes it. */
+export interface WireQqReply {
+  id: number;
+  commandId: number;
+  msgSeq: number;
+  kind: string;
+  text: string;
+  ok: boolean;
+  error: string | null;
+  sentAt: string;
+}
+
+/** Parsed intent audit object rebuilt from the `intent_*` columns. */
+export type WireQqIntent = {
+  kind: string;
+  dramaTitle: string | null;
+  choiceIndex: number | null;
+  reason: string | null;
+  source: string | null;
+  model: string | null;
+  latencyMs: number | null;
+  error: string | null;
+};
+
+/** Final-reply delivery state of a QQ command (ADR-0002). */
+export interface WireQqFinalReply {
+  sent: boolean;
+  state: string;
+  attempts: number;
+  error: string | null;
+  at: string | null;
+}
+
+/** One QQ command audit row as `routes/qq.ts` `commandDto` exposes it. */
+export interface WireQqCommand {
+  id: number;
+  commandId: number;
+  provider: string;
+  groupOpenId: string;
+  groupName: string | null;
+  messageId: string;
+  memberOpenId: string | null;
+  memberName: null;
+  memberRole: string | null;
+  rawText: string;
+  command: string | null;
+  args: Record<string, unknown>;
+  state: string;
+  result: string | null;
+  dramaId: number | null;
+  subscriptionId: number | null;
+  taskIds: number[];
+  error: string | null;
+  replyCount: number;
+  intentSource: string | null;
+  intent: WireQqIntent | null;
+  finalReply: WireQqFinalReply;
+  replies: WireQqReply[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** JSON keys of `mapRow` (`dev/jobs.ts`), in declaration order. */
+export const WIRE_DEV_JOB_KEYS = [
+  'id',
+  'groupOpenId',
+  'requesterOpenId',
+  'requesterRole',
+  'sourceMessageId',
+  'commandId',
+  'title',
+  'requestText',
+  'brief',
+  'risk',
+  'status',
+  'clarifyRound',
+  'clarifyExpiresAt',
+  'branch',
+  'worktreePath',
+  'baseSha',
+  'headSha',
+  'prevMainSha',
+  'mergeSha',
+  'opencodeSessionId',
+  'opencodePid',
+  'attempt',
+  'leaseOwner',
+  'leaseExpiresAt',
+  'heartbeatAt',
+  'deadlineAt',
+  'verifyLevel',
+  'logPath',
+  'error',
+  'createdAt',
+  'updatedAt',
+  'finishedAt',
+] as const satisfies readonly (keyof WireDevJob)[];
+
+/** JSON keys of a dev job question, in declaration order. */
+export const WIRE_DEV_JOB_QUESTION_KEYS = [
+  'sortOrder',
+  'question',
+  'answer',
+  'answeredAt',
+] as const satisfies readonly (keyof WireDevJobQuestion)[];
+
+/** JSON keys of a dev job event, in declaration order. */
+export const WIRE_DEV_JOB_EVENT_KEYS = [
+  'id',
+  'jobId',
+  'kind',
+  'message',
+  'data',
+  'createdAt',
+] as const satisfies readonly (keyof WireDevJobEvent)[];
+
+/** JSON keys of `commandDto` (`routes/qq.ts`), in declaration order. */
+export const WIRE_QQ_COMMAND_KEYS = [
+  'id',
+  'commandId',
+  'provider',
+  'groupOpenId',
+  'groupName',
+  'messageId',
+  'memberOpenId',
+  'memberName',
+  'memberRole',
+  'rawText',
+  'command',
+  'args',
+  'state',
+  'result',
+  'dramaId',
+  'subscriptionId',
+  'taskIds',
+  'error',
+  'replyCount',
+  'intentSource',
+  'intent',
+  'finalReply',
+  'replies',
+  'createdAt',
+  'updatedAt',
+] as const satisfies readonly (keyof WireQqCommand)[];
+
 /*
  * Compile-time completeness guards: a field added to the interface without the
  * key list (or a key that is not a field) stops `tsc`.
@@ -295,11 +542,29 @@ type TaskKeyGaps = Exclude<keyof WireTask, (typeof WIRE_TASK_KEYS)[number]>;
 type TaskAttemptKeyGaps = Exclude<keyof WireTaskAttempt, (typeof WIRE_TASK_ATTEMPT_KEYS)[number]>;
 type DramaKeyGaps = Exclude<keyof WireDrama, (typeof WIRE_DRAMA_KEYS)[number]>;
 type CoverageKeyGaps = Exclude<keyof WireCoverage, (typeof WIRE_COVERAGE_KEYS)[number]>;
+type DevJobKeyGaps = Exclude<keyof WireDevJob, (typeof WIRE_DEV_JOB_KEYS)[number]>;
+type DevJobQuestionKeyGaps = Exclude<
+  keyof WireDevJobQuestion,
+  (typeof WIRE_DEV_JOB_QUESTION_KEYS)[number]
+>;
+type DevJobEventKeyGaps = Exclude<
+  keyof WireDevJobEvent,
+  (typeof WIRE_DEV_JOB_EVENT_KEYS)[number]
+>;
+type QqCommandKeyGaps = Exclude<keyof WireQqCommand, (typeof WIRE_QQ_COMMAND_KEYS)[number]>;
 const _taskKeyGaps: TaskKeyGaps[] = [];
 const _taskAttemptKeyGaps: TaskAttemptKeyGaps[] = [];
 const _dramaKeyGaps: DramaKeyGaps[] = [];
 const _coverageKeyGaps: CoverageKeyGaps[] = [];
+const _devJobKeyGaps: DevJobKeyGaps[] = [];
+const _devJobQuestionKeyGaps: DevJobQuestionKeyGaps[] = [];
+const _devJobEventKeyGaps: DevJobEventKeyGaps[] = [];
+const _qqCommandKeyGaps: QqCommandKeyGaps[] = [];
 void _taskKeyGaps;
 void _taskAttemptKeyGaps;
 void _dramaKeyGaps;
 void _coverageKeyGaps;
+void _devJobKeyGaps;
+void _devJobQuestionKeyGaps;
+void _devJobEventKeyGaps;
+void _qqCommandKeyGaps;

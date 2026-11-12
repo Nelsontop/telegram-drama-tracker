@@ -18,15 +18,11 @@ import type {
   ChannelInfoDTO,
   CoverageHint,
   CoverageRecomputeResponse,
-  DevBriefDTO,
   DevJobCreatePayload,
   DevJobDetailResponse,
   DevJobDTO,
-  DevJobEventDTO,
   DevJobListResponse,
   DevJobLogsResponse,
-  DevJobQuestionDTO,
-  DevJobStatus,
   DevJobUpdatePayload,
   DiagnosticsDTO,
   DramaCreatePayload,
@@ -43,14 +39,12 @@ import type {
   ManualTaskResponse,
   MediaFileDTO,
   MetadataRefreshResponse,
-  QqCommandDTO,
   QqConfigPayload,
   QqGroupDTO,
   QqLlmTestIntent,
   QqLlmTestPayload,
   QqLlmTestResponse,
   QqMessagesResponse,
-  QqReplyDTO,
   QqStatusDTO,
   QqStatusResponse,
   QqTestPayload,
@@ -76,7 +70,11 @@ import type {
   TelegramQr,
   TelegramStatusResponse,
 } from './types.ts';
-import { DEV_JOB_STATUSES } from './devStatus.ts';
+import {
+  QQ_LLM_DEFAULT_BASE_URL,
+  QQ_LLM_DEFAULT_MODEL,
+  QQ_LLM_DEFAULT_TIMEOUT_MS,
+} from '../../shared/defaults.ts';
 
 export class ApiError extends Error {
   readonly status: number;
@@ -824,12 +822,6 @@ async function getBackup(id: number): Promise<Record<string, unknown>> {
 /* §8 QQ bot                                                          */
 /* ------------------------------------------------------------------ */
 
-function numericId(value: unknown): number | undefined {
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
-  if (typeof value === 'string' && /^\d+$/.test(value.trim())) return Number.parseInt(value, 10);
-  return undefined;
-}
-
 function normaliseQqGroup(value: unknown): QqGroupDTO | null {
   if (typeof value === 'string') return { groupOpenId: value, title: null, allowed: false, lastSeenAt: null };
   const record = asRecord(value);
@@ -852,94 +844,6 @@ function normaliseQqGroups(value: unknown): QqGroupDTO[] {
   return asArray(value)
     .map(normaliseQqGroup)
     .filter((group): group is QqGroupDTO => group !== null);
-}
-
-function normaliseQqReply(value: unknown): QqReplyDTO | null {
-  const record = asRecord(value);
-  if (Object.keys(record).length === 0) return null;
-  const commandId =
-    numericId(record.commandId) ??
-    numericId(record.command_id) ??
-    numericId(record.command);
-  return {
-    id: asNumber(record.id),
-    commandId,
-    msgSeq: asNumber(record.msgSeq) ?? asNumber(record.msg_seq),
-    kind: asString(record.kind) ?? asString(record.type) ?? null,
-    text: asString(record.text) ?? asString(record.content) ?? null,
-    sentAt:
-      asString(record.sentAt) ??
-      asString(record.sent_at) ??
-      asString(record.createdAt) ??
-      asString(record.created_at) ??
-      null,
-    error: asString(record.error) ?? null,
-  };
-}
-
-/** Tolerant parse of the audit intent: object, JSON string (`intent_json`), or null. */
-function asIntentRecord(value: unknown): Record<string, unknown> | null {
-  if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
-    return value as Record<string, unknown>;
-  }
-  if (typeof value === 'string' && value.trim()) {
-    try {
-      const parsed: unknown = JSON.parse(value);
-      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
-      }
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
-function normaliseQqCommand(value: unknown): QqCommandDTO | null {
-  const record = asRecord(value);
-  const id =
-    numericId(record.id) ?? numericId(record.commandId) ?? numericId(record.command_id);
-  const groupOpenId =
-    asString(record.groupOpenId) ?? asString(record.group_openid) ?? asString(record.groupId);
-  const rawText =
-    asString(record.rawText) ??
-    asString(record.raw_text) ??
-    asString(record.text) ??
-    asString(record.content) ??
-    asString(record.command);
-  if (id === undefined && !groupOpenId && !rawText) return null;
-  return {
-    id,
-    commandId: id,
-    groupOpenId,
-    groupName: asString(record.groupName) ?? asString(record.group_name) ?? null,
-    memberOpenId:
-      asString(record.memberOpenId) ?? asString(record.member_openid) ?? asString(record.member),
-    memberName: asString(record.memberName) ?? asString(record.member_name) ?? null,
-    rawText: rawText ?? '',
-    state: asString(record.state) ?? asString(record.status) ?? 'unknown',
-    result:
-      asString(record.result) ??
-      asString(record.reply) ??
-      asString(record.replyText) ??
-      asString(record.error) ??
-      null,
-    intentSource:
-      asString(record.intentSource) ?? asString(record.intent_source) ?? null,
-    intent:
-      asIntentRecord(record.intent) ??
-      asIntentRecord(record.intentJson) ??
-      asIntentRecord(record.intent_json) ??
-      null,
-    createdAt:
-      asString(record.createdAt) ??
-      asString(record.created_at) ??
-      asString(record.timestamp) ??
-      null,
-    replies: asArray(record.replies)
-      .map(normaliseQqReply)
-      .filter((reply): reply is QqReplyDTO => reply !== null),
-  };
 }
 
 function normaliseQqStatus(payload: unknown): QqStatusDTO {
@@ -979,9 +883,10 @@ function normaliseQqConfig(payload: unknown): QqStatusResponse['config'] {
     llmBaseUrl:
       asString(record.llmBaseUrl) ??
       asString(record.llm_base_url) ??
-      'https://api.deepseek.com/v1',
-    llmModel: asString(record.llmModel) ?? asString(record.llm_model) ?? 'deepseek-chat',
-    llmTimeoutMs: asNumber(record.llmTimeoutMs) ?? asNumber(record.llm_timeout_ms) ?? 6000,
+      QQ_LLM_DEFAULT_BASE_URL,
+    llmModel: asString(record.llmModel) ?? asString(record.llm_model) ?? QQ_LLM_DEFAULT_MODEL,
+    llmTimeoutMs:
+      asNumber(record.llmTimeoutMs) ?? asNumber(record.llm_timeout_ms) ?? QQ_LLM_DEFAULT_TIMEOUT_MS,
     llmApiKeyConfigured:
       asBoolean(record.llmApiKeyConfigured) ??
       asBoolean(record.llm_api_key_configured) ??
@@ -1032,15 +937,13 @@ async function sendQqTest(payload: QqTestPayload): Promise<QqTestResponse> {
 }
 
 async function getQqMessages(limit = 50): Promise<QqMessagesResponse> {
-  const data = await request<unknown>('GET', `/api/qq/messages${buildQuery({ limit })}`);
-  const record = asRecord(data);
+  const data = await request<QqMessagesResponse>(
+    'GET',
+    `/api/qq/messages${buildQuery({ limit })}`,
+  );
   return {
-    commands: asArray(record.commands)
-      .map(normaliseQqCommand)
-      .filter((command): command is QqCommandDTO => command !== null),
-    replies: asArray(record.replies)
-      .map(normaliseQqReply)
-      .filter((reply): reply is QqReplyDTO => reply !== null),
+    commands: Array.isArray(data.commands) ? data.commands : [],
+    replies: Array.isArray(data.replies) ? data.replies : [],
   };
 }
 
@@ -1088,92 +991,25 @@ async function testQqLlmIntent(payload: QqLlmTestPayload): Promise<QqLlmTestResp
 /* §10 dev agent                                                      */
 /* ------------------------------------------------------------------ */
 
-const DEV_JOB_STATUS_SET = new Set<string>(DEV_JOB_STATUSES);
-
-function normaliseDevStatus(value: unknown): DevJobStatus {
-  return typeof value === 'string' && DEV_JOB_STATUS_SET.has(value)
-    ? (value as DevJobStatus)
-    : 'failed';
+/*
+ * Shapes are typed at the boundary: `dev/jobs.ts` `mapRow` is the producer and
+ * `shared/wire.ts` owns the keys, so the client no longer rebuilds the DTO field
+ * by field. Only the envelope is inspected, which keeps the bad-response path.
+ */
+function isDevJob(value: unknown): value is DevJobDTO {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as { id?: unknown }).id === 'number'
+  );
 }
 
-function normaliseDevBrief(value: unknown): DevBriefDTO | null {
-  const record = asRecord(value);
-  if (Object.keys(record).length === 0) return null;
-  const pick = (key: string): string => asString(record[key]) ?? '';
-  return {
-    goal: pick('goal'),
-    current: pick('current'),
-    expected: pick('expected'),
-    acceptance: pick('acceptance'),
-    outOfScope: pick('outOfScope'),
-    risk: pick('risk'),
-  };
-}
-
-function normaliseDevQuestion(value: unknown): DevJobQuestionDTO | null {
-  const record = asRecord(value);
-  if (Object.keys(record).length === 0) return null;
-  return {
-    sortOrder: asNumber(record.sortOrder) ?? asNumber(record.sort_order) ?? 0,
-    question: asString(record.question) ?? '',
-    answer: asNullableString(record.answer),
-    answeredAt:
-      asNullableString(record.answeredAt) ?? asNullableString(record.answered_at),
-  };
-}
-
-function normaliseDevEvent(value: unknown): DevJobEventDTO | null {
-  const record = asRecord(value);
-  if (Object.keys(record).length === 0) return null;
-  return {
-    id: asNumber(record.id) ?? 0,
-    jobId: asNumber(record.jobId) ?? asNumber(record.job_id) ?? 0,
-    kind: asString(record.kind) ?? 'note',
-    message: asString(record.message) ?? '',
-    data: record.data ?? null,
-    createdAt:
-      asString(record.createdAt) ?? asString(record.created_at) ?? '',
-  };
-}
-
-function normaliseDevJob(value: unknown): DevJobDTO | null {
-  const record = asRecord(value);
-  const id = asNumber(record.id);
-  if (id === undefined) return null;
-  return {
-    id,
-    groupOpenId: asString(record.groupOpenId) ?? '',
-    requesterOpenId: asString(record.requesterOpenId) ?? '',
-    requesterRole: asString(record.requesterRole) ?? '',
-    sourceMessageId: asString(record.sourceMessageId) ?? '',
-    commandId: asNumber(record.commandId) ?? null,
-    title: asString(record.title) ?? '',
-    requestText: asString(record.requestText) ?? '',
-    brief: normaliseDevBrief(record.brief),
-    risk: asNullableString(record.risk),
-    status: normaliseDevStatus(record.status),
-    clarifyRound: asNumber(record.clarifyRound) ?? 0,
-    clarifyExpiresAt: asNullableString(record.clarifyExpiresAt),
-    branch: asNullableString(record.branch),
-    worktreePath: asNullableString(record.worktreePath),
-    baseSha: asNullableString(record.baseSha),
-    headSha: asNullableString(record.headSha),
-    prevMainSha: asNullableString(record.prevMainSha),
-    mergeSha: asNullableString(record.mergeSha),
-    opencodeSessionId: asNullableString(record.opencodeSessionId),
-    opencodePid: asNumber(record.opencodePid) ?? null,
-    attempt: asNumber(record.attempt) ?? 0,
-    leaseOwner: asNullableString(record.leaseOwner),
-    leaseExpiresAt: asNullableString(record.leaseExpiresAt),
-    heartbeatAt: asNullableString(record.heartbeatAt),
-    deadlineAt: asNullableString(record.deadlineAt),
-    verifyLevel: asNullableString(record.verifyLevel),
-    logPath: asNullableString(record.logPath),
-    error: asNullableString(record.error),
-    createdAt: asString(record.createdAt) ?? '',
-    updatedAt: asString(record.updatedAt) ?? '',
-    finishedAt: asNullableString(record.finishedAt),
-  };
+/** Unwraps `{ job }` (every dev endpoint) and rejects a payload without a job. */
+function devJobPayload(data: unknown, message: string): DevJobDTO {
+  const record = asRecord(data);
+  const candidate = record.job ?? data;
+  if (!isDevJob(candidate)) throw new ApiError(0, 'bad_response', message);
+  return candidate;
 }
 
 function normaliseDevLogs(value: unknown, jobId: number): DevJobLogsResponse {
@@ -1204,7 +1040,7 @@ interface ListDevJobsQuery {
 }
 
 async function listDevJobs(query: ListDevJobsQuery = {}): Promise<DevJobListResponse> {
-  const data = await request<unknown>(
+  const data = await request<DevJobListResponse>(
     'GET',
     `/api/dev/jobs${buildQuery({
       status: query.status,
@@ -1213,48 +1049,33 @@ async function listDevJobs(query: ListDevJobsQuery = {}): Promise<DevJobListResp
       offset: query.offset,
     })}`,
   );
-  const record = asRecord(data);
-  const jobs = asArray(record.jobs)
-    .map(normaliseDevJob)
-    .filter((job): job is DevJobDTO => job !== null);
-  return { jobs, total: asNumber(record.total) ?? jobs.length };
+  const jobs = Array.isArray(data.jobs) ? data.jobs : [];
+  return { jobs, total: typeof data.total === 'number' ? data.total : jobs.length };
 }
 
 async function getDevJob(id: number): Promise<DevJobDetailResponse> {
-  const data = await request<unknown>('GET', `/api/dev/jobs/${id}`);
+  const data = await request<DevJobDetailResponse>('GET', `/api/dev/jobs/${id}`);
   const record = asRecord(data);
-  const job = normaliseDevJob(record.job ?? data);
-  if (!job) throw new ApiError(0, 'bad_response', '开发任务响应格式异常');
   return {
-    job,
-    questions: asArray(record.questions)
-      .map(normaliseDevQuestion)
-      .filter((item): item is DevJobQuestionDTO => item !== null),
-    events: asArray(record.events)
-      .map(normaliseDevEvent)
-      .filter((item): item is DevJobEventDTO => item !== null),
+    job: devJobPayload(data, '开发任务响应格式异常'),
+    questions: Array.isArray(record.questions) ? data.questions : [],
+    events: Array.isArray(record.events) ? data.events : [],
   };
 }
 
 async function cancelDevJob(id: number): Promise<DevJobDTO> {
   const data = await request<unknown>('POST', `/api/dev/jobs/${id}/cancel`);
-  const job = normaliseDevJob(asRecord(data).job ?? data);
-  if (!job) throw new ApiError(0, 'bad_response', '取消开发任务的响应格式异常');
-  return job;
+  return devJobPayload(data, '取消开发任务的响应格式异常');
 }
 
 async function createDevJob(payload: DevJobCreatePayload): Promise<DevJobDTO> {
   const data = await request<unknown>('POST', '/api/dev/jobs', payload);
-  const job = normaliseDevJob(asRecord(data).job ?? data);
-  if (!job) throw new ApiError(0, 'bad_response', '创建开发任务的响应格式异常');
-  return job;
+  return devJobPayload(data, '创建开发任务的响应格式异常');
 }
 
 async function updateDevJob(id: number, payload: DevJobUpdatePayload): Promise<DevJobDTO> {
   const data = await request<unknown>('PATCH', `/api/dev/jobs/${id}`, payload);
-  const job = normaliseDevJob(asRecord(data).job ?? data);
-  if (!job) throw new ApiError(0, 'bad_response', '更新开发任务的响应格式异常');
-  return job;
+  return devJobPayload(data, '更新开发任务的响应格式异常');
 }
 
 async function deleteDevJob(id: number): Promise<void> {
@@ -1263,23 +1084,17 @@ async function deleteDevJob(id: number): Promise<void> {
 
 async function pauseDevJob(id: number): Promise<DevJobDTO> {
   const data = await request<unknown>('POST', `/api/dev/jobs/${id}/pause`);
-  const job = normaliseDevJob(asRecord(data).job ?? data);
-  if (!job) throw new ApiError(0, 'bad_response', '暂停开发任务的响应格式异常');
-  return job;
+  return devJobPayload(data, '暂停开发任务的响应格式异常');
 }
 
 async function retryDevJob(id: number): Promise<DevJobDTO> {
   const data = await request<unknown>('POST', `/api/dev/jobs/${id}/retry`);
-  const job = normaliseDevJob(asRecord(data).job ?? data);
-  if (!job) throw new ApiError(0, 'bad_response', '重试开发任务的响应格式异常');
-  return job;
+  return devJobPayload(data, '重试开发任务的响应格式异常');
 }
 
 async function getDevJobStatus(id: number): Promise<DevJobDTO> {
   const data = await request<unknown>('GET', `/api/dev/jobs/${id}/status`);
-  const job = normaliseDevJob(asRecord(data).job ?? data);
-  if (!job) throw new ApiError(0, 'bad_response', '开发任务状态响应格式异常');
-  return job;
+  return devJobPayload(data, '开发任务状态响应格式异常');
 }
 
 async function getDevJobLogs(id: number): Promise<DevJobLogsResponse> {

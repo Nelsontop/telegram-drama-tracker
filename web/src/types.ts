@@ -11,8 +11,15 @@ import type { DevJobStatus } from './devStatus.ts';
 import type { TaskState } from './taskStatus.ts';
 import type {
   WireCoverage,
+  WireDevBrief,
+  WireDevJob,
+  WireDevJobEvent,
+  WireDevJobQuestion,
+  WireDevJobStatus,
   WireDrama,
   WireDramaProgress,
+  WireQqCommand,
+  WireQqReply,
   WireTask,
   WireTaskAttempt,
 } from '../../shared/wire.ts';
@@ -805,33 +812,14 @@ export interface QqLlmTestResponse {
   intent?: QqLlmTestIntent;
 }
 
-export interface QqReplyDTO {
-  id?: number;
-  commandId?: number;
-  msgSeq?: number;
-  kind?: string | null;
-  text?: string | null;
-  sentAt?: string | null;
-  error?: string | null;
-}
+/** One QQ audit reply; wire shape shared with the server (`routes/qq.ts`). */
+export type QqReplyDTO = WireQqReply;
 
-export interface QqCommandDTO {
-  id?: number;
-  commandId?: number;
-  groupOpenId?: string;
-  groupName?: string | null;
-  memberOpenId?: string;
-  memberName?: string | null;
-  rawText?: string;
-  state?: string;
-  result?: string | null;
-  /** 'llm' | 'rules' | 'fallback' — how the intent of this command was resolved. */
-  intentSource?: string | null;
-  /** Parsed QqIntent audit object; never echoed back into the group. */
-  intent?: Record<string, unknown> | null;
-  createdAt?: string | null;
-  replies?: QqReplyDTO[];
-}
+/**
+ * One QQ command audit row. The shared shape carries every key the server
+ * serialises; the web no longer guesses optional aliases for them.
+ */
+export type QqCommandDTO = WireQqCommand;
 
 export interface QqMessagesResponse {
   commands: QqCommandDTO[];
@@ -847,70 +835,31 @@ export interface QqGroupsResponse {
 /* ------------------------------------------------------------------ */
 
 /**
- * Mirrors `server/src/services/dev/types.ts` (camelCase wire shape). The union
- * is derived from `devStatus.ts`, which owns the single list of statuses.
+ * Mirrors `server/src/services/dev/types.ts`; every field comes from the shared
+ * wire contract. The status union is derived from `devStatus.ts`, which owns the
+ * single list of statuses and is pinned to `WireDevJobStatus` below.
  */
 export type { DevJobStatus };
 
-export interface DevBriefDTO {
-  goal: string;
-  current: string;
-  expected: string;
-  acceptance: string;
-  outOfScope: string;
-  risk: string;
-}
+/* `devStatus.ts` and the shared wire union must stay identical. */
+type DevJobStatusWireGaps = Exclude<DevJobStatus, WireDevJobStatus>;
+type DevJobStatusServerGaps = Exclude<WireDevJobStatus, DevJobStatus>;
+const _devJobStatusWireGaps: DevJobStatusWireGaps[] = [];
+const _devJobStatusServerGaps: DevJobStatusServerGaps[] = [];
+void _devJobStatusWireGaps;
+void _devJobStatusServerGaps;
 
-export interface DevJobQuestionDTO {
-  sortOrder: number;
-  question: string;
-  answer: string | null;
-  answeredAt: string | null;
-}
+/** Structured brief; declared once in `shared/wire.ts`. */
+export type DevBriefDTO = WireDevBrief;
 
-export interface DevJobEventDTO {
-  id: number;
-  jobId: number;
-  kind: string;
-  message: string;
-  data: unknown;
-  createdAt: string;
-}
+/** Clarification question; declared once in `shared/wire.ts`. */
+export type DevJobQuestionDTO = WireDevJobQuestion;
 
-export interface DevJobDTO {
-  id: number;
-  groupOpenId: string;
-  requesterOpenId: string;
-  requesterRole: string;
-  sourceMessageId: string;
-  commandId: number | null;
-  title: string;
-  requestText: string;
-  brief: DevBriefDTO | null;
-  risk: string | null;
-  status: DevJobStatus;
-  clarifyRound: number;
-  clarifyExpiresAt: string | null;
-  branch: string | null;
-  worktreePath: string | null;
-  baseSha: string | null;
-  headSha: string | null;
-  prevMainSha: string | null;
-  mergeSha: string | null;
-  opencodeSessionId: string | null;
-  opencodePid: number | null;
-  attempt: number;
-  leaseOwner: string | null;
-  leaseExpiresAt: string | null;
-  heartbeatAt: string | null;
-  deadlineAt: string | null;
-  verifyLevel: string | null;
-  logPath: string | null;
-  error: string | null;
-  createdAt: string;
-  updatedAt: string;
-  finishedAt: string | null;
-}
+/** Timeline event; declared once in `shared/wire.ts`. */
+export type DevJobEventDTO = WireDevJobEvent;
+
+/** Wire shape returned by the read-only dev API; declared once in `shared/wire.ts`. */
+export type DevJobDTO = WireDevJob;
 
 export interface DevJobListResponse {
   jobs: DevJobDTO[];

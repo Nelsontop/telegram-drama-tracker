@@ -1,6 +1,11 @@
 import { mkdir, readFile, rm, stat, statfs, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import {
+  QQ_LLM_DEFAULT_BASE_URL,
+  QQ_LLM_DEFAULT_MODEL,
+  QQ_LLM_DEFAULT_TIMEOUT_MS,
+} from '../../../shared/defaults.ts';
 import { getConfig } from '../runtime.ts';
 import { getDb, transaction } from '../db/index.ts';
 import { nowIso } from '../lib/util.ts';
@@ -142,9 +147,6 @@ const TABLE_SETTING_KEYS = new Set<keyof AppSettings>([
 
 const TRUE_SETTING_VALUES = new Set(['1', 'true', 'yes', 'on']);
 
-const DEFAULT_QQ_LLM_BASE_URL = 'https://api.deepseek.com/v1';
-const DEFAULT_QQ_LLM_MODEL = 'deepseek-chat';
-const DEFAULT_QQ_LLM_TIMEOUT_MS = 6000;
 export const QQ_LLM_TIMEOUT_MIN_MS = 1000;
 export const QQ_LLM_TIMEOUT_MAX_MS = 15000;
 
@@ -165,7 +167,7 @@ function envString(name: string, fallback: string): string {
 /** Clamp QQ_LLM_TIMEOUT_MS into the documented 1000..15000 range. */
 function envQqLlmTimeoutMs(): number {
   const raw = Number(process.env.QQ_LLM_TIMEOUT_MS ?? '');
-  if (!Number.isFinite(raw) || raw <= 0) return DEFAULT_QQ_LLM_TIMEOUT_MS;
+  if (!Number.isFinite(raw) || raw <= 0) return QQ_LLM_DEFAULT_TIMEOUT_MS;
   return Math.min(QQ_LLM_TIMEOUT_MAX_MS, Math.max(QQ_LLM_TIMEOUT_MIN_MS, Math.trunc(raw)));
 }
 
@@ -196,8 +198,8 @@ export function defaultSettings(): AppSettings {
     qqRateLimitPerUserPerMinute: 5,
     qqRateLimitPerGroupPerMinute: 20,
     qqLlmEnabled: boolEnv('QQ_LLM_ENABLED', false),
-    qqLlmBaseUrl: envString('QQ_LLM_BASE_URL', DEFAULT_QQ_LLM_BASE_URL).replace(/\/+$/, ''),
-    qqLlmModel: envString('QQ_LLM_MODEL', DEFAULT_QQ_LLM_MODEL),
+    qqLlmBaseUrl: envString('QQ_LLM_BASE_URL', QQ_LLM_DEFAULT_BASE_URL).replace(/\/+$/, ''),
+    qqLlmModel: envString('QQ_LLM_MODEL', QQ_LLM_DEFAULT_MODEL),
     qqLlmTimeoutMs: envQqLlmTimeoutMs(),
     qqDevEnabled: false,
     qqDevGroupAllowlist: [],

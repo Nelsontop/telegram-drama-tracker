@@ -16,6 +16,11 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
+import {
+  QQ_LLM_DEFAULT_BASE_URL,
+  QQ_LLM_DEFAULT_MODEL,
+  QQ_LLM_DEFAULT_TIMEOUT_MS,
+} from '../../../../shared/defaults.ts';
 import { get, run } from '../../db/index.ts';
 import { errors } from '../../lib/errors.ts';
 import { nowIso } from '../../lib/util.ts';
@@ -91,9 +96,6 @@ export interface QqIntentInput {
 
 /* ---------------------------------------------------------------- constants */
 
-const DEFAULT_BASE_URL = 'https://api.deepseek.com/v1';
-const DEFAULT_MODEL = 'deepseek-chat';
-const DEFAULT_TIMEOUT_MS = 6000;
 const MAX_API_KEY_LENGTH = 400;
 const MAX_TITLE_LENGTH = 100;
 const MAX_REASON_LENGTH = 120;
@@ -167,9 +169,9 @@ function storedApiKey(): string {
 /** Reads settings + cipher row + env. Never throws. */
 export function loadQqLlmConfig(): QqLlmConfig {
   let enabled = false;
-  let baseUrl = DEFAULT_BASE_URL;
-  let model = DEFAULT_MODEL;
-  let timeoutMs = DEFAULT_TIMEOUT_MS;
+  let baseUrl = QQ_LLM_DEFAULT_BASE_URL;
+  let model = QQ_LLM_DEFAULT_MODEL;
+  let timeoutMs = QQ_LLM_DEFAULT_TIMEOUT_MS;
   try {
     const settings = getSettings();
     enabled = settings.qqLlmEnabled === true;

@@ -19,6 +19,11 @@ import {
 } from 'react';
 import { api, toApiError } from '../../api.ts';
 import { useAsyncData, type AsyncState } from '../../hooks.ts';
+import {
+  QQ_LLM_DEFAULT_BASE_URL,
+  QQ_LLM_DEFAULT_MODEL,
+  QQ_LLM_DEFAULT_TIMEOUT_MS,
+} from '../../../../shared/defaults.ts';
 import type {
   AppSettings,
   QqConfigPayload,
@@ -109,10 +114,6 @@ function devFrom(settings: AppSettings): DevFormState {
     maxClarifyRounds: String(settings.qqDevMaxClarifyRounds ?? 2),
   };
 }
-
-const QQ_LLM_DEFAULT_BASE_URL = 'https://api.deepseek.com/v1';
-const QQ_LLM_DEFAULT_MODEL = 'deepseek-chat';
-const QQ_LLM_DEFAULT_TIMEOUT_MS = 6000;
 
 function qqFormFrom(data: QqStatusResponse): QqFormState {
   const { status, config } = data;

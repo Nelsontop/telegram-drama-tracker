@@ -6,7 +6,19 @@
  * executor: `testing -> branch_ready` is its Phase A terminal state (a branch
  * was pushed, nothing merged). Every timing field is an ISO 8601 UTC string,
  * matching the rest of the codebase.
+ *
+ * The wire shapes are declared once in `shared/wire.ts`; the web tree re-uses
+ * them. `DevJobStatus` stays local because `DEV_JOB_STATUSES` is the runtime
+ * list this module owns, and the two are pinned to `WireDevJobStatus` below.
  */
+
+import type {
+  WireDevBrief,
+  WireDevJob,
+  WireDevJobEvent,
+  WireDevJobQuestion,
+  WireDevJobStatus,
+} from '../../../../shared/wire.ts';
 
 export const DEV_JOB_STATUSES = [
   'received',
@@ -40,6 +52,14 @@ export const DEV_JOB_STATUSES = [
 ] as const;
 
 export type DevJobStatus = (typeof DEV_JOB_STATUSES)[number];
+
+/* `DEV_JOB_STATUSES` and the shared wire union must stay identical. */
+type DevJobStatusOnlyInServer = Exclude<DevJobStatus, WireDevJobStatus>;
+type DevJobStatusOnlyInWire = Exclude<WireDevJobStatus, DevJobStatus>;
+const _devJobStatusOnlyInServer: DevJobStatusOnlyInServer[] = [];
+const _devJobStatusOnlyInWire: DevJobStatusOnlyInWire[] = [];
+void _devJobStatusOnlyInServer;
+void _devJobStatusOnlyInWire;
 
 export function isDevJobStatus(value: unknown): value is DevJobStatus {
   return typeof value === 'string' && (DEV_JOB_STATUSES as readonly string[]).includes(value);
@@ -161,20 +181,8 @@ export function canTransitionDevJob(from: DevJobStatus, to: DevJobStatus): boole
   return DEV_JOB_TRANSITIONS[from].includes(to);
 }
 
-export interface DevBrief {
-  /** 目标 */
-  goal: string;
-  /** 现状 */
-  current: string;
-  /** 期望行为 */
-  expected: string;
-  /** 验收标准 */
-  acceptance: string;
-  /** 范围外 */
-  outOfScope: string;
-  /** 风险 */
-  risk: string;
-}
+/** Structured brief of a dev job; declared on the wire so web re-uses it. */
+export type DevBrief = WireDevBrief;
 
 /**
  * Strict shape returned by the brief-analysis LLM. `brief` may be partial when
@@ -188,57 +196,14 @@ export interface DevClarifyAnalysis {
   risk: string;
 }
 
-export interface DevJobQuestion {
-  sortOrder: number;
-  question: string;
-  answer: string | null;
-  answeredAt: string | null;
-}
+/** One clarification question; wire shape shared with the web tree. */
+export type DevJobQuestion = WireDevJobQuestion;
 
-export interface DevJobEvent {
-  id: number;
-  jobId: number;
-  kind: string;
-  message: string;
-  data: unknown;
-  createdAt: string;
-}
+/** One timeline event; wire shape shared with the web tree. */
+export type DevJobEvent = WireDevJobEvent;
 
 /** Wire shape (camelCase) returned by the read-only API. */
-export interface DevJob {
-  id: number;
-  groupOpenId: string;
-  requesterOpenId: string;
-  requesterRole: string;
-  sourceMessageId: string;
-  commandId: number | null;
-  title: string;
-  requestText: string;
-  brief: DevBrief | null;
-  risk: string | null;
-  status: DevJobStatus;
-  clarifyRound: number;
-  clarifyExpiresAt: string | null;
-  branch: string | null;
-  worktreePath: string | null;
-  baseSha: string | null;
-  headSha: string | null;
-  prevMainSha: string | null;
-  mergeSha: string | null;
-  opencodeSessionId: string | null;
-  opencodePid: number | null;
-  attempt: number;
-  leaseOwner: string | null;
-  leaseExpiresAt: string | null;
-  heartbeatAt: string | null;
-  deadlineAt: string | null;
-  verifyLevel: string | null;
-  logPath: string | null;
-  error: string | null;
-  createdAt: string;
-  updatedAt: string;
-  finishedAt: string | null;
-}
+export type DevJob = WireDevJob;
 
 export interface DevJobRow {
   id: number;

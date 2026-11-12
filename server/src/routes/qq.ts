@@ -16,6 +16,7 @@
  */
 
 import type { FastifyInstance } from 'fastify';
+import type { WireQqCommand, WireQqReply } from '../../../shared/wire.ts';
 import { all, get } from '../db/index.ts';
 import { recordEvent } from '../events.ts';
 import { errors } from '../lib/errors.ts';
@@ -163,7 +164,7 @@ function groupDto(row: GroupRow): Record<string, unknown> {
   };
 }
 
-function replyDto(row: ReplyRow): Record<string, unknown> {
+function replyDto(row: ReplyRow): WireQqReply {
   return {
     id: row.id,
     commandId: row.command_id,
@@ -187,13 +188,13 @@ function groupRows(): GroupRow[] {
 function commandDto(
   row: CommandRow,
   groupTitles: Map<string, string | null>,
-  replies: Record<string, unknown>[],
+  replies: WireQqReply[],
   taskIds: number[],
   pending: PendingQuestion | null,
-): Record<string, unknown> {
+): WireQqCommand {
   const successful = replies.filter((reply) => reply.ok === true);
   const lastReply = successful.length > 0 ? successful[successful.length - 1] : undefined;
-  const result = (lastReply?.text as string | undefined) ?? row.error ?? null;
+  const result = lastReply?.text ?? row.error ?? null;
   return {
     id: row.id,
     commandId: row.id,
@@ -670,7 +671,7 @@ export function register(app: FastifyInstance): void {
           ...commandIds,
         )
       : [];
-    const repliesByCommand = new Map<number, Record<string, unknown>[]>();
+    const repliesByCommand = new Map<number, WireQqReply[]>();
     for (const reply of replyRows) {
       const list = repliesByCommand.get(reply.command_id) ?? [];
       list.push({ ...replyDto(reply), kind: replyKind(reply) });
