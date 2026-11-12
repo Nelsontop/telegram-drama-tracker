@@ -2181,3 +2181,31 @@ remote + 临时 SQLite；健康服务器读取 repo `health.json` 与 `git rev-p
 与改前同形；补索引需要迁移，本轮冻结）；`scheduler` 的自动换源调用点只有单测守护，
 没有 `checkAndSwitchLaggingSource` 端到端用例；`test/40/68/70` 的缺口断言口径由「策略过滤后」
 改为「原始缺口」（策略过滤仍由 `test/59/37/51` 守护）。
+
+## 2026-11-12 修复失败基线（受控 e2e 3/9 → 9/9；时间敏感断言）
+
+**e2e 基线**：`node scripts/e2e-controlled.mjs` 曾只过 3/9（VS03 的 `matchedEpisodes` 为空、
+VS04/06/07 拿不到候选、VS05 30s 超时、VS09 恢复实例库存为空）。
+根因不是匹配逻辑，而是**测试基座**：`prepareMockTelegram()` 生成的是 2–4 KB 玩具 MP4，
+产品默认下载下限是 500 MiB（`settings.minDownloadSizeMb`，`settings.ts` 默认值未改）。
+`match-context` 把预览与扫描统一后，预览也开始应用该下限，7 条候选全部
+`excluded`（`reason: 文件体积 0 MiB 小于最小下载限制 500 MiB`），下游切片连锁失败。
+
+修法：VS01 把该实例的 `minDownloadSizeMb` 设为 0 并断言（`scripts/e2e-controlled.mjs`，+17 行），
+fixture 不必伪造大文件；匹配与排除规则一行未改——`m1080` 诱饵仍按排除词 `#1080` 被判
+`excluded`，7 集 `matched`。
+
+验证（`e8d0731`，隔离 worktree）：`e2e 9/9`，断言 34/26/20/19/12/27/22/10/51 全过，
+`tsc` exit 0；DB 只读断言 `candidates matched=7 excluded=1`。证据
+`artifacts/lead-acceptance/fix-e2e-floor-20261112-103656/`、`artifacts/lead-acceptance/verify-e2e-e8d0731/`。
+
+**时间敏感断言**（`d94187a`）：三条在并行负载下会假失败，已改成确定性等待，断言数不变：
+
+| 用例 | 原形态 | 现形态 |
+| --- | --- | --- |
+| `test/89` 配额冷却 | `quotaCooldownMs=20` + `sleep(40)` | 冷却 1s + 有界轮询 `activeCooldownRemaining()===0` |
+| `test/15` 元数据挂起 | `elapsed < 3000`（实为吞吐量） | `elapsed < 15000` + 与负载无关的「元数据任务仍挂起时 watch 已返回」 |
+| `test/32` P3-01..06 最终回复 | `waitFor(5000)` | 30s（P3-01 60s）；定时器时序断言保持原值 |
+
+验证：三个文件各连跑 5 次 0 失败；8 进程加压 8/8 exit=0、135 tests 全过。
+证据 `artifacts/lead-acceptance/fix-flaky-20261112-104744/`。
