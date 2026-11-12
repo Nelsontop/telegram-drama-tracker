@@ -2209,3 +2209,37 @@ fixture 不必伪造大文件；匹配与排除规则一行未改——`m1080` �
 
 验证：三个文件各连跑 5 次 0 失败；8 进程加压 8/8 exit=0、135 tests 全过。
 证据 `artifacts/lead-acceptance/fix-flaky-20261112-104744/`。
+
+## 2026-11-12 扫描头部守卫（H1：最新页校验与自愈）
+
+**现象**：`luolimeimei` 的《后会友期》20261112 上/下已发布却无候选、无任务。只读诊断证明
+生产页面 `getHistory({offsetId:0})` 的头部冻结在 mid 20174（11-11 15:57Z），服务端
+`messages.getPeerDialogs.top_message` 已是 20191；同一 profile 复制件新起客户端立刻读到 20191。
+账号权限（无 `left/kicked`、`participants 83933`）、匹配规则与任务链路均正常。根因是
+**最新页读取信任 Web K 客户端本地视图**，陈旧页被当成成功返回，`health=healthy`。
+
+契约与实现：`docs/implementation/scan-head-guard-plan.md`。
+
+- `adapters/playwright/web-state.ts` 新增 `readPeerHeadInPage`：`messages.getPeerDialogs` 读
+  服务端 `top_message/pts`；任何能力缺失/超时/形状不认识都折叠成 `ok:false`，不抛。
+- `adapters/playwright/head-guard.ts` 纯判定 `decideHeadAction`：服务端未知→保持旧行为；
+  本地未知→重载；本地≥服务端→正常；落后→重载；冷却内仍落后→失败。
+- `adapters/playwright.ts`：仅 `offsetId===0` 校验；落后时重载→等登录界面→清频道缓存→
+  重新解析 peer→重读一次；仍落后/冷却内/有下载在飞 → `AdapterError('stale_history')`，
+  文案含频道与本地/服务端 mid。每频道 5 分钟最多重载一次。
+- **实现期修正**：页面 history mid 带 `2^32` 命名空间（实测 `4294987487.0001` = 20191），
+  比较前归一；`ScanPage.messageKey`/`nextCursor`/候选幂等键仍用原编码。
+
+验收（`artifacts/lead-acceptance/h1-head-guard-20261112-195859/`）：
+
+| 项 | 结果 |
+| --- | --- |
+| `test/95`（18 例）+ `16/10/41/93` | 66 pass / 0 fail |
+| `tsc -p tsconfig.json --noEmit` | exit 0 |
+| 真实页面冒烟（profile 副本，只读） | 本地 20191 / 服务端 20191 → `ok/in_sync`，未误报 |
+| 范围 | 仅适配层 3 文件 + 纯函数 + 测试 + 契约文档；无 wire/DTO/schema/前端改动 |
+
+已知缺口（验收记为 non-blocking）：适配器无 scan 互斥，重载与并发扫描仍可能交错；
+`stale_history` 失败不会把 `sources.health` 降级（只落 warning 事件与调度重试）；
+旧 Web 构建无 `messages.getPeerDialogs` 时守卫静默失效；冷却窗口内的瞬时 lag 会失败一轮；
+mid 归一依赖本构建的 `2^32` 命名空间假设。
