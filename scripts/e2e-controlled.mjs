@@ -688,6 +688,23 @@ async function sliceVS01(rec, h) {
     { dependency: true },
   );
 
+  // Controlled fixtures are KB-scale MP4s (`prepareMockTelegram`: 2048 + n*256
+  // bytes) while the product default download floor is 500 MiB. The floor is a
+  // user setting, so the test base lowers it for this instance instead of
+  // inflating every fixture; matching semantics themselves stay untouched.
+  const floored = await expectStatus(
+    rec,
+    await h.api.put('/api/settings', { minDownloadSizeMb: 0 }),
+    200,
+    'PUT /api/settings（体积下限）',
+    { dependency: true },
+  );
+  rec.assert(
+    '受控 e2e 体积下限为 0（fixture 为 KB 级 MP4）',
+    floored.minDownloadSizeMb === 0,
+    floored.minDownloadSizeMb,
+  );
+
   // Production-mode SPA: the built frontend must be served from public/ by the
   // same server, with history fallback for client routes.
   const homePage = await h.api.get('/');
