@@ -64,7 +64,13 @@ import {
   type ScanResult,
   type StartDownloadResult,
 } from './playwright/web-state.ts';
-import { HEAD_RELOAD_COOLDOWN_MS, decideHeadAction } from './playwright/head-guard.ts';
+import {
+  HEAD_GUARD_EVENT_INTERVAL_MS,
+  HEAD_RELOAD_COOLDOWN_MS,
+  decideHeadAction,
+  throttleHeadGuardEvent,
+  type HeadGuardEventAction,
+} from './playwright/head-guard.ts';
 
 /**
  * Playwright driver for the official Telegram Web K inside a dedicated Linux
@@ -340,6 +346,10 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
   private readonly channelCache = new Map<string, CachedChannel>();
   /** 每频道最近一次「头部落后重载页面」的时间戳（ms），共用 5 分钟冷却。 */
   private readonly headReloadAt = new Map<string, number>();
+  /** 每「频道 + 动作」最近一次头部守卫事件的记录时间（ms），用于事件节流。 */
+  private readonly headGuardEventAt = new Map<string, number>();
+  /** 每「频道 + 动作」在节流窗口内被压掉的事件次数，下一次记录时带出。 */
+  private readonly headGuardSuppressed = new Map<string, number>();
   private activeDownload = false;
 
   constructor(config: AppConfig) {
@@ -467,6 +477,8 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     this.messageMeta.clear();
     this.channelCache.clear();
     this.headReloadAt.clear();
+    this.headGuardEventAt.clear();
+    this.headGuardSuppressed.clear();
     this.setState('disconnected', null);
     return this.toStatus();
   }
@@ -491,6 +503,8 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     this.messageMeta.clear();
     this.channelCache.clear();
     this.headReloadAt.clear();
+    this.headGuardEventAt.clear();
+    this.headGuardSuppressed.clear();
     this.setState('disconnected', null);
   }
 
@@ -831,7 +845,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
             HEAD_RELOAD_COOLDOWN_MS / 60_000,
           )} 分钟（冷却中）`;
       const message = `${reason}，本轮扫描拒绝把旧页当成成功`;
-      this.recordHeadGuardEvent('warning', channelKey, message, {
+      this.recordHeadGuardEvent('warning', channelKey, 'fail', message, {
         channelKey,
         localHead,
         serverHead,
@@ -846,6 +860,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     this.recordHeadGuardEvent(
       'warning',
       channelKey,
+      'reload',
       `来源「${channelKey}」最新页落后（${detail}），已重载页面后重读`,
       { channelKey, localHead, serverHead, action: 'reload', reason: decision.reason },
     );
@@ -876,7 +891,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     const message =
       `来源「${channelKey}」最新页落后（${detail}），重载后仍落后（${afterDetail}），` +
       '本轮扫描拒绝把旧页当成成功';
-    this.recordHeadGuardEvent('warning', channelKey, message, {
+    this.recordHeadGuardEvent('warning', channelKey, 'reload_still_behind', message, {
       channelKey,
       localHead,
       serverHead,
@@ -930,22 +945,49 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     return cached?.info.channelKey ?? trimmed;
   }
 
-  /** 头部事件审计失败不影响扫描判定，且文案/数据不含路径与密钥。 */
+  /**
+   * 头部守卫事件审计：按「频道归一 key + 动作」按窗口节流，只影响记录，不影响判定。
+   * 审计失败不影响扫描判定，且文案/数据不含路径与密钥。
+   */
   private recordHeadGuardEvent(
     severity: 'warning',
     channelKey: string,
+    action: HeadGuardEventAction,
     message: string,
     data: Record<string, unknown>,
   ): void {
     try {
+      const eventKey = `${this.headCooldownKey(channelKey)}:${action}`;
+      const now = Date.now();
+      const suppressed = this.headGuardSuppressed.get(eventKey) ?? 0;
+      const decision = throttleHeadGuardEvent({
+        lastEmittedAt: this.headGuardEventAt.get(eventKey) ?? null,
+        suppressed,
+        now,
+        intervalMs: HEAD_GUARD_EVENT_INTERVAL_MS,
+      });
+      if (!decision.emit) {
+        this.headGuardSuppressed.set(eventKey, suppressed + 1);
+        return;
+      }
+
+      const fullMessage =
+        decision.suppressedToReport > 0
+          ? `${message}（另有 ${decision.suppressedToReport} 次同类事件因节流未记录）`
+          : message;
       recordEvent({
         severity,
         category: 'adapter',
         refType: 'channel',
         refId: channelKey,
-        message,
-        data,
+        message: fullMessage,
+        data:
+          decision.suppressedToReport > 0
+            ? { ...data, suppressed: decision.suppressedToReport }
+            : data,
       });
+      this.headGuardEventAt.set(eventKey, now);
+      this.headGuardSuppressed.delete(eventKey);
     } catch {
       /* 事件审计是尽力而为 */
     }
