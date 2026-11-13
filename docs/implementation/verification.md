@@ -2243,3 +2243,33 @@ fixture 不必伪造大文件；匹配与排除规则一行未改——`m1080` �
 `stale_history` 失败不会把 `sources.health` 降级（只落 warning 事件与调度重试）；
 旧 Web 构建无 `messages.getPeerDialogs` 时守卫静默失效；冷却窗口内的瞬时 lag 会失败一轮；
 mid 归一依赖本构建的 `2^32` 命名空间假设。
+
+## 2026-11-13 下载期超时归因（H2：超时→可重试，web_changed 保留原文）
+
+**现象**：《后会友期》20261112 期下 seg1（task #129）在 19.99 MB / 2.35 GB 处失败，
+状态 `needs_review(web_changed)`、不自动重试。只读核查：尝试耗时 106s，`ended_at − 65s`
+恰为下载流读取超时阈值；同期 7.15 GB 期上合并作业在跑（12:02:29–12:07:33Z），页面 evaluate
+被拖住；`web_changed` 分支又把原始错误替换成固定文案，库里无法定位阶段与超时数字。
+
+契约：`docs/implementation/download-timeout-classification-plan.md`。
+
+- `adapters/playwright.ts`：新增 `withAdapterTimeout(..., code='web_changed')`；启动下载（30s）
+  与读取下载流（idle+5s）显式传 `'network'`；`classifyAdapterFailure` 对 `phase='download'`
+  的超时归 `network`，扫描/搜索/页面结构仍是 `web_changed`。
+- `services/download.ts`：`web_changed` 仍 `kind:'review'`（不自动重试），文案改为
+  `网页适配待更新，任务需要人工核对（<原始错误>）`。
+- 未改：`SCAN_RETRYABLE_REVIEW_CODES`（仍 `['media_invalid']`）、网络重试预算、状态机、DTO/wire/schema/前端。
+
+验收（`artifacts/lead-acceptance/h2-download-timeout-20261113-1120/`）：
+
+| 项 | 结果 |
+| --- | --- |
+| `test/96` + `69/10/16/95` | 61 pass / 0 fail |
+| 验收方附加 `41`/`78` | 27 pass / 0 fail |
+| `tsc -p tsconfig.json --noEmit` | exit 0 |
+| 真实 `download()` 驱动（验收方只读脚本） | 读流卡 20s / 启动卡 30s → 均 `AdapterError('network')`；scan/page/search/status → `web_changed` |
+| 历史数据 | `task_attempts#230` 仍是 `web_changed` 与旧固定文案，未被改写 |
+
+已知缺口：无法复现真实 65s 卡顿；网络重试预算（50 次）耗尽仍会 `failed`；
+结构性挂起也会先按网络重试，最终由预算兜底；两个调用点的 `'network'` 接线由验收脚本
+验证，未并入 `test/96`（该 seam 的超时阈值为真实 30s/65s，不适合日常测试）。
