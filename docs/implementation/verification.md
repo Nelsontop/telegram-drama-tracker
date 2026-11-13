@@ -2273,3 +2273,58 @@ mid 归一依赖本构建的 `2^32` 命名空间假设。
 已知缺口：无法复现真实 65s 卡顿；网络重试预算（50 次）耗尽仍会 `failed`；
 结构性挂起也会先按网络重试，最终由预算兜底；两个调用点的 `'network'` 接线由验收脚本
 验证，未并入 `test/96`（该 seam 的超时阈值为真实 30s/65s，不适合日常测试）。
+
+## 2026-11-13 媒体车道（H3：merge 与 download 不再并行抢 IO）
+
+契约：`docs/implementation/media-lane-plan.md`。
+
+事故里期上 7.15 GB 合并与期下 seg1 下载在 12 ms 内先后启动，下载流 65s 无响应。
+H2 让这个超时可重试；H3 消除争用本身：
+
+- 新增 `services/media-lane.ts`：进程内单飞，`owner: 'download' | 'merge' | null` +
+  `mergeRequested`；错误 lane 的 release 不清别人 owner。
+- `download.ts::claimAndProcessOne`：拿不到车道直接返回 `null`（不认领），`finally` 释放。
+- `media-merge.ts::runMergeTick`：tick 入口 `clearMergeRequest()`；有 due job 且抢不到车道时
+  返回 `busy`（不 mark running、不耗 attempts、不写事件）；抢到后 `try/finally` 释放。
+  `MediaMergeOutcome` 追加 `'busy'`。
+- 公平性：merge 抢不到会登记 `mergeRequested` 挡住新下载，当前下载结束后合并进场；
+  无 due 活时撤销登记，下载不会永久饥饿。
+
+验收（`artifacts/lead-acceptance/h3-media-lane-20261113-145539/`）：
+
+| 项 | 结果 |
+| --- | --- |
+| `test/97`(8) + `70/69/93` | 42 pass / 0 fail |
+| 验收方附加 `04/96/79` | 29 pass / 0 fail |
+| `tsc --noEmit` | exit 0 |
+| 真实 `runTickOnce` 时序（验收脚本） | pass1 下载在飞→busy；pass2 merge done、任务仍 queued；pass3 下载认领，交替无饥饿 |
+| 占道期副作用 | 任务 `queued/attempts=0/无 lease/0 attempt 行`；job `pending/attempts=0/0 条媒体事件` |
+
+已知缺口：未做真实 1s 节奏长跑与 GB 级合并实测（ffmpeg 只用 1s 片段）；单进程假设
+（跨进程靠现有进程锁）；车道无看门狗；`claimAndProcessOne` 的 `null` 不区分「队列空」与「车道忙」。
+
+## 2026-11-13 头部守卫事件节流（H4）
+
+契约：`docs/implementation/head-guard-event-throttle-plan.md`。
+
+H1 的守卫事件每次落后都写一条，同频道 6 个订阅每小时各扫一次会刷屏。H4 只节流「记录」：
+
+- `head-guard.ts` 新增 `throttleHeadGuardEvent({lastEmittedAt, suppressed, now, intervalMs})`
+  与 `HEAD_GUARD_EVENT_INTERVAL_MS = 10 分钟`。
+- 适配器按「归一频道 + action」维护 `headGuardEventAt` / `headGuardSuppressed`；
+  窗口内 `emit=false` 只累加 suppressed，窗口到期的事件附「另有 N 次同类事件因节流未记录」
+  （不带时间范围，被压次数可能横跨多个窗口）；`disconnect`/`shutdown` 清表。
+- 落后判定、重载冷却、`stale_history` 抛错次数、错误码一律不变。
+
+验收（`artifacts/lead-acceptance/h4-head-guard-events-20261113-144947/`）：
+
+| 项 | 结果 |
+| --- | --- |
+| `test/98`(9) + `95` | 27 pass / 0 fail（文案修复后复跑） |
+| `tsc --noEmit` | exit 0 |
+| 验收方独立探针 | 12/12：同频道同动作 3 次 stale → 1 条事件且抛错 3 次；窗口外补 suppressed；两频道互不压制 |
+| 节流键 | 真实 reload 路径实测不分叉（依赖页面 canonical 稳定） |
+
+已知缺口：跨小时的 suppressed 累计没有真实节奏观察（由注入时间覆盖）；若页面 canonical
+在重载后变化，节流键可能分叉（低概率）；`test/95` 的重载路径首次仍产生
+`reload` + `reload_still_behind` 两条事件（不同 action，符合定稿）。
