@@ -40,6 +40,12 @@ import {
 import { segmentMaps, unitComplete, unitKey, type SegmentMaps } from './units.ts';
 import { usableCandidates } from './candidates.ts';
 import { isMaintenanceActive } from './task-queue.ts';
+import {
+  clearMergeRequest,
+  releaseMediaLane,
+  requestMergeLane,
+  tryAcquireMediaLane,
+} from './media-lane.ts';
 
 const RUNNING_STALE_MS = 30 * 60 * 1000;
 const RETRY_BACKOFF_MS = [10 * 60 * 1000, 60 * 60 * 1000, 6 * 60 * 60 * 1000];
@@ -52,6 +58,7 @@ export type MediaMergeOutcome =
   | 'disabled'
   | 'maintenance'
   | 'idle'
+  | 'busy'
   | 'merged'
   | 'adopted'
   | 'cleaned'
@@ -1086,6 +1093,9 @@ async function cleanupCoveredUnit(
 export async function runMergeTick(options: { now?: Date } = {}): Promise<MediaMergeTickResult> {
   if (!mergeEnabled()) return { processed: false, outcome: 'disabled' };
   if (isMaintenanceActive()) return { processed: false, outcome: 'maintenance' };
+  // 每次 tick 先撤销上一轮的进场请求；只有本 tick 确实找到 due 作业又抢不到
+  // 车道时才重新置位，避免没有待合并工作时下载被永久挡住。
+  clearMergeRequest();
 
   const now = options.now ?? new Date();
   const nowMs = now.getTime();
@@ -1160,8 +1170,15 @@ export async function runMergeTick(options: { now?: Date } = {}): Promise<MediaM
     const job = selectDueJob(unit.episode_id, unit.drama_id, hasWork, nowMs);
     if (!job) continue;
 
-    markJobRunning(unit.episode_id);
+    // 媒体车道（docs/implementation/media-lane-plan.md §3.2）：下载正在跑就
+    // 不动这个作业——不标 running、不消耗 attempts、不写事件，只记录进场请求
+    // 让后续 download claim 让路；合并 tick 每 1s 重试。
+    if (!tryAcquireMediaLane('merge')) {
+      requestMergeLane();
+      return { processed: false, outcome: 'busy' };
+    }
     try {
+      markJobRunning(unit.episode_id);
       // D3: the merge/DB write succeeded but the process died before deleting
       // the covered segment rows. Cleanup-only tick, no ffmpeg.
       if (mergedRow && appendRows.length === 0) {
@@ -1195,6 +1212,8 @@ export async function runMergeTick(options: { now?: Date } = {}): Promise<MediaM
         },
       });
       return { processed: true, outcome: 'failed', episodeId: unit.episode_id, error: message };
+    } finally {
+      releaseMediaLane('merge');
     }
   }
 

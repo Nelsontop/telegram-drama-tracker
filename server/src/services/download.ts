@@ -15,6 +15,7 @@ import {
 } from './archive.ts';
 import * as queue from './task-queue.ts';
 import type { TaskAttemptRow, TaskRow } from './task-queue.ts';
+import { releaseMediaLane, tryAcquireMediaLane } from './media-lane.ts';
 
 /**
  * Download worker: one persistent task → staged file → verification → archive.
@@ -384,16 +385,25 @@ export function classifyDownloadError(error: unknown): FailureDisposition {
 
 /**
  * Claim and fully process at most one task. Returns null when the queue is idle.
+ *
+ * 媒体车道（docs/implementation/media-lane-plan.md §3.1）：同一个时刻只跑一条
+ * 重媒体作业。抢不到车道就本轮不认领（返回 `null`），worker 语义不变，下一次
+ * tick 再来；车道的释放放在 `finally`，认领失败/处理抛错都不会泄漏占用。
  */
 export async function claimAndProcessOne(
   options: ProcessOptions,
 ): Promise<ProcessSummary | null> {
   const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
   const now = options.now ?? (() => new Date());
-  const task = queue.claimNextTask(options.owner, leaseMs, now());
-  if (!task) return null;
-  await processTask(task, options);
-  return { taskId: task.id, finalState: currentTaskRow(task.id)?.state ?? null };
+  if (!tryAcquireMediaLane('download')) return null;
+  try {
+    const task = queue.claimNextTask(options.owner, leaseMs, now());
+    if (!task) return null;
+    await processTask(task, options);
+    return { taskId: task.id, finalState: currentTaskRow(task.id)?.state ?? null };
+  } finally {
+    releaseMediaLane('download');
+  }
 }
 
 /**
