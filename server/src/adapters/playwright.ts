@@ -8,6 +8,7 @@ import { recordEvent } from '../events.ts';
 import { nowIso, sleep } from '../lib/util.ts';
 import {
   AdapterError,
+  type AdapterErrorCode,
   type AdapterMode,
   type AttachmentInfo,
   type ChannelInfo,
@@ -211,6 +212,105 @@ function kindLabel(kind: string): string {
   if (kind === 'chat') return '群组';
   if (kind === 'channel') return '频道';
   return `未知类型（${kind}）`;
+}
+
+/**
+ * 给页面 evaluate 套一层硬超时。
+ *
+ * 超时码默认 `web_changed`：页面结构/能力探测超时通常意味着构建变更，需要人工核对。
+ * 下载链路显式传 `network`：大文件下载在合并/校验等重 IO 期间会短暂不产字节，
+ * 按可重试的网络错误处理，避免把资源钉死在 `needs_review`。
+ */
+export async function withAdapterTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  message: string,
+  code: AdapterErrorCode = 'web_changed',
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new AdapterError(code, message)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * 把页面/浏览器抛出的原生错误归一成 AdapterError。
+ *
+ * 超时按阶段区分：`navigation`/`connect`/`download` 是网络/IO 抖动，
+ * 归 `network` 走重试预算；其它阶段（`page`/`scan`/`search`/`status`）超时
+ * 更可能是页面结构或能力不匹配，仍归 `web_changed`。
+ */
+export function classifyAdapterFailure(error: unknown, phase: string): AdapterError {
+  if (error instanceof AdapterError) return error;
+  const message = errorMessage(error);
+
+  const flood = /FLOOD_WAIT_(\d+)/i.exec(message);
+  if (flood) {
+    const seconds = Number.parseInt(flood[1]!, 10);
+    return new AdapterError('flood_wait', `Telegram 限流，需等待 ${seconds} 秒`, seconds);
+  }
+  if (
+    /AUTH_KEY_UNREGISTERED|AUTH_KEY_INVALID|SESSION_REVOKED|SESSION_EXPIRED|USER_DEACTIVATED|AUTH_RESTART/i.test(
+      message,
+    )
+  ) {
+    return new AdapterError('unauthorized', 'Telegram 登录状态已失效，请重新扫码授权');
+  }
+  if (
+    /Target page, context or browser has been closed|Target closed|Browser has been closed|browser has disconnected|Protocol error/i.test(
+      message,
+    )
+  ) {
+    return new AdapterError(
+      'network',
+      '浏览器会话已关闭或页面已崩溃，请重新连接 Telegram Web',
+    );
+  }
+  if (
+    /ProcessSingleton|SingletonLock|cannot open user data directory|profile.*(?:already|in) use/i.test(
+      message,
+    )
+  ) {
+    return new AdapterError(
+      'unsupported',
+      `Chromium profile 目录正被其它进程占用或残留单实例锁：${truncate(message)}。` +
+        '请确认没有其它 Chromium 使用同一 profile 后清理残留锁再重试。',
+    );
+  }
+  if (
+    /ENOENT|ENOEXEC|Executable doesn't exist|Failed to launch|browserType\.launch|spawn .* ENOENT/i.test(
+      message,
+    )
+  ) {
+    return new AdapterError(
+      'unsupported',
+      `无法启动 Chromium：${truncate(message)}。请检查 CHROMIUM_EXECUTABLE 与容器内浏览器依赖。`,
+    );
+  }
+  if (
+    /net::ERR_|NS_ERROR_|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|socket hang up/i.test(
+      message,
+    )
+  ) {
+    return new AdapterError('network', `访问 Telegram Web 的网络请求失败：${truncate(message)}`);
+  }
+  if (/Timeout .* exceeded|timed out|Timeout of \d+ms|超时/i.test(message)) {
+    if (phase === 'navigation' || phase === 'connect') {
+      return new AdapterError('network', `访问 Telegram Web 超时：${truncate(message)}`);
+    }
+    if (phase === 'download') {
+      return new AdapterError('network', `下载阶段等待页面响应超时：${truncate(message)}`);
+    }
+    return new AdapterError('web_changed', `等待页面结构超时（${phase}）：${truncate(message)}`);
+  }
+  return new AdapterError('unknown', `Telegram Web 适配器操作失败（${phase}）：${truncate(message)}`);
 }
 
 export class PlaywrightTelegramAdapter implements WebAdapter {
@@ -1064,6 +1164,8 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
           }),
           30_000,
           '启动浏览器下载超时',
+          // 下载期超时是可重试的网络/IO 抖动，不按页面结构变更处理。
+          'network',
         );
       } catch (error) {
         throw this.classify(error, 'download');
@@ -1146,6 +1248,8 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
             page.evaluate(readDownloadBatchInPage, { idleTimeoutMs: idleMs }),
             idleMs + 5_000,
             '读取浏览器下载流超时',
+            // 大文件读取在重 IO 期间会短暂不产字节：归网络重试，不进人工核对。
+            'network',
           );
         } catch (error) {
           throw this.classify(error, 'download');
@@ -1541,81 +1645,17 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     return `webk-${createHash('sha256').update(seed).digest('hex').slice(0, 16)}`;
   }
 
-  private async withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      return await Promise.race([
-        promise,
-        new Promise<never>((_resolve, reject) => {
-          timer = setTimeout(() => reject(new AdapterError('web_changed', message)), timeoutMs);
-        }),
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
+  private async withTimeout<T>(
+    promise: Promise<T>,
+    timeoutMs: number,
+    message: string,
+    code: AdapterErrorCode = 'web_changed',
+  ): Promise<T> {
+    return withAdapterTimeout(promise, timeoutMs, message, code);
   }
 
   private classify(error: unknown, phase: string): AdapterError {
-    if (error instanceof AdapterError) return error;
-    const message = errorMessage(error);
-
-    const flood = /FLOOD_WAIT_(\d+)/i.exec(message);
-    if (flood) {
-      const seconds = Number.parseInt(flood[1]!, 10);
-      return new AdapterError('flood_wait', `Telegram 限流，需等待 ${seconds} 秒`, seconds);
-    }
-    if (
-      /AUTH_KEY_UNREGISTERED|AUTH_KEY_INVALID|SESSION_REVOKED|SESSION_EXPIRED|USER_DEACTIVATED|AUTH_RESTART/i.test(
-        message,
-      )
-    ) {
-      return new AdapterError('unauthorized', 'Telegram 登录状态已失效，请重新扫码授权');
-    }
-    if (
-      /Target page, context or browser has been closed|Target closed|Browser has been closed|browser has disconnected|Protocol error/i.test(
-        message,
-      )
-    ) {
-      return new AdapterError(
-        'network',
-        '浏览器会话已关闭或页面已崩溃，请重新连接 Telegram Web',
-      );
-    }
-    if (
-      /ProcessSingleton|SingletonLock|cannot open user data directory|profile.*(?:already|in) use/i.test(
-        message,
-      )
-    ) {
-      return new AdapterError(
-        'unsupported',
-        `Chromium profile 目录正被其它进程占用或残留单实例锁：${truncate(message)}。` +
-          '请确认没有其它 Chromium 使用同一 profile 后清理残留锁再重试。',
-      );
-    }
-    if (
-      /ENOENT|ENOEXEC|Executable doesn't exist|Failed to launch|browserType\.launch|spawn .* ENOENT/i.test(
-        message,
-      )
-    ) {
-      return new AdapterError(
-        'unsupported',
-        `无法启动 Chromium：${truncate(message)}。请检查 CHROMIUM_EXECUTABLE 与容器内浏览器依赖。`,
-      );
-    }
-    if (
-      /net::ERR_|NS_ERROR_|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|socket hang up/i.test(
-        message,
-      )
-    ) {
-      return new AdapterError('network', `访问 Telegram Web 的网络请求失败：${truncate(message)}`);
-    }
-    if (/Timeout .* exceeded|timed out|Timeout of \d+ms|超时/i.test(message)) {
-      if (phase === 'navigation' || phase === 'connect') {
-        return new AdapterError('network', `访问 Telegram Web 超时：${truncate(message)}`);
-      }
-      return new AdapterError('web_changed', `等待页面结构超时（${phase}）：${truncate(message)}`);
-    }
-    return new AdapterError('unknown', `Telegram Web 适配器操作失败（${phase}）：${truncate(message)}`);
+    return classifyAdapterFailure(error, phase);
   }
 
   private mapPageFailure(failure: PageFailure, options: { context: string }): AdapterError {

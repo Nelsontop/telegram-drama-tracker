@@ -368,7 +368,13 @@ export function classifyDownloadError(error: unknown): FailureDisposition {
         // the fixed text made production 0-byte failures undiagnosable.
         return { kind: 'fatal', code: 'attachment_unavailable', message };
       case 'web_changed':
-        return { kind: 'review', code: 'web_changed', message: '网页适配待更新，任务需要人工核对' };
+        // 页面结构/能力不匹配仍是人工核对项（不自动重试），但必须保留原始
+        // 阶段与超时信息；只写固定文案会让线上失败无从定位。
+        return {
+          kind: 'review',
+          code: 'web_changed',
+          message: `网页适配待更新，任务需要人工核对（${message}）`,
+        };
       default:
         return { kind: 'retry', code: error.code, message };
     }
