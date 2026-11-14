@@ -249,9 +249,12 @@ export async function withAdapterTimeout<T>(
 /**
  * 把页面/浏览器抛出的原生错误归一成 AdapterError。
  *
- * 超时按阶段区分：`navigation`/`connect`/`download` 是网络/IO 抖动，
- * 归 `network` 走重试预算；其它阶段（`page`/`scan`/`search`/`status`）超时
- * 更可能是页面结构或能力不匹配，仍归 `web_changed`。
+ * 超时按阶段区分：`navigation`/`connect`/`download`/`scan` 是网络/IO/页面繁忙抖动，
+ * 归 `network` 走重试预算；其它阶段（`page`/`search`/`status`）超时更可能是
+ * 页面结构或能力不匹配，仍归 `web_changed`。
+ *
+ * 扫描期归网络：2026-11-13 08:08–08:12Z source 3 连续三次「读取频道消息超时」，
+ * 一分钟内重试即成功；按 `web_changed` 记录会被读成「页面改版」，与事实不符。
  */
 export function classifyAdapterFailure(error: unknown, phase: string): AdapterError {
   if (error instanceof AdapterError) return error;
@@ -313,6 +316,10 @@ export function classifyAdapterFailure(error: unknown, phase: string): AdapterEr
     }
     if (phase === 'download') {
       return new AdapterError('network', `下载阶段等待页面响应超时：${truncate(message)}`);
+    }
+    if (phase === 'scan') {
+      // 扫描期页面繁忙/网络抖动是可重试的：与下载期一致归 network，不按页面改版处理。
+      return new AdapterError('network', `扫描频道消息等待页面响应超时：${truncate(message)}`);
     }
     return new AdapterError('web_changed', `等待页面结构超时（${phase}）：${truncate(message)}`);
   }
@@ -799,6 +806,8 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
         page.evaluate(scanMessagesInPage, { peerId, limit, offsetId, cachePrefix }),
         45_000,
         '读取频道消息超时',
+        // 扫描期超时多为页面繁忙/网络抖动（重试即恢复），归可重试的网络错误。
+        'network',
       );
     } catch (error) {
       throw this.classify(error, 'scan');
