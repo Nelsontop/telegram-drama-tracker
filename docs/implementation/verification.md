@@ -2328,3 +2328,26 @@ H1 的守卫事件每次落后都写一条，同频道 6 个订阅每小时各�
 已知缺口：跨小时的 suppressed 累计没有真实节奏观察（由注入时间覆盖）；若页面 canonical
 在重载后变化，节流键可能分叉（低概率）；`test/95` 的重载路径首次仍产生
 `reload` + `reload_still_behind` 两条事件（不同 action，符合定稿）。
+
+## 2026-11-14 扫描期超时归因（H5：页面繁忙不再记成「页面改版」）
+
+**现象**：2026-11-13 08:08–08:12Z，source 3 连续 3 次「读取频道消息超时（scan_error）」，
+08:13:45 重试成功。H2 已把下载期页面超时归 `network`，扫描期仍是 `web_changed`。
+
+契约：`docs/implementation/scan-timeout-network-plan.md`。
+
+- `readScanPage` 的 45s 硬超时显式传 `'network'`；
+- `classifyAdapterFailure` 对 `phase='scan'` 的超时归 `network`（`search`/`page`/`status` 仍 `web_changed`）；
+- `search()`、头部探针、`mapPageFailure`、`stale_history`、调度 120s 重试与 `sources.health` 未动。
+
+验收（`artifacts/lead-acceptance/h5-scan-timeout-20261114-034428/`）：
+
+| 项 | 结果 |
+| --- | --- |
+| `test/99`(9) + `95/96/16` | 51 pass / 0 fail |
+| `tsc --noEmit` | exit 0 |
+| 真实 45s 接线（验收方 fake page，永不 resolve） | 45003ms → `AdapterError('network', '读取频道消息超时')`，调用序列仅 `['resolve','scan']` |
+| 反例 | `no_capability` 仍 `web_changed`；`search` 超时仍 `web_changed` |
+
+已知缺口：页面**结构性**卡死也会先按网络重试（由重试上限兜底），这是本切片刻意接受的取舍；
+未跑全量测试与真实 Telegram 接入。
