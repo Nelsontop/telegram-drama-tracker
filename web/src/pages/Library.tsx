@@ -499,35 +499,45 @@ function DramaCard({ drama }: { drama: DramaDTO }) {
   }, [drama.posterUrl]);
   const meta: string[] = [];
   if (typeof drama.year === 'number') meta.push(String(drama.year));
+  // The archive date must stay outside both links so it renders (and clicks)
+  // as plain text instead of navigating to the detail page.
   return (
-    <Link className="drama-card" to={`/dramas/${drama.id}`}>
-      <span className={widePoster ? 'poster is-wide' : 'poster'}>
-        {posterSrc && !posterFailed ? (
-          <img
-            src={posterSrc}
-            alt={`${drama.title} 海报`}
-            loading="lazy"
-            onLoad={(event) => {
-              // Landscape stills (e.g. 536×354 movie posters) would lose faces
-              // under `cover`; letterbox them inside the 2:3 frame instead.
-              const image = event.currentTarget;
-              if (image.naturalHeight > 0 && image.naturalWidth / image.naturalHeight > 1.2) {
-                setWidePoster(true);
-              }
-            }}
-            onError={() => setPosterFailed(true)}
-          />
-        ) : (
-          <span
-            className="poster-fallback"
-            style={{ background: POSTER_GRADIENTS[drama.id % POSTER_GRADIENTS.length] }}
-          >
-            {initialOf(drama.title)}
-          </span>
-        )}
-      </span>
+    <div className="drama-card">
+      <Link
+        className="drama-card-poster"
+        to={`/dramas/${drama.id}`}
+        aria-label={`查看《${drama.title}》详情`}
+      >
+        <span className={widePoster ? 'poster is-wide' : 'poster'}>
+          {posterSrc && !posterFailed ? (
+            <img
+              src={posterSrc}
+              alt={`${drama.title} 海报`}
+              loading="lazy"
+              onLoad={(event) => {
+                // Landscape stills (e.g. 536×354 movie posters) would lose faces
+                // under `cover`; letterbox them inside the 2:3 frame instead.
+                const image = event.currentTarget;
+                if (image.naturalHeight > 0 && image.naturalWidth / image.naturalHeight > 1.2) {
+                  setWidePoster(true);
+                }
+              }}
+              onError={() => setPosterFailed(true)}
+            />
+          ) : (
+            <span
+              className="poster-fallback"
+              style={{ background: POSTER_GRADIENTS[drama.id % POSTER_GRADIENTS.length] }}
+            >
+              {initialOf(drama.title)}
+            </span>
+          )}
+        </span>
+      </Link>
       <span className="drama-info">
-        <span className="drama-title">{drama.title}</span>
+        <Link className="drama-title drama-card-title" to={`/dramas/${drama.id}`}>
+          {drama.title}
+        </Link>
         <span className="drama-meta">
           {meta.length > 0 ? <span>{meta.join(' · ')}</span> : null}
           {typeMeta ? <Pill meta={typeMeta} dot={false} /> : null}
@@ -535,7 +545,7 @@ function DramaCard({ drama }: { drama: DramaDTO }) {
         </span>
         <DramaProgress drama={drama} />
       </span>
-    </Link>
+    </div>
   );
 }
 
