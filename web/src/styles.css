@@ -1843,12 +1843,6 @@ a.stat:hover {
   box-shadow: 0 12px 30px rgba(0, 0, 0, 0.1);
 }
 
-.drama-card-poster,
-.drama-card-title {
-  display: block;
-  color: inherit;
-}
-
 .poster {
   display: block;
   width: 100%;
