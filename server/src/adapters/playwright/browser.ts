@@ -221,6 +221,35 @@ export function resolveProxySettings(env: NodeJS.ProcessEnv = process.env): Prox
   return settings;
 }
 
+/**
+ * 广告/统计域名黑洞：百科、豆瓣这类页面会加载大量第三方埋点（Facebook Pixel、
+ * Twitter 卡片、Yahoo 广告…），这些域名都在境外，走透明代理时白烧机场配额，
+ * 而且对抓取毫无价值。用 --host-resolver-rules 直接让它们解析失败（零流量）。
+ * 需要临时放开时设 CHROMIUM_ALLOW_TRACKERS=1。
+ */
+const TRACKER_HOST_RULES = [
+  'MAP *.facebook.com ~NOTFOUND',
+  'MAP *.facebook.net ~NOTFOUND',
+  'MAP *.fbcdn.net ~NOTFOUND',
+  'MAP *.twitter.com ~NOTFOUND',
+  'MAP *.twimg.com ~NOTFOUND',
+  'MAP *.yimg.com ~NOTFOUND',
+  'MAP *.yahoo.com ~NOTFOUND',
+  'MAP *.doubleclick.net ~NOTFOUND',
+  'MAP *.googlesyndication.com ~NOTFOUND',
+  'MAP *.google-analytics.com ~NOTFOUND',
+  'MAP *.googletagmanager.com ~NOTFOUND',
+  'MAP *.scorecardresearch.com ~NOTFOUND',
+  'MAP *.criteo.com ~NOTFOUND',
+  'MAP *.taboola.com ~NOTFOUND',
+  'MAP *.outbrain.com ~NOTFOUND',
+  'MAP *.mmstat.com ~NOTFOUND',
+  'MAP *.tanx.com ~NOTFOUND',
+  'MAP *.cnzz.com ~NOTFOUND',
+  'MAP *.51.la ~NOTFOUND',
+  'MAP *.umeng.com ~NOTFOUND',
+].join(', ');
+
 /** Headless-safe Chromium switches; `--no-sandbox` is opt-in for containers that need it. */
 export function defaultLaunchArgs(env: NodeJS.ProcessEnv = process.env): string[] {
   const args = [
@@ -242,6 +271,10 @@ export function defaultLaunchArgs(env: NodeJS.ProcessEnv = process.env): string[
     '--password-store=basic',
     '--use-mock-keychain',
   ];
+  const allowTrackers = (env.CHROMIUM_ALLOW_TRACKERS ?? '').toLowerCase();
+  if (!['1', 'true', 'yes'].includes(allowTrackers)) {
+    args.push(`--host-resolver-rules=${TRACKER_HOST_RULES}`);
+  }
   const noSandbox = (env.CHROMIUM_NO_SANDBOX ?? '').toLowerCase();
   if (noSandbox === '1' || noSandbox === 'true' || noSandbox === 'yes') {
     args.push('--no-sandbox', '--disable-setuid-sandbox');
