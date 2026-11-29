@@ -2,7 +2,7 @@ import { existsSync, readdirSync, unlinkSync } from 'node:fs';
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { homedir, hostname } from 'node:os';
 import path from 'node:path';
-import { chromium } from 'playwright-core';
+import { chromium, type Route } from 'playwright-core';
 import { AdapterError } from '../types.ts';
 
 /**
@@ -222,33 +222,71 @@ export function resolveProxySettings(env: NodeJS.ProcessEnv = process.env): Prox
 }
 
 /**
- * 广告/统计域名黑洞：百科、豆瓣这类页面会加载大量第三方埋点（Facebook Pixel、
- * Twitter 卡片、Yahoo 广告…），这些域名都在境外，走透明代理时白烧机场配额，
- * 而且对抓取毫无价值。用 --host-resolver-rules 直接让它们解析失败（零流量）。
- * 需要临时放开时设 CHROMIUM_ALLOW_TRACKERS=1。
+ * 广告/统计域名的 apex 列表：百科、豆瓣这类页面会加载大量第三方埋点（Facebook
+ * Pixel、Twitter 卡片、Yahoo 广告…），这些域名都在境外，走代理时白烧机场配额，
+ * 而且对抓取毫无价值。
+ *
+ * 两个用途：
+ *  - `--host-resolver-rules` 的解析层黑洞（无代理时仍然有效，见 defaultLaunchArgs）；
+ *  - `isTrackerHost()` + `page.route()` 的请求层拦截（代理下域名由代理解析，
+ *    解析层规则不生效，只有请求层 abort 才能真正省掉流量，见 metadata/deps.ts）。
+ *
+ * 需要临时放开解析层黑洞时设 CHROMIUM_ALLOW_TRACKERS=1。
  */
-const TRACKER_HOST_RULES = [
-  'MAP *.facebook.com ~NOTFOUND',
-  'MAP *.facebook.net ~NOTFOUND',
-  'MAP *.fbcdn.net ~NOTFOUND',
-  'MAP *.twitter.com ~NOTFOUND',
-  'MAP *.twimg.com ~NOTFOUND',
-  'MAP *.yimg.com ~NOTFOUND',
-  'MAP *.yahoo.com ~NOTFOUND',
-  'MAP *.doubleclick.net ~NOTFOUND',
-  'MAP *.googlesyndication.com ~NOTFOUND',
-  'MAP *.google-analytics.com ~NOTFOUND',
-  'MAP *.googletagmanager.com ~NOTFOUND',
-  'MAP *.scorecardresearch.com ~NOTFOUND',
-  'MAP *.criteo.com ~NOTFOUND',
-  'MAP *.taboola.com ~NOTFOUND',
-  'MAP *.outbrain.com ~NOTFOUND',
-  'MAP *.mmstat.com ~NOTFOUND',
-  'MAP *.tanx.com ~NOTFOUND',
-  'MAP *.cnzz.com ~NOTFOUND',
-  'MAP *.51.la ~NOTFOUND',
-  'MAP *.umeng.com ~NOTFOUND',
-].join(', ');
+export const TRACKER_DOMAINS: readonly string[] = [
+  'facebook.com',
+  'facebook.net',
+  'fbcdn.net',
+  'twitter.com',
+  'twimg.com',
+  'yimg.com',
+  'yahoo.com',
+  'doubleclick.net',
+  'googlesyndication.com',
+  'google-analytics.com',
+  'googletagmanager.com',
+  'scorecardresearch.com',
+  'criteo.com',
+  'taboola.com',
+  'outbrain.com',
+  'mmstat.com',
+  'tanx.com',
+  'cnzz.com',
+  '51.la',
+  'umeng.com',
+];
+
+/** 命中 apex 本身或任意子域；大小写不敏感，容忍尾部点，空串/非法输入返回 false。 */
+export function isTrackerHost(hostname: string): boolean {
+  if (typeof hostname !== 'string') return false;
+  const host = hostname.trim().toLowerCase().replace(/\.+$/, '');
+  if (!host) return false;
+  return TRACKER_DOMAINS.some((domain) => host === domain || host.endsWith(`.${domain}`));
+}
+
+/** 由 TRACKER_DOMAINS 派生的解析层规则，保持 3ec1f0d 中 20 条 MAP 的原样顺序。 */
+const TRACKER_HOST_RULES = TRACKER_DOMAINS.map(
+  (domain) => `MAP *.${domain} ~NOTFOUND`,
+).join(', ');
+
+/**
+ * Playwright 请求级拦截：埋点域名在请求离开浏览器之前 abort，走不走代理都省流量。
+ * URL 无法解析时按普通请求放行，绝不误伤内容页本身。
+ */
+export async function trackerRouteHandler(route: Route): Promise<void> {
+  let hostname: string;
+  try {
+    hostname = new URL(route.request().url()).hostname;
+  } catch {
+    await route.continue();
+    return;
+  }
+  if (isTrackerHost(hostname)) {
+    await route.abort();
+    return;
+  }
+  await route.continue();
+}
 
 /** Headless-safe Chromium switches; `--no-sandbox` is opt-in for containers that need it. */
 export function defaultLaunchArgs(env: NodeJS.ProcessEnv = process.env): string[] {

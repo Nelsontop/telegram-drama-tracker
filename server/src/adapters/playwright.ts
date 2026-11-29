@@ -413,7 +413,11 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
       const context = await chromium.launchPersistentContext(this.profileDir, {
         headless: true,
         executablePath: executable,
-        args: defaultLaunchArgs(),
+        // 代理下域名由代理解析，埋点黑洞规则既无效又会作为最后一个同名开关覆盖
+        // Playwright 自注入的 DNS 守卫（MAP * ~NOTFOUND, EXCLUDE 127.0.0.1），故让出。
+        args: proxy
+          ? defaultLaunchArgs({ ...process.env, CHROMIUM_ALLOW_TRACKERS: '1' })
+          : defaultLaunchArgs(),
         acceptDownloads: true,
         locale: 'zh-CN',
         serviceWorkers: 'allow',

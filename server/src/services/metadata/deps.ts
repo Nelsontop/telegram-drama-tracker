@@ -7,7 +7,11 @@
  */
 
 import { chromium, type Browser, type Page } from 'playwright-core';
-import { defaultLaunchArgs, findChromiumExecutable } from '../../adapters/playwright/browser.ts';
+import {
+  defaultLaunchArgs,
+  findChromiumExecutable,
+  trackerRouteHandler,
+} from '../../adapters/playwright/browser.ts';
 import { resolveEffectiveProxy } from '../network.ts';
 import { getConfig } from '../../runtime.ts';
 import type {
@@ -81,10 +85,17 @@ async function launchBaikeBrowser(): Promise<Browser> {
   // task-32/D2: honour the application-level network proxy first (settings page)
   // and fall back to TELEGRAM_PROXY_SERVER for deployment-time configuration.
   const proxy = resolveEffectiveProxy();
+  // 有代理时域名交给代理解析，`--host-resolver-rules` 不产生任何拦截效果；更糟的是
+  // 它是同名开关里的最后一个，会覆盖 Playwright 为 SOCKS5 自注入的
+  // `--host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"` DNS 守卫。
+  // 因此代理下让出解析层开关，埋点域名改由 page.route() 在请求层 abort。
+  const args = proxy
+    ? defaultLaunchArgs({ ...process.env, CHROMIUM_ALLOW_TRACKERS: '1' })
+    : defaultLaunchArgs();
   return chromium.launch({
     headless: true,
     executablePath,
-    args: defaultLaunchArgs(),
+    args,
     ...(proxy ? { proxy } : {}),
     timeout: 30_000,
   });
@@ -100,6 +111,8 @@ const realBaikeLoader: BaikePageLoader = async (url, options) => {
   try {
     page = await browser.newPage({ userAgent: DESKTOP_USER_AGENT, locale: 'zh-CN' });
     page.setDefaultNavigationTimeout(options.timeoutMs);
+    // 埋点/广告域名在请求层直接 abort：请求不出浏览器，与域名由谁解析无关。
+    await page.route('**/*', trackerRouteHandler);
     const response = await page.goto(url, {
       waitUntil: 'domcontentloaded',
       timeout: options.timeoutMs,
