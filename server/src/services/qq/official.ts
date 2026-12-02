@@ -28,6 +28,7 @@ import {
   type QqTransportState,
   type QqReplyTarget,
 } from './transport.ts';
+import { humanizeDatesForClient } from '../../lib/dates.ts';
 
 export const QQ_TOKEN_URL = 'https://api.bot.qq.com/app/getAppAccessToken';
 export const QQ_GATEWAY_URL = 'https://api.bot.qq.com/gateway';
@@ -1217,7 +1218,9 @@ export function createOfficialQqTransport(options: OfficialQqTransportOptions): 
       if (!target.messageId) {
         return { ok: false, passive: true, error: '缺少 msg_id，无法被动回复' };
       }
-      const content = truncateQqText(text, maxTextLength);
+      // Humanize ISO dates BEFORE truncating: `2026-11-26` grows to
+      // `2026年11月26日`, and the cap must apply to what the client receives.
+      const content = truncateQqText(humanizeDatesForClient(text), maxTextLength);
       if (content === '') {
         return { ok: false, passive: true, error: '回复内容为空' };
       }
@@ -1233,7 +1236,7 @@ export function createOfficialQqTransport(options: OfficialQqTransportOptions): 
       );
     },
     async sendActive(groupOpenId: string, text: string): Promise<QqSendResult> {
-      const content = truncateQqText(text, maxTextLength);
+      const content = truncateQqText(humanizeDatesForClient(text), maxTextLength);
       if (content === '') {
         return { ok: false, passive: false, error: '发送内容为空' };
       }
