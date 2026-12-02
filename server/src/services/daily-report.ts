@@ -286,6 +286,21 @@ export function buildDailySummary(now: Date = new Date()): DailySummary {
 }
 
 /**
+ * QQ 客户端会把 ISO 日期（`2026-12-02`）识别成可点击的日期/链接，
+ * 日报标题改用中文日期，避免出现 `-`、`/`、`.`。
+ *
+ * 不要换成别的分隔符：`/` 会被当成路径、`.` 会被当成域名分隔符，同样会被
+ * 客户端链接化。只有把日期写成 `2026年12月2日`（月/日去前导零）才彻底安全。
+ */
+export function formatDailyTitleDate(dateKey: string): string {
+  const key = dateKey.trim();
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(key);
+  if (!match) return dateKey;
+  const [, year, month, day] = match;
+  return `${year}年${Number(month)}月${Number(day)}日`;
+}
+
+/**
  * Plain-text card layout for the daily summary (delivery channels are plain text,
  * so markdown emphasis shows up as literal asterisks). Kept as a pure function so
  * the wording can be asserted exactly and future layout changes stay testable.

@@ -21,6 +21,7 @@ import {
   buildDailySummary,
   buildDailySummaryContent,
   DAILY_SUMMARY_HOUR,
+  formatDailyTitleDate,
   nextDailyRunAt,
   type DailyAddition,
   type DailySummary,
@@ -651,7 +652,7 @@ test('P1 日报汇总今日补集、重试、失败、待人工与需核对独�
     // task-26: plain-text card layout with per-drama additions, no markdown/level.
     assert.equal(
       content,
-      '追剧日报 2026-10-27\n\n📺 今日补集\n· 《测试剧》第 1 集\n\n⚠️ 重试 1 · 失败 1\n📋 待人工 1 · 待核对 1',
+      '追剧日报 2026年10月27日\n\n📺 今日补集\n· 《测试剧》第 1 集\n\n⚠️ 重试 1 · 失败 1\n📋 待人工 1 · 待核对 1',
     );
     assert.equal(content.includes('**'), false, '推送渠道是纯文本，不得出现 markdown 星号');
     assert.doesNotMatch(content, /【P|重试次数|失败数|需核对/);
@@ -670,7 +671,14 @@ test('P1 日报汇总今日补集、重试、失败、待人工与需核对独�
       stored.content,
       '📺 今日补集\n· 《测试剧》第 1 集\n\n⚠️ 重试 1 · 失败 1\n📋 待人工 1 · 待核对 1',
     );
-    assert.equal(String(stored.title), '追剧日报 2026-10-27');
+    assert.equal(String(stored.title), '追剧日报 2026年10月27日');
+    // QQ 客户端会把 ISO 日期（`2026-10-27`）识别成可点击的日期/链接，标题必须
+    // 是中文日期，且不含 `-`、`/`、`.`（斜杠像路径、点号像域名，都会被链接化）。
+    const title = String(stored.title);
+    assert.match(title, /^追剧日报 \d{4}年\d{1,2}月\d{1,2}日$/);
+    assert.equal(title.includes('-'), false, '标题不得含半角连字符');
+    assert.equal(title.includes('/'), false, '标题不得含斜杠');
+    assert.equal(title.includes('.'), false, '标题不得含点号（会被当成域名）');
     assert.equal(String(stored.dedupe_key), 'P1:daily:2026-10-27');
 
     const again = await sendDailySummary({ ...FAST, now: () => now });
@@ -844,6 +852,23 @@ test('task26 日报内容：无 markdown/路径/密钥/任务 id，长度受控�
   );
 });
 
+test('task26 日报标题日期：ISO → 中文日期且不含 - / .；异常格式原样返回', () => {
+  // QQ 客户端会把 ISO 日期（`2026-12-02`）识别成可点击的日期/链接。换成 `/`
+  // 像路径、换成 `.` 像域名，同样会被链接化，所以标题只能写中文日期。
+  assert.equal(formatDailyTitleDate('2026-12-02'), '2026年12月2日');
+  assert.equal(formatDailyTitleDate('2026-10-27'), '2026年10月27日');
+  assert.equal(formatDailyTitleDate('2026-01-05'), '2026年1月5日', '月/日去前导零');
+  assert.equal(formatDailyTitleDate(' 2026-12-02 '), '2026年12月2日', 'trim 后判断');
+  for (const bad of ['', '   ', '2026-12-2', '2026/12/02', '2026.12.02', '20261202', 'unknown']) {
+    assert.equal(formatDailyTitleDate(bad), bad, `异常格式原样返回：${JSON.stringify(bad)}`);
+  }
+  const title = `追剧日报 ${formatDailyTitleDate('2026-12-02')}`;
+  assert.match(title, /^追剧日报 \d{4}年\d{1,2}月\d{1,2}日$/);
+  for (const marker of ['-', '/', '.']) {
+    assert.equal(title.includes(marker), false, `标题不得含 ${marker}（会触发客户端链接/域名识别）`);
+  }
+});
+
 test('task26 buildDailyAdditions：按本地日界汇总，tv 去重排序、movie 无集号、按标题稳定排序', async () => {
   const { t } = await setupAlerts(['group-a']);
   try {
@@ -952,7 +977,7 @@ test('task26 告警发送失败通知：不得含 markdown 星号/级别前缀�
       {
         level: 'P0',
         eventType: 'daily.summary',
-        title: '追剧日报 2026-10-27',
+        title: '追剧日报 2026年10月27日',
         content: '📺 今日无补集\n\n✅ 无异常\n📋 待处理 0 项',
       },
       { ...FAST, now: () => new Date('2026-10-27T09:00:00.000Z') },
@@ -964,7 +989,7 @@ test('task26 告警发送失败通知：不得含 markdown 星号/级别前缀�
     const content = rows[0]!.content;
     assert.equal(content.includes('**'), false, '全文件不得再有 markdown 星号');
     assert.doesNotMatch(content, /【P/);
-    assert.match(content, /原告警：追剧日报 2026-10-27/);
+    assert.match(content, /原告警：追剧日报 2026年10月27日/);
     assert.match(content, /错误：/);
     assert.match(content, /已落盘，将在下一次维护窗口补发/);
     // 出站文本同样只有标题 + 正文，不带级别前缀。

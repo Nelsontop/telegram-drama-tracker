@@ -61,6 +61,7 @@ const { initDb, getDb } = await import(moduleUrl('server/src/db/index.ts'));
 const { loadConfig } = await import(moduleUrl('server/src/config.ts'));
 const { initRuntime } = await import(moduleUrl('server/src/runtime.ts'));
 const alerts = await import(moduleUrl('server/src/services/alerts.ts'));
+const dailyReport = await import(moduleUrl('server/src/services/daily-report.ts'));
 
 // --- preflight: never let this tool run migrations on the production database ---
 let db;
@@ -104,7 +105,8 @@ await initRuntime(
 );
 const summary = alerts.buildDailySummary(new Date());
 const content = alerts.buildDailySummaryContent(summary);
-const title = `追剧日报 ${summary.dateKey}`;
+// 标题必须与线上日报一致：中文日期，避免 QQ 客户端把 ISO 日期识别成可点击日期/链接。
+const title = `追剧日报 ${dailyReport.formatDailyTitleDate(summary.dateKey)}`;
 const stamp = new Date().toISOString();
 const dedupeKey = `P0:daily:test:${stamp}:${process.pid}`;
 
