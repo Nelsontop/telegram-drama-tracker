@@ -58,3 +58,44 @@ export function humanizeDatesForClient(text: string): string {
     return `${year}年${mm}月${dd}日${clock}`;
   });
 }
+
+/* ------------------------------------------------- date-unit (期) labels */
+
+/** Strict `YYYY-MM-DD` splitter for the date-unit label below (nothing else). */
+const AIR_DATE_ONLY = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+/** Real calendar day check: `2026-02-30` / `2026-13-01` are not air dates. */
+function isValidAirDate(value: string): boolean {
+  const match = AIR_DATE_ONLY.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (!(month >= 1 && month <= 12)) return false;
+  if (!(day >= 1 && day <= 31)) return false;
+  const stamp = new Date(Date.UTC(year, month - 1, day));
+  // `Date.UTC` maps 0..99 to 19xx; setting the full year keeps the check exact.
+  stamp.setUTCFullYear(year);
+  return (
+    stamp.getUTCFullYear() === year &&
+    stamp.getUTCMonth() === month - 1 &&
+    stamp.getUTCDate() === day
+  );
+}
+
+/**
+ * date 模式综艺的「期」标签：`2026年12月3日（下）`。
+ * 合成集号（`202612032`）绝不能出现在用户可见文本里。
+ */
+export function formatAirDateUnitLabel(
+  airDate: string | null | undefined,
+  part: number | null | undefined,
+): string | null {
+  const base = (airDate ?? '').trim();
+  if (!isValidAirDate(base)) return null;
+  // Reuse the outbound humanizer so one implementation owns the date format.
+  const date = humanizeDatesForClient(base);
+  if (part === 1) return `${date}（上）`;
+  if (part === 2) return `${date}（下）`;
+  return date;
+}

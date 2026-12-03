@@ -11,13 +11,13 @@
 
 import { all, get, getDb, run, transaction } from '../../db/index.ts';
 import { recordEvent } from '../../events.ts';
+import { formatAirDateUnitLabel } from '../../lib/dates.ts';
 import { nowIso } from '../../lib/util.ts';
 import type { QqIncomingMessage } from './transport.ts';
 import { getQqTransport } from './transport.ts';
 import { getSettings } from '../settings.ts';
 import { IN_FLIGHT_TASK_STATES } from '../task-queue.ts';
 import { computeDramaCoverage, getSubscriptionForDrama } from '../catalog.ts';
-import { formatAirDateLabel } from '../coverage.ts';
 import { getDramaById, resolveDramaTitle } from './resolve.ts';
 import {
   loadPendingQuestion,
@@ -1193,6 +1193,13 @@ async function handleStatus(ctx: CommandContext, parsed: ParsedQqCommand): Promi
   );
   // Date-named variety counts 期 and names the latest unit by date.
   const dateMode = coverage.mode === 'date';
+  // Same value-gate as `progress.episodeLabel`: a synthetic date key (`202612032`)
+  // is never a 集号 and never SxxEyy, even when `dramas.variety_format` is still
+  // NULL (web-confirmed date candidate) — real 集号 stops at 9999.
+  const latestDateUnit =
+    !!latest &&
+    (latest.episode_number > 9999 ||
+      (coverage.mediaType === 'variety' && (dateMode || latest.air_date !== null)));
   const unit = dateMode ? '期' : '集';
   const lines = [`《${drama.title}》`];
   lines.push(`已入库：${coverage.have} ${unit}`);
@@ -1209,8 +1216,10 @@ async function handleStatus(ctx: CommandContext, parsed: ParsedQqCommand): Promi
   if (failed > 0) lines.push(`失败：${failed} 个`);
   if (review > 0) lines.push(`还有 ${review} 条我不太确定，之后可以在网页端确认。`);
   const latestEpisode = latest
-    ? dateMode && latest.air_date
-      ? formatAirDateLabel(latest.air_date, latest.part)
+    ? latestDateUnit
+      ? // Date unit: name the 期 by date; rows without one fall back to a generic
+        // word instead of printing the synthetic key.
+        (formatAirDateUnitLabel(latest.air_date, latest.part) ?? '该期')
       : `S${String(latest.season_number).padStart(2, '0')}E${String(latest.episode_number).padStart(2, '0')}`
     : null;
   lines.push(`最近入库：${latestEpisode ?? '暂无'}`);

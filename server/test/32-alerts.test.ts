@@ -689,6 +689,60 @@ test('P1 日报汇总今日补集、重试、失败、待人工与需核对独�
   }
 });
 
+/**
+ * 残风险 D：`confirmCandidate` 只判 `media_type`，网页确认的日期候选会让
+ * `dramas.variety_format` 停留在 NULL，而 `episodes.episode_number` 已经是合成键
+ * `202610272`。日报的补集行必须按日期报，不能落成「第 202610272 集」。
+ */
+test('P1 日报补集：variety_format 为 NULL 的综艺按日期报，不出现合成集号', async () => {
+  const now = new Date('2026-10-27T09:00:00.000Z');
+  const { t, fake } = await setupAlerts(
+    ['group-a'],
+    new Date(now.getTime() - 60 * 60 * 1000).toISOString(),
+  );
+  try {
+    const db = getDb();
+    db.prepare(
+      `INSERT INTO dramas (title, status, media_type, variety_format, total_episodes,
+                          created_at, updated_at)
+       VALUES ('D未判定综艺', 'watching', 'variety', NULL, 24, ?, ?)`,
+    ).run(now.toISOString(), now.toISOString());
+    const dramaId = Number(
+      (db.prepare('SELECT id FROM dramas ORDER BY id DESC LIMIT 1').get() as { id: number }).id,
+    );
+    // 2026-10-27 下半期 = YYYYMMDD * 10 + 2（`units.dateEpisodeKey`），只允许留在库里。
+    db.prepare(
+      `INSERT INTO episodes (drama_id, season_number, episode_number, air_date, part)
+       VALUES (?, 1, 202610272, '2026-10-27', 2)`,
+    ).run(dramaId);
+    const episodeId = Number(
+      (db.prepare('SELECT id FROM episodes ORDER BY id DESC LIMIT 1').get() as { id: number }).id,
+    );
+    db.prepare(
+      `INSERT INTO media_files
+         (drama_id, episode_id, task_id, quality, path, size_bytes, sha256,
+          verify_state, archived_at, created_at)
+       VALUES (?, ?, NULL, '2160p', 'x/v.mp4', 1, 'sha', 'verified', ?, ?)`,
+    ).run(dramaId, episodeId, now.toISOString(), now.toISOString());
+
+    const summary = buildDailySummary(now);
+    assert.equal(summary.additions.length, 1, JSON.stringify(summary.additions));
+    const addition = summary.additions[0];
+    assert.equal(addition?.title, 'D未判定综艺');
+    assert.deepEqual(addition?.dates, ['2026-10-27 下']);
+    assert.deepEqual(addition?.episodes, [], '合成键不得进入集号列表');
+
+    const result = await sendDailySummary({ ...FAST, now: () => now });
+    assert.equal(result.queued, true);
+    const content = fake.sent[0]?.text ?? '';
+    assert.match(content, /· 《D未判定综艺》2026-10-27 下/);
+    assert.ok(!content.includes('202610272'), `日报不得出现合成集号：${content}`);
+    assert.doesNotMatch(content, /第 2026(\d{2})?\d{4,}/);
+  } finally {
+    await teardown(t);
+  }
+});
+
 /* ------------- 日报窗口：本地 19:00（DAILY_SUMMARY_HOUR / nextDailyRunAt） ------------- */
 
 test('日报窗口：DAILY_SUMMARY_HOUR=19，nextDailyRunAt 以本地 19:00 为界且严格返回下一次', () => {

@@ -19,6 +19,7 @@
 
 import { all, get } from '../../db/index.ts';
 import { subscribeEvents, type AppEvent } from '../../events.ts';
+import { formatAirDateUnitLabel } from '../../lib/dates.ts';
 import { formatEpisodeRanges } from '../../lib/episodes.ts';
 import { computeDramaCoverage } from '../catalog.ts';
 import { queryArchivedEpisodeNumbers, type CoverageDTO } from '../coverage.ts';
@@ -119,11 +120,36 @@ function milestoneFromEvent(event: AppEvent): { taskId: number; milestone: Miles
 
 function episodeLabel(task: TaskInfo): string {
   if (task.episode_id === null) return '该集';
-  const episode = get<{ season_number: number; episode_number: number }>(
-    'SELECT season_number, episode_number FROM episodes WHERE id = ?',
+  const episode = get<{
+    season_number: number;
+    episode_number: number;
+    air_date: string | null;
+    part: number | null;
+    media_type: string | null;
+    variety_format: string | null;
+  }>(
+    `SELECT e.season_number, e.episode_number, e.air_date, e.part,
+            d.media_type, d.variety_format
+       FROM episodes e
+       LEFT JOIN dramas d ON d.id = e.drama_id
+      WHERE e.id = ?`,
     task.episode_id,
   );
   if (!episode) return '该集';
+  // Date-named variety: `episode_number` is the synthetic key (`202612032`), an
+  // internal id that QQ even linkifies — never user text. Name the 期 by date,
+  // and keep a generic word rather than leak the key when the row has no date.
+  //
+  // The gate is the *value*, not `dramas.variety_format`: a web-confirmed date
+  // candidate writes its key into `episodes` while `variety_format` can still be
+  // NULL (`confirmCandidate` only checks `media_type`), and a real 集号 never
+  // exceeds 9999 (`catalog.confirmCandidate` rejects `episode > 9999`).
+  const syntheticDateKey = episode.episode_number > 9999; // date key min: 202601010
+  const dateUnit =
+    syntheticDateKey ||
+    (episode.media_type === 'variety' &&
+      (episode.variety_format === 'date' || episode.air_date !== null));
+  if (dateUnit) return formatAirDateUnitLabel(episode.air_date, episode.part) ?? '该期';
   // task-26: user-facing label, no SxxEyy technical form.
   return `第 ${episode.episode_number} 集`;
 }

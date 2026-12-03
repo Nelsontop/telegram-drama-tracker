@@ -184,7 +184,8 @@ export function buildDailyAdditions(
     if (!Number.isFinite(dramaId)) continue;
     let entry = byDrama.get(dramaId);
     if (!entry) {
-      // variety is episodic; date-named variety lists air dates instead of 期号.
+      // variety is episodic; a date unit lists air dates instead of 期号 (see the
+      // synthetic-key gate below).
       const mediaType =
         row.media_type === 'movie' || row.media_type === 'tv' || row.media_type === 'variety'
           ? row.media_type
@@ -202,8 +203,21 @@ export function buildDailyAdditions(
     // Movies carry no episode number in the card even if a placeholder episode row
     // exists (media_files.episode_id is NOT NULL in the schema).
     if (entry.mediaType === 'movie') continue;
-    if (entry.varietyFormat === 'date' && row.air_date) {
-      entry.dates.add(formatAirDateLabel(row.air_date, row.part));
+    // Synthetic date key (`202612032`, min `202601010`) is never a 集号: the gate is
+    // the *value*, not `dramas.variety_format`, because a web-confirmed date
+    // candidate stores the key while `variety_format` can still be NULL
+    // (`confirmCandidate` only checks `media_type`) and `scan-run` CAS-writes that
+    // column on the first matched candidate only. A real 集号 stops at 9999
+    // (`catalog.confirmCandidate` rejects `episode > 9999`).
+    const syntheticDateKey = episode !== null && Number.isFinite(episode) && episode > 9999;
+    const dateUnit =
+      syntheticDateKey ||
+      (entry.mediaType === 'variety' &&
+        (entry.varietyFormat === 'date' || row.air_date !== null));
+    if (dateUnit) {
+      // Date row when the unit has an air date; a key without one is dropped
+      // instead of being printed as `第 202612032 集`.
+      if (row.air_date) entry.dates.add(formatAirDateLabel(row.air_date, row.part));
       continue;
     }
     if (episode !== null && Number.isFinite(episode) && episode > 0) entry.episodes.add(episode);

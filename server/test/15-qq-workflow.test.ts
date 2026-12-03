@@ -5,6 +5,7 @@ import { getDb } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
 import { createDrama, getSubscriptionForDrama, listDramas, saveSubscription } from '../src/services/catalog.ts';
 import { ensureEpisode } from '../src/services/download.ts';
+import { dateEpisodeKey } from '../src/services/units.ts';
 import {
   buildQqUserReplyTemplate,
   resetQqLlmForTests,
@@ -975,6 +976,79 @@ test('QQ02: 状态查询（指定剧名 / 本群最近一次）', async () => {
     const missing = await scene.dispatch('状态 不存在的剧');
     assert.match(missing.replies.join('\n'), /还没找到/);
     assert.ok(drama.id > 0);
+  } finally {
+    await scene.close();
+  }
+});
+
+test('QQ02: 状态查询（date 模式综艺 / variety_format 为 NULL）都按「日期（下）」报，不泄漏合成集号', async () => {
+  const scene = await createScene({ channels: [] });
+  try {
+    const now = nowIso();
+    getDb()
+      .prepare(
+        `INSERT INTO dramas (title, status, media_type, variety_format, created_at, updated_at)
+         VALUES ('后会友期', 'watching', 'variety', 'date', ?, ?)`,
+      )
+      .run(now, now);
+    const dramaId = Number(
+      (getDb().prepare("SELECT id FROM dramas WHERE title = '后会友期'").get() as { id: number }).id,
+    );
+    // 期号是内部合成 key（`2026-12-03` 下半期 = 202612032），只允许留在库里。
+    const episode = ensureEpisode(dramaId, 1, dateEpisodeKey('2026-12-03', 2), '2026-12-03', 2);
+    getDb()
+      .prepare(
+        `INSERT INTO media_files
+           (drama_id, episode_id, task_id, quality, path, size_bytes, sha256, verify_state,
+            archived_at, created_at)
+         VALUES (?, ?, NULL, '2160p', ?, 1024, ?, 'verified', ?, ?)`,
+      )
+      .run(dramaId, episode.id, `media/variety-${dramaId}.mp4`, 'b'.repeat(64), now, now);
+
+    const result = await scene.dispatch('状态 后会友期');
+    const text = result.replies.join('\n');
+    assert.equal(result.state, 'done', text);
+    assert.match(text, /《后会友期》/);
+    assert.match(text, /已入库：1 期/);
+    assert.match(text, /最近入库：2026年12月3日（下）/);
+    assert.ok(!text.includes('202612032'), `不得出现合成集号：${text}`);
+    assert.ok(!/\d{4}-\d{2}-\d{2}/.test(text), `不得出现 ISO 日期：${text}`);
+
+    // 残风险 D：网页确认的日期候选只写 `media_type`，`variety_format` 仍是 NULL。
+    // 门控不能依赖那一列，否则会退回 `S01E202612032`。
+    getDb()
+      .prepare(
+        `INSERT INTO dramas (title, status, media_type, variety_format, total_episodes,
+                            created_at, updated_at)
+         VALUES ('D未判定综艺', 'watching', 'variety', NULL, 24, ?, ?)`,
+      )
+      .run(now, now);
+    const undecidedId = Number(
+      (getDb().prepare("SELECT id FROM dramas WHERE title = 'D未判定综艺'").get() as { id: number })
+        .id,
+    );
+    const undecidedEpisode = ensureEpisode(
+      undecidedId,
+      1,
+      dateEpisodeKey('2026-12-03', 2),
+      '2026-12-03',
+      2,
+    );
+    getDb()
+      .prepare(
+        `INSERT INTO media_files
+           (drama_id, episode_id, task_id, quality, path, size_bytes, sha256, verify_state,
+            archived_at, created_at)
+         VALUES (?, ?, NULL, '2160p', ?, 1024, ?, 'verified', ?, ?)`,
+      )
+      .run(undecidedId, undecidedEpisode.id, `media/variety-${undecidedId}.mp4`, 'c'.repeat(64), now, now);
+
+    const undecided = await scene.dispatch('状态 D未判定综艺');
+    const undecidedText = undecided.replies.join('\n');
+    assert.equal(undecided.state, 'done', undecidedText);
+    assert.match(undecidedText, /最近入库：2026年12月3日（下）/);
+    assert.ok(!undecidedText.includes('202612032'), `不得出现合成集号：${undecidedText}`);
+    assert.ok(!/S\d{1,3}E\d{4,}/.test(undecidedText), `不得退化成 SxxEyy：${undecidedText}`);
   } finally {
     await scene.close();
   }

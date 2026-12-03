@@ -9,7 +9,24 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { humanizeDatesForClient } from '../src/lib/dates.ts';
+import { get, run } from '../src/db/index.ts';
+import { formatAirDateUnitLabel, humanizeDatesForClient } from '../src/lib/dates.ts';
+import { nowIso } from '../src/lib/util.ts';
+import { createTestApp } from '../src/testing/harness.ts';
+import { ensureEpisode } from '../src/services/download.ts';
+import { updateSettings } from '../src/services/settings.ts';
+import {
+  processProgressEventForTests,
+  resetProgressNotifierForTests,
+} from '../src/services/qq/progress.ts';
+import {
+  resetQqTransportForTests,
+  setQqTransportForTests,
+  type QqSendResult,
+  type QqTransport,
+  type QqTransportStatus,
+} from '../src/services/qq/transport.ts';
+import { dateEpisodeKey } from '../src/services/units.ts';
 import {
   QQ_TOKEN_URL,
   createOfficialQqTransport,
@@ -153,6 +170,37 @@ test('出站日期中文化：幂等且无连字符快速返回', () => {
   }
 });
 
+/* ------------------------------------------------- date-unit (期) labels */
+
+/**
+ * date 模式综艺的期号是合成 key（`202612032` = `2026-12-03` 下半期），QQ 客户端
+ * 还会把它识别成可点击链接。期标签必须走 `formatAirDateUnitLabel`，绝不外泄 key。
+ */
+test('期标签：日期 + 上/下，非法输入返回 null', () => {
+  assert.equal(formatAirDateUnitLabel('2026-12-03', 2), '2026年12月3日（下）');
+  assert.equal(formatAirDateUnitLabel('2026-12-03', 1), '2026年12月3日（上）');
+  // 无 part（整期）只留日期；非 1/2 的 part 同样按整期处理。
+  assert.equal(formatAirDateUnitLabel('2026-12-03', null), '2026年12月3日');
+  assert.equal(formatAirDateUnitLabel('2026-12-03', undefined), '2026年12月3日');
+  assert.equal(formatAirDateUnitLabel('2026-12-03', 0), '2026年12月3日');
+  assert.equal(formatAirDateUnitLabel('2026-12-03', 3), '2026年12月3日');
+  // 去前导零与首尾空白。
+  assert.equal(formatAirDateUnitLabel(' 2026-01-05 ', 1), '2026年1月5日（上）');
+  // 空值 / 非法日期 / 不完整的 YYYY-MM-DD 都不产出标签。
+  for (const bad of [null, undefined, '', '   ', '2026-12', '2026/12/03', '20261203', 'abc']) {
+    assert.equal(formatAirDateUnitLabel(bad, 1), null, `应返回 null：${String(bad)}`);
+  }
+  assert.equal(formatAirDateUnitLabel('2026-13-01', 1), null);
+  assert.equal(formatAirDateUnitLabel('2026-02-30', 1), null);
+  assert.equal(formatAirDateUnitLabel('2026-12-03T02:01:05Z', 2), null);
+  // 结果已中文化，出站层再跑一遍 humanize 不得改变它（幂等）。
+  for (const part of [1, 2, null]) {
+    const label = formatAirDateUnitLabel('2026-12-03', part) as string;
+    assert.equal(humanizeDatesForClient(label), label);
+    assert.ok(!/\d{4}-\d{2}-\d{2}/.test(label), `不得残留 ISO 日期：${label}`);
+  }
+});
+
 /* ------------------------------------------------------- transport choke point */
 
 function jsonResponse(status: number, payload: unknown): QqHttpResponse {
@@ -263,4 +311,204 @@ test('transport：先中文化再截断（长度上限作用于中文化后的�
   assert.ok(!content.includes('-'));
 
   await transport.stop();
+});
+
+/* -------------------------------------------- progress milestone (期 / 集) */
+
+interface ActiveSent {
+  groupOpenId: string;
+  text: string;
+}
+
+/** 脚本化 transport：里程碑只落内存，绝不触达真实 QQ 网络。 */
+function createMilestoneTransport(): QqTransport & { sent: ActiveSent[] } {
+  const sent: ActiveSent[] = [];
+  const status: QqTransportStatus = {
+    enabled: true,
+    provider: 'official',
+    state: 'connected',
+    connectedAt: nowIso(),
+    lastEventAt: nowIso(),
+    lastError: null,
+    appIdMasked: '****test',
+  };
+  return {
+    sent,
+    async start() {
+      /* fake */
+    },
+    async stop() {
+      /* fake */
+    },
+    status() {
+      return status;
+    },
+    onMessage() {
+      return () => undefined;
+    },
+    async reply(): Promise<QqSendResult> {
+      return { ok: true, messageId: 'fake-passive', passive: true };
+    },
+    async sendActive(groupOpenId, text): Promise<QqSendResult> {
+      sent.push({ groupOpenId, text });
+      return { ok: true, messageId: `fake-active-${sent.length}`, passive: false };
+    },
+  };
+}
+
+interface MilestoneCase {
+  title: string;
+  mediaType: string;
+  varietyFormat: string | null;
+  episodeNumber: number;
+  airDate: string | null;
+  part: number | null;
+}
+
+/**
+ * 跑一次 completed 里程碑，返回实际推送文本。
+ *
+ * `total_episodes` 固定写 24：`variety_format` 为 NULL 时 coverage 会退回「集」模式，
+ * 合成键 `202612032` 会把已播边界推到 2 亿，缺集区间循环会失控（既有缺口，见回报）。
+ * 有了总集数，边界被 `min(total, aired)` 夹住，路径与线上报障时一致。
+ */
+async function milestoneTextFor(input: MilestoneCase): Promise<string> {
+  const scene = await createTestApp({ initialized: true });
+  updateSettings({ qqNotifyEnabled: true });
+  const fake = createMilestoneTransport();
+  resetProgressNotifierForTests();
+  setQqTransportForTests(fake);
+  try {
+    const stamp = nowIso();
+    run(
+      `INSERT INTO dramas (title, status, media_type, variety_format, total_episodes,
+                          created_at, updated_at)
+       VALUES (?, 'watching', ?, ?, 24, ?, ?)`,
+      input.title,
+      input.mediaType,
+      input.varietyFormat,
+      stamp,
+      stamp,
+    );
+    const drama = get<{ id: number }>('SELECT id FROM dramas ORDER BY id DESC LIMIT 1');
+    assert.ok(drama, 'drama row must exist');
+    const episode = ensureEpisode(drama.id, 1, input.episodeNumber, input.airDate, input.part);
+
+    run(
+      `INSERT INTO qq_commands
+         (provider, group_openid, message_id, member_openid, member_role, raw_text, command,
+          args_json, state, drama_id, subscription_id, error, reply_count, created_at, updated_at)
+       VALUES ('official', 'group-milestone', ?, 'member-1', 'member', ?, 'want', '{}', 'done',
+               ?, NULL, NULL, 0, ?, ?)`,
+      `msg-${input.title}`,
+      `想看 ${input.title}`,
+      drama.id,
+      stamp,
+      stamp,
+    );
+    const taskId = run(
+      `INSERT INTO download_tasks
+         (idempotency_key, kind, drama_id, episode_id, target_path, state, attempts,
+          max_attempts, created_at, updated_at)
+       VALUES (?, 'download', ?, ?, 'media/milestone.mp4', 'completed', 0, 3, ?, ?)`,
+      `key-${input.title}`,
+      drama.id,
+      episode.id,
+      stamp,
+      stamp,
+    ).lastInsertRowid;
+
+    await processProgressEventForTests({
+      id: 0,
+      createdAt: stamp,
+      severity: 'info',
+      category: 'task',
+      refType: 'task',
+      refId: String(taskId),
+      message: `task ${taskId} -> completed`,
+      data: { from: 'downloading', to: 'completed' },
+    });
+
+    assert.equal(fake.sent.length, 1, JSON.stringify(fake.sent));
+    assert.equal(fake.sent[0]?.groupOpenId, 'group-milestone');
+    const text = fake.sent[0]?.text ?? '';
+    const audit = get<{ text: string; ok: number }>(
+      "SELECT text, ok FROM qq_replies WHERE kind = 'active' ORDER BY id DESC LIMIT 1",
+    );
+    assert.equal(audit?.text, text, '审计文本与发送文本一致');
+    assert.equal(audit?.ok, 1);
+    return text;
+  } finally {
+    resetProgressNotifierForTests();
+    resetQqTransportForTests();
+    await scene.close();
+  }
+}
+
+/**
+ * 线上问题：date 模式综艺入库推送成了 `✅ 《后会友期》第 202612032 集已入库` ——
+ * 期号是合成 key、还带「集」字，QQ 客户端把它识别成可点击链接。这里锁住进度
+ * 里程碑的文案：只有 `2026年12月3日（下）`，没有 key、没有「集」。
+ */
+test('progress 里程碑：date 模式综艺报「日期（下）」，不泄漏合成集号', async () => {
+  const syntheticKey = dateEpisodeKey('2026-12-03', 2);
+  assert.equal(syntheticKey, 202612032);
+  const text = await milestoneTextFor({
+    title: '后会友期',
+    mediaType: 'variety',
+    varietyFormat: 'date',
+    episodeNumber: syntheticKey,
+    airDate: '2026-12-03',
+    part: 2,
+  });
+  assert.equal(text, '✅ 《后会友期》2026年12月3日（下）已入库');
+  assert.ok(!text.includes('202612032'), `不得出现合成集号：${text}`);
+  assert.ok(!text.includes('集'), `date 模式综艺按「期」称呼：${text}`);
+  assert.ok(!/\d{4}-\d{2}-\d{2}/.test(text), `不得出现 ISO 日期：${text}`);
+});
+
+/**
+ * 残风险 D：网页确认日期候选时 `confirmCandidate` 只判 `media_type`，不写
+ * `variety_format`；`scan-run` 也只在首个 matched 候选时 CAS 写它。于是
+ * `variety_format` 为 NULL 的综艺仍带合成键 —— 门控必须落在数值本身。
+ */
+test('progress 里程碑：variety_format 为 NULL 的综艺仍按日期报期号', async () => {
+  const syntheticKey = dateEpisodeKey('2026-12-03', 2);
+  const text = await milestoneTextFor({
+    title: 'D未判定综艺',
+    mediaType: 'variety',
+    varietyFormat: null,
+    episodeNumber: syntheticKey,
+    airDate: '2026-12-03',
+    part: 2,
+  });
+  assert.equal(text, '✅ 《D未判定综艺》2026年12月3日（下）已入库');
+  assert.ok(!text.includes('202612032'), `不得出现合成集号：${text}`);
+  assert.ok(!text.includes('集'), `综艺期不适合用「集」：${text}`);
+});
+
+test('progress 里程碑：合成键没有 air_date → 「该期」兜底，仍不泄漏 key', async () => {
+  const syntheticKey = dateEpisodeKey('2026-12-03', 2);
+  const text = await milestoneTextFor({
+    title: '无日期综艺',
+    mediaType: 'variety',
+    varietyFormat: null,
+    episodeNumber: syntheticKey,
+    airDate: null,
+    part: null,
+  });
+  assert.equal(text, '✅ 《无日期综艺》该期已入库');
+  assert.ok(!text.includes('202612032'), `不得出现合成集号：${text}`);
+});
+
+test('progress 里程碑：真实 tv 集号仍是「第 N 集」（放宽不误伤）', async () => {
+  const text = await milestoneTextFor({
+    title: '普通剧',
+    mediaType: 'tv',
+    varietyFormat: null,
+    episodeNumber: 3,
+    airDate: null,
+    part: null,
+  });
+  assert.equal(text, '✅ 《普通剧》第 3 集已入库');
 });
