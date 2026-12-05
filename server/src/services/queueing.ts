@@ -45,10 +45,12 @@ import { subscriptionFallbackEpisodes } from './catalog.ts';
 import { isUsable, usableCandidates } from './candidates.ts';
 import {
   alreadyHave,
-  archivedSegmentsByUnit,
+  archivedSegmentsOf,
+  archivedSnapshot,
   identify,
   liveOwner,
   unitKey,
+  type ArchivedSnapshot,
 } from './units.ts';
 import {
   candidateRelativeTargetPath,
@@ -342,10 +344,12 @@ export function missingUnits(
         )
       : null;
 
-  // Archived segments of every unit of this drama in one grouped query, with
-  // merge products folded in (`units` owns the projection; a merge covers
-  // `1..merged_segment_count`, plan §11.3).
-  const archivedByUnit = archivedSegmentsByUnit(drama.id);
+  // Archived segments of every unit of this drama, read once as the same bulk
+  // fact every availability answer uses (`units.archivedSnapshot`) and folded by
+  // `units` (a merge covers `1..merged_segment_count`, plan §11.3). No second
+  // read shape: `requestUnits()` below hands the same kind of fact to
+  // `alreadyHave({snapshot})`.
+  const archivedByUnit = archivedSegmentsOf(archivedSnapshot(drama.id));
 
   interface CandidateUnit {
     season: number;
@@ -911,6 +915,12 @@ function requestUnitInto(
   unit: QueueUnit,
   options: ResolvedOptions,
   episodeOverridden = false,
+  /**
+   * The batch's single archived read (`requestUnits`). One snapshot answers
+   * `alreadyHave` for every unit of the loop; omitted (single-unit callers) =
+   * the answer reads the projection itself.
+   */
+  snapshot?: ArchivedSnapshot,
 ): void {
   const entry = newEntry(unit);
   outcome.units.push(entry);
@@ -927,6 +937,7 @@ function requestUnitInto(
       season,
       episode,
       segment: entry.segment,
+      ...(snapshot === undefined ? {} : { snapshot }),
     })
   ) {
     block(outcome, entry, 'already_archived');
@@ -1112,7 +1123,14 @@ export function requestUnits(
 ): QueueOutcome {
   const options = resolveOptions(optionsInput);
   const outcome = createOutcome();
-  for (const unit of units) requestUnitInto(outcome, subscription, drama, unit, options);
+  // One archived read for the whole gap list: every `already_archived` answer of
+  // this batch comes from it (S1b③). `create: false` is the read half of the
+  // queue step — nothing asks for availability there, so nothing is read.
+  const snapshot =
+    options.create && units.length > 0 ? archivedSnapshot(drama.id) : undefined;
+  for (const unit of units) {
+    requestUnitInto(outcome, subscription, drama, unit, options, false, snapshot);
+  }
   return outcome;
 }
 

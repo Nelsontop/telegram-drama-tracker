@@ -651,13 +651,25 @@ export function archivedSnapshot(dramaId: number): ArchivedSnapshot {
 }
 
 /**
+ * The folded view of a snapshot: `unitKey` → archived segments, with every merge
+ * product expanded to `1..merged_segment_count`.
+ *
+ * Pure (no query): a caller that iterates a whole drama reads the snapshot once
+ * and folds it once, instead of taking a second read shape for the same fact
+ * (`archivedSegmentsByUnit()` is exactly this over a fresh snapshot). The merge
+ * rule stays here so no caller re-implements "a merge covers 1..N".
+ */
+export function archivedSegmentsOf(snapshot: ArchivedSnapshot): Map<string, Set<number>> {
+  return foldMerged(snapshot.rows, snapshot.merged);
+}
+
+/**
  * Archived segments of every unit of a drama, merge products folded in. One
  * grouped query pair (rows + merge counts), so a caller iterating a whole
  * subscription never runs the projection per episode.
  */
 export function archivedSegmentsByUnit(dramaId: number): Map<string, Set<number>> {
-  const snapshot = archivedSnapshot(dramaId);
-  return foldMerged(snapshot.rows, snapshot.merged);
+  return archivedSegmentsOf(archivedSnapshot(dramaId));
 }
 
 /**
