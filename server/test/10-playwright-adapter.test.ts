@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { hostname, tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import type { AppConfig } from '../src/config.ts';
 import {
+  BOT_CHAT_BUSY_MESSAGE,
   PlaywrightTelegramAdapter,
+  botChatGate,
   downloadStreamIdleTimeoutMs,
   looksLikeSameAttachment,
 } from '../src/adapters/playwright.ts';
@@ -274,4 +276,48 @@ test('下载流无响应阈值默认 60s，env 可配并夹取到 15s–300s', (
     if (previous === undefined) delete process.env.DOWNLOAD_STREAM_IDLE_TIMEOUT_MS;
     else process.env.DOWNLOAD_STREAM_IDLE_TIMEOUT_MS = previous;
   }
+});
+
+test('bot 会话准入：下载在飞不再拒绝（issue-12-05），只有另一个 bot 动作在跑才 busy', () => {
+  // 事故现场：频道 0 命中 → 机器人兜底，`download_tasks#167`（2.4GB）正在下载，
+  // bot 查询被 `adapter_busy` 挡掉，群里回「当前有下载/扫描在跑，稍后再试」。
+  assert.deepEqual(
+    botChatGate({ activeBotChat: false, activeDownload: true }),
+    { ok: true, downloadInFlight: true },
+    '下载在飞时必须放行，并回一个「下载在飞」标记供记事件',
+  );
+  assert.deepEqual(
+    botChatGate({ activeBotChat: false, activeDownload: false }),
+    { ok: true, downloadInFlight: false },
+  );
+  const busy = botChatGate({ activeBotChat: true, activeDownload: false });
+  assert.equal(busy.ok, false, '另一个 bot 动作在跑 → 仍然 busy（页面单会话互斥）');
+  assert.equal(busy.ok === false ? busy.message : null, BOT_CHAT_BUSY_MESSAGE);
+  assert.equal(
+    botChatGate({ activeBotChat: true, activeDownload: true }).ok,
+    false,
+    'bot 动作之间互斥优先于「下载在飞」',
+  );
+  assert.match(BOT_CHAT_BUSY_MESSAGE, /占用/, '服务层靠文案里的「占用」映射 503 adapter_busy');
+});
+
+test('bot 三个方法只走 beginBotChat 准入：下载闸门不得再出现在 bot 路径上', () => {
+  // 结构性回归锁：这条测试在修复前会失败（三个方法各有一条 `assertDownloadIdle()`）。
+  const source = readFileSync(new URL('../src/adapters/playwright.ts', import.meta.url), 'utf8');
+  assert.equal(
+    (source.match(/assertDownloadIdle/g) ?? []).length,
+    0,
+    '下载闸门必须整体消失，否则下载在飞又会挡住 bot 兜底',
+  );
+  for (const action of ['sendPeerText', 'readPeerMessages', 'openBotToken']) {
+    const hits = source.match(new RegExp(`this\\.beginBotChat\\('${action}'\\)`, 'g')) ?? [];
+    assert.equal(hits.length, 1, `${action} 必须且只能调用一次 beginBotChat`);
+  }
+  // download() 反过来仍要守 bot 动作（bot 动作在跑时不新起下载），scan() 的
+  // 头部守卫仍按 activeDownload 拒绝重载页面——两者都是 issue-12-05 明确保留的。
+  assert.match(
+    source,
+    /async download\(request: DownloadRequest\)[\s\S]{0,120}this\.assertBotChatIdle\(\);/,
+    'download() 必须继续在 bot 动作进行中拒绝',
+  );
 });

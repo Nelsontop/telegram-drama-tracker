@@ -117,12 +117,41 @@ interface ResolvedBotPeer {
 }
 
 /**
- * 单页会话互斥（design §1.3）：机器人查询与频道扫描/下载共用唯一一个页面，
- * 任何时刻只允许一个动作持有它。两条文案都带「占用」，服务层据此映射
- * 503 `adapter_busy`（`toTelegramAppError` 只认 error code，不认识业务文案）。
+ * 单页会话互斥（design §1.3）：机器人查询与频道扫描/下载共用唯一一个页面。
+ *
+ * issue-12-05 收紧了这个互斥的范围：**只有 bot 动作之间**（以及扫描/新下载
+ * 对 bot 动作）互斥。下载在飞不再拦住 bot 查询——群里「想看 X」在频道 0 命中后
+ * 必须还能去机器人兜底，否则一个无关的 2.4GB 下载会把兜底挡成「稍后再试」。
+ *
+ * 为什么下载流不会被打断：bot 路径只做「解析 peer → 切会话 → 聚焦 → 读/发」，
+ * 全程不碰 `window.__dramaAdapterStream`，也不 reload/goto 页面（下载流是
+ * Service-Worker `d/<downloadId>` 上的 `fetch` reader，与当前打开哪个会话无关）。
+ *
+ * 文案带「占用」，服务层据此映射 503 `adapter_busy`（`toTelegramAppError` 只认
+ * error code，不认识业务文案）。
  */
 export const BOT_CHAT_BUSY_MESSAGE = '浏览器会话正被机器人查询占用，请稍后重试';
-export const DOWNLOAD_BUSY_MESSAGE = '浏览器会话正被下载任务占用，请稍后重试';
+
+/** bot 三件套（发送 / 读消息 / `/start`）——只用于事件与准入判定的标签。 */
+export type BotChatAction = 'sendPeerText' | 'readPeerMessages' | 'openBotToken';
+
+export type BotChatGate =
+  | { ok: true; /** 下载在飞时仍然放行，只记录事件。 */ downloadInFlight: boolean }
+  | { ok: false; message: string };
+
+/**
+ * bot 会话动作的准入判定（纯函数，便于无浏览器单测）。
+ *
+ * 拒绝理由只剩一种：**另一个 bot 动作**正持有页面。下载在飞只回一个标记，
+ * 由调用方记事件，不再抛 `unsupported`（那会被服务层翻成 503 `adapter_busy`）。
+ */
+export function botChatGate(state: {
+  activeBotChat: boolean;
+  activeDownload: boolean;
+}): BotChatGate {
+  if (state.activeBotChat) return { ok: false, message: BOT_CHAT_BUSY_MESSAGE };
+  return { ok: true, downloadInFlight: state.activeDownload };
+}
 
 /* ------------------------------------------- task-14 download reliability */
 
@@ -1069,6 +1098,11 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
    * 三条打开路径与判据都在页面函数里（setPeer → 会话列表 DOM click → hash）；
    * 聚焦是单独一步（`focusPeerInput`），必须在会话稳定之后做——tiptap 会在会话
    * 打开瞬间重挂编辑器，立刻 focus 会被替换掉（verify 探针 `20261205T052500Z`）。
+   *
+   * issue-12-05：下载在飞时这里也会被调用，所以它**只允许切会话 + 聚焦**。
+   * 绝不做 `page.reload()`/`goto()`，也绝不调 `stopDownloadInPage`——下载流挂在
+   * `window.__dramaAdapterStream` 的 Service-Worker `d/<id>` reader 上，任何文档级
+   * 导航都会把它作废（hash 切换是同文档路由，不影响该 reader）。
    */
   private async preparePeerChat(
     page: Page,
@@ -1180,8 +1214,28 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     if (this.activeBotChat) throw new AdapterError('unsupported', BOT_CHAT_BUSY_MESSAGE);
   }
 
-  private assertDownloadIdle(): void {
-    if (this.activeDownload) throw new AdapterError('unsupported', DOWNLOAD_BUSY_MESSAGE);
+  /**
+   * bot 动作准入（issue-12-05）：**下载在飞不拦 bot 查询**，只记一条事件。
+   *
+   * 拒绝只剩「另一个 bot 动作在跑」一种。这里不动 `activeDownload`、不碰下载流，
+   * 也不做任何页面导航——bot 路径后面只会切会话/聚焦/读写消息。
+   */
+  private beginBotChat(action: BotChatAction): void {
+    const gate = botChatGate({
+      activeBotChat: this.activeBotChat,
+      activeDownload: this.activeDownload,
+    });
+    if (!gate.ok) throw new AdapterError('unsupported', gate.message);
+    if (!gate.downloadInFlight) return;
+    try {
+      recordEvent({
+        category: 'adapter',
+        message: `机器人会话动作在下载进行中开始（互不阻塞）：${action}`,
+        data: { downloadInFlight: true, action },
+      });
+    } catch {
+      /* event audit is best effort */
+    }
   }
 
   /**
@@ -1191,8 +1245,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
    */
   async sendPeerText(request: BotSendRequest): Promise<BotSendResult> {
     const page = this.requireReadyPage();
-    this.assertDownloadIdle();
-    this.assertBotChatIdle();
+    this.beginBotChat('sendPeerText');
     const text = typeof request.text === 'string' ? request.text.trim() : '';
     if (!text) throw new AdapterError('unsupported', '发送内容不能为空');
 
@@ -1244,8 +1297,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
   /** Newest messages of a bot/user peer, mapped (entities/buttons/media/out). */
   async readPeerMessages(request: BotReadRequest): Promise<BotMessage[]> {
     const page = this.requireReadyPage();
-    this.assertDownloadIdle();
-    this.assertBotChatIdle();
+    this.beginBotChat('readPeerMessages');
     const limit = clampLimit(request.limit ?? 20);
     const offsetId = Number.isFinite(Number(request.offsetId))
       ? Math.max(0, Math.trunc(Number(request.offsetId)))
@@ -1275,8 +1327,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
    */
   async openBotToken(request: BotTokenRequest): Promise<BotMessage | null> {
     const page = this.requireReadyPage();
-    this.assertDownloadIdle();
-    this.assertBotChatIdle();
+    this.beginBotChat('openBotToken');
     const token = typeof request.token === 'string' ? request.token.trim() : '';
     if (!/^[A-Za-z0-9_-]{4,128}$/.test(token)) {
       throw new AdapterError('unsupported', '资源 token 格式不合法');

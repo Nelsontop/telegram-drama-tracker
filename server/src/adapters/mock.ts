@@ -153,6 +153,13 @@ export class MockTelegramAdapter implements WebAdapter {
   private botNextMid = 0;
   /** Every accepted `download()` call, in order (test assertion surface). */
   readonly downloadRequests: RecordedDownloadRequest[] = [];
+  /**
+   * 下载在飞的并发计数。issue-12-05 的断言面：真实适配器里 bot 查询与下载
+   * 互不阻塞，mock 必须能观察到「下载在飞时 bot 动作照常执行」。
+   */
+  private downloadInFlightCount = 0;
+  /** 下载在飞期间开始执行的 bot 动作（按调用顺序）。 */
+  readonly botActionsDuringDownload: string[] = [];
   private readonly dataDir: string;
   private readonly accountLabel: string;
   private readonly password: string;
@@ -499,6 +506,7 @@ export class MockTelegramAdapter implements WebAdapter {
    */
   async sendPeerText(request: BotSendRequest): Promise<BotSendResult> {
     await this.ensureReady();
+    this.noteBotAction('sendPeerText');
     await this.botFaults();
     const text = typeof request.text === 'string' ? request.text.trim() : '';
     if (!text) throw new AdapterError('unsupported', '发送内容不能为空');
@@ -524,6 +532,7 @@ export class MockTelegramAdapter implements WebAdapter {
 
   async readPeerMessages(request: BotReadRequest): Promise<BotMessage[]> {
     await this.ensureReady();
+    this.noteBotAction('readPeerMessages');
     await this.botFaults();
     const limit = Math.min(Math.max(Math.trunc(Number(request.limit) || 20), 1), 100);
     const offsetId = Number.isFinite(Number(request.offsetId))
@@ -540,6 +549,7 @@ export class MockTelegramAdapter implements WebAdapter {
   /** `/start <token>`: append the configured resource reply (null = unknown token). */
   async openBotToken(request: BotTokenRequest): Promise<BotMessage | null> {
     await this.ensureReady();
+    this.noteBotAction('openBotToken');
     await this.botFaults();
     const token = typeof request.token === 'string' ? request.token.trim() : '';
     if (!token) throw new AdapterError('unsupported', '资源 token 为空');
@@ -578,7 +588,29 @@ export class MockTelegramAdapter implements WebAdapter {
     };
   }
 
+  /** 当前是否有一个 mock 下载正在输出字节（用于并发断言）。 */
+  get downloadsInFlight(): number {
+    return this.downloadInFlightCount;
+  }
+
+  /**
+   * 下载在飞时开始的 bot 动作：真实适配器允许（issue-12-05），这里只记录，
+   * 供测试断言「bot 查询确实在下载进行中跑过」。
+   */
+  private noteBotAction(action: 'sendPeerText' | 'readPeerMessages' | 'openBotToken'): void {
+    if (this.downloadInFlightCount > 0) this.botActionsDuringDownload.push(action);
+  }
+
   async download(request: DownloadRequest): Promise<DownloadResult> {
+    this.downloadInFlightCount += 1;
+    try {
+      return await this.downloadInner(request);
+    } finally {
+      this.downloadInFlightCount -= 1;
+    }
+  }
+
+  private async downloadInner(request: DownloadRequest): Promise<DownloadResult> {
     await this.ensureReady();
     this.downloadRequests.push({
       channelKey: request.channelKey,

@@ -29,6 +29,7 @@ import {
   listFileFacts,
   makeMp4,
   seedTelegramFixtures,
+  waitFor,
   type TestApp,
 } from '../src/testing/harness.ts';
 
@@ -604,6 +605,79 @@ test('频道来源仍传 peerKind=channel（下载链路回归）', async () => 
     const detail = await scene.api.get(`/api/tasks/${download.body.task.id}`);
     assert.equal(detail.status, 200);
     assert.equal(detail.body.task.state, 'completed', JSON.stringify(detail.body.task));
+  } finally {
+    await scene.close();
+  }
+});
+
+/* --------------------------------- 下载在飞时的机器人查询（issue-12-05） */
+
+test('下载在飞时 bot 查询照常执行：不返回 adapter_busy，下载流不被打断', async () => {
+  const scene = await createScene();
+  try {
+    const adapter = mockAdapter();
+    const imported = await scene.api.post('/api/bot/import', { token: RESOURCE_TOKEN });
+    assert.equal(imported.status, 200, JSON.stringify(imported.body));
+    const candidateId = imported.body.candidateId as number;
+
+    const created = await scene.api.post(`/api/candidates/${candidateId}/download`);
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const taskId = created.body.task.id as number;
+
+    // 每块字节都慢下来（200ms/块），bot 查询必须落在这个窗口里。
+    await writeFile(
+      path.join(scene.t.dataDir, 'mock', 'telegram', 'faults.json'),
+      `${JSON.stringify({ downloadChunkDelayMs: 200 })}\n`,
+      'utf8',
+    );
+
+    const tick = scene.api.post('/api/_test/tick');
+    await waitFor(
+      async () => {
+        const row = getDb()
+          .prepare('SELECT state FROM download_tasks WHERE id = ?')
+          .get(taskId) as { state: string } | undefined;
+        return row?.state === 'downloading';
+      },
+      { timeoutMs: 3000, label: 'task downloading' },
+    );
+    assert.equal(adapter.downloadsInFlight, 1, '下载必须真的在飞');
+
+    // 事故现场复现：频道 0 命中 → 机器人兜底那一刻，另一个下载正占着会话。
+    // 真实适配器修复前会在这里抛 `unsupported(…占用…)` → 503 `adapter_busy`
+    // （群里回「当前有下载/扫描在跑，稍后再试。」）。适配器侧的准入判定由
+    // `10-playwright-adapter.test.ts` 的 `botChatGate` + 结构性断言锁住，
+    // 这条端到端用例锁的是服务层与适配器的契约：下载在飞时 bot 查询照常成功，
+    // 且不会打断在飞的下载。
+    const search = await scene.api.post('/api/bot/search', { query: QUERY });
+    assert.equal(search.status, 200, JSON.stringify(search.body));
+    assert.equal(search.body.results.length, 12);
+    assert.equal(search.body.cached, false);
+
+    // 适配器侧证词：bot 动作确实发生在下载进行中，且下载没有被取消。
+    const botActions = adapter.botActionsDuringDownload;
+    assert.ok(botActions.includes('sendPeerText'), `发送必须在下载进行中执行：${botActions}`);
+    assert.ok(
+      botActions.filter((action) => action === 'readPeerMessages').length >= 2,
+      `基线读取与回读都必须在下载进行中执行：${botActions}`,
+    );
+    assert.deepEqual(
+      [...new Set(botActions)].sort(),
+      ['readPeerMessages', 'sendPeerText'],
+      '下载期间只允许 bot 会话动作，不得有额外的下载/取消动作',
+    );
+    assert.equal(adapter.downloadsInFlight, 1, 'bot 动作不得结束或取消在飞的下载流');
+
+    const ticked = await tick;
+    assert.equal(ticked.status, 200, JSON.stringify(ticked.body));
+
+    const done = await scene.api.get(`/api/tasks/${taskId}`);
+    assert.equal(done.body.task.state, 'completed', JSON.stringify(done.body.task));
+    assert.equal(done.body.task.progressBytes, scene.media.length);
+    const facts = await listFileFacts(scene.t.mediaDir);
+    assert.equal(facts.length, 1);
+    assert.equal(facts[0]?.size, scene.media.length);
+    assert.equal(facts[0]?.sha256, sha256(scene.media), '字节必须完整：下载流没有被会话切换打断');
   } finally {
     await scene.close();
   }
