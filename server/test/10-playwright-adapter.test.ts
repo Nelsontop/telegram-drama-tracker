@@ -13,9 +13,11 @@ import {
   PlaywrightTelegramAdapter,
   botChatGate,
   downloadStreamIdleTimeoutMs,
+  isBotTokenShape,
   looksLikeSameAttachment,
 } from '../src/adapters/playwright.ts';
 import { AdapterError, BOT_CHAT_BUSY_RETRY_AFTER_SECONDS } from '../src/adapters/types.ts';
+import { isBotResourceToken } from '../src/services/bot-query.ts';
 import { closeDb, getDb, initDb } from '../src/db/index.ts';
 import {
   PROFILE_LOCK_FILE,
@@ -259,6 +261,36 @@ test('附件引用刷新：key 变化但文件名/大小一致→视为同一附
   );
   assert.equal(looksLikeSameAttachment(null, { fileName: 'a.mp4', totalBytes: 100 }), false);
   assert.equal(looksLikeSameAttachment({ fileName: '', sizeBytes: null }, {}), false);
+});
+
+test('token 规则两份实现等价：适配器 isBotTokenShape ≡ bot-query isBotResourceToken', () => {
+  // 适配器不能 import services（依赖方向），所以「4–128 位字母/数字/_/-」这条规则
+  // 有两份实现：`playwright.isBotTokenShape` 与 `bot-query.isBotResourceToken`。
+  // 这里把边界（3/4/128/129 位）、空白、斜杠/点、非字符串全部喂给两边逐条对拍——
+  // 任一份漂移都会让这条用例红，而不是等线上出现「路由接受、适配器拒绝」。
+  const cases: unknown[] = [
+    '', '   ', 'abc', 'abcd', 'a-b_c9',
+    'a'.repeat(127), 'a'.repeat(128), 'a'.repeat(129),
+    ' abcd ', '\tabcd\n', 'ab cd', 'abcd/ef', 'abc.d', '中文abcd',
+    null, undefined, 1234, {}, ['abcd'], true,
+  ];
+  for (const value of cases) {
+    assert.equal(
+      isBotTokenShape(value),
+      isBotResourceToken(value),
+      `两份实现结论必须一致：${String(JSON.stringify(value))}`,
+    );
+  }
+
+  // 对拍不能是「两边一起错」：边界本身也钉住。
+  assert.equal(isBotTokenShape('abc'), false, '3 位不足下限');
+  assert.equal(isBotTokenShape('abcd'), true, '4 位是下限');
+  assert.equal(isBotTokenShape('a'.repeat(128)), true, '128 位是上限');
+  assert.equal(isBotTokenShape('a'.repeat(129)), false, '129 位超上限');
+  assert.equal(isBotTokenShape('ab cd'), false, '空格不许');
+  assert.equal(isBotTokenShape('abcd/ef'), false, '斜杠不许');
+  assert.equal(isBotTokenShape(1234), false, '非字符串一律拒绝');
+  assert.equal(isBotTokenShape(' abcd '), true, '两端空白先 trim 再判');
 });
 
 test('下载流无响应阈值默认 60s，env 可配并夹取到 15s–300s', () => {

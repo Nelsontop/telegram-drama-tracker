@@ -640,8 +640,7 @@ test('包一: adapter 离线时每日对账写 deferred、不消耗当日额度�
         lastError: '浏览器会话已关闭',
         lastStateAt: new Date().toISOString(),
         buildFingerprint: null,
-        capabilities: { qrLogin: true, scan: true, download: true, linkProbe: true },
-      }),
+          }),
       scan: async () => {
         throw new Error('should not scan');
       },

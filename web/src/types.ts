@@ -247,13 +247,6 @@ export type TelegramConnectionState =
   | 'ready'
   | 'error';
 
-export interface TelegramCapabilities {
-  qrLogin?: boolean;
-  scan?: boolean;
-  download?: boolean;
-  linkProbe?: boolean;
-}
-
 export interface TelegramStatus {
   state: TelegramConnectionState | string;
   mode?: string;
@@ -262,7 +255,6 @@ export interface TelegramStatus {
   lastError?: string | null;
   lastStateAt?: string;
   buildFingerprint?: string | null;
-  capabilities?: TelegramCapabilities;
 }
 
 export interface TelegramStatusResponse {

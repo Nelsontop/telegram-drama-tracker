@@ -56,12 +56,6 @@ interface TelegramStatusDto {
   lastError: string | null;
   lastStateAt: string;
   buildFingerprint: string | null;
-  capabilities: {
-    qrLogin: boolean;
-    scan: boolean;
-    download: boolean;
-    linkProbe: boolean;
-  };
 }
 
 interface StatusBody {
@@ -199,7 +193,6 @@ test('扫码授权：connect → qr 轮询 → mock 扫码 → ready', async () 
     const body = status.body as StatusBody;
     assert.equal(body.status.state, 'ready');
     assert.equal(body.status.accountLabel, '@mock_channel_owner');
-    assert.equal(body.status.capabilities.scan, true);
     assert.equal(JSON.stringify(status.body).includes(t.dataDir), false);
 
     // ready 之后没有待扫码二维码。

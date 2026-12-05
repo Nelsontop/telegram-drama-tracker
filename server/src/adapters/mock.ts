@@ -284,7 +284,6 @@ export class MockTelegramAdapter implements WebAdapter {
       lastError: this.state.lastError,
       lastStateAt: this.state.lastStateAt,
       buildFingerprint: await this.buildFingerprint(),
-      capabilities: { qrLogin: true, scan: true, download: true, linkProbe: true },
     };
   }
 
@@ -458,7 +457,8 @@ export class MockTelegramAdapter implements WebAdapter {
       throw new AdapterError('flood_wait', 'Telegram 请求过于频繁', faults.floodWaitSeconds);
     }
     const needle = typeof request.query === 'string' ? request.query.trim().toLowerCase() : '';
-    if (!needle) throw new AdapterError('unsupported', '搜索关键词不能为空');
+    // 与真实适配器同码：空关键词属于请求内容不可用（S5 收尾）。
+    if (!needle) throw new AdapterError('invalid_request', '搜索关键词不能为空');
     const messagesByChannel =
       (await readJsonIfExists<Record<string, MockMessageFixture[]>>(
         path.join(this.fixtureDir, 'messages.json'),

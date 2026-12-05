@@ -177,7 +177,6 @@ function fallbackStatus(): TelegramStatus {
     lastError: sanitizeTelegramText(snapshot.lastError),
     lastStateAt: snapshot.lastStateAt,
     buildFingerprint: null,
-    capabilities: { qrLogin: false, scan: false, download: false, linkProbe: false },
   };
 }
 

@@ -2814,6 +2814,11 @@ export async function awaitPeerOwnMessageInPage(arg: PeerEchoArg): Promise<PeerE
     return fail('no_capability', `无效的 peerId：${arg.peerId}`);
   }
   const text = typeof arg.text === 'string' ? arg.text : '';
+  // 这里**保留** `unsupported`，不改成 invalid_request：
+  //  1. 这是页面探针的词汇表（`PageFailureCode`），它描述「这个探针拒绝这种请求形状」；
+  //  2. 适配器契约层已经在触达页面前用 `invalid_request` 拒过空内容
+  //     （`playwright.sendPeerText`），本分支在线上不可达，只是注入函数里的防御；
+  //  3. 为它新增一个 `PageFailureCode` 只会让页面词汇表多一个没有生产者的同义词。
   if (text.trim() === '') return fail('unsupported', '发送内容为空');
   const baselineMid = typeof arg.baselineMid === 'number' ? arg.baselineMid : null;
   const timeoutMs = Math.max(300, Number(arg.timeoutMs) || 6000);

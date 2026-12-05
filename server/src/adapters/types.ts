@@ -150,13 +150,6 @@ export function adapterRetryDelayMs(error: unknown): number | null {
   return error.retry.kind === 'after' ? error.retry.afterMs : null;
 }
 
-export interface AdapterCapabilities {
-  qrLogin: boolean;
-  scan: boolean;
-  download: boolean;
-  linkProbe: boolean;
-}
-
 export interface TelegramStatus {
   state: TelegramConnectionState;
   mode: AdapterMode;
@@ -165,7 +158,6 @@ export interface TelegramStatus {
   lastError: string | null;
   lastStateAt: string;
   buildFingerprint: string | null;
-  capabilities: AdapterCapabilities;
 }
 
 export interface QrInfo {

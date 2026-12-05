@@ -435,7 +435,8 @@ test('adapter.search: 空关键词在触达页面之前就被拒绝', async () =
       () => adapter.search({ channelKey: 'testchannel', query: '   ', cursor: null }),
       (error: unknown) => {
         assert.ok(error instanceof AdapterError);
-        assert.equal(error.code, 'unsupported');
+        // 空关键词 = 请求内容不可用：S5 收尾把它从 `unsupported` 拆成 `invalid_request`。
+        assert.equal(error.code, 'invalid_request');
         return true;
       },
     );
@@ -550,7 +551,7 @@ test('mock.search: 无命中时返回成功空页；空关键词拒绝', async (
       () => adapter.search({ channelKey: MOCK_CHANNEL, query: '  ', cursor: null }),
       (error: unknown) => {
         assert.ok(error instanceof AdapterError);
-        assert.equal(error.code, 'unsupported');
+        assert.equal(error.code, 'invalid_request', '与真实适配器同码');
         return true;
       },
     );

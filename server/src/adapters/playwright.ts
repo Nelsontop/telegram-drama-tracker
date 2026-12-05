@@ -175,6 +175,20 @@ export function botChatGate(state: {
   return { ok: true, downloadInFlight: state.activeDownload };
 }
 
+/**
+ * 资源 token 的形状规则（4–128 位字母/数字/下划线/连字符）。
+ *
+ * 与 `services/bot-query.isBotResourceToken` 是**同一套规则的两份实现**：适配器不
+ * 反向依赖 services（那会把服务层拖进适配器），所以规则各留一份，**等价性由测试
+ * 对拍**——`test/10-playwright-adapter.test.ts` 的『token 规则两份实现等价』把边界
+ * （3/4/128/129 位、空白、斜杠、非字符串）逐条喂给两边。改任一份都必须让那条用例
+ * 继续绿，否则两边就开始说不同的语言。
+ */
+export function isBotTokenShape(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  return /^[A-Za-z0-9_-]{4,128}$/.test(value.trim());
+}
+
 /* ------------------------------------------- task-14 download reliability */
 
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 60_000;
@@ -950,7 +964,10 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     const page = this.requireReadyPage();
     const target = normalizeChannelQuery(query);
     if (target.username === null && target.numericId === null) {
-      throw new AdapterError('unsupported', '频道标识为空或格式无法识别');
+      // 调用方给的频道标识不可用（空/形状不认识）：换一个输入才有意义，所以是
+      // `invalid_request`（retry: never）而不是 `unsupported`——后者是「本环境/本页面
+      // 不支持这件事」。
+      throw new AdapterError('invalid_request', '频道标识为空或格式无法识别');
     }
 
     const lookupKey =
@@ -1050,7 +1067,9 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     const trimmed = String(peerKey ?? '').trim();
     const target = normalizeChannelQuery(trimmed);
     if (target.username === null && target.numericId === null) {
-      throw new AdapterError('unsupported', '会话标识为空或格式无法识别');
+      // 与 `resolveChannel()` 同形态：会话/频道标识为空或形状不认识是**输入**问题，
+      // 换一个标识才有意义（`invalid_request`），不是「本环境/本页面不支持」。
+      throw new AdapterError('invalid_request', '会话标识为空或格式无法识别');
     }
     const lookupKey =
       target.username !== null
@@ -1390,10 +1409,10 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
   async openBotToken(request: BotTokenRequest): Promise<BotMessage | null> {
     const page = this.requireReadyPage();
     this.beginBotChat('openBotToken');
-    const token = typeof request.token === 'string' ? request.token.trim() : '';
-    if (!/^[A-Za-z0-9_-]{4,128}$/.test(token)) {
+    if (!isBotTokenShape(request.token)) {
       throw new AdapterError('invalid_request', '资源 token 格式不合法');
     }
+    const token = request.token.trim();
     const timeoutMs = Math.min(
       Math.max(Math.trunc(Number(request.timeoutMs) || 20_000), 2_000),
       120_000,
@@ -1707,7 +1726,8 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     const page = this.requireReadyPage();
     const query = typeof request.query === 'string' ? request.query.trim() : '';
     if (!query) {
-      throw new AdapterError('unsupported', '搜索关键词不能为空');
+      // 空关键词是请求内容的问题（换一个关键词就能搜），不是「适配器不支持搜索」。
+      throw new AdapterError('invalid_request', '搜索关键词不能为空');
     }
     const limit = clampLimit(request.limit);
     const offsetId = this.parseCursor(request.cursor, '搜索');
@@ -1828,7 +1848,8 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
 
   private async resolvePeerForScan(channelKey: string): Promise<string> {
     const trimmed = channelKey.trim();
-    if (!trimmed) throw new AdapterError('unsupported', '扫描请求缺少频道标识');
+    // 扫描请求没带频道标识：请求内容不可用（调用方 bug），不是环境不支持。
+    if (!trimmed) throw new AdapterError('invalid_request', '扫描请求缺少频道标识');
     const target = normalizeChannelQuery(trimmed);
     const lookupKey =
       target.username !== null
@@ -2338,7 +2359,6 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
       lastError: this.lastError,
       lastStateAt: this.lastStateAt,
       buildFingerprint: this.buildFingerprint,
-      capabilities: { qrLogin: true, scan: true, download: true, linkProbe: true },
     };
   }
 

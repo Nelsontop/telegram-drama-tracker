@@ -190,7 +190,6 @@ function telegramStatus(state: TelegramConnectionState): TelegramStatus {
     lastError: null,
     lastStateAt: nowIso(),
     buildFingerprint: null,
-    capabilities: { qrLogin: true, scan: true, download: true, linkProbe: true },
   };
 }
 

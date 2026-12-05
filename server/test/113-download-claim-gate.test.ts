@@ -83,7 +83,6 @@ function adapterStatus(
     lastError,
     lastStateAt: nowIso(),
     buildFingerprint: null,
-    capabilities: { qrLogin: true, scan: true, download: true, linkProbe: true },
   };
 }
 

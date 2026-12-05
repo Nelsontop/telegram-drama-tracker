@@ -496,8 +496,15 @@ test('普通网络错误不触发熔断：连续失败仍是 10s 退避、无 ad
       assert.equal(row.error_code, 'network');
       assert.equal(adapterQueuePausedUntil(clockAt), null, '网络错误不得熔断');
       const delay = Date.parse(row.next_retry_at ?? '') - endedAt;
+      // 上界故意不贴着 10.5s 卡：`delay` 的一端是**拍前**读的 `endedAt`，另一端是
+      // 这一拍内部算出来的 `next_retry_at`（= 拍内的 now + 10s），所以它天然包含
+      // 这一拍自己的耗时。并行跑全量时一拍可以到 500ms+，`10_500` 就成了与真实时间
+      // 赛跑（验收里出现过 10506ms 的假红）。
+      // 放宽到 11s 不是掩盖缺陷：这条用例要守的是「网络错误仍走 10s 退避、没有被
+      // 硬失败退避（300s）或熔断（暂停队列）接管」——下界 9s 挡住「被缩短」，11s 远低于
+      // 下一个档位（60s/300s），两者之间的差值只可能是这一拍的执行耗时。
       assert.ok(
-        delay > 9_000 && delay <= 10_500,
+        delay > 9_000 && delay <= 11_000,
         `网络错误必须保持 10s 退避（实际 ${delay}ms）`,
       );
       // 到点后被 promoteWaitingTasks 翻回 retry_scheduled，下一轮再认领。
