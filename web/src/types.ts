@@ -26,7 +26,13 @@ import type {
   WireLibrarySeason,
   WireMediaFile,
   WireQqCommand,
+  WireQqConfig,
+  WireQqDelivery,
+  WireQqGroup,
+  WireQqModules,
   WireQqReply,
+  WireQqStatus,
+  WireQqStatusPayload,
   WireSizeBlockedResource,
   WireSource,
   WireSubscription,
@@ -665,60 +671,18 @@ export interface BackupsResponse {
 /* ------------------------------------------------------------------ */
 
 /**
- * QQ status/config/group payloads stay web-side tolerant declarations for now:
- * `web/src/api.ts` (`normaliseQq*`) is the producer of these objects, fills only
- * a subset of the wire keys, and is frozen for S7. The server side already
- * serialises them through the `WireQq*` declarations in `shared/wire.ts`
- * (`server/test/93-wire-contract.test.ts` pins those key sets), so collapsing
- * these into aliases is a mechanical follow-up once the transport seam lands.
+ * QQ status/config/group payloads: one declaration in `shared/wire.ts`. The
+ * client's `normaliseQq*` functions produce exactly these shapes (they used to
+ * fill only a subset, which is why the web kept a second, looser declaration).
  */
-export type QqBotState = 'disabled' | 'connecting' | 'connected' | 'error';
+export type QqStatusDTO = WireQqStatus;
+export type QqConfigDTO = WireQqConfig;
+export type QqGroupDTO = WireQqGroup;
+export type QqModulesDTO = WireQqModules;
+export type QqDeliveryDTO = WireQqDelivery;
 
-export interface QqStatusDTO {
-  enabled: boolean;
-  provider: string;
-  state: QqBotState | string;
-  connectedAt?: string | null;
-  lastEventAt?: string | null;
-  lastError?: string | null;
-  appIdMasked?: string | null;
-}
-
-export interface QqConfigDTO {
-  appIdMasked?: string | null;
-  allowlist: string[];
-  defaultSourceId?: number | null;
-  defaultQuality?: string;
-  notifyEnabled: boolean;
-  rateLimitPerUserPerMinute: number;
-  rateLimitPerGroupPerMinute: number;
-  /** Natural-language intent analysis (LLM). The API key itself never round-trips. */
-  llmEnabled: boolean;
-  llmBaseUrl: string;
-  llmModel: string;
-  llmTimeoutMs: number;
-  llmApiKeyConfigured: boolean;
-  llmApiKeyMasked: string | null;
-}
-
-export interface QqGroupDTO {
-  groupOpenId: string;
-  title?: string | null;
-  allowed?: boolean;
-  lastSeenAt?: string | null;
-}
-
-export interface QqModulesDTO {
-  workflow?: boolean;
-  progress?: boolean;
-}
-
-export interface QqStatusResponse {
-  status: QqStatusDTO;
-  config: QqConfigDTO;
-  groups: QqGroupDTO[];
-  modules?: QqModulesDTO;
-}
+/** `GET /api/qq/status` (and the `PUT /api/qq/config` reply, same payload). */
+export type QqStatusResponse = WireQqStatusPayload;
 
 export interface QqConfigPayload {
   enabled?: boolean;

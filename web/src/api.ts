@@ -48,7 +48,9 @@ import type {
   ManualTaskResponse,
   MediaFileDTO,
   MetadataRefreshResponse,
+  QqConfigDTO,
   QqConfigPayload,
+  QqDeliveryDTO,
   QqGroupDTO,
   QqLlmTestIntent,
   QqLlmTestPayload,
@@ -89,6 +91,7 @@ import {
   QQ_LLM_DEFAULT_MODEL,
   QQ_LLM_DEFAULT_TIMEOUT_MS,
 } from '../../shared/defaults.ts';
+import type { CandidateVerdict } from '../../shared/taxonomy.ts';
 import {
   callHttp,
   hasNoContent,
@@ -566,7 +569,7 @@ async function previewDrama(
 async function listCandidates(
   id: number,
   reviewState?: string,
-  verdict?: string,
+  verdict?: CandidateVerdict,
 ): Promise<CandidateDTO[]> {
   const data = await request<unknown>(
     'GET',
@@ -948,7 +951,18 @@ async function getBackup(id: number): Promise<Record<string, unknown>> {
 /* ------------------------------------------------------------------ */
 
 function normaliseQqGroup(value: unknown): QqGroupDTO | null {
-  if (typeof value === 'string') return { groupOpenId: value, title: null, allowed: false, lastSeenAt: null };
+  if (typeof value === 'string') {
+    // Legacy shape: only the openid travelled. The row's timestamps are then
+    // unknown — an empty string (not "now") so the UI renders 暂无活跃记录.
+    return {
+      groupOpenId: value,
+      title: null,
+      allowed: false,
+      defaultSourceId: null,
+      firstSeenAt: '',
+      lastSeenAt: '',
+    };
+  }
   const record = asRecord(value);
   const groupOpenId =
     asString(record.groupOpenId) ??
@@ -960,8 +974,15 @@ function normaliseQqGroup(value: unknown): QqGroupDTO | null {
     groupOpenId,
     title: asString(record.title) ?? asString(record.groupName) ?? asString(record.group_name) ?? null,
     allowed: asBoolean(record.allowed) ?? asBoolean(record.whitelist) ?? false,
+    defaultSourceId:
+      asNumber(record.defaultSourceId) ?? asNumber(record.default_source_id) ?? null,
+    firstSeenAt:
+      asString(record.firstSeenAt) ?? asString(record.first_seen_at) ?? '',
     lastSeenAt:
-      asString(record.lastSeenAt) ?? asString(record.last_seen_at) ?? asString(record.updatedAt) ?? null,
+      asString(record.lastSeenAt) ??
+      asString(record.last_seen_at) ??
+      asString(record.updatedAt) ??
+      '',
   };
 }
 
@@ -978,17 +999,27 @@ function normaliseQqStatus(payload: unknown): QqStatusDTO {
     enabled,
     provider: asString(record.provider) ?? 'official',
     state: asString(record.state) ?? (enabled ? 'error' : 'disabled'),
+    running: asBoolean(record.running) ?? false,
+    startedAt: asString(record.startedAt) ?? asString(record.started_at) ?? null,
     connectedAt: asString(record.connectedAt) ?? asString(record.connected_at) ?? null,
     lastEventAt: asString(record.lastEventAt) ?? asString(record.last_event_at) ?? null,
     lastError: asString(record.lastError) ?? asString(record.last_error) ?? null,
     appIdMasked: asString(record.appIdMasked) ?? asString(record.app_id_masked) ?? null,
+    // The wire type pins this to the literal `false`: the API never claims real
+    // platform access, it is verified on the NAS with live data.
+    realNetworkVerified: false,
+    note: asString(record.note) ?? '',
   };
 }
 
-function normaliseQqConfig(payload: unknown): QqStatusResponse['config'] {
+function normaliseQqConfig(payload: unknown): QqConfigDTO {
   const record = asRecord(payload);
   return {
     appIdMasked: asString(record.appIdMasked) ?? asString(record.app_id_masked) ?? null,
+    appSecretMasked:
+      asString(record.appSecretMasked) ?? asString(record.app_secret_masked) ?? null,
+    appSecretConfigured:
+      asBoolean(record.appSecretConfigured) ?? asBoolean(record.app_secret_configured) ?? false,
     allowlist: asArray(record.allowlist).filter((item): item is string => typeof item === 'string'),
     defaultSourceId:
       asNumber(record.defaultSourceId) ??
@@ -1004,6 +1035,11 @@ function normaliseQqConfig(payload: unknown): QqStatusResponse['config'] {
       asNumber(record.rateLimitPerGroupPerMinute) ??
       asNumber(record.rate_limit_per_group_per_minute) ??
       20,
+    provider: asString(record.provider) ?? 'official',
+    credentialsUpdatedAt:
+      asString(record.credentialsUpdatedAt) ??
+      asString(record.credentials_updated_at) ??
+      null,
     llmEnabled: asBoolean(record.llmEnabled) ?? asBoolean(record.llm_enabled) ?? false,
     llmBaseUrl:
       asString(record.llmBaseUrl) ??
@@ -1021,19 +1057,39 @@ function normaliseQqConfig(payload: unknown): QqStatusResponse['config'] {
   };
 }
 
+/** Final-reply delivery backlog (counts only; the server sends every key). */
+function normaliseQqDelivery(value: unknown): QqDeliveryDTO {
+  const record = asRecord(value);
+  return {
+    pending: asNumber(record.pending) ?? 0,
+    sending: asNumber(record.sending) ?? 0,
+    failed: asNumber(record.failed) ?? 0,
+    sent: asNumber(record.sent) ?? 0,
+    skipped: asNumber(record.skipped) ?? 0,
+    oldestPendingAt:
+      asString(record.oldestPendingAt) ?? asString(record.oldest_pending_at) ?? null,
+  };
+}
+
 function normaliseQqStatusResponse(payload: unknown): QqStatusResponse {
   const record = asRecord(payload);
   const modules = asRecord(record.modules);
   const status = normaliseQqStatus(record.status);
   const config = normaliseQqConfig(record.config);
+  const groups = normaliseQqGroups(record.groups);
   return {
     status: { ...status, appIdMasked: status.appIdMasked ?? config.appIdMasked },
     config: { ...config, appIdMasked: config.appIdMasked ?? status.appIdMasked },
-    groups: normaliseQqGroups(record.groups),
+    groups,
     modules: {
       workflow: asBoolean(modules.workflow) ?? false,
       progress: asBoolean(modules.progress) ?? false,
     },
+    // The server sends `groups.length`; the fallback is the same fact.
+    groupCount: asNumber(record.groupCount) ?? asNumber(record.group_count) ?? groups.length,
+    delivery: normaliseQqDelivery(record.delivery),
+    // No client-side timestamp is invented: unknown stays empty.
+    checkedAt: asString(record.checkedAt) ?? asString(record.checked_at) ?? '',
   };
 }
 

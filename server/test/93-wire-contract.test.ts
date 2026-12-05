@@ -66,6 +66,12 @@ import type {
   WireLibraryGroup,
   WireMediaFile,
   WireQqCommand,
+  WireQqConfig,
+  WireQqDelivery,
+  WireQqGroup,
+  WireQqModules,
+  WireQqStatus,
+  WireQqStatusPayload,
   WireSizeBlockedResource,
   WireSource,
   WireSubscription,
@@ -87,6 +93,12 @@ import type {
   LibraryGroupDTO as WebLibraryGroupDTO,
   MediaFileDTO as WebMediaFileDTO,
   QqCommandDTO as WebQqCommandDTO,
+  QqConfigDTO as WebQqConfigDTO,
+  QqDeliveryDTO as WebQqDeliveryDTO,
+  QqGroupDTO as WebQqGroupDTO,
+  QqModulesDTO as WebQqModulesDTO,
+  QqStatusDTO as WebQqStatusDTO,
+  QqStatusResponse as WebQqStatusResponse,
   SizeBlockedResource as WebSizeBlockedResource,
   SourceDTO as WebSourceDTO,
   SubscriptionDTO as WebSubscriptionDTO,
@@ -431,6 +443,24 @@ type _taskDetailKeys = Assert<Equal<keyof WebTaskDetailDTO, keyof WireTaskDetail
 type _sizeBlockedProducer = Assert<Extends<SizeBlockedResource, WireSizeBlockedResource>>;
 type _sizeBlockedProducerBack = Assert<Extends<WireSizeBlockedResource, SizeBlockedResource>>;
 
+/* QQ status payloads: the web types are aliases of the wire declarations, and
+ * `web/src/api.ts`' `normaliseQq*` produce exactly these key sets. */
+type _qqStatusKeys = Assert<
+  Equal<keyof WebQqStatusDTO, (typeof WIRE_QQ_STATUS_KEYS)[number]>
+>;
+type _qqConfigKeys = Assert<
+  Equal<keyof WebQqConfigDTO, (typeof WIRE_QQ_CONFIG_KEYS)[number]>
+>;
+type _qqGroupKeys = Assert<Equal<keyof WebQqGroupDTO, (typeof WIRE_QQ_GROUP_KEYS)[number]>>;
+type _qqPayloadKeys = Assert<
+  Equal<keyof WebQqStatusResponse, (typeof WIRE_QQ_STATUS_PAYLOAD_KEYS)[number]>
+>;
+type _qqModulesKeys = Assert<Equal<keyof WebQqModulesDTO, keyof WireQqModules>>;
+type _qqDeliveryKeys = Assert<Equal<keyof WebQqDeliveryDTO, keyof WireQqDelivery>>;
+type _qqStatusAssigned = Assert<Extends<WireQqStatus, WebQqStatusDTO>>;
+type _qqConfigAssigned = Assert<Extends<WireQqConfig, WebQqConfigDTO>>;
+type _qqPayloadAssigned = Assert<Extends<WireQqStatusPayload, WebQqStatusResponse>>;
+
 interface WireFixture {
   dramaId: number;
   sourceId: number;
@@ -725,6 +755,102 @@ test('wire contract: QQ status payload keys match the wire declarations', async 
     assert.deepEqual(sortedKeys(body.config), [...WIRE_QQ_CONFIG_KEYS].sort());
     for (const group of body.groups) {
       assert.deepEqual(sortedKeys(group), [...WIRE_QQ_GROUP_KEYS].sort());
+    }
+  } finally {
+    await app.close();
+  }
+});
+
+/**
+ * The QQ web types are aliases of the wire declarations, and `web/src/api.ts`'
+ * `normaliseQq*` must produce the full shape — a partial normaliser would leave
+ * the UI reading `undefined` (that is exactly how the second, looser web
+ * declaration survived). The literals below are typed by the *web* aliases, so
+ * `tsc` fails if a key is missing or extra, and the runtime comparison pins the
+ * same fact against the frozen key lists.
+ */
+test('wire contract: QQ status/config/group/payload web types keep the wire key sets', async () => {
+  const status: WebQqStatusDTO = {
+    enabled: false,
+    provider: 'official',
+    state: 'disabled',
+    running: false,
+    startedAt: null,
+    connectedAt: null,
+    lastEventAt: null,
+    lastError: null,
+    appIdMasked: null,
+    realNetworkVerified: false,
+    note: '',
+  };
+  const config: WebQqConfigDTO = {
+    appIdMasked: null,
+    appSecretMasked: null,
+    appSecretConfigured: false,
+    allowlist: [],
+    defaultSourceId: null,
+    defaultQuality: '2160p',
+    notifyEnabled: false,
+    rateLimitPerUserPerMinute: 5,
+    rateLimitPerGroupPerMinute: 20,
+    provider: 'official',
+    credentialsUpdatedAt: null,
+    llmEnabled: false,
+    llmBaseUrl: QQ_LLM_DEFAULT_BASE_URL,
+    llmModel: QQ_LLM_DEFAULT_MODEL,
+    llmTimeoutMs: QQ_LLM_DEFAULT_TIMEOUT_MS,
+    llmApiKeyConfigured: false,
+    llmApiKeyMasked: null,
+  };
+  const group: WebQqGroupDTO = {
+    groupOpenId: 'wire-group-openid',
+    title: null,
+    allowed: false,
+    defaultSourceId: null,
+    firstSeenAt: '',
+    lastSeenAt: '',
+  };
+  const modules: WebQqModulesDTO = { workflow: false, progress: false };
+  const delivery: WebQqDeliveryDTO = {
+    pending: 0,
+    sending: 0,
+    failed: 0,
+    sent: 0,
+    skipped: 0,
+    oldestPendingAt: null,
+  };
+  const payload: WebQqStatusResponse = {
+    status,
+    config,
+    groups: [group],
+    modules,
+    groupCount: 1,
+    delivery,
+    checkedAt: '',
+  };
+
+  assert.deepEqual(sortedKeys(status), [...WIRE_QQ_STATUS_KEYS].sort());
+  assert.deepEqual(sortedKeys(config), [...WIRE_QQ_CONFIG_KEYS].sort());
+  assert.deepEqual(sortedKeys(group), [...WIRE_QQ_GROUP_KEYS].sort());
+  assert.deepEqual(sortedKeys(payload), [...WIRE_QQ_STATUS_PAYLOAD_KEYS].sort());
+
+  // The same four key sets as they come off the real endpoint (server side), so
+  // a field added on one side without the other fails in both directions.
+  const app = await createTestApp({ initialized: true });
+  try {
+    assert.equal((await app.client.login('admin', 'test-password-123')).status, 200);
+    const response = await app.client.get('/api/qq/status');
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    const body = response.body as Record<string, unknown> & {
+      status: Record<string, unknown>;
+      config: Record<string, unknown>;
+      groups: Record<string, unknown>[];
+    };
+    assert.deepEqual(sortedKeys(body), sortedKeys(payload));
+    assert.deepEqual(sortedKeys(body.status), sortedKeys(status));
+    assert.deepEqual(sortedKeys(body.config), sortedKeys(config));
+    for (const item of body.groups) {
+      assert.deepEqual(sortedKeys(item), sortedKeys(group));
     }
   } finally {
     await app.close();
