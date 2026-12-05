@@ -1,3 +1,18 @@
+# Telegram proxy units (tg-proxy)
+
+`tg-proxy.service` runs the host xray on `127.0.0.1:20970` (socks) / `:20971` (http);
+`tg-proxy-sync.timer` (daily 05:40) and `tg-proxy-watch.timer` (every 15 min) keep it alive
+by calling `tools/tg-proxy/sync.mjs`. Full rationale, exit codes and sticky semantics:
+`docs/implementation/proxy-autosync.md`.
+
+```sh
+cp deploy/systemd/tg-proxy*.service deploy/systemd/tg-proxy*.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now tg-proxy.service tg-proxy-sync.timer tg-proxy-watch.timer
+```
+
+Manual: `node tools/tg-proxy/sync.mjs --once` / `--check`; state in `~/.local/state/tg-proxy/`.
+
 # drama-log-rotate units
 
 Copies of the user-level units installed in `~/.config/systemd/user/`.

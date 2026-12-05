@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the Telegram proxy health check every 15 minutes
+Documentation=file:///vol3/1000/workspace/telegram-drama-tracker/docs/implementation/proxy-autosync.md
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=15min
+
+[Install]
+WantedBy=timers.target

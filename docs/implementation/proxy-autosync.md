@@ -1,0 +1,146 @@
+# Telegram 代理自愈链路（tg-proxy autosync）
+
+`drama-tracker` 的 Telegram 会话只依赖一个本地 SOCKS 入口：`socks5://127.0.0.1:20970`。
+本模块负责让这个入口在「机场订阅每天换域名」的前提下持续可用：拉订阅 → 过滤出 xray
+能跑的节点 → 逐个真机实测 → 写配置 → 重启 xray → 自检；坏了 15 分钟内自愈。
+
+相关文件：
+
+| 路径 | 作用 |
+| --- | --- |
+| `tools/tg-proxy/sync.mjs` | 同步脚本（Node ESM，零第三方依赖） |
+| `deploy/systemd/tg-proxy*.{service,timer}` | 单元文件（仓库副本） |
+| `~/.config/tg-proxy/config.json` | 运行配置（600，含订阅令牌） |
+| `~/.local/state/tg-proxy/xray.json` | 生成的 xray 配置（600，含节点凭据） |
+| `~/.local/state/tg-proxy/state.json` | 状态（无 uuid / 无链接 / 无订阅地址） |
+| `~/.local/state/tg-proxy/sync.log` | 运行日志（2 MB 轮转，链接脱敏） |
+| `~/.local/bin/xray` | 从 `v2raya` 容器拷出的 xray 26.1.23 |
+
+## 1. 为什么自建，而不是靠 v2rayA
+
+- v2rayA 容器里自带的 xray **不支持 hysteria2 / anytls**。订阅正文今天 70 条 = 19×vless +
+  29×hysteria2 + 22×anytls，v2rayA 日志直接 `unsupported link type: hysteria2`，几条线路它连
+  解析都做不到。
+- v2rayA 是「人在 Web UI 里点选节点」的模型：订阅每天轮换后需要人工重新拉取、重新选节点。
+  NAS 上的 Telegram 会话是无人值守的，人工介入不可接受。
+- v2rayA 自身状态（订阅、节点选择、容器）不在本模块的改动范围：**本模块只读容器一次**
+  （`docker cp` 取 xray 二进制、取当次临时配置里的可用节点作为初始 sticky 基线），之后完全
+  独立，容器怎么折腾都不影响 20970。
+
+因此链路是：**订阅 → 自筛（只留 vless/trojan）→ 自测（起临时 xray 真连 Telegram）→ 自写配置
+→ 自重启 xray**，全程无 UI、无人工。
+
+## 2. 端口约定
+
+| 端口 | 用途 |
+| --- | --- |
+| `127.0.0.1:20970` | SOCKS5，给 `drama-tracker` 用（`TELEGRAM_PROXY_SERVER` 已指向它） |
+| `127.0.0.1:20971` | HTTP 代理，排障 / 临时给 curl 用 |
+| `127.0.0.1:21000+i` | 候选探测用临时 SOCKS（第 i 个候选，实测后立即销毁） |
+| `127.0.0.1:21500+i` | 候选探测用临时 HTTP |
+
+两个正式端口只绑 `127.0.0.1`，不对外暴露。
+
+## 3. 行为
+
+```
+node tools/tg-proxy/sync.mjs --once      # 每日同步：强制换节点（失败仍保留旧配置）
+node tools/tg-proxy/sync.mjs --check     # 健康门：20970 通 → 直接退出，不通 → 跑一次完整同步
+node tools/tg-proxy/sync.mjs             # 等价于 --once
+```
+
+一次完整同步：
+
+1. `GET` 订阅（`User-Agent: v2rayN/6.31`，20 s 超时）；正文不是 `xxx://` 开头就按 base64 解码
+   （自动补 padding、兼容 `-` `_`）。
+2. 解析 `vless`（`type=tcp|ws|grpc`、`security=reality|tls`、`flow`、`sni`、`pbk`、`sid`、`fp`、
+   `path`、`host`、`serviceName`）与 `trojan`（`security=tls`、`sni`、`path`）；hysteria2 /
+   anytls / ss 计入跳过统计。
+3. 同 `host:port` 去重（一个域名只测一次）。
+4. 逐候选：写临时配置（socks `21000+i`）→ `xray -test -c` 校验 → 后台起 xray →
+   通过 SOCKS5 直连 `probeUrl`（默认 `https://api.telegram.org`，8 s 超时，任何 <500 的
+   HTTP 状态都算隧道通）→ 杀进程、删临时配置。每个候选的成败与耗时写进 state。
+5. 取**最快成功**的节点，生成正式 `xray.json`（socks 20970 / http 20971 / 单个 proxy outbound +
+   `freedom direct` / routing 把两个 inbound 都指到 proxy）。
+6. `xray -test` 复核新配置 → `systemctl --user restart tg-proxy.service` → 等 2 s →
+   用 20970 再实测一次；**自检通过才算成功**，否则回滚到上一份 `xray.json` 再重启。
+7. 恢复联动：本轮开始时 20970 是坏的、结束时是好的，且 `drama-tracker` 处于 active，
+   则重启 `drama-tracker` 让应用重建 Telegram 会话，并记一条 `recovery:` 日志。
+
+### sticky 语义（当天订阅全挂）
+
+**0 个可用节点时不覆盖 `xray.json`**，继续用旧节点跑：
+
+- `xray.json` 内容与 mtime 均不变（已演练：sha256 前后一致）；
+- 但仍会确保 `tg-proxy.service` 处于 active —— `--check` 场景下即使节点全挂，只要旧配置还能
+  出网，20970 就会恢复（这就是「不能把自己搞断」）；
+- 脚本以 `1` 退出，`mode: "sticky"` + `lastError` 写进 state，日志有 `sticky:` / `all N candidates
+  failed` 行；
+- 因为返回非零，`tg-proxy-sync.service` 会停在 `failed` 状态 —— 这是有意的可见告警：订阅全挂
+  时不静默。
+
+没有任何可保留配置（首次部署且当天全挂）时，脚本只报错退出，不会写出一份坏配置。
+
+### 退出码
+
+| 模式 | 0 | 1 |
+| --- | --- | --- |
+| `--once` / 默认 | 选到新节点并通过自检 | 无可用节点（sticky）或写配置失败 |
+| `--check` | 结束时 20970 可用（含 sticky 恢复） | 结束时 20970 仍不可用 |
+
+`--check` 的退出码跟「端点健不健康」走，否则 15 分钟一次的 watch 会天天把单元刷成 failed；
+「有没有换到新节点」由 state 的 `mode` 与 `--once` 的退出码表达。
+
+## 4. systemd 单元
+
+| 单元 | 说明 |
+| --- | --- |
+| `tg-proxy.service` | `xray run -c ~/.local/state/tg-proxy/xray.json`，`Restart=always`、`RestartSec=5` |
+| `tg-proxy-sync.service` + `.timer` | oneshot 跑 `--once`；`OnCalendar=*-*-* 05:40:00`、`Persistent=true` |
+| `tg-proxy-watch.service` + `.timer` | oneshot 跑 `--check`；`OnBootSec=3min`、`OnUnitActiveSec=15min` |
+
+安装（已在本机执行）：
+
+```sh
+cp deploy/systemd/tg-proxy*.service deploy/systemd/tg-proxy*.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now tg-proxy.service
+systemctl --user enable --now tg-proxy-sync.timer tg-proxy-watch.timer
+```
+
+`tg-proxy.service` 用 `%h` 展开家目录；`sync/watch` 单元用绝对路径，并显式带
+`XDG_RUNTIME_DIR=/run/user/1000`、`DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus`，
+因为 oneshot 里要回头调用 `systemctl --user restart`。`loginctl enable-linger jingqi` 已开启
+（`Linger=yes`），所以用户单元在无人登录时照常运行。
+
+## 5. 配置与状态
+
+`~/.config/tg-proxy/config.json`（600）：
+
+```json
+{ "subscriptionUrl": "<token>", "socksPort": 20970, "httpPort": 20971,
+  "probeUrl": "https://api.telegram.org", "probeTimeoutMs": 8000,
+  "xrayBin": "/home/jingqi/.local/bin/xray" }
+```
+
+`~/.local/state/tg-proxy/state.json`：`{ mode, node:{host,port,protocol}, configPath,
+updatedAt, lastError, tried:[{host,port,protocol,ok,ms,status|error}] }`。
+**不写 uuid、不写密码、不写完整链接、不写订阅地址**（`grep -E '[0-9a-f]{8}-[0-9a-f]{4}-'`
+命中 0 次）。
+
+## 6. 脱敏与轮转
+
+- 日志里所有链接一律塌成 `vless ***@host:port`（连 `://` 分隔符都去掉，保证
+  `grep 'vless://' sync.log` 恒为 0），`pbk` / `sid` / `uuid` 之类的查询参数一律 `***`。
+- 进程内维护 secrets 集合（uuid、pbk、sid、订阅地址及其重定向），日志落盘前逐个替换。
+- `sync.log` 超过 2 MB 时只保留尾部 256 KB（按行切断），不会无限增长。
+
+## 7. 已知限制
+
+- **hysteria2 / anytls 目前不被 xray 支持**（容器内 `unsupported link type: hysteria2`）。
+  订阅里这两类只会计入跳过统计；如果某天机场只给这两类，链路会进入 sticky。
+- 订阅每天轮换，**节点可用性无法保证**。本模块只能保证「有可用节点就用最快的，没有就用旧的」。
+- 自建链路依赖订阅可达（订阅域名本身也可能被换/被封）；订阅拉取失败同样走 sticky。
+- 依赖：`~/.local/bin/xray` 二进制（从容器拷出，26.1.23）、`systemctl --user` 可用、
+  `linger` 已开启。xray 与容器已解耦，但**不要**升级容器时顺带删掉家目录里的这份二进制。
+- `--check` 每 15 分钟跑；节点全挂的那天每次都会做实测（约 20-30 s 的 CPU/网络开销）。

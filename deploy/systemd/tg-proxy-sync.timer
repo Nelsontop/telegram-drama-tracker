@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily Telegram proxy node sync (05:40 local)
+Documentation=file:///vol3/1000/workspace/telegram-drama-tracker/docs/implementation/proxy-autosync.md
+
+[Timer]
+OnCalendar=*-*-* 05:40:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

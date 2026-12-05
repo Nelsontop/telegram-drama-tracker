@@ -1,0 +1,17 @@
+[Unit]
+Description=Telegram proxy (xray) serving socks 20970 / http 20971
+Documentation=file:///vol3/1000/workspace/telegram-drama-tracker/docs/implementation/proxy-autosync.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/xray run -c %h/.local/state/tg-proxy/xray.json
+Restart=always
+RestartSec=5
+# xray only binds 127.0.0.1; the node comes from `sync.mjs --once`.
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
