@@ -31,6 +31,8 @@ import {
   deriveAiredBoundary,
   formatAirDateLabel,
   queryDownloadableEpisodes,
+  queryObservedMaxEpisode,
+  resolveDramaVarietyFormat,
   type CoverageDTO,
 } from '../src/services/coverage.ts';
 import { createTestApp, type TestApp } from '../src/testing/harness.ts';
@@ -418,6 +420,139 @@ test('variety 日期单元：mode=date，observed/missing/downloadable/archived 
     await scene.close();
   }
 });
+
+/* ------------------------------------------------------------------ */
+/* 4b) variety_format 未判定：读时兜底 + 合成键不参与集号统计           */
+/* ------------------------------------------------------------------ */
+
+function varietyFormatColumn(dramaId: number): string | null {
+  const row = get<{ variety_format: string | null }>(
+    'SELECT variety_format FROM dramas WHERE id = ?',
+    dramaId,
+  );
+  return row?.variety_format ?? null;
+}
+
+test('variety_format 为 NULL 时按 episodes 读时兜底：日期行 → date，纯集号 → 仍未判定', async () => {
+  const scene = await createScene();
+  try {
+    // (1) vf NULL + air_date 非空 → 兜底推断为 date，且只读不写库。
+    const dated = scene.addDrama({
+      title: 'S6 未判定日期综艺',
+      totalEpisodes: null,
+      mediaType: 'variety',
+    });
+    addEpisode(dated.dramaId, dateEpisodeKey('2026-12-03', 2), { airDate: '2026-12-03', part: 2 });
+    assert.equal(resolveDramaVarietyFormat(dated.dramaId), 'date');
+    assert.equal(varietyFormatColumn(dated.dramaId), null, '读时兜底不得写 variety_format');
+
+    // (2) vf NULL + 只有普通集号（无 air_date、≤9999）→ 保持未判定。
+    const plain = scene.addDrama({
+      title: 'S6 未判定集号综艺',
+      totalEpisodes: null,
+      mediaType: 'variety',
+    });
+    addEpisode(plain.dramaId, 3);
+    assert.equal(resolveDramaVarietyFormat(plain.dramaId), null);
+
+    // (3) 已定为 episode 的剧即使有遗留 air_date 行，也不被兜底改写。
+    const fixed = scene.addDrama({
+      title: 'S6 集号综艺',
+      totalEpisodes: null,
+      mediaType: 'variety',
+      varietyFormat: 'episode',
+    });
+    addEpisode(fixed.dramaId, 3, { airDate: '2026-11-01' });
+    assert.equal(resolveDramaVarietyFormat(fixed.dramaId), 'episode');
+
+    // (4) tv 剧的遗留 air_date 行不参与兜底。
+    const tv = scene.addDrama({ title: 'S6 普通剧', totalEpisodes: null, mediaType: 'tv' });
+    addEpisode(tv.dramaId, 3, { airDate: '2026-11-01' });
+    assert.equal(resolveDramaVarietyFormat(tv.dramaId), null);
+  } finally {
+    await scene.close();
+  }
+});
+
+test('queryObservedMaxEpisode：合成日期键不计入集号，候选侧也被钳到 ≤9999', async () => {
+  const scene = await createScene();
+  try {
+    const { dramaId, subscriptionId } = scene.addDrama({
+      title: 'S6 混合键综艺',
+      totalEpisodes: null,
+      mediaType: 'variety',
+      varietyFormat: 'episode',
+    });
+    addEpisode(dramaId, 3);
+    const syntheticDown = addEpisode(dramaId, dateEpisodeKey('2026-12-03', 2));
+    addEpisode(dramaId, dateEpisodeKey('2026-12-03', 1));
+    // media_files 分支同样必须排除合成键（否则 MAX 会拿到 202612032）。
+    const fifth = addEpisode(dramaId, 5);
+    addMedia(dramaId, fifth, { verifyState: 'verified' });
+    addMedia(dramaId, syntheticDown, { verifyState: 'verified' });
+    assert.equal(queryObservedMaxEpisode(dramaId), 5, '集号统计只认 ≤9999 的行');
+
+    // 候选侧（`maxUsableEpisode`）即使给出合成键，返回值也必须恒 ≤9999。
+    addCandidate(dramaId, subscriptionId, scene.sourceId, {
+      episode: dateEpisodeKey('2026-12-04', 0),
+    });
+    assert.equal(queryObservedMaxEpisode(dramaId), 9999);
+  } finally {
+    await scene.close();
+  }
+});
+
+test(
+  'computeCoverage：variety_format=NULL + total 未知 + 合成键行不再产生上万条 airedMissing',
+  { timeout: 5000 },
+  async () => {
+    const scene = await createScene();
+    try {
+      const { dramaId } = scene.addDrama({
+        title: 'S6 合成键防御',
+        totalEpisodes: null,
+        mediaType: 'variety',
+      });
+      // 网页确认的日期候选会留下合成键 episode 行，而 variety_format 仍是 NULL。
+      addEpisode(dramaId, dateEpisodeKey('2026-12-03', 2));
+
+      const coverage = coverageFor(dramaId);
+      assert.equal(coverage.mode, 'date', '兜底推断后按期统计，不再掉回集模式');
+      assert.deepEqual(coverage.airedMissing, []);
+      assert.equal(coverage.airedMissingCount, 0);
+      assert.equal(coverage.knownAiredEpisode, 0);
+
+      // 强行走集模式：合成键既不计入 observed，也不产生巨大的 airedMissing。
+      const episodeMode = computeCoverage({
+        dramaId,
+        mediaType: 'tv',
+        totalEpisodes: null,
+        startEpisode: null,
+      });
+      assert.equal(episodeMode.mode, 'episode');
+      assert.equal(episodeMode.observedMaxEpisode, 0);
+      assert.ok(episodeMode.knownAiredEpisode <= 9999, `边界需钳制：${episodeMode.knownAiredEpisode}`);
+      assert.deepEqual(episodeMode.airedMissing, []);
+
+      // 预计算边界即使被塞进合成键，也必须在 computeCoverage 里钳到 ≤9999。
+      const clamped = computeCoverage({
+        dramaId,
+        mediaType: 'tv',
+        totalEpisodes: null,
+        startEpisode: null,
+        airedBoundary: dateEpisodeKey('2026-12-03', 2),
+        airedBoundarySource: 'observed',
+      });
+      assert.ok(clamped.knownAiredEpisode <= 9999, `边界需钳制：${clamped.knownAiredEpisode}`);
+      assert.ok(
+        clamped.airedMissing.length <= 9999,
+        `airedMissing 需钳制：${clamped.airedMissing.length}`,
+      );
+    } finally {
+      await scene.close();
+    }
+  },
+);
 
 /* ------------------------------------------------------------------ */
 /* 5) movie: usable media = completed (ADR-0006), `missing` is not     */

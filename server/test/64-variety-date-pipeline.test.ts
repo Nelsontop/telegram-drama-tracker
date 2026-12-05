@@ -180,6 +180,44 @@ function dramaVarietyFormat(dramaId: number): string | null {
   return row?.variety_format ?? null;
 }
 
+/**
+ * 停在 `needs_review` 的候选（扫描没判过 `matched`，所以 `variety_format`
+ * 一直是 NULL）。用来验证「网页人工确认」这条回写路径。
+ */
+function insertNeedsReviewCandidate(
+  subscriptionId: number,
+  dramaId: number,
+  sourceId: number,
+  spec: { episode?: number; airDate?: string; part?: number },
+): number {
+  const now = nowIso();
+  const key = `nc-${dramaId}-${spec.episode ?? spec.airDate ?? 'x'}-${spec.part ?? 'w'}`;
+  const result = getDb()
+    .prepare(
+      `INSERT INTO candidates (
+         subscription_id, source_id, drama_id, message_key, message_link, raw_text,
+         quality, size_bytes, attachment_key, attachment_name, verdict, reason, review_state,
+         season_number, episode_number, air_date, part, first_seen_at, updated_at)
+       VALUES (?, ?, ?, ?, NULL, ?, '1080p', 1024, ?, ?, 'needs_review', '待人工确认', 'needs_review',
+               1, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      subscriptionId,
+      sourceId,
+      dramaId,
+      key,
+      `待人工确认 ${key}`,
+      `${key}-att`,
+      `${key}.mp4`,
+      spec.episode ?? null,
+      spec.airDate ?? null,
+      spec.part ?? null,
+      now,
+      now,
+    );
+  return Number(result.lastInsertRowid);
+}
+
 interface TaskTargetRow {
   id: number;
   state: string;
@@ -484,6 +522,72 @@ test('日期 API：episodes/candidates/coverage 字段、confirm 日期候选、
         [AIR_DATE, 2],
       ],
     );
+  } finally {
+    await scene.close();
+  }
+});
+
+/**
+ * 残风险 D 收口：候选全停在 `needs_review` 时 `scan-run` 的 CAS 从不触发，
+ * 网页确认日期候选必须在同一事务里回写 `dramas.variety_format = 'date'`
+ * （条件 `variety_format IS NULL`），否则覆盖计算永远掉回集模式、把
+ * `202612032` 当集号。非 date 分支不触碰该列，已定的 `'episode'` 不被覆盖。
+ */
+test('确认候选回写 variety_format：date 候选 NULL→date，已定 episode 不被覆盖', async () => {
+  const scene = await createSchedulerScene([], { initialized: true });
+  try {
+    const login = await scene.t.client.login('admin', PASSWORD);
+    assert.equal(login.status, 200, JSON.stringify(login.body));
+
+    // 1) 日期候选：确认前 vf 仍是 NULL，确认后回写为 date。
+    const dated = scene.addVarietyDrama('待确认日期综艺');
+    assert.equal(dramaVarietyFormat(dated.dramaId), null);
+    const dateCandidateId = insertNeedsReviewCandidate(
+      dated.subscriptionId,
+      dated.dramaId,
+      scene.sourceId,
+      { airDate: '2026-12-03', part: 2 },
+    );
+    const confirmedDate = await scene.t.client.post(
+      `/api/candidates/${dateCandidateId}/confirm`,
+      {},
+    );
+    assert.equal(confirmedDate.status, 200, JSON.stringify(confirmedDate.body));
+    const dateEpisode = (confirmedDate.body as { episode: EpisodeDTO }).episode;
+    assert.equal(dateEpisode.episode, dateEpisodeKey('2026-12-03', 2));
+    assert.equal(dramaVarietyFormat(dated.dramaId), 'date', '确认日期候选应回写 date');
+
+    // 2) 已定为 episode 的剧：确认普通集号候选后仍是 episode（非 date 分支不写列）。
+    const episodic = scene.addVarietyDrama('集号综艺');
+    getDb()
+      .prepare("UPDATE dramas SET variety_format = 'episode' WHERE id = ?")
+      .run(episodic.dramaId);
+    const episodeCandidateId = insertNeedsReviewCandidate(
+      episodic.subscriptionId,
+      episodic.dramaId,
+      scene.sourceId,
+      { episode: 5 },
+    );
+    const confirmedEpisode = await scene.t.client.post(
+      `/api/candidates/${episodeCandidateId}/confirm`,
+      { episode: 5 },
+    );
+    assert.equal(confirmedEpisode.status, 200, JSON.stringify(confirmedEpisode.body));
+    assert.equal(dramaVarietyFormat(episodic.dramaId), 'episode');
+
+    // 3) CAS：即使之后再确认日期候选，也不覆盖已定的 episode。
+    const lateDateCandidateId = insertNeedsReviewCandidate(
+      episodic.subscriptionId,
+      episodic.dramaId,
+      scene.sourceId,
+      { airDate: '2026-12-04', part: 1 },
+    );
+    const confirmedLate = await scene.t.client.post(
+      `/api/candidates/${lateDateCandidateId}/confirm`,
+      {},
+    );
+    assert.equal(confirmedLate.status, 200, JSON.stringify(confirmedLate.body));
+    assert.equal(dramaVarietyFormat(episodic.dramaId), 'episode', 'CAS 不得覆盖已定格式');
   } finally {
     await scene.close();
   }

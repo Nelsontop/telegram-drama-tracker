@@ -1510,6 +1510,19 @@ export function confirmCandidate(candidateId: number, input: ConfirmInput): Conf
       nowIso(),
       candidate.id,
     );
+    // A human-confirmed date candidate is first-hand evidence that this variety
+    // drama is date-named. Record it in the same transaction so coverage never
+    // has to guess from the synthetic key alone; the CAS keeps an already
+    // decided `'episode'` format intact (mixed state stays with the existing
+    // logic in `scan-run`). Non-date confirmations leave the column alone.
+    if (dateLabel !== null) {
+      run(
+        `UPDATE dramas SET variety_format = 'date', updated_at = ?
+          WHERE id = ? AND variety_format IS NULL`,
+        nowIso(),
+        candidate.drama_id,
+      );
+    }
     return id;
   });
 

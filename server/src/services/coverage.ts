@@ -85,15 +85,42 @@ export function formatAirDateLabel(airDate: string, part: number | null | undefi
   return base;
 }
 
-/** `dramas.variety_format`: `'episode' | 'date'`; `null` = not decided / non-variety. */
+/**
+ * Date-key threshold: `dateEpisodeKey` is `YYYYMMDD * 10 + part` (9–11 digits,
+ * lower bound `202601010`), so any real 集号 is `<= 9999` and a number above it
+ * can only be a synthetic date key.
+ */
+const MAX_EPISODE_COUNT = 9999;
+
+/**
+ * `dramas.variety_format`: `'episode' | 'date'`; `null` = not decided / non-variety.
+ *
+ * When the column is still `NULL` the format is inferred at read time (never
+ * written here): a variety drama whose `episodes` already carry a date identity
+ * (synthetic key `> 9999` or a non-null `air_date`) is date-named. The inference
+ * is scoped to `media_type = 'variety'` and only for `variety_format IS NULL`,
+ * so `'episode'` dramas keep their format even with stray `air_date` rows, and a
+ * tv drama with legacy `air_date` rows never turns into date mode.
+ */
 export function resolveDramaVarietyFormat(dramaId: number): 'episode' | 'date' | null {
   try {
-    const row = get<{ variety_format: string | null }>(
-      'SELECT variety_format FROM dramas WHERE id = ?',
+    const row = get<{ variety_format: string | null; media_type: string | null }>(
+      'SELECT variety_format, media_type FROM dramas WHERE id = ?',
       dramaId,
     );
     const value = row?.variety_format;
-    return value === 'date' || value === 'episode' ? value : null;
+    if (value === 'date' || value === 'episode') return value;
+    // An unexpected (non-NULL) value stays undecided instead of being inferred.
+    if (value !== null && value !== undefined) return null;
+    if (row?.media_type !== 'variety') return null;
+    const dateRow = get<{ one: number }>(
+      `SELECT 1 AS one FROM episodes
+        WHERE drama_id = ? AND (episode_number > ? OR air_date IS NOT NULL)
+        LIMIT 1`,
+      dramaId,
+      MAX_EPISODE_COUNT,
+    );
+    return dateRow ? 'date' : null;
   } catch {
     return null;
   }
@@ -236,24 +263,31 @@ export function computeAiredBoundary(input: AiredBoundaryInput): AiredBoundaryIn
  * Global max episode number observed for a drama: usable candidates,
  * `episodes` rows and archived media. Returns 0 when nothing was observed.
  * First version: not split per season (single-season semantic).
+ *
+ * Synthetic date keys (`> 9999`, see `MAX_EPISODE_COUNT`) are not 集号 and never
+ * enter the count: a web-confirmed date candidate can leave `variety_format` NULL
+ * for a moment, and a `202612032` key must not be mistaken for "episode 202 million"
+ * (it would turn into a giant aired-missing payload). Both halves are clamped, so
+ * the result is always `<= 9999`.
  */
 export function queryObservedMaxEpisode(dramaId: number): number {
   const row = get<{ max_ep: number | null }>(
     `SELECT MAX(ep) AS max_ep FROM (
-       SELECT episode_number AS ep FROM episodes WHERE drama_id = ?
+       SELECT episode_number AS ep FROM episodes
+        WHERE drama_id = ? AND episode_number <= ?
        UNION ALL
        SELECT e.episode_number AS ep FROM media_files m
          JOIN episodes e ON e.id = m.episode_id
-        WHERE m.drama_id = ?
+        WHERE m.drama_id = ? AND e.episode_number <= ?
      )`,
     dramaId,
+    MAX_EPISODE_COUNT,
     dramaId,
+    MAX_EPISODE_COUNT,
   );
-  const stored = row?.max_ep;
-  const observed =
-    typeof stored === 'number' && Number.isFinite(stored) ? Math.max(0, Math.trunc(stored)) : 0;
+  const observed = toEpisodeCount(row?.max_ep) ?? 0;
   // The candidate half of the same rule is owned by `candidates.maxUsableEpisode`.
-  return Math.max(observed, maxUsableEpisode(dramaId));
+  return Math.max(observed, toEpisodeCount(maxUsableEpisode(dramaId)) ?? 0);
 }
 
 export interface CrossSourceEpisodeEvidence {
@@ -855,12 +889,17 @@ export function computeCoverage(input: CoverageInput): WireCoverage {
           crossObservedMaxEpisode,
           ownSourceMaxEpisode,
         });
-  const aired = boundaryInfo.boundary;
+  // Defensive clamp: `computeAiredBoundary` already runs every input (manual /
+  // total / observed / cross-observed) through `toEpisodeCount`, so a boundary
+  // `> 9999` only reaches here if a *precomputed* boundary skipped that helper.
+  // Clamping both ends keeps the missing-range loop bounded no matter what a
+  // stale synthetic date key (e.g. `202612032`) reports.
+  const aired = toEpisodeCount(boundaryInfo.boundary) ?? 0;
   const total = toEpisodeCount(input.totalEpisodes);
   const totalKnown = total !== null;
 
   // Aired-but-missing range: [startEpisode .. aired] (also used when total unknown).
-  const airedEnd = totalKnown ? Math.min(total, aired) : aired;
+  const airedEnd = toEpisodeCount(totalKnown ? Math.min(total, aired) : aired) ?? 0;
   const airedMissing: CoverageEpisodeRef[] = [];
   let have = 0;
   for (let episode = startEpisode; episode <= airedEnd; episode += 1) {
