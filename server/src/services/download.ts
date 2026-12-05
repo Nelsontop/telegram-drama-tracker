@@ -16,6 +16,12 @@ import {
 import * as queue from './task-queue.ts';
 import type { TaskAttemptRow, TaskRow } from './task-queue.ts';
 import { releaseMediaLane, tryAcquireMediaLane } from './media-lane.ts';
+import {
+  adapterQueuePausedUntil,
+  isAdapterClassFailure,
+  noteAdapterFailure,
+  noteAdapterSuccess,
+} from './adapter-failure-breaker.ts';
 
 /**
  * Download worker: one persistent task → staged file → verification → archive.
@@ -24,8 +30,22 @@ import { releaseMediaLane, tryAcquireMediaLane } from './media-lane.ts';
 
 export const DEFAULT_LEASE_MS = 60_000;
 export const DEFAULT_RETRY_BACKOFF_MS = 10_000;
+/**
+ * 网页类 fatal 错误的退避阶梯（2026-12-05 16:35 事故）：页面级瞬时不可读时，
+ * 固定 10s 退避会让单车道在 30 秒内把一条任务判死（8 条任务 31 秒刷出 24 条失败）。
+ * 第 1 次硬失败等 60s、第 2 次等 300s，第 3 次仍由 `hard_failures >= max_attempts`
+ * 的原逻辑转 failed；`message_deleted` 等其它 fatal 仍是 10s。
+ */
+const ADAPTER_FATAL_BACKOFF_MS: readonly number[] = [60_000, 300_000];
 const PROGRESS_THROTTLE_MS = 150;
 const LEASE_RENEW_MS = 10_000;
+
+/** 硬失败第 `hard` 次的退避：网页类错误走指数阶梯，其余保持 10s。 */
+function fatalBackoffMs(code: string, hard: number): number {
+  if (!isAdapterClassFailure(code)) return DEFAULT_RETRY_BACKOFF_MS;
+  const step = Math.min(Math.max(1, hard), ADAPTER_FATAL_BACKOFF_MS.length);
+  return ADAPTER_FATAL_BACKOFF_MS[step - 1] ?? DEFAULT_RETRY_BACKOFF_MS;
+}
 
 /**
  * The worker pump no longer waits for a download, so reclaim-expired-leases
@@ -405,6 +425,10 @@ export async function claimAndProcessOne(
   const now = options.now ?? (() => new Date());
   if (!tryAcquireMediaLane('download')) return null;
   try {
+    // 全局熔断（2026-12-05 16:35）：网页连续读不到附件时，单车道会把队列里每个
+    // 任务的硬失败预算逐个烧掉。暂停期间直接不认领——不碰任何行、不写 attempt，
+    // 车道的 finally 释放路径保持不变。
+    if (adapterQueuePausedUntil(now().getTime()) !== null) return null;
     const task = queue.claimNextTask(options.owner, leaseMs, now());
     if (!task) return null;
     await processTask(task, options);
@@ -539,6 +563,8 @@ async function processTaskInner(task: TaskRow, options: ProcessOptions): Promise
         signal: controller.signal,
         onProgress,
       });
+      // 下载成功 = 页面恢复：解锁熔断（见 services/adapter-failure-breaker.ts）。
+      noteAdapterSuccess();
     } catch (error) {
       if (isTaskCancelled(task.id)) {
         queue.finishAttempt(attempt.id, { state: 'cancelled', errorCode: 'cancelled', errorMessage: '用户取消' });
@@ -1042,6 +1068,13 @@ async function finalizeFailure(
     // are retried until `hard_failures` reaches max_attempts, then failed.
     const current = currentTaskRow(task.id) ?? task;
     const hard = (current.hard_failures ?? 0) + 1;
+    // 2026-12-05：网页类 fatal（页面瞬时读不到附件）喂给全局熔断器，并由
+    // `fatalBackoffMs` 走 60s/300s 的指数退避。
+    // 每条任务只报「本轮第一次硬失败」：同一条任务在窗口内反复硬失败只说明那一条
+    // 消息读不到，不能当三条证据；判定「页面坏了」要看多条**不同**任务都在读不到
+    // 附件（生产事故是 8 条不同任务）。也让「单任务重试到底」的硬失败预算语义不被
+    // 熔断器搅乱。
+    if (hard === 1) noteAdapterFailure(disposition.code);
     const limit = Math.max(1, current.max_attempts);
     if (hard >= limit) {
       const row = queue.transitionTask(current, {
@@ -1066,7 +1099,7 @@ async function finalizeFailure(
       }
       return;
     }
-    const nextRetryAt = nextRetryIso(DEFAULT_RETRY_BACKOFF_MS);
+    const nextRetryAt = nextRetryIso(fatalBackoffMs(disposition.code, hard));
     const row = queue.transitionTask(current, {
       state: 'retry_scheduled',
       errorCode: disposition.code,
