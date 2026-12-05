@@ -6,6 +6,12 @@ import {
   reclaimExpiredLeases,
 } from '../services/reconcile.ts';
 import { claimAndProcessOne } from '../services/download.ts';
+import {
+  downloadReadiness,
+  hasRunnableDownloadTask,
+  parkTasksBlockedByAuth,
+  type DownloadReadiness,
+} from '../services/download-gate.ts';
 import { reportIncident } from '../services/incident.ts';
 import { isMaintenanceActive } from '../services/task-queue.ts';
 
@@ -35,6 +41,12 @@ export interface DownloadWorkerDeps {
   promoteWaitingTasks?: typeof promoteWaitingTasks;
   isMaintenanceActive?: typeof isMaintenanceActive;
   reportIncident?: typeof reportIncident;
+  /** Telegram 授权门禁（R3）：未授权时不认领。Injectable for tests. */
+  readiness?: () => Promise<DownloadReadiness>;
+  /** 未授权时把可运行任务落 waiting_auth；Injectable for tests. */
+  parkBlocked?: (now?: Date) => Promise<number>;
+  /** 「现在有没有可运行任务」的廉价探测；Injectable for tests. */
+  hasRunnable?: (now?: Date) => boolean;
   /** Lease owner for the claim; defaults to the runtime worker id. */
   owner?: () => string;
   /** Clock seam (claim/promote). */
@@ -90,6 +102,33 @@ export async function downloadTick(): Promise<void> {
   // One claim at a time: a second tick must not start another download while
   // the previous one is still running in the background.
   if (inFlight) return;
+
+  // 授权门禁（R3）：认领前先看「有没有活」和「Telegram 是否已授权」。
+  // 2026-12-05 重启窗口里 worker 比会话恢复早启动，08:11:49–08:12:01 连续认领
+  // #168/#170/#171，三条都在 0.3s 内以 not_connected 失败，白烧 attempts /
+  // hard_failures；用户看到的就是「重试失败」。未授权时直接落 waiting_auth，
+  // 授权恢复后由 promoteWaitingTasks 反向拉起（这里不重复实现）。
+  const probeRunnable = deps.hasRunnable ?? hasRunnableDownloadTask;
+  let queueReadable = true;
+  let runnable = false;
+  try {
+    runnable = probeRunnable(now);
+  } catch {
+    // 队列读不到（进程关闭中/单测只替换了认领器）：跳过门禁、沿用原语义，
+    // 让认领路径按自己的方式报错，绝不让门禁本身把 tick 卡死或变成新的故障点。
+    queueReadable = false;
+  }
+  // 空闲 tick 不去读 adapter.status：2GB 单车道下载期间每秒一次的 tick 不应该
+  // 变成对 Telegram 页面的轮询。
+  if (queueReadable && !runnable) return;
+  if (queueReadable) {
+    const readiness = await (deps.readiness ?? downloadReadiness)();
+    if (!readiness.ready) {
+      await (deps.parkBlocked ?? parkTasksBlockedByAuth)(now);
+      return;
+    }
+  }
+
   inFlight = true;
   const claim = deps.claimAndProcessOne ?? claimAndProcessOne;
   const incident = deps.reportIncident ?? reportIncident;

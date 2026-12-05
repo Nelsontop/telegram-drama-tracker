@@ -614,6 +614,14 @@ export interface TaskPatch {
   archivePhase?: string | null;
   archiveProgressBytes?: number;
   archiveTotalBytes?: number | null;
+  /**
+   * Fencing for a takeover: bump `generation` inside the same conditional
+   * UPDATE, so every write the previous owner still has queued fails the
+   * `WHERE generation = ?` guard instead of resurrecting a state the new owner
+   * already replaced (2026-12-05 incident: a stale attempt wrote `verifying`
+   * back over a reclaim because the reclaim did not advance the generation).
+   */
+  bumpGeneration?: boolean;
 }
 
 /**
@@ -693,6 +701,9 @@ export function transitionTask(
       patch.archiveTotalBytes === null ? null : Math.max(0, Math.trunc(patch.archiveTotalBytes)),
     );
   }
+  // Fencing: a takeover advances the generation in this very UPDATE, so the
+  // previous owner's queued writes (which still carry the old value) all miss.
+  if (patch.bumpGeneration === true) sets.push('generation = generation + 1');
   sets.push('updated_at = ?');
   params.push(nowIso());
   params.push(task.id, task.generation);
@@ -1159,14 +1170,37 @@ export function releaseLease(task: TaskRow): void {
   );
 }
 
-export function expiredLeaseTasks(now: Date = new Date()): TaskRow[] {
+export interface ExpiredLeaseOptions {
+  /**
+   * Lease owner whose rows must be skipped. A live worker can legitimately see
+   * its own lease expire (event-loop stalls of 33-70s punch through the 60s
+   * lease while its download keeps running), and reclaiming its own in-flight
+   * task would delete the staging bytes it is still writing. Passing the current
+   * process owner makes the self-reclaim a no-op; `null`/`''` keeps the
+   * historical "return every expired lease" behavior.
+   */
+  excludeOwner?: string | null;
+}
+
+export function expiredLeaseTasks(
+  now: Date = new Date(),
+  options: ExpiredLeaseOptions = {},
+): TaskRow[] {
+  const excludeOwner = options.excludeOwner ?? null;
+  const exclude = excludeOwner !== null && excludeOwner !== '';
   return all<TaskRow>(
     `SELECT * FROM download_tasks
      WHERE state IN ('downloading', 'verifying', 'archiving')
        AND lease_expires_at IS NOT NULL AND lease_expires_at < ?
+       ${exclude ? 'AND (lease_owner IS NULL OR lease_owner <> ?)' : ''}
      ORDER BY id ASC`,
-    now.toISOString(),
+    ...(exclude ? [now.toISOString(), excludeOwner] : [now.toISOString()]),
   );
+}
+
+export interface RequeueExpiredLeaseOptions {
+  /** This process's worker owner; its own live leases are never reclaimed. */
+  owner?: string | null;
 }
 
 /**
@@ -1182,9 +1216,18 @@ export function expiredLeaseTasks(now: Date = new Date()): TaskRow[] {
  * staging tree and drop unfinished archiving intents + their temp files, so the
  * re-download cannot collide with stale bytes ('wx'/EEXIST) or publish twice.
  * Existing published targets are still protected by the link/EEXIST publish path.
+ *
+ * Two safeguards from the 2026-12-05 incident (`#170`):
+ *  - `options.owner` (this process) is never reclaimed: a stalled event loop made
+ *    the tick reclaim the download it was still running itself;
+ *  - the requeue advances `generation` (`bumpGeneration`), so the stale attempt
+ *    that keeps running cannot write its old state back (fencing).
  */
-export async function requeueExpiredLeases(now: Date = new Date()): Promise<number> {
-  const tasks = expiredLeaseTasks(now);
+export async function requeueExpiredLeases(
+  now: Date = new Date(),
+  options: RequeueExpiredLeaseOptions = {},
+): Promise<number> {
+  const tasks = expiredLeaseTasks(now, { excludeOwner: options.owner ?? null });
   let requeued = 0;
   for (const expired of tasks) {
     const current = getTaskRow(expired.id);
@@ -1218,6 +1261,11 @@ export async function requeueExpiredLeases(now: Date = new Date()): Promise<numb
         archiveTotalBytes: null,
         leaseOwner: null,
         leaseExpiresAt: null,
+        // Fencing covers the terminal takeover too: an owner that was frozen
+        // (SIGSTOP / long stall) and wakes up still carries the old generation,
+        // and must not be able to write `failed(lease_expired)` back to a live
+        // state such as `verifying`.
+        bumpGeneration: true,
       });
       if (row) {
         requeued += 1;
@@ -1227,7 +1275,7 @@ export async function requeueExpiredLeases(now: Date = new Date()): Promise<numb
           refType: 'task',
           refId: current.id,
           message: `任务 #${current.id} 中断恢复次数超过上限 ${limit}，标记失败（lease_expired）`,
-          data: { recoveryRetries: retries, previousState: current.state },
+          data: { recoveryRetries: retries, previousState: current.state, generation: row.generation },
         });
       }
       continue;
@@ -1246,6 +1294,10 @@ export async function requeueExpiredLeases(now: Date = new Date()): Promise<numb
         archiveTotalBytes: null,
         leaseOwner: null,
         leaseExpiresAt: null,
+        // Fencing: the old owner's in-flight attempt keeps using the old
+        // generation, so its later writes are rejected instead of overwriting
+        // this requeue (2026-12-05: it wrote `verifying` back and lost staging).
+        bumpGeneration: true,
       },
       {
         eventMessage: `任务 #${current.id} 在中断后重新排队（第 ${retries} 次恢复）`,
@@ -1259,7 +1311,7 @@ export async function requeueExpiredLeases(now: Date = new Date()): Promise<numb
         refType: 'task',
         refId: current.id,
         message: `任务 #${current.id} 在中断后重新排队（第 ${retries} 次恢复）`,
-        data: { recoveryRetries: retries, previousState: current.state },
+        data: { recoveryRetries: retries, previousState: current.state, generation: row.generation },
       });
     }
   }
@@ -1333,10 +1385,13 @@ export function cancelTask(taskId: number): CancelResult {
   if (!isTaskCancellable(current.state)) {
     return { ok: false, task: current, reason: 'not_cancellable' };
   }
+  // A user cancel is a takeover: advance `generation` so a worker that was
+  // frozen (SIGSTOP / long stall) and wakes up cannot write `verifying` back over
+  // the cancelled row (same fencing rule as lease reclaim, 2026-12-05 incident).
   const result = run(
     `UPDATE download_tasks
         SET state = 'cancelled', lease_owner = NULL, lease_expires_at = NULL,
-            next_retry_at = NULL, updated_at = ?
+            next_retry_at = NULL, generation = generation + 1, updated_at = ?
       WHERE id = ? AND state IN ('queued', 'downloading', 'verifying')`,
     nowIso(),
     taskId,
@@ -1362,13 +1417,16 @@ export function retryTask(taskId: number): CancelResult {
   if (!isTaskRetryable(current.state)) {
     return { ok: false, task: current, reason: 'not_cancellable' };
   }
+  // A manual retry is a takeover too: without the generation bump the old owner,
+  // frozen with the previous generation, could resurrect the pre-retry state.
   const result = run(
     `UPDATE download_tasks
         SET state = 'queued', attempts = attempts + 1, next_retry_at = NULL,
             progress_bytes = 0, result_unknown = 0, error_code = NULL, error_message = NULL,
             network_retries = 0, recovery_retries = 0, hard_failures = 0,
             scheduler_rebuilds = 0,
-            lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
+            lease_owner = NULL, lease_expires_at = NULL,
+            generation = generation + 1, updated_at = ?
       WHERE id = ? AND state = ?`,
     nowIso(),
     taskId,

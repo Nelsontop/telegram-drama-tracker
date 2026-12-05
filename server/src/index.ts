@@ -84,6 +84,21 @@ async function main(): Promise<void> {
     app.log.warn('instance lock heartbeat was stale; this process took over');
   }
 
+  // Restore the persisted Telegram browser session in the background so a
+  // container/NAS restart does not look like an authorization loss.
+  //
+  // 必须早于 startWorkerLoop()：会话恢复要拉起 Chromium（十几秒量级），而 worker
+  // 每秒 tick；顺序反了就会在「页面还没 ready」的窗口里认领任务并按 not_connected
+  // 烧掉 attempts（2026-12-05 08:11:46 重启，#168/#170/#171 就是这么失败的）。
+  // 仍然不 await：恢复慢不能拖住 HTTP 监听。
+  void restoreTelegramSessionOnStartup().then((result) => {
+    if (!result.restored) {
+      app.log.info({ reason: result.reason }, 'telegram session not restored automatically');
+    } else {
+      app.log.info('telegram session restored from persisted browser profile');
+    }
+  });
+
   if (config.workerEnabled) {
     await startWorkerLoop(config.workerIntervalMs);
   }
@@ -92,16 +107,6 @@ async function main(): Promise<void> {
     { address, dataDir: config.dataDir, adapter: config.adapterMode },
     'drama tracker started',
   );
-
-  // Restore the persisted Telegram browser session in the background so a
-  // container/NAS restart does not look like an authorization loss.
-  void restoreTelegramSessionOnStartup().then((result) => {
-    if (!result.restored) {
-      app.log.info({ reason: result.reason }, 'telegram session not restored automatically');
-    } else {
-      app.log.info('telegram session restored from persisted browser profile');
-    }
-  });
 
   // QQ bot trigger entry (QQ01): start after HTTP is listening so a slow/absent
   // QQ connection never blocks the web UI. Failures are logged, never fatal.

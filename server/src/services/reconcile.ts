@@ -3,7 +3,7 @@ import { rm, stat } from 'node:fs/promises';
 import { all, get, run } from '../db/index.ts';
 import { recordEvent } from '../events.ts';
 import { pathExists, safeUnlink, sha256File } from '../lib/util.ts';
-import { getAdapter } from '../runtime.ts';
+import { getAdapter, getRuntime } from '../runtime.ts';
 import type { WebAdapter, WebMessage } from '../adapters/types.ts';
 import { getDb } from '../db/index.ts';
 import { getSettings, probeStorage } from './settings.ts';
@@ -52,6 +52,22 @@ export interface ReconcileSummary {
 /** Execute startup reconciliation once per opens database handle. */
 const reconciledDbs = new WeakSet<object>();
 
+/**
+ * This process's lease owner (`worker-<pid>-<ts>`), or null when the runtime is
+ * not initialized yet. Lease recovery uses it to leave our own in-flight leases
+ * alone: on 2026-12-05 a stalled event loop let the same process reclaim the
+ * download it was still running. Reading it must never break reconciliation, so
+ * an uninitialized runtime simply yields null (the historical "reclaim all"
+ * behavior, which is what unit tests without a runtime expect).
+ */
+function currentLeaseOwner(): string | null {
+  try {
+    return getRuntime().workerLeaseOwner ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export async function ensureStartupReconcile(): Promise<void> {
   const db = getDb();
   if (reconciledDbs.has(db)) return;
@@ -88,7 +104,7 @@ export async function reconcileOnStartup(now: Date = new Date()): Promise<Reconc
   // process restarted while still in `archiving`; the old order requeued the task
   // as a download (and marked the intent failed), losing a 2.8GB publication.
   // Checking the target first makes a finished publication win over a retry.
-  for (const task of queue.expiredLeaseTasks(now)) {
+  for (const task of queue.expiredLeaseTasks(now, { excludeOwner: currentLeaseOwner() })) {
     const adopted = await adoptPublishedTarget(task);
     if (adopted === 'completed') summary.completedFromArchive += 1;
     else if (adopted === 'conflict') summary.archiveConflicts += 1;
@@ -237,9 +253,14 @@ async function adoptPublishedTarget(task: TaskRow): Promise<'completed' | 'confl
  * `task-queue.requeueExpiredLeases()` so the download worker and startup
  * reconciliation share one policy: interruptions are requeued (counted against
  * the independent recovery budget) instead of being failed via `attempts`.
+ *
+ * The current process owner is resolved here and passed down, so this process
+ * never reclaims a lease it still holds itself (2026-12-05 incident: an event
+ * loop stall punched through keep-alive and the same process requeued its own
+ * in-flight download, deleting the staging tree it was still writing).
  */
 export async function reclaimExpiredLeases(now: Date = new Date()): Promise<number> {
-  return queue.requeueExpiredLeases(now);
+  return queue.requeueExpiredLeases(now, { owner: currentLeaseOwner() });
 }
 
 /**
