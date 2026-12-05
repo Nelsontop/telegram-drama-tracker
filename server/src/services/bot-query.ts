@@ -30,6 +30,7 @@ import {
   type AppSettings,
 } from './settings.ts';
 import { createDrama, dramaAliases, ensureEpisode, replaceDramaAliases } from './catalog.ts';
+import { inferMediaTypeFromResource } from './media-type-inference.ts';
 import { ensureBotSubscription } from './subscriptions.ts';
 
 /* ------------------------------------------------------------------ 契约类型 */
@@ -998,6 +999,46 @@ export async function importBotResource(input: {
     messageKey,
     attachmentKey,
   );
+
+  // 机器人资源自带的 caption/文件名就是这一条资源的现场证据：复用 bind 的
+  // tv → variety → movie 阶梯判类型（判不出保持 unknown，绝无「没有集号就当
+  // 电影」的本地兜底）。CAS 只在仍是 'unknown' 时落库，用户/元数据已定的类型
+  // 不会被一次导入覆盖；`now` 复用本函数的时间戳，同一事务内时间一致。
+  const inferredMediaType = inferMediaTypeFromResource({
+    caption: resource.caption,
+    fileName: resource.fileName,
+    title: parsed.title,
+    aliases: parsed.aliases,
+    year: parsed.year,
+  });
+  if (inferredMediaType !== null) {
+    const changed = run(
+      `UPDATE dramas SET media_type = ?, updated_at = ? WHERE id = ? AND media_type = 'unknown'`,
+      inferredMediaType,
+      now,
+      dramaId,
+    );
+    if (changed.changes > 0) {
+      recordEvent({
+        category: 'metadata',
+        refType: 'drama',
+        refId: dramaId,
+        message: `机器人资源类型已判定为${
+          inferredMediaType === 'movie'
+            ? '电影'
+            : inferredMediaType === 'variety'
+              ? '综艺'
+              : '电视剧'
+        }`,
+        data: {
+          dramaId,
+          inferredMediaType,
+          duplicate: Boolean(existing),
+          createdDrama,
+        },
+      });
+    }
+  }
 
   let candidateId: number;
   if (existing) {

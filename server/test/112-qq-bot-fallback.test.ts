@@ -1029,7 +1029,7 @@ test('服务层 started：0.5 边界的真实标题命中 → 建剧/集/机器�
   }
 });
 
-test('服务层回归：`不汗党` + `不汗党 蓝光`（episode null）→ started S01E01', async () => {
+test('服务层回归：`不汗党` + `不汗党 蓝光`（episode null）→ started，按电影命名归档', async () => {
   // 事件 32671 的端到端回归：page1 第 1 条 `不汗党 蓝光` 确实被搜到了，但 3 字片名
   // 过不了「短边 ≥4」⇒ 以前误报 `no_result`（群里回「机器人里也没找到」）。
   const scene = await createScene();
@@ -1038,7 +1038,8 @@ test('服务层回归：`不汗党` + `不汗党 蓝光`（episode null）→ st
     assert.equal(outcome.kind, 'started', JSON.stringify(outcome));
     if (outcome.kind !== 'started') return;
     assert.equal(outcome.title, '不汗党');
-    // R4：`entry.episode === null → episode = 1` 保持原样（电影按 S01E01 导入）
+    // `episode` 仍按 1 导入（`entry.episode === null → 1`），但类型判定为 `movie`
+    // 后归档走 `movieRelativeTargetPath`，路径不含 `SxxEyy`。
     assert.equal(outcome.episode, 1);
     assert.equal(outcome.duplicate, false);
     const task = one<{ target_path: string; drama_id: number }>(
@@ -1046,7 +1047,15 @@ test('服务层回归：`不汗党` + `不汗党 蓝光`（episode null）→ st
       outcome.taskId,
     );
     assert.equal(Number(task.drama_id), outcome.dramaId);
-    assert.match(task.target_path, /S01E01/);
+    // 电影命名：`剧名 (年份)/剧名 (年份) - <画质>.<ext>`（画质未标注时写 `unknown`）。
+    assert.ok(task.target_path.includes('不汗党 (2017)/'), task.target_path);
+    assert.ok(!task.target_path.includes('/S01E01'), `不应走分集命名：${task.target_path}`);
+    assert.ok(task.target_path.endsWith('.mp4'), task.target_path);
+    assert.equal(
+      one<{ media_type: string }>('SELECT media_type FROM dramas WHERE id = ?', outcome.dramaId)
+        .media_type,
+      'movie',
+    );
   } finally {
     await scene.close();
   }
