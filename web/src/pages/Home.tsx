@@ -224,14 +224,18 @@ export function HomePage() {
       </AsyncSection>
 
       <AsyncSection loading={summary.loading} error={summary.error} onRetry={summary.reload}>
-        <Group header="待处理" className="home-attention">
-          <SegmentedControl
-            ariaLabel="待处理分类"
-            className="home-attention-filters"
-            options={ATTENTION_FILTERS}
-            value={attentionFilter}
-            onChange={setAttentionFilter}
-          />
+        <Group
+          header="待处理"
+          className="home-attention"
+          headerAction={
+            <SegmentedControl
+              ariaLabel="待处理分类"
+              options={ATTENTION_FILTERS}
+              value={attentionFilter}
+              onChange={setAttentionFilter}
+            />
+          }
+        >
           {showTasks ? (
             <Row
               href="/tasks"

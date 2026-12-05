@@ -113,18 +113,21 @@ export function Card({
 
 export function Group({
   header,
+  headerAction,
   footer,
   children,
   className,
 }: {
   header?: ReactNode;
+  headerAction?: ReactNode;
   footer?: ReactNode;
   children: ReactNode;
   className?: string;
 }) {
+  const title = header ? <h2 className="group-header">{header}</h2> : null;
   return (
     <section className={['group', className ?? ''].filter(Boolean).join(' ')}>
-      {header ? <h2 className="group-header">{header}</h2> : null}
+      {headerAction ? <div className="group-heading">{title}{headerAction}</div> : title}
       <div className="group-body">{children}</div>
       {footer ? <p className="group-footer">{footer}</p> : null}
     </section>
