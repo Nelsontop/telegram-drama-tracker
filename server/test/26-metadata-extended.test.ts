@@ -479,6 +479,11 @@ test('手动覆盖扩展字段 + 高置信刷新覆盖 manual 并记录 before/a
     assert.deepEqual(manualDetail.cast, ['手动演员']);
     assert.equal(manualDetail.metadataProvider, 'manual');
 
+    const list = await t.client.get(`/api/dramas?q=${encodeURIComponent('尚公主')}`);
+    assert.equal(list.status, 200);
+    const entries = (list.body as { dramas: Array<{ id: number; synopsis: string | null }> }).dramas;
+    assert.equal(entries.find((entry) => entry.id === drama.id)?.synopsis, '手动简介');
+
     const body = await refresh(t, drama.id, { force: true });
     assert.equal(body.status, 'applied', JSON.stringify(body));
     assert.equal(body.applied.synopsis?.before, '手动简介');

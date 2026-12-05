@@ -120,14 +120,20 @@ function writeDramaMediaTypeManual(dramaId: number, value: DramaMediaType): void
   );
 }
 
-function attachMediaTypes<T extends { id: number }>(dramas: T[]): (T & { mediaType: DramaMediaType })[] {
-  const rows = all<{ id: number; media_type: string }>('SELECT id, media_type FROM dramas');
-  const byId = new Map(rows.map((row) => [row.id, row.media_type]));
+function attachListMetadata<T extends { id: number }>(
+  dramas: T[],
+): (T & { mediaType: DramaMediaType; synopsis: string | null })[] {
+  const rows = all<{ id: number; media_type: string; synopsis: string | null }>(
+    'SELECT id, media_type, synopsis FROM dramas',
+  );
+  const byId = new Map(rows.map((row) => [row.id, row]));
   return dramas.map((drama) => {
-    const value = byId.get(drama.id);
+    const row = byId.get(drama.id);
+    const value = row?.media_type;
     return {
       ...drama,
       mediaType: value === 'tv' || value === 'variety' || value === 'movie' ? value : 'unknown',
+      synopsis: row?.synopsis ?? null,
     };
   });
 }
@@ -362,7 +368,7 @@ export function register(app: FastifyInstance): void {
     const query = readQuery(request);
     const status = oneOf({ status: query.status }, 'status', DRAMA_STATUSES, '状态') ?? null;
     const q = optionalString({ q: query.q }, 'q', { max: 200, label: '搜索词' }) ?? null;
-    return { dramas: attachMediaTypes(listDramas({ status, q })) };
+    return { dramas: attachListMetadata(listDramas({ status, q })) };
   });
 
   app.post('/api/dramas', async (request, reply) => {

@@ -1,6 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import { api, isUnauthorized, setUnauthorizedHandler, toApiError } from './api.ts';
-import { AppShell } from './components/AppShell.tsx';
+import { AppShell, MorePage } from './components/AppShell.tsx';
 import { Button, EmptyState, PageHeader, Spinner } from './components/Ui.tsx';
 import { Icon } from './components/Icons.tsx';
 import { RouterProvider, useRouter } from './router.tsx';
@@ -58,6 +58,7 @@ function routeTitle(path: string): string {
   if (path === '/inventory') return '媒体库';
   if (path === '/backup') return '备份';
   if (path === '/settings') return '设置';
+  if (path === '/more') return '更多';
   return '未找到页面';
 }
 
@@ -76,6 +77,7 @@ function RouteContent({ path }: { path: string }) {
   if (path === '/inventory') return <InventoryPage />;
   if (path === '/backup') return <BackupPage />;
   if (path === '/settings') return <SettingsPage />;
+  if (path === '/more') return <MorePage />;
   return <NotFoundPage />;
 }
 

@@ -1,10 +1,10 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import { api } from '../api.ts';
 import { formatBytes, formatDate, qualityLabel } from '../format.ts';
 import { verifyStateMeta } from '../labels.ts';
 import { useAsyncData } from '../hooks.ts';
 import { libraryFileCount, libraryTotalBytes } from '../dto.ts';
-import { Link, useEnumSearchParam, useSearchParam } from '../router.tsx';
+import { Link, useEnumSearchParam, useRouter, useSearchParam } from '../router.tsx';
 import type { LibraryGroupDTO, LibrarySeasonDTO, MediaFileDTO } from '../types.ts';
 import {
   AsyncSection,
@@ -149,20 +149,6 @@ function badgeOf(view: LibraryView): { label: string; tone: 'red' | 'orange' } |
   return null;
 }
 
-function useIsDesktop(): boolean {
-  const [isDesktop, setIsDesktop] = useState(
-    () => typeof window !== 'undefined' && window.matchMedia('(min-width: 900px)').matches,
-  );
-  useEffect(() => {
-    const query = window.matchMedia('(min-width: 900px)');
-    const sync = () => setIsDesktop(query.matches);
-    sync();
-    query.addEventListener('change', sync);
-    return () => query.removeEventListener('change', sync);
-  }, []);
-  return isDesktop;
-}
-
 function findSeason(view: LibraryView | null, value: string): LibrarySeasonDTO | null {
   if (!view) return null;
   const requested = Number.parseInt(value, 10);
@@ -185,7 +171,7 @@ function findEpisode(season: LibrarySeasonDTO | null, value: string): number | n
 
 export function InventoryPage() {
   const library = useAsyncData(() => api.getLibrary(), []);
-  const isDesktop = useIsDesktop();
+  const { navigate, search } = useRouter();
 
   const [query, setQuery] = useSearchParam('q');
   const [verify, setVerify] = useEnumSearchParam<VerifyFilter>('verify', VERIFY_FILTERS, 'all');
@@ -237,27 +223,24 @@ export function InventoryPage() {
     [groups],
   );
 
-  const requestedView = views.find((view) => String(view.dramaId) === dramaParam) ?? null;
-  const selectedView = requestedView ?? (isDesktop ? (views[0] ?? null) : null);
+  const selectedView = views.find((view) => String(view.dramaId) === dramaParam) ?? null;
   const selectedSeason = findSeason(selectedView, seasonParam);
   const selectedEpisode = findEpisode(selectedSeason, episodeParam);
   const selectedEpisodeFiles =
     selectedSeason?.episodes?.find((episode) => episode.episodeNumber === selectedEpisode)?.mediaFiles ?? [];
 
-  const selectDrama = (dramaId: number) => {
-    setDramaParam(String(dramaId));
-    setSeasonParam('');
-    setEpisodeParam('');
+  const openSelection = (dramaId?: number) => {
+    const params = new URLSearchParams(search);
+    if (dramaId === undefined) params.delete('drama');
+    else params.set('drama', String(dramaId));
+    params.delete('season');
+    params.delete('episode');
+    const nextSearch = params.toString();
+    navigate(nextSearch ? `/inventory?${nextSearch}` : '/inventory');
   };
 
   const selectSeason = (season: number) => {
     setSeasonParam(String(season));
-    setEpisodeParam('');
-  };
-
-  const backToList = () => {
-    setDramaParam('');
-    setSeasonParam('');
     setEpisodeParam('');
   };
 
@@ -368,21 +351,18 @@ export function InventoryPage() {
             />
           </Card>
         ) : (
-          <div className="media-browser" data-mobile-view={isDesktop ? 'split' : showDetail ? 'detail' : 'list'}>
-            {isDesktop || !showDetail ? (
+          <div className="media-browser" data-mobile-view={showDetail ? 'detail' : 'list'}>
+            {!showDetail ? (
               <Card className="media-list-card" padded={false}>
                 <div className="media-list" role="group" aria-label="剧集">
                   {views.map((view) => {
-                    const selected = selectedView?.dramaId === view.dramaId;
                     const badge = badgeOf(view);
                     return (
                       <button
                         key={view.dramaId}
                         type="button"
                         className="media-item"
-                        data-selected={selected || undefined}
-                        aria-current={selected ? 'true' : undefined}
-                        onClick={() => selectDrama(view.dramaId)}
+                        onClick={() => openSelection(view.dramaId)}
                       >
                         <span className="media-item-head">
                           <span className="media-item-title">{view.title}</span>
@@ -406,16 +386,14 @@ export function InventoryPage() {
 
             {showDetail && selectedView ? (
               <Card className="media-detail">
-                {!isDesktop ? (
-                  <Button
-                    variant="plain"
-                    icon="chevronLeft"
-                    className="media-back"
-                    onClick={backToList}
-                  >
-                    返回列表
-                  </Button>
-                ) : null}
+                <Button
+                  variant="plain"
+                  icon="chevronLeft"
+                  className="media-back"
+                  onClick={() => openSelection()}
+                >
+                  返回列表
+                </Button>
 
                 <div className="media-detail-head">
                   <div className="media-detail-title-row">

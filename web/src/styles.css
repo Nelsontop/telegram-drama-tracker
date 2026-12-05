@@ -19,27 +19,26 @@
   --font-mono: ui-monospace, 'SFMono-Regular', 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
 
   --bg: #f2f2f7;
-  --sidebar-bg: #fbfbfd;
+  --sidebar-bg: #f9f9fc;
   --surface: #ffffff;
-  --surface-2: rgba(118, 118, 128, 0.1);
-  --surface-hover: rgba(118, 118, 128, 0.08);
-  --nav-bg: rgba(249, 249, 251, 0.84);
+  --surface-2: #eff0f6;
+  --surface-hover: #f4f8ff;
+  --nav-bg: rgba(250, 250, 254, 0.92);
 
-  --text: #1c1c1e;
-  --text-2: #6c6c70;
-  --text-3: #6e6e72;
+  --text: #202127;
+  --text-2: #5f6370;
+  --text-3: #676b79;
 
-  --sep: rgba(60, 60, 67, 0.14);
+  --sep: #e6e7ef;
   --sep-strong: rgba(60, 60, 67, 0.28);
   --switch-off: rgba(120, 120, 128, 0.32);
-  --card-border: rgba(60, 60, 67, 0.08);
-  --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 10px 30px rgba(0, 0, 0, 0.04);
+  --card-border: #e5e7ef;
 
   --tint: #007aff;
-  --tint-text: #0066d6;
-  --tint-on-soft: #0066d6;
-  --tint-button: #0066d6;
-  --tint-soft: rgba(0, 122, 255, 0.12);
+  --tint-text: #075ecf;
+  --tint-on-soft: #0758be;
+  --tint-button: #0866dc;
+  --tint-soft: #e7efff;
   --green: #34c759;
   --green-text: #1b7a35;
   --orange: #ff9500;
@@ -52,9 +51,9 @@
   --teal-text: #147a89;
   --gray: #8e8e93;
 
-  --radius-xl: 22px;
-  --radius-lg: 16px;
-  --radius-md: 12px;
+  --radius-xl: 15px;
+  --radius-lg: 13px;
+  --radius-md: 10px;
   --radius-sm: 9px;
 
   --safe-top: env(safe-area-inset-top, 0px);
@@ -63,6 +62,7 @@
   --safe-right: env(safe-area-inset-right, 0px);
 
   --tabbar-height: 52px;
+  --topbar-height: 54px;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -82,7 +82,6 @@
     --sep-strong: rgba(118, 118, 128, 0.64);
     --switch-off: #39393d;
     --card-border: rgba(255, 255, 255, 0.06);
-    --card-shadow: none;
 
     --tint: #0a84ff;
     --tint-text: #0a84ff;
@@ -197,20 +196,77 @@ button {
 }
 
 .app-main {
-  padding: calc(18px + var(--safe-top)) calc(16px + var(--safe-right))
-    calc(var(--tabbar-height) + 44px + var(--safe-bottom)) calc(16px + var(--safe-left));
+  padding: 17px calc(13px + var(--safe-right))
+    calc(var(--tabbar-height) + 34px + var(--safe-bottom)) calc(13px + var(--safe-left));
 }
 
 .page {
   display: flex;
   flex-direction: column;
   gap: 18px;
-  max-width: 1080px;
+  max-width: 1024px;
   margin: 0 auto;
+  min-width: 0;
 }
 
 .sidebar {
   display: none;
+}
+
+.app-workspace {
+  min-width: 0;
+}
+
+.app-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: calc(var(--topbar-height) + var(--safe-top));
+  padding: var(--safe-top) calc(13px + var(--safe-right)) 0 calc(13px + var(--safe-left));
+  background: var(--nav-bg);
+  border-bottom: 1px solid var(--sep);
+  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(18px);
+}
+
+.topbar-brand .brand-mark {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+}
+
+.topbar-location,
+.topbar-search span,
+.topbar-search kbd {
+  display: none;
+}
+
+.topbar-search {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 8px;
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--text-2);
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.topbar-search:hover {
+  color: var(--tint-text);
+}
+
+.shell-search-results {
+  display: grid;
+  gap: 13px;
 }
 
 /* ------------------------------------------------------------------ */
@@ -232,8 +288,8 @@ button {
   height: 34px;
   border-radius: 10px;
   color: #fff;
-  background: linear-gradient(145deg, #0a84ff, #5e5ce6);
-  box-shadow: 0 4px 12px rgba(10, 132, 255, 0.35);
+  background: linear-gradient(145deg, #4595fb, #0866dc 76%, #084eb9);
+  box-shadow: 0 2px 7px rgba(12, 106, 222, 0.24);
   flex: 0 0 auto;
 }
 
@@ -450,7 +506,6 @@ button {
   border: 1px solid var(--card-border);
   border-radius: var(--radius-xl);
   padding: 18px;
-  box-shadow: var(--card-shadow);
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -510,10 +565,10 @@ button {
 }
 
 .group-header {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text-2);
-  padding: 0 16px;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+  padding: 0 3px;
 }
 
 .group-header-inline {
@@ -538,7 +593,6 @@ button {
   border: 1px solid var(--card-border);
   border-radius: var(--radius-lg);
   overflow: hidden;
-  box-shadow: var(--card-shadow);
 }
 
 .group-footer {
@@ -589,8 +643,8 @@ button.row {
 }
 
 .row-title {
-  font-size: 16px;
-  font-weight: 500;
+  font-size: 15px;
+  font-weight: 630;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -788,7 +842,7 @@ input[type='search']::-webkit-search-decoration {
 }
 
 .toggle[data-on='true'] {
-  background: var(--green);
+  background: var(--tint-button);
 }
 
 .toggle[data-on='true']::after {
@@ -1183,7 +1237,7 @@ input[type='search']::-webkit-search-decoration {
 }
 
 .page-title {
-  font-size: 34px;
+  font-size: 30px;
   line-height: 1.15;
   font-weight: 700;
   letter-spacing: -0.022em;
@@ -1280,7 +1334,6 @@ input[type='search']::-webkit-search-decoration {
   border-radius: var(--radius-lg);
   background: var(--surface);
   border: 1px solid var(--card-border);
-  box-shadow: var(--card-shadow);
   color: var(--text);
   min-width: 0;
 }
@@ -1733,13 +1786,11 @@ a.stat:hover {
 /* ------------------------------------------------------------------ */
 
 .drama-grid {
-  display: grid;
-  /* auto-fill + a capped track keeps the card size stable on every branch:
-     single-type views and 1–2 item sections no longer stretch into giant
-     posters, and every grid on the page uses the same card width. */
-  grid-template-columns: repeat(auto-fill, minmax(142px, 220px));
-  justify-content: start;
-  gap: 14px;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius-lg);
 }
 
 .library-sort {
@@ -1814,33 +1865,42 @@ a.stat:hover {
   font-variant-numeric: tabular-nums;
 }
 
-@media (max-width: 520px) {
-  /* Phones keep exactly two columns, whatever the viewport. Section grids
-     inherit this rule — the track rule lives on `.drama-grid` alone. */
-  .drama-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
 .drama-card {
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-  padding: 9px;
-  border-radius: var(--radius-lg);
-  background: var(--surface);
-  border: 1px solid var(--card-border);
-  box-shadow: var(--card-shadow);
+  position: relative;
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 13px;
+  padding: 10px 13px;
   color: var(--text);
   min-width: 0;
-  transition:
-    transform 0.18s ease,
-    box-shadow 0.18s ease;
+}
+
+.drama-card:first-child {
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+}
+
+.drama-card:last-child {
+  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+}
+
+.drama-card:only-child {
+  border-radius: var(--radius-lg);
+}
+
+.drama-card + .drama-card::before {
+  content: '';
+  position: absolute;
+  inset: 0 13px auto 90px;
+  border-top: 1px solid var(--sep);
 }
 
 .drama-card:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.1);
+  background: var(--surface-hover);
+}
+
+.drama-card:focus-visible {
+  z-index: 1;
 }
 
 .poster {
@@ -1880,18 +1940,71 @@ a.stat:hover {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding: 0 2px 2px;
   min-width: 0;
 }
 
 .drama-title {
-  font-size: 14px;
-  font-weight: 600;
+  font-size: 16px;
+  font-weight: 720;
   line-height: 1.3;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+}
+
+.drama-synopsis {
+  display: -webkit-box;
+  overflow: hidden;
+  max-width: 66ch;
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.drama-status {
+  justify-self: end;
+  white-space: nowrap;
+}
+
+.drama-card .drama-progress {
+  max-width: 320px;
+}
+
+@media (max-width: 560px) {
+  .drama-card {
+    grid-template-columns: 49px minmax(0, 1fr) auto;
+    gap: 8px;
+    padding: 9px;
+  }
+
+  .drama-card + .drama-card::before {
+    inset-inline: 66px 9px;
+  }
+
+  .drama-card .poster-fallback {
+    font-size: 24px;
+  }
+
+  .drama-card .poster {
+    border-radius: 7px;
+  }
+
+  .drama-title {
+    font-size: 14px;
+  }
+
+  .drama-synopsis {
+    font-size: 12px;
+  }
+
+  .drama-progress-label,
+  .drama-archived {
+    font-size: 11px;
+  }
 }
 
 .drama-meta {
@@ -2888,19 +3001,6 @@ button.episode-cell:disabled {
   box-shadow: inset 0 0 0 1px var(--tint);
 }
 
-@media (min-width: 900px) {
-  .media-browser {
-    grid-template-columns: 300px minmax(0, 1fr);
-    gap: 16px;
-  }
-
-  .media-list-card {
-    position: sticky;
-    top: 16px;
-    max-height: calc(100dvh - 32px);
-  }
-}
-
 /* ------------------------------------------------------------------ */
 /* import                                                             */
 /* ------------------------------------------------------------------ */
@@ -3151,10 +3251,6 @@ button.episode-cell:disabled {
     grid-template-columns: repeat(5, minmax(0, 1fr));
   }
 
-  .diagnosis-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
   .overlay {
     align-items: center;
     padding: 24px;
@@ -3206,7 +3302,7 @@ button.episode-cell:disabled {
 
   .app-shell {
     display: grid;
-    grid-template-columns: 252px minmax(0, 1fr);
+    grid-template-columns: 236px minmax(0, 1fr);
     min-height: 100dvh;
   }
 
@@ -3252,7 +3348,7 @@ button.episode-cell:disabled {
     display: flex;
     align-items: center;
     gap: 12px;
-    min-height: 44px;
+    min-height: 40px;
     padding: 0 12px;
     border-radius: 10px;
     color: var(--text);
@@ -3283,9 +3379,8 @@ button.episode-cell:disabled {
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 10px;
-    border-radius: var(--radius-md);
-    background: var(--surface-2);
+    padding: 7px 3px 0;
+    border-top: 1px solid var(--sep);
   }
 
   .sidebar-account-text {
@@ -3294,6 +3389,7 @@ button.episode-cell:disabled {
     flex: 1;
     min-width: 0;
     line-height: 1.3;
+    color: var(--text);
   }
 
   .sidebar-account-name {
@@ -3321,24 +3417,64 @@ button.episode-cell:disabled {
   }
 
   .app-main {
-    padding: 42px 44px 64px;
+    padding: 27px 34px 42px;
     min-width: 0;
   }
 
   .page {
-    gap: 22px;
-    max-width: 1000px;
+    gap: 18px;
   }
 
   .page-title {
     font-size: 34px;
   }
-}
 
-@media (min-width: 1280px) {
-  .app-main {
-    padding-left: 56px;
-    padding-right: 56px;
+  .app-topbar {
+    --topbar-height: 63px;
+    padding-inline: max(34px, calc((100% - 1024px) / 2));
+  }
+
+  .topbar-brand {
+    display: none;
+  }
+
+  .topbar-location,
+  .topbar-search span,
+  .topbar-search kbd {
+    display: flex;
+    align-items: center;
+  }
+
+  .topbar-location {
+    gap: 9px;
+    font-size: 13px;
+    color: var(--text-2);
+  }
+
+  .topbar-location a {
+    color: inherit;
+  }
+
+  .topbar-location strong {
+    color: var(--text);
+  }
+
+  .topbar-search {
+    justify-content: flex-start;
+    min-width: 210px;
+    min-height: 34px;
+  }
+
+  .topbar-search kbd {
+    margin-left: auto;
+    font: inherit;
+    font-size: 11px;
+  }
+
+  .btn:not(.btn-sm, .btn-lg, .btn-icon-only) {
+    min-height: 38px;
+    padding-inline: 13px;
+    font-size: 14px;
   }
 }
 
@@ -3587,7 +3723,6 @@ button.episode-cell:disabled {
   background: var(--surface);
   border: 1px solid var(--card-border);
   border-radius: var(--radius-lg);
-  box-shadow: var(--card-shadow);
   overflow: hidden;
 }
 
@@ -3856,25 +3991,127 @@ button.episode-cell:disabled {
 }
 
 .settings-sticky-header {
-  position: sticky;
-  top: 0;
-  z-index: 20;
-  background: var(--bg);
-  padding-bottom: 10px;
-  box-shadow: inset 0 -1px 0 var(--sep);
+  position: static;
 }
 
 @media (max-width: 520px) {
   .settings-tabs.segmented {
-    /* Snap fights programmatic scrollIntoView on the tab strip: Chrome
-       re-snaps back to the first tab, leaving the active tab clipped. */
-    scroll-snap-type: none;
-    scroll-padding-inline: 24px;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 3px;
+    min-width: 0;
+    max-width: 100%;
+    overflow: visible;
+    padding: 3px;
+    -webkit-mask-image: none;
+    mask-image: none;
   }
 
   .settings-tabs button {
-    padding: 0 11px;
-    font-size: 13px;
+    min-width: 0;
+    justify-content: center;
+    padding: 0 4px;
+    font-size: 12px;
+  }
+}
+
+.page[data-page='/settings'] .form-grid.two,
+.page[data-page='/watchdog'] .form-grid.two {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.page[data-page='/settings'] .form-grid,
+.page[data-page='/watchdog'] .form-grid {
+  min-width: 0;
+}
+
+.coverage-card > .card-head {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.coverage-actions {
+  justify-content: flex-start;
+  gap: 8px;
+}
+
+.coverage-actions .btn {
+  padding-inline: 10px;
+}
+
+.home-attention-filters {
+  max-width: 100%;
+}
+
+.page[data-page='/'] > .stat-grid {
+  gap: 1px;
+  overflow: hidden;
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius-lg);
+  background: var(--sep);
+}
+
+.page[data-page='/'] > .stat-grid > .stat {
+  position: relative;
+  gap: 4px;
+  min-height: 94px;
+  padding: 13px 14px;
+  border: 0;
+  border-radius: 0;
+}
+
+.page[data-page='/'] > .stat-grid > .stat:hover {
+  background: var(--surface-hover);
+}
+
+.page[data-page='/'] > .stat-grid > .stat:focus-visible {
+  z-index: 1;
+  outline-offset: -3px;
+}
+
+.page[data-page='/'] > .stat-grid > .stat > .stat-icon {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+}
+
+.page[data-page='/'] > .stat-grid > .stat > .stat-label {
+  order: -1;
+  padding-right: 32px;
+}
+
+@media (max-width: 559px) {
+  .page[data-page='/'] > .stat-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .page[data-page='/'] > .stat-grid > .stat {
+    min-height: 74px;
+    padding: 10px;
+  }
+
+  .page[data-page='/'] > .stat-grid > .stat > .stat-icon {
+    top: 10px;
+    right: 10px;
+  }
+
+  .page[data-page='/'] > .stat-grid .stat-value {
+    font-size: 23px;
+  }
+}
+
+@media (min-width: 760px) {
+  :is(.page[data-page='/settings'], .page[data-page='/watchdog'])
+  .field:has(> .field-label):has(> .input:not(.textarea)) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 420px);
+    align-items: center;
+    gap: 8px 16px;
+  }
+
+  :is(.page[data-page='/settings'], .page[data-page='/watchdog']) .field > :is(.field-hint, .field-error) {
+    grid-column: 1 / -1;
   }
 }
 
@@ -4026,7 +4263,7 @@ button.episode-cell:disabled {
   /* Filter rows long enough to scroll on a phone: fade the trailing edge so a
      half-visible tab reads as "more to the right". The matching right padding
      parks the last tab outside the fade once scrolled to the end. */
-  .segmented:has(> button:nth-child(5)) {
+  .segmented:not(.settings-tabs):has(> button:nth-child(5)) {
     padding-right: 22px;
     -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent);
     mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent);

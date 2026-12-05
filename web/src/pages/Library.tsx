@@ -551,10 +551,11 @@ function DramaCard({ drama }: { drama: DramaDTO }) {
         <span className="drama-meta">
           {meta.length > 0 ? <span>{meta.join(' · ')}</span> : null}
           {typeMeta ? <Pill meta={typeMeta} dot={false} /> : null}
-          {drama.status ? <Pill meta={statusMeta} dot={false} /> : null}
         </span>
+        <span className="drama-synopsis">{drama.synopsis?.trim() || '暂无简介'}</span>
         <DramaProgress drama={drama} />
       </span>
+      {drama.status ? <span className="drama-status"><Pill meta={statusMeta} dot={false} /></span> : null}
     </Link>
   );
 }

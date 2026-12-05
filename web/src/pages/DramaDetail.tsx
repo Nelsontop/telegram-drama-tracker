@@ -1028,122 +1028,8 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
               </Card>
             ) : null}
 
-            <Card>
-              <div className="card-head">
-                <div>
-                  <h2 className="card-title">订阅规则</h2>
-                </div>
-                <div className="card-head-actions">
-                  {subscription ? (
-                    <Pill
-                      meta={ruleEnabled ? { label: '自动追更已开启', tone: 'green' } : { label: '自动追更已关闭', tone: 'gray' }}
-                    />
-                  ) : null}
-                  {ruleForm ? (
-                    <Toggle
-                      checked={ruleForm.enabled}
-                      onChange={(checked) => {
-                        setRuleForm({ ...ruleForm, enabled: checked });
-                        void handleSaveRule({ enabled: checked });
-                      }}
-                      disabled={ruleSaving}
-                      label="启用自动追更"
-                    />
-                  ) : null}
-                </div>
-              </div>
-
-              {ruleForm ? (
-                <div className="form-grid rule-grid">
-                  <Field label="订阅来源" hint={sources.data && sources.data.length === 0 ? '还没有来源，请先到来源页添加频道' : undefined}>
-                    <Select
-                      value={ruleForm.sourceId}
-                      onChange={(event) => setRuleForm({ ...ruleForm, sourceId: event.target.value })}
-                    >
-                      <option value="">选择来源</option>
-                      {(sources.data ?? []).map((source) => (
-                        <option key={source.id} value={source.id}>
-                          {source.title}
-                          {source.username ? ` · @${source.username.replace(/^@/, '')}` : ''}
-                        </option>
-                      ))}
-                    </Select>
-                  </Field>
-                  <div className="form-grid two">
-                    <Field label="包含词">
-                      <TextInput
-                        id="drama-rule-include"
-                        value={ruleForm.include}
-                        onChange={(event) => setRuleForm({ ...ruleForm, include: event.target.value })}
-                        placeholder="例如 4K, 完结"
-                      />
-                    </Field>
-                    <Field
-                      label="排除词"
-                      hint={
-                        <InfoTip
-                          label="排除词说明"
-                          tip="排除优先于包含：命中排除词的资源会被跳过。"
-                        />
-                      }
-                    >
-                      <TextInput
-                        value={ruleForm.exclude}
-                        onChange={(event) => setRuleForm({ ...ruleForm, exclude: event.target.value })}
-                        placeholder="例如 预告, 花絮"
-                      />
-                    </Field>
-                  </div>
-                  <div className="form-grid three">
-                    <Field label="画质偏好">
-                      <Select
-                        value={ruleForm.qualityPref}
-                        onChange={(event) => setRuleForm({ ...ruleForm, qualityPref: event.target.value })}
-                      >
-                        <option value="">不限制</option>
-                        {QUALITY_OPTIONS.map((quality) => (
-                          <option key={quality} value={quality}>
-                            {qualityOptionLabel(quality)}
-                          </option>
-                        ))}
-                      </Select>
-                    </Field>
-                    <Field label="起始集">
-                      <TextInput
-                        inputMode="numeric"
-                        value={ruleForm.startEpisode}
-                        onChange={(event) => setRuleForm({ ...ruleForm, startEpisode: event.target.value })}
-                        placeholder="可选"
-                      />
-                    </Field>
-                    <Field label="调度间隔（秒）" hint={`当前：${formatInterval(intOrNull(ruleForm.scheduleIntervalSeconds))}`}>
-                      <TextInput
-                        inputMode="numeric"
-                        value={ruleForm.scheduleIntervalSeconds}
-                        onChange={(event) => setRuleForm({ ...ruleForm, scheduleIntervalSeconds: event.target.value })}
-                      />
-                    </Field>
-                  </div>
-                  <Field label="时区">
-                    <TextInput
-                      value={ruleForm.timezone}
-                      onChange={(event) => setRuleForm({ ...ruleForm, timezone: event.target.value })}
-                      placeholder="Asia/Shanghai"
-                    />
-                  </Field>
-                  <div className="card-foot">
-                    <Button variant="primary" loading={ruleSaving} onClick={() => void handleSaveRule()}>
-                      保存规则
-                    </Button>
-                  </div>
-                </div>
-              ) : (
-                <p className="muted">正在加载订阅规则…</p>
-              )}
-            </Card>
-
             {!isMovie ? (
-              <Card>
+              <Card className="coverage-card">
               <div className="card-head">
                 <div>
                   <h2 className="card-title">
@@ -1185,9 +1071,9 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                   ) : null}
                   {catchupStatus ? <p className="card-sub">{catchupStatus}</p> : null}
                 </div>
-                <div className="card-head-actions">
+                <div className="card-head-actions coverage-actions">
                   <Button
-                    variant="secondary"
+                    variant="primary"
                     icon="search"
                     loading={scanningNow}
                     title={
@@ -1547,6 +1433,120 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                 )}
               </Card>
             ) : null}
+
+            <Card>
+              <div className="card-head">
+                <div>
+                  <h2 className="card-title">订阅规则</h2>
+                </div>
+                <div className="card-head-actions">
+                  {subscription ? (
+                    <Pill
+                      meta={ruleEnabled ? { label: '自动追更已开启', tone: 'green' } : { label: '自动追更已关闭', tone: 'gray' }}
+                    />
+                  ) : null}
+                  {ruleForm ? (
+                    <Toggle
+                      checked={ruleForm.enabled}
+                      onChange={(checked) => {
+                        setRuleForm({ ...ruleForm, enabled: checked });
+                        void handleSaveRule({ enabled: checked });
+                      }}
+                      disabled={ruleSaving}
+                      label="启用自动追更"
+                    />
+                  ) : null}
+                </div>
+              </div>
+
+              {ruleForm ? (
+                <div className="form-grid rule-grid">
+                  <Field label="订阅来源" hint={sources.data && sources.data.length === 0 ? '还没有来源，请先到来源页添加频道' : undefined}>
+                    <Select
+                      value={ruleForm.sourceId}
+                      onChange={(event) => setRuleForm({ ...ruleForm, sourceId: event.target.value })}
+                    >
+                      <option value="">选择来源</option>
+                      {(sources.data ?? []).map((source) => (
+                        <option key={source.id} value={source.id}>
+                          {source.title}
+                          {source.username ? ` · @${source.username.replace(/^@/, '')}` : ''}
+                        </option>
+                      ))}
+                    </Select>
+                  </Field>
+                  <div className="form-grid two">
+                    <Field label="包含词">
+                      <TextInput
+                        id="drama-rule-include"
+                        value={ruleForm.include}
+                        onChange={(event) => setRuleForm({ ...ruleForm, include: event.target.value })}
+                        placeholder="例如 4K, 完结"
+                      />
+                    </Field>
+                    <Field
+                      label="排除词"
+                      hint={
+                        <InfoTip
+                          label="排除词说明"
+                          tip="排除优先于包含：命中排除词的资源会被跳过。"
+                        />
+                      }
+                    >
+                      <TextInput
+                        value={ruleForm.exclude}
+                        onChange={(event) => setRuleForm({ ...ruleForm, exclude: event.target.value })}
+                        placeholder="例如 预告, 花絮"
+                      />
+                    </Field>
+                  </div>
+                  <div className="form-grid three">
+                    <Field label="画质偏好">
+                      <Select
+                        value={ruleForm.qualityPref}
+                        onChange={(event) => setRuleForm({ ...ruleForm, qualityPref: event.target.value })}
+                      >
+                        <option value="">不限制</option>
+                        {QUALITY_OPTIONS.map((quality) => (
+                          <option key={quality} value={quality}>
+                            {qualityOptionLabel(quality)}
+                          </option>
+                        ))}
+                      </Select>
+                    </Field>
+                    <Field label="起始集">
+                      <TextInput
+                        inputMode="numeric"
+                        value={ruleForm.startEpisode}
+                        onChange={(event) => setRuleForm({ ...ruleForm, startEpisode: event.target.value })}
+                        placeholder="可选"
+                      />
+                    </Field>
+                    <Field label="调度间隔（秒）" hint={`当前：${formatInterval(intOrNull(ruleForm.scheduleIntervalSeconds))}`}>
+                      <TextInput
+                        inputMode="numeric"
+                        value={ruleForm.scheduleIntervalSeconds}
+                        onChange={(event) => setRuleForm({ ...ruleForm, scheduleIntervalSeconds: event.target.value })}
+                      />
+                    </Field>
+                  </div>
+                  <Field label="时区">
+                    <TextInput
+                      value={ruleForm.timezone}
+                      onChange={(event) => setRuleForm({ ...ruleForm, timezone: event.target.value })}
+                      placeholder="Asia/Shanghai"
+                    />
+                  </Field>
+                  <div className="card-foot">
+                    <Button variant="primary" loading={ruleSaving} onClick={() => void handleSaveRule()}>
+                      保存规则
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                <p className="muted">正在加载订阅规则…</p>
+              )}
+            </Card>
           </>
         ) : null}
       </AsyncSection>

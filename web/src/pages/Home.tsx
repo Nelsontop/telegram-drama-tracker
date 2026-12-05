@@ -20,12 +20,21 @@ import {
   Pill,
   Row,
   RowIcon,
+  SegmentedControl,
   StatTile,
 } from '../components/Ui.tsx';
 
 /** Alerts closer together than this are folded into one row. */
 const ALERT_GROUP_WINDOW_MS = 10 * 60 * 1000;
 const EVENT_TITLE_MAX = 60;
+
+type AttentionFilter = 'all' | 'tasks' | 'missing' | 'sources';
+const ATTENTION_FILTERS: ReadonlyArray<{ value: AttentionFilter; label: string }> = [
+  { value: 'all', label: '全部' },
+  { value: 'tasks', label: '任务' },
+  { value: 'missing', label: '缺集' },
+  { value: 'sources', label: '来源' },
+];
 
 interface HomeEventGroup {
   key: string;
@@ -88,6 +97,7 @@ export function HomePage() {
   const events = useAsyncData(() => api.getRecentEvents(8), []);
   const data = summary.data;
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+  const [attentionFilter, setAttentionFilter] = useState<AttentionFilter>('all');
 
   const groups = useMemo(() => groupHomeEvents(events.data ?? []), [events.data]);
 
@@ -141,6 +151,17 @@ export function HomePage() {
 
   const telegram = telegramStateMeta(data?.telegram?.state);
   const mediaOk = data?.storage?.mediaOk;
+  const sourceCount = data?.sources?.count;
+  const healthySources = data?.sources?.healthy;
+  const uncheckedSources = sourceCount !== undefined && healthySources !== undefined
+    ? Math.max(0, sourceCount - healthySources)
+    : 0;
+  const showTasks =
+    (attentionFilter === 'all' || attentionFilter === 'tasks') && (data?.needsAttention ?? 0) > 0;
+  const showMissing =
+    (attentionFilter === 'all' || attentionFilter === 'missing') && (data?.missingTotal ?? 0) > 0;
+  const showSources =
+    (attentionFilter === 'all' || attentionFilter === 'sources') && uncheckedSources > 0;
   const mediaPill =
     mediaOk === true
       ? { label: '正常', tone: 'green' as const }
@@ -151,7 +172,7 @@ export function HomePage() {
   return (
     <>
       <PageHeader
-        title="首页"
+        title="追剧总览"
         actions={
           <Button
             variant="plain"
@@ -183,7 +204,7 @@ export function HomePage() {
         }
       >
         <div className="stat-grid">
-          <StatTile to="/library" icon="library" tone="blue" value={formatCount(data?.tracking)} label="正在追" />
+          <StatTile to="/library" icon="library" tone="blue" value={formatCount(data?.tracking)} label="追踪剧集" />
           <StatTile
             to="/inventory"
             icon="checkCircle"
@@ -191,15 +212,55 @@ export function HomePage() {
             value={formatCount(data?.completedToday)}
             label="今日入库"
           />
-          <StatTile to="/tasks?state=active" icon="download" tone="teal" value={formatCount(data?.downloading)} label="下载中" />
           <StatTile
-            to="/tasks?state=error"
-            icon="alert"
-            tone="orange"
-            value={formatCount(data?.needsAttention)}
-            label="需要处理"
+            to="/library?missing=1"
+            icon="film"
+            tone="purple"
+            value={formatCount(data?.missingTotal)}
+            label="已播缺集"
           />
+          <StatTile to="/tasks?state=active" icon="download" tone="teal" value={formatCount(data?.downloading)} label="进行中" />
         </div>
+      </AsyncSection>
+
+      <AsyncSection loading={summary.loading} error={summary.error} onRetry={summary.reload}>
+        <Group header="待处理" className="home-attention">
+          <SegmentedControl
+            ariaLabel="待处理分类"
+            className="home-attention-filters"
+            options={ATTENTION_FILTERS}
+            value={attentionFilter}
+            onChange={setAttentionFilter}
+          />
+          {showTasks ? (
+            <Row
+              href="/tasks"
+              leading={<RowIcon name="alert" tone="orange" />}
+              title="下载任务待处理"
+              subtitle="查看失败、等待或需要人工处理的任务"
+              trailing={`${formatCount(data?.needsAttention)} 项`}
+            />
+          ) : null}
+          {showMissing ? (
+            <Row
+              href="/library?missing=1"
+              leading={<RowIcon name="film" tone="purple" />}
+              title="已播缺集"
+              trailing={`${formatCount(data?.missingTotal)} 集`}
+            />
+          ) : null}
+          {showSources ? (
+            <Row
+              href="/sources"
+              leading={<RowIcon name="sources" tone="orange" />}
+              title="来源频道待检查"
+              trailing={`${formatCount(uncheckedSources)} 个`}
+            />
+          ) : null}
+          {!showTasks && !showMissing && !showSources ? (
+            <EmptyState icon="checkCircle" title="当前分类暂无待处理事项" />
+          ) : null}
+        </Group>
       </AsyncSection>
 
       <AsyncSection loading={summary.loading} error={summary.error} onRetry={summary.reload}>
@@ -218,17 +279,17 @@ export function HomePage() {
             trailing={`${formatCount(data?.sources?.healthy)} / ${formatCount(data?.sources?.count)}`}
           />
           <Row
-            href="/settings"
+            href="/settings#settings-downloads"
             leading={<RowIcon name="database" tone="purple" />}
             title="媒体存储"
             subtitle={mediaOk === false ? (data?.storage?.reason ?? '媒体目录不可用') : undefined}
             trailing={<Pill meta={mediaPill} dot={false} />}
           />
+          <Row href="/watchdog" leading={<RowIcon name="shield" tone="blue" />} title="自动值守" />
           <Row
-            href="/library?missing=1"
-            leading={<RowIcon name="film" tone="orange" />}
-            title="缺失单集"
-            trailing={`${formatCount(data?.missingTotal)} 集`}
+            href="/settings#settings-system"
+            leading={<RowIcon name="settings" tone="gray" />}
+            title="系统诊断"
           />
         </Group>
       </AsyncSection>
