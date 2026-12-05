@@ -312,6 +312,25 @@ function isNearMiss(left: string, right: string): boolean {
   return Math.min(left.length, right.length) >= BOT_FALLBACK_MIN_NEAR_MISS_LENGTH;
 }
 
+/**
+ * The ambiguity sentence both bot-fallback surfaces print — the one owner of the
+ * rule ADR-0008 calls "同一条规则":
+ *
+ *  - the channel ladder appends it to its zero-hit reply
+ *    (`watch-plan.buildBotFallbackNote`: `机器人里${ambiguousHint(titles)}`);
+ *  - the queued re-check re-uses it behind its own prefix
+ *    (`bot-fallback-queue.ambiguousText`: `排队任务完成：《title》机器人里…`).
+ *
+ * After R3 an `ambiguous` outcome may carry exactly one title (a near miss), so
+ * "多个" is said only when there really are several. Callers own their prefix;
+ * the clause and the closing request exist once.
+ */
+export function ambiguousHint(titles: readonly string[]): string {
+  const head = titles.length > 1 ? '有多个相近结果' : '有相近结果';
+  if (titles.length === 0) return `${head}，请回复更完整的片名。`;
+  return `${head}（${titles.join(' / ')}），请回复更完整的片名。`;
+}
+
 export type BotFallbackMatch =
   | { kind: 'matched'; entry: BotResultEntry; normalizedTitle: string }
   | { kind: 'ambiguous'; titles: string[] }
@@ -457,17 +476,20 @@ function errorCodeOf(error: unknown): string | null {
  * message 只进 events，且先脱敏（token 形状的长串一律抹掉）。
  */
 export function mapBotFallbackError(error: unknown): BotFallbackOutcome {
-  // 适配器原始错误（跳过 bot-query 包装时才会见到）：占用 = busy。
+  // 适配器原始错误（跳过 bot-query 包装时才会见到）：只有 `bot_chat_busy` 是
+  // 「暂时不行」。以前这里把**整个** `unsupported` 当 busy——发送内容为空、
+  // token 格式非法都被误报成「当前有下载/扫描在跑，稍后再试」（S5/E3）。
   if (isAdapterError(error)) {
     if (error.code === 'not_connected') return { kind: 'not_connected' };
-    if (error.code === 'unsupported') return { kind: 'busy' };
+    if (error.code === 'bot_chat_busy') return { kind: 'busy' };
     return { kind: 'failed', message: sanitizeErrorMessage(error) };
   }
   const code = errorCodeOf(error);
   switch (code) {
     case 'not_connected':
       return { kind: 'not_connected' };
-    // 页面被扫描/下载占用（`toBotQueryError` 的 503 adapter_busy）。
+    // 页面被扫描/下载占用（`toBotQueryError` 的 503 adapter_busy；原始码是
+    // 适配器的 `bot_chat_busy`）。
     case 'adapter_busy':
       return { kind: 'busy' };
     case 'bot_subscription_required':

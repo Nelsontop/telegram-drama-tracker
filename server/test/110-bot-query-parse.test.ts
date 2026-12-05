@@ -337,12 +337,29 @@ test('正文解析：简介跨行并入、独立导演行优先、话题尾巴�
 
 /* -------------------------------------------------------------- 错误映射 */
 
-test('错误映射：占用→503 adapter_busy、未连接→409 not_connected、AppError 原样', () => {
-  const busy = toBotQueryError(
-    new AdapterError('unsupported', '浏览器会话正被机器人查询占用，请稍后重试'),
-  );
+test('错误映射：bot_chat_busy→503 adapter_busy、未连接→409 not_connected、AppError 原样', () => {
+  const busy = toBotQueryError(new AdapterError('bot_chat_busy', '浏览器会话正被机器人查询占用，请稍后重试'));
   assert.equal(busy.statusCode, 503);
   assert.equal(busy.code, 'adapter_busy');
+
+  // S5/E2+E3：同一个中文文案挂在 `unsupported` 上**不再**算 busy——判定只认码。
+  const legacyText = toBotQueryError(
+    new AdapterError('unsupported', '浏览器会话正被机器人查询占用，请稍后重试'),
+  );
+  assert.equal(legacyText.statusCode, 503);
+  assert.equal(legacyText.code, 'unsupported');
+
+  // 输入类的两个新码保持既有的对外形状（503 unsupported + 同一句固定文案），
+  // 路由输出/用户可见文案逐字不变（E7/E8）。
+  for (const error of [
+    new AdapterError('invalid_request', '发送内容不能为空'),
+    new AdapterError('invalid_cursor', '无效的扫描游标：abc'),
+  ]) {
+    const mapped = toBotQueryError(error);
+    assert.equal(mapped.statusCode, 503);
+    assert.equal(mapped.code, 'unsupported');
+    assert.equal(mapped.message, '当前适配器不支持该操作');
+  }
 
   const unsupported = toBotQueryError(new AdapterError('unsupported', '机器人标识为空或格式无法识别'));
   assert.equal(unsupported.statusCode, 503);

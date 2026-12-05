@@ -1162,7 +1162,7 @@ test('服务层歧义：两个相近标题 → ambiguous 带标题，零业务�
   }
 });
 
-test('服务层适配器忙：adapter_busy / 原始 unsupported(占用) → busy，零业务写入', async () => {
+test('服务层适配器忙：adapter_busy / 原始 bot_chat_busy → busy；unsupported 不再算忙，零业务写入', async () => {
   const scene = await createScene();
   try {
     const appBusy = await botFallbackDownload(
@@ -1179,11 +1179,33 @@ test('服务层适配器忙：adapter_busy / 原始 unsupported(占用) → busy
       { title: QUERY, groupOpenId: 'group-busy-2' },
       {
         search: async () => {
-          throw new AdapterError('unsupported', '页面正被扫描任务占用，稍后再试');
+          throw new AdapterError('bot_chat_busy', '页面正被扫描任务占用，稍后再试');
         },
       },
     );
     assert.deepEqual(adapterBusy, { kind: 'busy' });
+
+    // S5/E3：`unsupported` 不再承担「暂时」语义——同一句文案挂在它上面是 failed，
+    // 只有 `bot_chat_busy` 才是「等一下再来」。
+    const notBusy = await botFallbackDownload(
+      { title: QUERY, groupOpenId: 'group-busy-3' },
+      {
+        search: async () => {
+          throw new AdapterError('unsupported', '页面正被扫描任务占用，稍后再试');
+        },
+      },
+    );
+    assert.equal(notBusy.kind, 'failed');
+
+    const emptyContent = await botFallbackDownload(
+      { title: QUERY, groupOpenId: 'group-busy-4' },
+      {
+        search: async () => {
+          throw new AdapterError('invalid_request', '发送内容不能为空');
+        },
+      },
+    );
+    assert.equal(emptyContent.kind, 'failed', '内容为空不是「忙」，不许排进兜底队列');
 
     assert.deepEqual(businessCounts(), {
       dramas: 0,

@@ -1745,7 +1745,9 @@ test('已有订阅重发：立即扫描同样 fromLatest，既有回补位不被
     const cursor = getDb()
       .prepare('SELECT backfill_cursor FROM subscription_cursors WHERE subscription_id = ?')
       .get(saved.id) as { backfill_cursor: string | null };
-    assert.equal(cursor.backfill_cursor, '2', 'fromLatest 不得覆盖历史回补位');
+    // 游标落库带方言前缀（mock 适配器 = `off:`，见 scan-plan.CURSOR_DIALECT_NAMESPACE）；
+    // 位置本身没变，仍是那次播种的 2。
+    assert.equal(cursor.backfill_cursor, 'off:2', 'fromLatest 不得覆盖历史回补位');
     const subscription = getDb()
       .prepare('SELECT next_run_at FROM subscriptions WHERE drama_id = ?')
       .get(drama.id) as { next_run_at: string };

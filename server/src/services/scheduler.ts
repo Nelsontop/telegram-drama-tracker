@@ -45,6 +45,7 @@ import {
 } from './subscriptions.ts';
 import {
   runScan,
+  scanRetryWindowUntil,
   type ScanHooks,
   type ScanOutcome,
 } from './scan-run.ts';
@@ -1437,6 +1438,16 @@ export async function tickScheduler(
     }
     // `not_due` is an answer, not a failure: no retry delay, no error count.
     if (outcome.status === 'skipped' && outcome.reason === 'not_due') continue;
+    // 适配器说过「稍后再试」：窗口内这一拍本来就扫不了。这不是失败 —— 不计数、
+    // 不写 warning（300s 窗口里每拍一条 warning 只是噪音），只把下次调度推到
+    // 窗口结束，避免空转（S5 补丁 2）。
+    if (outcome.status === 'skipped' && outcome.reason === 'retry_later') {
+      const until = scanRetryWindowUntil(subscription.id);
+      if (until !== null && until > now.getTime()) {
+        recordScanResult(subscription.id, { nextRunAt: new Date(until).toISOString() });
+      }
+      continue;
+    }
     // The other refusals keep the historical failure policy: count the error but
     // remember *which* refusal it was (typed reason, never a bare `errors++`).
     result.errors += 1;

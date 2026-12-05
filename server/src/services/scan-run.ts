@@ -34,7 +34,7 @@ import { all, get, run } from '../db/index.ts';
 import { recordEvent } from '../events.ts';
 import { nowIso } from '../lib/util.ts';
 import { getAdapter } from '../runtime.ts';
-import type { WebMessage } from '../adapters/types.ts';
+import { adapterRetryDelayMs, type WebMessage } from '../adapters/types.ts';
 import { UNSTARTED_TASK_STATES, type RetirementInfo } from './task-queue.ts';
 import {
   coverageFor,
@@ -63,8 +63,12 @@ import {
   type QueueOutcome,
 } from './queueing.ts';
 import {
+  CursorRecoverySignal,
+  cursorDialectOf,
+  cursorState,
   planScan,
   recordScan,
+  recoverCursorDialect,
   settleScan,
   type ScanMode,
   type ScanPlan,
@@ -168,11 +172,20 @@ export type ScanOutcome =
     }
   | {
       status: 'skipped';
-      reason: 'no_source' | 'no_drama' | 'adapter_offline' | 'not_due';
+      reason: 'no_source' | 'no_drama' | 'adapter_offline' | 'not_due' | 'retry_later';
       /** Human-readable reason (the pre-seam exception message). */
       detail?: string;
     }
-  | { status: 'failed'; reason: string; error: string };
+  | {
+      status: 'failed';
+      reason: string;
+      error: string;
+      /**
+       * 适配器要求的等待（毫秒）：`stale_history` 的 `retryAfterSeconds` 是契约
+       * 的一部分。窗口内的调度扫描会被 `retry_later` 跳过（S5/E4）。
+       */
+      retryAfterMs?: number;
+    };
 
 /* ---------------------------------------------------------------- env knobs */
 
@@ -1286,8 +1299,26 @@ export async function collectScanFacts(input: ScanFactsInput): Promise<ScanFacts
     manual: intent.manual === true,
     mediaType: drama.media_type,
     seeded,
+    // 游标方言：存的游标属于另一套适配器时显式失败，绝不静默换分页步进（S5/E5）。
+    dialect: cursorDialectOf(adapter.mode),
     ...(intent.backfillPages === undefined ? {} : { backfillPages: intent.backfillPages }),
   });
+  // 方言不符（值里的前缀写着另一套适配器）：这一拍不能用这条游标分页 ——
+  // 清游标后从头部重扫（S5 补丁 2）。重启后 Map 为空也照样判得出来，因为前缀
+  // 就是持久化事实；这是生产路径，不是测试专用分支。
+  const dialectFacts = plan.cursorDialect;
+  if (dialectFacts !== undefined && dialectFacts.state === 'recover') {
+    const stored = cursorState(subscription.id);
+    throw new CursorRecoverySignal({
+      subscriptionId: subscription.id,
+      reason: 'dialect_changed',
+      stored: dialectFacts.stored,
+      requested: dialectFacts.requested,
+      cursor: dialectFacts.cursor,
+      cleared: { latest: stored.latestCursor, backfill: stored.backfillCursor },
+    });
+  }
+
   // Materialise the cursor row: a first scan is seeded with the configured
   // catch-up budget (an existing row is left untouched). Journaled, not written:
   // it is the first cursor record the writer applies.
@@ -1303,6 +1334,11 @@ export async function collectScanFacts(input: ScanFactsInput): Promise<ScanFacts
   pages += 1;
   messages.push(...latestPage.messages);
   cursorWrites.push({ latestCursor: latestPage.nextCursor, at: now });
+  // 最新一页见过的最大位置：判断「旧游标读出的空页」是方言不符还是「真的到头了」。
+  const newestObserved = latestPage.messages.reduce(
+    (max, message) => Math.max(max, Number.parseInt(message.messageKey, 10) || 0),
+    0,
+  );
 
   // The newest page already reaches the end of the channel: there is no older
   // history to sweep, so an initial catch-up is complete as soon as this page
@@ -1329,6 +1365,36 @@ export async function collectScanFacts(input: ScanFactsInput): Promise<ScanFacts
       });
       pages += 1;
       backfillPagesScanned += 1;
+      // 「旧游标 + 空页 + end」= 这条位置指向不存在的消息（把 mid 当 offset，或
+      // 反过来），不是「历史扫完了」。把它当终点就是永久漏历史，所以这里改为
+      // 清游标重扫（只有第一页有证据：之后的位置来自本次的适配器）。
+      if (
+        dialectFacts?.state === 'legacy' &&
+        dialectFacts.column === 'backfill' &&
+        !plan.backfillRestartsAtHead &&
+        backfillPagesScanned === 1 &&
+        backfillPage.messages.length === 0 &&
+        backfillPage.end &&
+        // 两个必要条件把「合法的历史终点」挡在外面（否则会清掉一条好位置、白跑
+        // 一次全量重扫）：
+        //  1. 最新一页并**没有**到头（`channelEnd === false`）：频道里确实还有更老的
+        //     历史可丢，才值得判方言不符。最新页已经读完整个频道时，空页不丢任何东西；
+        //  2. 旧游标比见过的**最新**位置还新：适配器不可能产出这种「历史终点」
+        //     （mid 被当成 offset 的典型形状），而 ≤ 最新消息的位置可能只是刚好走到
+        //     频道起点。
+        !channelEnd &&
+        positionsBeyondNewest(dialectFacts.cursor, newestObserved)
+      ) {
+        const stored = cursorState(subscription.id);
+        throw new CursorRecoverySignal({
+          subscriptionId: subscription.id,
+          reason: 'legacy_cursor_empty_page',
+          stored: null,
+          requested: dialectFacts.requested,
+          cursor: dialectFacts.cursor,
+          cleared: { latest: stored.latestCursor, backfill: stored.backfillCursor },
+        });
+      }
       messages.push(...backfillPage.messages);
       const done = backfillPage.end || backfillPage.nextCursor === null;
       backfillDone = done;
@@ -1773,6 +1839,19 @@ export function applyScanDecisions(input: ScanWriteInput): ScanApplied {
   return finish();
 }
 
+/**
+ * 旧游标是不是「比见过的最新位置还新」（= 不可能是合法的历史终点）。
+ *
+ * 数字游标：`> newestObserved` 才算；非数字游标根本无法是位置，也按不符处理。
+ * `newestObserved === 0`（这一页没有消息）时不做判断，避免误清。
+ */
+function positionsBeyondNewest(rawCursor: string, newestObserved: number): boolean {
+  const value = Number.parseInt(rawCursor, 10);
+  if (!Number.isFinite(value)) return true;
+  if (newestObserved <= 0) return false;
+  return value > newestObserved;
+}
+
 /** The post-write coverage read of the `coverage` step, or a drift error. */
 function requireCoverage(applied: ScanApplied): CoverageDTO {
   if (applied.coverage === null) throw new Error('scan 次序漂移：coverage 未读取');
@@ -1820,6 +1899,32 @@ function scanOutcomeOf(facts: ScanFacts, applied: ScanApplied): ScanOutcome {
   };
 }
 
+/* ---------------------------------------------------------- retry windows */
+
+/**
+ * 「等一下再来」的窗口（S5/E4）：适配器说 `retry.kind === 'after'` 时，这条订阅
+ * 在该窗口内不再打适配器——`stale_history`（`retryAfterSeconds` 是契约的一部分）
+ * 与 `flood_wait` 都属于这一类。
+ *
+ * 窗口内到期的**调度**扫描直接答 `skipped / retry_later`：下次扫描时间由适配器给
+ * 的时长决定，而不是每一拍都去撞同一面墙（头部守卫在自己的冷却里本来就会立刻
+ * 再失败一次）。手动扫描（用户刚点「立即扫描」）不看窗口——那是明确的「现在就
+ * 要」，但失败时照样刷新窗口，成功时立刻让窗口失效。
+ *
+ * 进程内即可：窗口最长几分钟，重启丢掉只是多试一次；落库会动冻结的 schema。
+ */
+const retryWindows = new Map<number, number>();
+
+/** 测试钩子：清空重试窗口（生产只在进程重启时清空）。 */
+export function resetScanRetryWindowsForTests(): void {
+  retryWindows.clear();
+}
+
+/** 这条订阅在这个时刻（epoch ms）之前不再打适配器（`null` = 没有窗口）。 */
+export function scanRetryWindowUntil(subscriptionId: number): number | null {
+  return retryWindows.get(subscriptionId) ?? null;
+}
+
 /**
  * Run one subscription scan and answer with a typed outcome. Never throws for
  * the three expected refusals (missing source/drama, adapter not ready) or for a
@@ -1848,6 +1953,17 @@ export async function runScan(intent: ScanIntent): Promise<ScanOutcome> {
     };
   }
 
+  // 适配器上一拍说过「等一下」：窗口内的调度扫描不重复撞墙（E4）。窗口是
+  // 进程内的，手动扫描不受限（但失败时同样会刷新窗口）。
+  const retryUntil = retryWindows.get(subscription.id);
+  if (intent.manual !== true && retryUntil !== undefined && now.getTime() < retryUntil) {
+    return {
+      status: 'skipped',
+      reason: 'retry_later',
+      detail: `适配器要求稍后再试（${new Date(retryUntil).toISOString()} 之后）`,
+    };
+  }
+
   const source = findSource(subscription.source_id);
   if (!source) {
     return { status: 'skipped', reason: 'no_source', detail: '订阅来源不存在' };
@@ -1867,12 +1983,29 @@ export async function runScan(intent: ScanIntent): Promise<ScanOutcome> {
         detail: `Telegram 尚未授权（${status.state}），调度跳过`,
       };
     }
-    return await scanOnce(intent, subscription, source, drama, adapter, now);
+    // 方言不符时最多重扫一次：清游标（owner）→ 写事件 → 从头部重扫。
+    let recoveryAttempts = 0;
+    for (;;) {
+      try {
+        const outcome = await scanOnce(intent, subscription, source, drama, adapter, now);
+        // 扫描成功说明「等一下」已经结束：窗口立刻失效，不让它多挡一拍调度扫描。
+        if (outcome.status === 'scanned') retryWindows.delete(subscription.id);
+        return outcome;
+      } catch (error) {
+        if (!(error instanceof CursorRecoverySignal) || recoveryAttempts >= 1) throw error;
+        recoveryAttempts += 1;
+        recoverCursorDialect(error.request);
+      }
+    }
   } catch (error) {
+    // 可重试性是一等维度（S5/E1）：适配器给的窗口决定下次扫描时间，不是文案。
+    const retryAfterMs = adapterRetryDelayMs(error);
+    if (retryAfterMs !== null) retryWindows.set(subscription.id, now.getTime() + retryAfterMs);
     return {
       status: 'failed',
       reason: 'scan_error',
       error: (error as Error)?.message ?? String(error),
+      ...(retryAfterMs === null ? {} : { retryAfterMs }),
     };
   }
 }

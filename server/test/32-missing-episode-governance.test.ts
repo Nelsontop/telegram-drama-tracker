@@ -5,6 +5,7 @@ import { createAdmin, createSession } from '../src/auth/store.ts';
 import { getDb } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
 import { replaceSubscriptionKeywords } from '../src/services/catalog.ts';
+import { parseCursorValue } from '../src/services/scan-plan.ts';
 import { updateSettings } from '../src/services/settings.ts';
 import type { WebAdapter } from '../src/adapters/types.ts';
 import {
@@ -248,8 +249,9 @@ test('包一/风险1: 同源两个订阅交替扫描，各自都能看到全部�
       backfill_done: number;
     }[];
     assert.equal(cursors.length, 2, 'each subscription owns a cursor row');
-    assert.equal(cursors[0]?.latest_cursor, '50');
-    assert.equal(cursors[1]?.latest_cursor, '50');
+    // 游标值带方言前缀（mock 适配器 = `off:`，见 scan-plan.CURSOR_DIALECT_NAMESPACE）。
+    assert.equal(cursors[0]?.latest_cursor, 'off:50');
+    assert.equal(cursors[1]?.latest_cursor, 'off:50');
   } finally {
     await scene.close();
   }
@@ -283,8 +285,8 @@ test('包一: 回补位每 tick 单向前进一页，最新位不覆盖回补位
       backfill_pages: number;
       backfill_done: number;
     }>('SELECT * FROM subscription_cursors WHERE subscription_id = ?', subscriptionId);
-    assert.equal(cursor?.latest_cursor, '50', 'newest page boundary');
-    assert.equal(cursor?.backfill_cursor, '100', 'backfill advanced exactly one page');
+    assert.equal(cursor?.latest_cursor, 'off:50', 'newest page boundary');
+    assert.equal(cursor?.backfill_cursor, 'off:100', 'backfill advanced exactly one page');
     assert.equal(cursor?.backfill_pages, 1);
     assert.equal(cursor?.backfill_done, 0);
 
@@ -297,8 +299,8 @@ test('包一: 回补位每 tick 单向前进一页，最新位不覆盖回补位
       backfill_pages: number;
       backfill_done: number;
     }>('SELECT * FROM subscription_cursors WHERE subscription_id = ?', subscriptionId);
-    assert.equal(cursor?.latest_cursor, '50', 'latest position stays at the newest page');
-    assert.equal(cursor?.backfill_cursor, '100', 'backfill keeps its deepest position');
+    assert.equal(cursor?.latest_cursor, 'off:50', 'latest position stays at the newest page');
+    assert.equal(cursor?.backfill_cursor, 'off:100', 'backfill keeps its deepest position');
     assert.equal(cursor?.backfill_pages, 2);
     assert.equal(cursor?.backfill_done, 1, 'history exhausted after the second page');
   } finally {
@@ -370,7 +372,7 @@ test('包一: 回补位落后 3 页（4 个真实分页）时每 tick 只前进�
       );
       // The newest page always ends at offset 50 and must never move the
       // backfill position.
-      assert.equal(cursor?.latest_cursor, '50', 'latest scan does not touch backfill');
+      assert.equal(cursor?.latest_cursor, 'off:50', 'latest scan does not touch backfill');
       observedCursors.push(cursor!.backfill_cursor ?? '');
       assert.equal(
         count('SELECT COUNT(*) AS n FROM download_tasks WHERE drama_id = ?', dramaId),
@@ -381,8 +383,9 @@ test('包一: 回补位落后 3 页（4 个真实分页）时每 tick 只前进�
 
     // Cursor moves monotonically towards older history: 50 (initial) → 100 → 150;
     // on the last tick the history end is reached and the position is kept.
-    assert.deepEqual(observedCursors, ['100', '150', '150']);
-    const offsets = [50, ...observedCursors.map((value) => Number.parseInt(value, 10))];
+    // 存储值带方言前缀（mock = `off:`）；比较的是位置本身，所以先剥前缀。
+    assert.deepEqual(observedCursors, ['off:100', 'off:150', 'off:150']);
+    const offsets = [50, ...observedCursors.map((value) => Number(parseCursorValue(value)?.value))];
     for (let index = 1; index < offsets.length; index += 1) {
       assert.ok(
         offsets[index]! >= offsets[index - 1]!,
@@ -444,10 +447,11 @@ test('包一: fromLatest 扫描不推进回补位（source 级 cursor 已删除�
       backfill_pages: number;
       backfill_done: number;
     }>('SELECT * FROM subscription_cursors WHERE subscription_id = ?', subscriptionId);
+    // 这一页的回补位是测试直接塞进去的旧值（无前缀），fromLatest 不得改写它。
     assert.equal(cursor?.backfill_cursor, '123', 'fromLatest must not advance the backfill');
     assert.equal(cursor?.backfill_pages, 4);
     assert.equal(cursor?.backfill_done, 0);
-    assert.equal(cursor?.latest_cursor, '50', 'latest position may still be recorded');
+    assert.equal(cursor?.latest_cursor, 'off:50', 'latest position may still be recorded');
   } finally {
     await scene.close();
   }

@@ -257,6 +257,22 @@ export function toTelegramAppError(error: unknown): AppError {
         return statusError(503, 'web_changed', '官方 Web 页面已变化，适配器需要更新');
       case 'unsupported':
         return statusError(503, 'unsupported', '当前适配器不支持该操作');
+      /**
+       * 单页会话被另一个 bot 动作占着：**暂时**（不是「不支持」）。与
+       * `bot-query.toBotQueryError` 同语义同形状（503 `adapter_busy` + 同一句固定
+       * 文案），文案来源是 `adapters/playwright.BOT_CHAT_BUSY_MESSAGE`；这里不 import
+       * 那个模块（会把 playwright-core 拉进 telegram 服务的依赖图），两者相等由
+       * `test/124-adapter-retry-contract.test.ts` 对拍钉住。
+       */
+      case 'bot_chat_busy':
+        return statusError(503, 'adapter_busy', '浏览器会话正被机器人查询占用，请稍后重试');
+      /**
+       * 请求内容/游标本身不可用：改码之前这条路径也是 503 `unsupported` + 这句
+       * 固定文案（用户可见文案逐字不变）。
+       */
+      case 'invalid_request':
+      case 'invalid_cursor':
+        return statusError(503, 'unsupported', '当前适配器不支持该操作');
       case 'network':
         return statusError(503, 'network', '网络不可用，请检查网络或代理');
       case 'browser_launch_failed':

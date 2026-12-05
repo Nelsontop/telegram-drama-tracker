@@ -15,7 +15,7 @@ import {
   downloadStreamIdleTimeoutMs,
   looksLikeSameAttachment,
 } from '../src/adapters/playwright.ts';
-import { AdapterError } from '../src/adapters/types.ts';
+import { AdapterError, BOT_CHAT_BUSY_RETRY_AFTER_SECONDS } from '../src/adapters/types.ts';
 import { closeDb, getDb, initDb } from '../src/db/index.ts';
 import {
   PROFILE_LOCK_FILE,
@@ -300,7 +300,19 @@ test('bot 会话准入：下载在飞不再拒绝（issue-12-05），只有另�
     false,
     'bot 动作之间互斥优先于「下载在飞」',
   );
-  assert.match(BOT_CHAT_BUSY_MESSAGE, /占用/, '服务层靠文案里的「占用」映射 503 adapter_busy');
+  // S5/E1+E2: 「暂时不行」由码和 retry 表达，服务层不再读文案里的「占用」。
+  const busyError = new AdapterError('bot_chat_busy', BOT_CHAT_BUSY_MESSAGE);
+  assert.equal(busyError.code, 'bot_chat_busy');
+  assert.deepEqual(busyError.retry, {
+    kind: 'after',
+    afterMs: BOT_CHAT_BUSY_RETRY_AFTER_SECONDS * 1000,
+  });
+  const source = readFileSync(new URL('../src/adapters/playwright.ts', import.meta.url), 'utf8');
+  assert.equal(
+    (source.match(/includes\('占用'\)/g) ?? []).length,
+    0,
+    '适配器/服务层都不得再靠中文文案判断 busy（S5/E2）',
+  );
 });
 
 test('bot 三个方法只走 beginBotChat 准入：下载闸门不得再出现在 bot 路径上', () => {
@@ -315,8 +327,8 @@ test('bot 三个方法只走 beginBotChat 准入：下载闸门不得再出现�
     const hits = source.match(new RegExp(`this\\.beginBotChat\\('${action}'\\)`, 'g')) ?? [];
     assert.equal(hits.length, 1, `${action} 必须且只能调用一次 beginBotChat`);
   }
-  // download() 不再立即拒绝：它必须是有界等待（CAVEAT-C），超时才抛原来的
-  // unsupported；scan()/search() 仍是立即让路（各自的机会成本不同）。
+  // download() 不再立即拒绝：它必须是有界等待（CAVEAT-C），超时才抛
+  // bot_chat_busy；scan()/search() 仍是立即让路（各自的机会成本不同）。
   assert.match(
     source,
     /async download\(request: DownloadRequest\)[\s\S]{0,200}await this\.waitForBotChatIdle\(\);/,
@@ -331,7 +343,7 @@ test('bot 三个方法只走 beginBotChat 准入：下载闸门不得再出现�
   assert.match(source, /waitedMs/, '等待事件必须带 waitedMs');
 });
 
-test('下载等待 bot 会话（CAVEAT-C）：清零后继续；超时才抛 unsupported，事件带 waitedMs', async () => {
+test('下载等待 bot 会话（CAVEAT-C）：清零后继续；超时才抛 bot_chat_busy，事件带 waitedMs', async () => {
   await withTempProfile(async (dir) => {
     const dbDir = await mkdtemp(path.join(tmpdir(), 'drama-adapter-wait-db-'));
     initDb(path.join(dbDir, 'test.db'));
@@ -372,8 +384,12 @@ test('下载等待 bot 会话（CAVEAT-C）：清零后继续；超时才抛 uns
         () => adapter.waitForBotChatIdle(60, 10),
         (error: unknown) => {
           assert.ok(error instanceof AdapterError, '超时必须抛 AdapterError');
-          assert.equal(error.code, 'unsupported');
+          assert.equal(error.code, 'bot_chat_busy', '「等一下再来」有自己的码（S5/E3）');
           assert.equal(error.message, BOT_CHAT_BUSY_MESSAGE);
+          assert.deepEqual(error.retry, {
+            kind: 'after',
+            afterMs: BOT_CHAT_BUSY_RETRY_AFTER_SECONDS * 1000,
+          });
           return true;
         },
       );

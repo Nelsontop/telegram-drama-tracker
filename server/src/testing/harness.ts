@@ -8,11 +8,24 @@ import { loadConfig, type AppConfig } from '../config.ts';
 import { run } from '../db/index.ts';
 import { autoloadWorkers } from '../workers/registry.ts';
 import { resetSettingsCache } from '../services/settings.ts';
+import { resetCursorDialectsForTests } from '../services/scan-plan.ts';
+import { resetScanRetryWindowsForTests } from '../services/scan-run.ts';
+import {
+  callHttp,
+  nextSessionCookie,
+  type HttpAdapter,
+  type HttpErrorEnvelope,
+  type HttpMethod,
+} from '../../../shared/http-contract.ts';
 
 export interface InjectResult {
   status: number;
   body: unknown;
   headers: Record<string, string | string[] | number | undefined>;
+  /** Envelope facts of a failed response, identical to the ones the web client throws. */
+  error: HttpErrorEnvelope | null;
+  /** `true` when a 401 on this path must end the session (contract whitelist applied). */
+  unauthorized: boolean;
 }
 
 export class TestClient {
@@ -27,43 +40,54 @@ export class TestClient {
     return this.cookie !== null;
   }
 
+  /**
+   * Transport adapter: `app.inject` (no socket, no network). Every client fact —
+   * cookie header, `x-dsh-client`, no-store, 204, JSON/text parsing, the error
+   * envelope and the 401 whitelist — comes from `shared/http-contract.ts`, the
+   * same pipeline the browser and the e2e runner use.
+   */
   async request(
-    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+    method: HttpMethod,
     url: string,
     body?: unknown,
     headers: Record<string, string> = {},
   ): Promise<InjectResult> {
-    const requestHeaders: Record<string, string> = {
-      'x-dsh-client': 'web',
-      ...headers,
+    const responseHeaders: { current: InjectResult['headers'] } = { current: {} };
+    const adapter: HttpAdapter = async (input) => {
+      const response = await this.app.inject({
+        method: input.method,
+        url: input.path,
+        headers: input.headers,
+        payload: input.bodyText,
+      });
+      responseHeaders.current = response.headers;
+      const setCookie = response.headers['set-cookie'];
+      return {
+        status: response.statusCode,
+        text: response.body,
+        setCookie:
+          setCookie === undefined
+            ? []
+            : Array.isArray(setCookie)
+              ? setCookie.map(String)
+              : [String(setCookie)],
+      };
     };
-    if (this.cookie) requestHeaders.cookie = this.cookie;
-    if (body !== undefined) requestHeaders['content-type'] = 'application/json';
-    const response = await this.app.inject({
+    const result = await callHttp(adapter, {
       method,
-      url,
-      headers: requestHeaders,
-      payload: body === undefined ? undefined : JSON.stringify(body),
+      path: url,
+      body,
+      headers,
+      cookie: this.cookie,
     });
-    const setCookie = response.headers['set-cookie'];
-    if (setCookie) {
-      const raw = Array.isArray(setCookie) ? setCookie[0] : setCookie;
-      if (raw) {
-        const pair = raw.split(';')[0] ?? '';
-        if (pair.includes('=') && !pair.endsWith('=')) this.cookie = pair;
-        else this.cookie = null;
-      }
-    }
-    let parsed: unknown = null;
-    const text = response.body;
-    if (text) {
-      try {
-        parsed = JSON.parse(text);
-      } catch {
-        parsed = text;
-      }
-    }
-    return { status: response.statusCode, body: parsed, headers: response.headers };
+    this.cookie = nextSessionCookie(this.cookie, result.setCookie);
+    return {
+      status: result.status,
+      body: result.body,
+      headers: responseHeaders.current,
+      error: result.error,
+      unauthorized: result.unauthorized,
+    };
   }
 
   get(url: string, headers?: Record<string, string>): Promise<InjectResult> {
@@ -126,6 +150,10 @@ export interface CreateTestAppOptions {
 }
 
 export async function createTestApp(options: CreateTestAppOptions = {}): Promise<TestApp> {
+  // 进程级缓存里的「游标方言」与「重试窗口」按订阅 id 记账：同一个测试文件里
+  // 建两个 app 时订阅 id 会重号，不重置就会互相染色（S5 补丁 2）。
+  resetCursorDialectsForTests();
+  resetScanRetryWindowsForTests();
   const dataDir = await mkdtemp(path.join(tmpdir(), 'drama-test-'));
   const config = loadConfig({
     dataDir,

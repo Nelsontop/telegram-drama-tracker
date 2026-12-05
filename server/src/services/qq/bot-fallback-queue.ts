@@ -29,6 +29,7 @@ import { get, run, transaction } from '../../db/index.ts';
 import { recordEvent } from '../../events.ts';
 import { AppError } from '../../lib/errors.ts';
 import {
+  ambiguousHint,
   botFallbackDownload,
   normalizeBotTitle,
   sanitizeErrorMessage,
@@ -85,7 +86,7 @@ export interface ProcessBotFallbackQueueResult {
   processed: number;
   /**
    * 本次没有动队列的原因。`busy_downloads` = 存在可运行/在飞下载，
-   * 机器人查询会撞上适配器的 bot 会话占用（download 会抛 `unsupported` →
+   * 机器人查询会撞上适配器的 bot 会话占用（download 会抛 `bot_chat_busy` →
    * retry → hard_failures+1），所以整轮跳过、任何行都不改。
    */
   skipped?: 'busy_downloads';
@@ -140,7 +141,7 @@ function pendingCount(groupOpenId: string): number {
  * 「现在有可运行/在飞的下载任务吗」（CAVEAT-1 的廉价探测，design §4 的互斥）。
  *
  * 机器人兜底会占用适配器的 bot 会话；下载侧 `download()` 的
- * `assertBotChatIdle()` 遇到 bot 会话被占会抛 `unsupported` → 任务落 `retry` →
+ * `assertBotChatIdle()` 遇到 bot 会话被占会抛 `bot_chat_busy` → 任务落 `retry` →
  * `hard_failures+1`（线上 max_attempts=3，失败会表现为 attempts_exhausted）。
  * 队列 pump 只在「没有任何下载会碰适配器」时启动：一条 `SELECT 1 ... LIMIT 1`
  * 覆盖排队/在飞/校验/归档，比轮询 adapter.status 便宜得多。
@@ -294,14 +295,13 @@ function successText(outcome: Extract<BotFallbackOutcome, { kind: 'started' }>):
     : `排队任务完成：《${outcome.title}》机器人索引里有，已开始下载第 ${outcome.episode} 集。`;
 }
 
-function ambiguousText(title: string, titles: readonly string[]): string {
-  // 与 watch-plan 的 `buildAmbiguousLine` 同一条规则：单条候选不说「多个」
-  // （R3 之后近失配可能只给出一条标题）。
-  const head = titles.length > 1 ? '有多个相近结果' : '有相近结果';
-  if (titles.length === 0) {
-    return `排队任务完成：《${title}》机器人里${head}，请回复更完整的片名。`;
-  }
-  return `排队任务完成：《${title}》机器人里${head}（${titles.join(' / ')}），请回复更完整的片名。`;
+/**
+ * Queued near-miss text. The clause is `bot-fallback.ambiguousHint` (the same one
+ * `watch-plan.buildBotFallbackNote` prints); this function owns only its queue
+ * prefix, so the "同一条规则" of ADR-0008 exists once.
+ */
+export function ambiguousText(title: string, titles: readonly string[]): string {
+  return `排队任务完成：《${title}》机器人里${ambiguousHint(titles)}`;
 }
 
 function timeoutText(title: string): string {

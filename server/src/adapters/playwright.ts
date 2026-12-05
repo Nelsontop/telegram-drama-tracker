@@ -8,6 +8,7 @@ import { recordEvent } from '../events.ts';
 import { nowIso, sleep } from '../lib/util.ts';
 import {
   AdapterError,
+  STALE_HISTORY_RETRY_AFTER_SECONDS,
   type AdapterErrorCode,
   type AdapterMode,
   type AttachmentInfo,
@@ -138,16 +139,17 @@ interface ResolvedBotPeer {
  * 全程不碰 `window.__dramaAdapterStream`，也不 reload/goto 页面（下载流是
  * Service-Worker `d/<downloadId>` 上的 `fetch` reader，与当前打开哪个会话无关）。
  *
- * 文案带「占用」，服务层据此映射 503 `adapter_busy`（`toTelegramAppError` 只认
- * error code，不认识业务文案）。
+ * 「暂时不行」是**码**（`bot_chat_busy`）+ `retry: after(15s)`，不是文案：服务层
+ * 读 `error.code`，message 只进 events/日志（S5/E2：以前靠 message 里是否出现
+ * 「占用」两字来判断）。
  */
 export const BOT_CHAT_BUSY_MESSAGE = '浏览器会话正被机器人查询占用，请稍后重试';
 
 /**
  * 下载遇到 bot 会话动作时的有界等待（CAVEAT-C）：
- * bot 查询进行中（一次约 10–15s）新建的下载不再立刻抛 `unsupported`（那会让
- * 任务落 retry 并消耗 `hard_failures`，线上 max_attempts=3），而是最多等一次
- * 机器人查询结束再继续；超过上限才保持原来的失败语义。
+ * bot 查询进行中（一次约 10–15s）新建的下载不再立刻抛错（那会让任务落 retry 并
+ * 消耗 `hard_failures`，线上 max_attempts=3），而是最多等一次机器人查询结束再
+ * 继续；超过上限才保持原来的失败语义——码 `bot_chat_busy`，`retry` 说等 15s。
  */
 export const BOT_CHAT_IDLE_WAIT_MS = 15_000;
 export const BOT_CHAT_IDLE_POLL_MS = 100;
@@ -163,7 +165,7 @@ export type BotChatGate =
  * bot 会话动作的准入判定（纯函数，便于无浏览器单测）。
  *
  * 拒绝理由只剩一种：**另一个 bot 动作**正持有页面。下载在飞只回一个标记，
- * 由调用方记事件，不再抛 `unsupported`（那会被服务层翻成 503 `adapter_busy`）。
+ * 由调用方记事件，不再抛错（那会被服务层翻成 503 `adapter_busy`）。
  */
 export function botChatGate(state: {
   activeBotChat: boolean;
@@ -1231,19 +1233,19 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
   }
 
   private assertBotChatIdle(): void {
-    if (this.activeBotChat) throw new AdapterError('unsupported', BOT_CHAT_BUSY_MESSAGE);
+    if (this.activeBotChat) throw new AdapterError('bot_chat_busy', BOT_CHAT_BUSY_MESSAGE);
   }
 
   /**
    * 有界等待机器人会话动作结束（CAVEAT-C）。
    *
    * 只用于 `download()`：bot 查询进行中新建的下载最多等一次查询（15s，100ms
-   * 轮询），不再立即抛 `unsupported` 让任务落 retry / 消耗 `hard_failures`。
+   * 轮询），不再立即失败让任务落 retry / 消耗 `hard_failures`。
    * `scan()` / `search()` 仍然用 `assertBotChatIdle()` 立即让路——扫描本来就有
    * 调度器下次重试的机会，等 15s 只会拖住共享 tick。
    *
-   * 超时抛的仍是原来的 `unsupported` + `BOT_CHAT_BUSY_MESSAGE`（含「占用」，
-   * 服务层据此映射 503 `adapter_busy`），失败语义不变。
+   * 超时抛 `bot_chat_busy` + `BOT_CHAT_BUSY_MESSAGE`：`retry` 是
+   * `after(15s)`，服务层据此回 503 `adapter_busy`（读码，不读文案）。
    */
   private async waitForBotChatIdle(
     timeoutMs: number = BOT_CHAT_IDLE_WAIT_MS,
@@ -1266,7 +1268,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     while (this.activeBotChat) {
       const elapsed = Date.now() - startedAt;
       if (elapsed >= timeoutMs) {
-        throw new AdapterError('unsupported', BOT_CHAT_BUSY_MESSAGE);
+        throw new AdapterError('bot_chat_busy', BOT_CHAT_BUSY_MESSAGE);
       }
       await new Promise<void>((resolve) => {
         setTimeout(resolve, Math.min(interval, timeoutMs - elapsed));
@@ -1285,7 +1287,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
       activeBotChat: this.activeBotChat,
       activeDownload: this.activeDownload,
     });
-    if (!gate.ok) throw new AdapterError('unsupported', gate.message);
+    if (!gate.ok) throw new AdapterError('bot_chat_busy', gate.message);
     if (!gate.downloadInFlight) return;
     try {
       recordEvent({
@@ -1307,7 +1309,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     const page = this.requireReadyPage();
     this.beginBotChat('sendPeerText');
     const text = typeof request.text === 'string' ? request.text.trim() : '';
-    if (!text) throw new AdapterError('unsupported', '发送内容不能为空');
+    if (!text) throw new AdapterError('invalid_request', '发送内容不能为空');
 
     this.activeBotChat = true;
     try {
@@ -1390,7 +1392,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     this.beginBotChat('openBotToken');
     const token = typeof request.token === 'string' ? request.token.trim() : '';
     if (!/^[A-Za-z0-9_-]{4,128}$/.test(token)) {
-      throw new AdapterError('unsupported', '资源 token 格式不合法');
+      throw new AdapterError('invalid_request', '资源 token 格式不合法');
     }
     const timeoutMs = Math.min(
       Math.max(Math.trunc(Number(request.timeoutMs) || 20_000), 2_000),
@@ -1550,7 +1552,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
         reason: decision.reason,
         downloadInFlight: this.activeDownload,
       });
-      throw new AdapterError('stale_history', message, 60);
+      throw new AdapterError('stale_history', message, STALE_HISTORY_RETRY_AFTER_SECONDS);
     }
 
     this.headReloadAt.set(cooldownKey, Date.now());
@@ -1596,7 +1598,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
       action: 'reload_still_behind',
       reason: recheck.reason,
     });
-    throw new AdapterError('stale_history', message, 60);
+    throw new AdapterError('stale_history', message, STALE_HISTORY_RETRY_AFTER_SECONDS);
   }
 
   /** 读服务端对话头部；探针任何失败都折叠成 null（保持旧行为，不制造线上回归）。 */
@@ -1739,7 +1741,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     if (cursor === null || cursor === undefined || cursor === '') return 0;
     const parsed = Number.parseInt(cursor, 10);
     if (!Number.isFinite(parsed) || parsed < 0) {
-      throw new AdapterError('unsupported', `无效的${label}游标：${cursor}`);
+      throw new AdapterError('invalid_cursor', `无效的${label}游标：${cursor}`);
     }
     return parsed;
   }
@@ -1890,7 +1892,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
   // ------------------------------------------------------------------ download
 
   async download(request: DownloadRequest): Promise<DownloadResult> {
-    // CAVEAT-C：bot 查询在飞时先有界等待（最多一次查询），超时才抛 unsupported。
+    // CAVEAT-C：bot 查询在飞时先有界等待（最多一次查询），超时才抛 bot_chat_busy。
     await this.waitForBotChatIdle();
     const page = this.requireReadyPage();
     if (this.activeDownload) {

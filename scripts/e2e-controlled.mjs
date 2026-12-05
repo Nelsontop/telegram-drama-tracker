@@ -25,13 +25,15 @@
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { createReadStream, existsSync } from 'node:fs';
+import { createReadStream, existsSync, realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import { callHttp, nextSessionCookie } from '../shared/http-contract.ts';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 const ARTIFACT_ROOT = path.join(REPO_ROOT, 'artifacts', 'e2e');
@@ -152,6 +154,13 @@ class BlockedDependencyError extends Error {
 /* HTTP client with cookie jar + request log                           */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Transport adapter: real `fetch` against the started server. Every client fact —
+ * cookie header, `x-dsh-client`, no-store, 204, JSON/text parsing, the error
+ * envelope, the 401 whitelist and the cookie jar rule — comes from
+ * `shared/http-contract.ts`, the same pipeline the web client and the test harness
+ * run.
+ */
 class ApiClient {
   constructor(baseUrl, cookie = null) {
     this.baseUrl = baseUrl;
@@ -159,43 +168,50 @@ class ApiClient {
   }
 
   async request(method, urlPath, options = {}) {
-    const url = new URL(urlPath, this.baseUrl);
-    const headers = { 'x-dsh-client': 'web' };
-    if (this.cookie) headers.cookie = this.cookie;
-    const init = { method, headers, redirect: 'manual' };
-    if (options.body !== undefined) {
-      headers['content-type'] = 'application/json';
-      init.body = JSON.stringify(options.body);
-    }
-    let response;
-    try {
-      response = await fetch(url, init);
-    } catch (error) {
-      throw new Error(`HTTP 请求失败 ${method} ${urlPath}: ${error.message}`);
-    }
-    const setCookies =
-      typeof response.headers.getSetCookie === 'function'
-        ? response.headers.getSetCookie()
-        : [response.headers.get('set-cookie')].filter(Boolean);
-    for (const raw of setCookies) {
-      const pair = String(raw).split(';')[0] ?? '';
-      if (!pair.includes('=')) continue;
-      const name = pair.slice(0, pair.indexOf('=')).trim();
-      if (name !== 'drama_session') continue;
-      const value = pair.slice(pair.indexOf('=') + 1);
-      this.cookie = value === '' ? null : pair;
-    }
-    const text = await response.text();
-    let body = null;
-    if (text) {
+    const responseHeaders = { current: null };
+    const adapter = async (input) => {
+      let response;
       try {
-        body = JSON.parse(text);
-      } catch {
-        body = text;
+        response = await fetch(new URL(input.path, this.baseUrl), {
+          method: input.method,
+          headers: input.headers,
+          body: input.bodyText,
+          credentials: input.credentials,
+          cache: input.cache,
+          redirect: 'manual',
+        });
+      } catch (error) {
+        throw new Error(`HTTP 请求失败 ${input.method} ${input.path}: ${error.message}`);
       }
-    }
-    REQUEST_LOG.push({ method, path: urlPath, status: response.status, at: new Date().toISOString() });
-    return { status: response.status, body, headers: response.headers, method, path: urlPath };
+      responseHeaders.current = response.headers;
+      const setCookie =
+        typeof response.headers.getSetCookie === 'function'
+          ? response.headers.getSetCookie()
+          : [response.headers.get('set-cookie')].filter(Boolean);
+      return { status: response.status, text: await response.text(), setCookie };
+    };
+    const result = await callHttp(adapter, {
+      method,
+      path: urlPath,
+      body: options.body,
+      cookie: this.cookie,
+    });
+    this.cookie = nextSessionCookie(this.cookie, result.setCookie);
+    REQUEST_LOG.push({
+      method,
+      path: urlPath,
+      status: result.status,
+      at: new Date().toISOString(),
+    });
+    return {
+      status: result.status,
+      body: result.body,
+      headers: responseHeaders.current,
+      error: result.error,
+      unauthorized: result.unauthorized,
+      method,
+      path: urlPath,
+    };
   }
 
   get(urlPath) {
@@ -2064,4 +2080,24 @@ async function main() {
   }
 }
 
-await main();
+/**
+ * `server/test/127-http-contract.test.ts` imports `ApiClient` to hold this runner
+ * to the same HTTP answers as the web client and the test harness. The script
+ * itself still runs only when invoked directly (`node scripts/e2e-controlled.mjs`).
+ */
+export { ApiClient, NOTE_LOG, REQUEST_LOG };
+
+// 两边都先 realpath：经符号链接调用脚本时 argv[1] 是链接路径、import.meta.url 是
+// ESM 解析后的真实路径，直接比较会不相等 → main 静默不执行。
+const invokedDirectly = (() => {
+  if (process.argv[1] === undefined) return false;
+  try {
+    return (
+      realpathSync(path.resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url))
+    );
+  } catch {
+    return false;
+  }
+})();
+
+if (invokedDirectly) await main();

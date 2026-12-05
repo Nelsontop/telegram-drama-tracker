@@ -143,14 +143,24 @@ function subscriptionRequired(details?: unknown): AppError {
 }
 
 /**
- * 适配器错误 → HTTP。`toTelegramAppError` 不认「占用」这种业务文案，这里补上
- * 503 `adapter_busy`（design §3 错误映射）；其余沿用 telegram 服务的映射。
+ * 适配器错误 → HTTP。
+ *
+ * 「暂时不行」现在是适配器的**码**（`bot_chat_busy` → 503 `adapter_busy`），
+ * 不再靠中文文案：message 只进 events/日志（S5/E2：以前是看 message 里有没有
+ * 「占用」两字）。输入/游标类的码沿用既有的 503 `unsupported` 对外形状，路由
+ * 输出逐字不变（E7/E8）。
  */
 export function toBotQueryError(error: unknown): AppError {
   if (error instanceof AppError) return error;
   if (isAdapterError(error)) {
-    if (error.code === 'unsupported' && error.message.includes('占用')) {
+    if (error.code === 'bot_chat_busy') {
       return new AppError(503, 'adapter_busy', error.message);
+    }
+    // 请求内容/游标本身不可用：改码之前这条路径也是 503 `unsupported` +
+    // 同一句固定文案（`toTelegramAppError` 的 unsupported 分支），这里逐字保持
+    // 用户可见文案不变（E7）。适配器里的具体原因仍进 events/日志。
+    if (error.code === 'invalid_request' || error.code === 'invalid_cursor') {
+      return new AppError(503, 'unsupported', '当前适配器不支持该操作');
     }
     // 页面结构/会话打开失败：保留适配器的具体原因（哪条打开路径失败），
     // 不要退化成「官方 Web 页面已变化」这种没有诊断价值的固定文案。

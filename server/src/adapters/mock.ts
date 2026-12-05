@@ -5,6 +5,7 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import {
   AdapterError,
+  STALE_HISTORY_RETRY_AFTER_SECONDS,
   type AdapterMode,
   type AttachmentInfo,
   type BotMedia,
@@ -148,6 +149,18 @@ export interface MockFaults {
   downloadChunkDelayMs?: number;
   /** Report these attachment keys as unavailable. */
   unavailableAttachments?: string[];
+  /**
+   * 另一个 bot 会话动作正持有页面（S5/E6）：`sendPeerText` /
+   * `readPeerMessages` / `openBotToken` 抛 `bot_chat_busy`，与真实适配器的
+   * 准入判定等价（码 + `retry: after(15s)`）。
+   */
+  botChatBusy?: boolean;
+  /**
+   * 页面最新页落后于服务端头部且无法自愈（S5/E6）：`scan()` 抛
+   * `stale_history` + `STALE_HISTORY_RETRY_AFTER_SECONDS`，与真实适配器的头部
+   * 守卫等价。
+   */
+  staleHistory?: boolean;
 }
 
 interface MockSessionState {
@@ -375,11 +388,42 @@ export class MockTelegramAdapter implements WebAdapter {
     );
   }
 
+  /**
+   * Mock 的分页游标是「本页在 fixture 列表里的起点**下标**」。这里只拒绝
+   * **一定不是游标**的串（`parseInt` 会得 NaN 然后静默从头开始）：非十进制串、
+   * 超出安全整数范围。
+   *
+   * 为什么不在这一层判「mid 当下标」：mock 的**播种**游标本身就是消息 key
+   * （`seedBackfill` 收的是 mid，见 `scan-plan`），与下标同为十进制数字，adapter
+   * 无法按值区分。跨适配器的形状校验落在 `scan-plan.planScan` 的方言检查上
+   * （`cursorDialectOf(adapter.mode)`）——那里知道用的是哪套适配器（S5/E5）。
+   */
+  private offsetOf(cursor: string | null | undefined, label: string): number {
+    const raw = typeof cursor === 'string' ? cursor.trim() : '';
+    if (raw === '') return 0;
+    if (!/^\d+$/.test(raw)) {
+      throw new AdapterError('invalid_cursor', `无效的${label}游标（不是十进制下标）：${raw}`);
+    }
+    const offset = Number.parseInt(raw, 10);
+    if (!Number.isSafeInteger(offset)) {
+      throw new AdapterError('invalid_cursor', `无效的${label}游标（超出安全整数范围）：${raw}`);
+    }
+    return offset;
+  }
+
   async scan(request: ScanRequest): Promise<ScanPage> {
     await this.ensureReady();
     const faults = await this.faults();
     if (faults.unauthorized) throw new AdapterError('unauthorized', '授权已失效');
     if (faults.networkDown) throw new AdapterError('network', '模拟网络中断');
+    if (faults.staleHistory) {
+      // 与真实适配器的头部守卫等价：页面最新页落后，本轮拒绝把旧页当成成功。
+      throw new AdapterError(
+        'stale_history',
+        '模拟：来源最新页落后于服务端头部，本轮扫描拒绝把旧页当成成功',
+        STALE_HISTORY_RETRY_AFTER_SECONDS,
+      );
+    }
     if (faults.floodWaitSeconds) {
       throw new AdapterError('flood_wait', 'Telegram 请求过于频繁', faults.floodWaitSeconds);
     }
@@ -389,8 +433,7 @@ export class MockTelegramAdapter implements WebAdapter {
       )) ?? {};
     const all = messagesByChannel[request.channelKey] ?? [];
     const limit = Math.min(request.limit ?? 20, 100);
-    const offset = request.cursor ? Number.parseInt(request.cursor, 10) : 0;
-    const start = Number.isFinite(offset) && offset > 0 ? offset : 0;
+    const start = this.offsetOf(request.cursor, '扫描');
     const slice = all.slice(start, start + limit);
     const next = start + limit < all.length ? String(start + limit) : null;
     return {
@@ -404,7 +447,7 @@ export class MockTelegramAdapter implements WebAdapter {
   /**
    * Fixture keyword search: case-insensitive substring over message text, so a
    * query `#tag` finds `#tag` and a plain `tag` also matches `#tag`. Paging uses
-   * the same numeric offset cursor as `scan`.
+   * the same numeric offset cursor as `scan` (and the same shape guard).
    */
   async search(request: SearchRequest): Promise<ScanPage> {
     await this.ensureReady();
@@ -424,8 +467,7 @@ export class MockTelegramAdapter implements WebAdapter {
       (message.text ?? '').toLowerCase().includes(needle),
     );
     const limit = Math.min(request.limit ?? 20, 100);
-    const offset = request.cursor ? Number.parseInt(request.cursor, 10) : 0;
-    const start = Number.isFinite(offset) && offset > 0 ? offset : 0;
+    const start = this.offsetOf(request.cursor, '搜索');
     const slice = all.slice(start, start + limit);
     const next = start + limit < all.length ? String(start + limit) : null;
     return {
@@ -520,6 +562,10 @@ export class MockTelegramAdapter implements WebAdapter {
     const faults = await this.faults();
     if (faults.unauthorized) throw new AdapterError('unauthorized', '授权已失效');
     if (faults.networkDown) throw new AdapterError('network', '模拟网络中断');
+    if (faults.botChatBusy) {
+      // 与真实适配器的单页互斥等价：另一个 bot 动作正持有页面。
+      throw new AdapterError('bot_chat_busy', '模拟：浏览器会话正被机器人查询占用，请稍后重试');
+    }
     if (faults.floodWaitSeconds) {
       throw new AdapterError('flood_wait', 'Telegram 请求过于频繁', faults.floodWaitSeconds);
     }
@@ -537,7 +583,7 @@ export class MockTelegramAdapter implements WebAdapter {
     this.noteBotAction('sendPeerText');
     await this.botFaults();
     const text = typeof request.text === 'string' ? request.text.trim() : '';
-    if (!text) throw new AdapterError('unsupported', '发送内容不能为空');
+    if (!text) throw new AdapterError('invalid_request', '发送内容不能为空');
     const { fixture, messages } = await this.botConversation();
     const now = Math.floor(Date.now() / 1000);
     this.botNextMid = Math.max(
@@ -580,7 +626,7 @@ export class MockTelegramAdapter implements WebAdapter {
     this.noteBotAction('openBotToken');
     await this.botFaults();
     const token = typeof request.token === 'string' ? request.token.trim() : '';
-    if (!token) throw new AdapterError('unsupported', '资源 token 为空');
+    if (!token) throw new AdapterError('invalid_request', '资源 token 为空');
     const { fixture, messages } = await this.botConversation();
     const entry = fixture.resources?.[token];
     if (!entry) return null;

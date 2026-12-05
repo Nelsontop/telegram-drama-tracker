@@ -335,7 +335,8 @@ test('深历史老剧：搜索命中直接下载，跳过 100 页首建回补，
 
     // Backfill anchored at the oldest numeric hit (episode 1 = 1101).
     assert.equal(cursor.backfill_pages, 1);
-    assert.equal(cursor.backfill_cursor, '1101');
+    // 游标值带方言前缀（mock = `off:`），位置本身仍是那一页的起点。
+    assert.equal(cursor.backfill_cursor, 'off:1101');
     assert.equal(cursor.backfill_done, 0, 'older history is still swept hourly');
 
     const event = lastSchedulerEvent(subscription.id);
@@ -382,7 +383,7 @@ test('seedSubscriptionBackfill：只接受数字 mid，写入 backfill_pages=1 /
     seedSubscriptionBackfill(sub.id, '1101');
     let cursor = cursorRow(sub.id);
     assert.ok(cursor);
-    assert.equal(cursor.backfill_cursor, '1101');
+    assert.equal(cursor.backfill_cursor, 'off:1101');
     assert.equal(cursor.backfill_pages, 1);
     assert.equal(cursor.backfill_done, 0);
     assert.equal(cursor.initial_catchup_remaining, 0);
@@ -392,7 +393,7 @@ test('seedSubscriptionBackfill：只接受数字 mid，写入 backfill_pages=1 /
     seedSubscriptionBackfill(sub.id, ' 900 ');
     cursor = cursorRow(sub.id);
     assert.ok(cursor);
-    assert.equal(cursor.backfill_cursor, '900');
+    assert.equal(cursor.backfill_cursor, 'off:900');
     assert.equal(cursor.backfill_pages, 1);
     assert.equal(cursor.backfill_done, 0);
   } finally {
@@ -670,7 +671,7 @@ test('已有订阅回补中：译名搜索重绑同样写入别名/包含词并�
     const cursor = cursorRow(sub.id);
     assert.ok(cursor);
     assert.equal(cursor.initial_catchup_remaining, 0, 'the search hit skips the pending catch-up');
-    assert.equal(cursor.backfill_cursor, '7101');
+    assert.equal(cursor.backfill_cursor, 'off:7101');
     const text = result.replies.join('\n');
     assert.match(text, /《中文剧名》找到了，已经开始下载/);
     assert.doesNotMatch(text, /正在回补|回补更早/);

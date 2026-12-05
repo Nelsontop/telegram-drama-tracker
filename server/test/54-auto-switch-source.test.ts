@@ -391,7 +391,8 @@ test('自动换源：已播第 9 集而当前来源只到 E8 → 搜索并固定
     const cursor = cursorRow(subscriptionId);
     assert.ok(cursor, 'the re-scan recreates the cursor row');
     assert.equal(cursor.latest_cursor, null, 'stale cursor of the old channel is reset');
-    assert.equal(cursor.backfill_cursor, '2009', 'backfill anchored at the oldest new-source hit');
+    // 游标值带方言前缀（mock = `off:`），位置本身仍是 B 源最老那一页的 mid。
+    assert.equal(cursor.backfill_cursor, 'off:2009', 'backfill anchored at the oldest new-source hit');
 
     const events = switchEvents(subscriptionId);
     assert.equal(events.length, 1);

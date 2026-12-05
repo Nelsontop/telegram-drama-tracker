@@ -1,12 +1,15 @@
 /**
  * Single API client for the web UI.
  *
- * - every call sends cookies (`credentials: 'include'`)
- * - every non-GET call carries `x-dsh-client: web` (same-origin guard, server/src/auth/http.ts)
- * - errors are parsed from `{ error: { code, message, details? } }`
- * - a 401 on a protected endpoint notifies the app shell, which returns to login
- * - ambiguous payloads from the contract are normalised here so pages only see
- *   the shapes described in `types.ts`
+ * The HTTP facts this client used to own alone — session cookie name,
+ * `x-dsh-client`, `credentials: 'include'`, no-store, 204, JSON/text parsing, the
+ * `{ error: { code, message, details? } }` envelope and the 401 whitelist — now
+ * live in `shared/http-contract.ts`, together with the `app.inject` (test) and
+ * `fetch` (e2e script) clients. This file keeps only the browser transport
+ * adapter and the mapping onto `ApiError` + the app-shell 401 hook.
+ *
+ * Ambiguous payloads from the contract are normalised here so pages only see the
+ * shapes described in `types.ts`.
  */
 import type {
   AdminDTO,
@@ -86,6 +89,14 @@ import {
   QQ_LLM_DEFAULT_MODEL,
   QQ_LLM_DEFAULT_TIMEOUT_MS,
 } from '../../shared/defaults.ts';
+import {
+  callHttp,
+  hasNoContent,
+  parseErrorEnvelope,
+  type HttpAdapter,
+  type HttpCallResult,
+  type HttpMethod,
+} from '../../shared/http-contract.ts';
 
 export class ApiError extends Error {
   readonly status: number;
@@ -115,8 +126,6 @@ export function isNotFound(error: unknown): boolean {
   return error instanceof ApiError && error.status === 404;
 }
 
-type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
-
 let unauthorizedHandler: (() => void) | null = null;
 
 /** Registered once by `App`; fires when a protected request returns 401. */
@@ -124,57 +133,62 @@ export function setUnauthorizedHandler(handler: (() => void) | null): void {
   unauthorizedHandler = handler;
 }
 
-function notifyUnauthorized(path: string): void {
-  // The login/setup/me endpoints are allowed to 401; the caller decides what to do.
-  if (path.startsWith('/api/auth/')) return;
-  if (path.startsWith('/api/setup')) return;
-  // A wrong two-step-verification passcode also returns 401 and must not end the session.
-  if (path === '/api/telegram/password') return;
-  unauthorizedHandler?.();
+/**
+ * `fetch` itself failed (connection/protocol). Only this becomes `network_error`;
+ * a failing body read is re-thrown as it is (HEAD boundary).
+ */
+class TransportUnavailable extends Error {
+  constructor() {
+    super('network_error');
+    this.name = 'TransportUnavailable';
+  }
 }
 
-async function request<T>(method: HttpMethod, path: string, body?: unknown): Promise<T> {
-  const headers: Record<string, string> = {};
-  if (method !== 'GET') headers['x-dsh-client'] = 'web';
-  if (body !== undefined) headers['content-type'] = 'application/json';
-
+/** Transport adapter: the browser `fetch`. Everything else is `shared/http-contract.ts`. */
+const fetchAdapter: HttpAdapter = async (input) => {
   let response: Response;
   try {
-    response = await fetch(path, {
-      method,
-      headers,
-      credentials: 'include',
-      body: body === undefined ? undefined : JSON.stringify(body),
-      cache: 'no-store',
+    response = await fetch(input.path, {
+      method: input.method,
+      headers: input.headers,
+      credentials: input.credentials,
+      body: input.bodyText,
+      cache: input.cache,
     });
   } catch {
-    throw new ApiError(0, 'network_error', '无法连接服务，请确认 NAS 上的追剧服务正在运行');
+    throw new TransportUnavailable();
   }
+  // 读体失败不是「连不上服务」：按原样冒泡（HEAD 的 fetch/read 边界）。
+  return { status: response.status, text: await response.text() };
+};
 
-  if (response.status === 204) return undefined as T;
-
-  const text = await response.text();
-  let payload: unknown = null;
-  if (text) {
-    try {
-      payload = JSON.parse(text) as unknown;
-    } catch {
-      payload = text;
+/**
+ * The web client's half of the HTTP contract: run the shared semantics, then map
+ * their result onto this tree's failure type (`ApiError`) and the 401 hook.
+ * The cookie header, `x-dsh-client`, no-store, 204, JSON/text parsing, the error
+ * envelope and the 401 whitelist all come from `shared/http-contract.ts`.
+ */
+export async function request<T>(method: HttpMethod, path: string, body?: unknown): Promise<T> {
+  let result: HttpCallResult;
+  try {
+    result = await callHttp(fetchAdapter, { method, path, body });
+  } catch (error) {
+    if (error instanceof TransportUnavailable) {
+      throw new ApiError(0, 'network_error', '无法连接服务，请确认 NAS 上的追剧服务正在运行');
     }
+    throw error;
   }
 
-  if (!response.ok) {
-    const envelope = asRecord(asRecord(payload).error);
-    const message =
-      typeof envelope.message === 'string' && envelope.message
-        ? envelope.message
-        : `请求失败（HTTP ${response.status}）`;
-    const code = typeof envelope.code === 'string' ? envelope.code : `http_${response.status}`;
-    if (response.status === 401) notifyUnauthorized(path);
-    throw new ApiError(response.status, code, message, envelope.details);
+  if (hasNoContent(result.status)) return undefined as T;
+
+  if (!result.ok) {
+    // 登录/初始化/两步验证口令的 401 由调用方处理；白名单归 contract 所有。
+    if (result.unauthorized) unauthorizedHandler?.();
+    const failure = result.error ?? parseErrorEnvelope(result.status, result.body);
+    throw new ApiError(result.status, failure.code, failure.message, failure.details);
   }
 
-  return payload as T;
+  return result.body as T;
 }
 
 /* ------------------------------------------------------------------ */

@@ -18,7 +18,7 @@ import { test } from 'node:test';
 import type { AppConfig } from '../src/config.ts';
 import { PlaywrightTelegramAdapter } from '../src/adapters/playwright.ts';
 import { HEAD_RELOAD_COOLDOWN_MS, decideHeadAction } from '../src/adapters/playwright/head-guard.ts';
-import { AdapterError } from '../src/adapters/types.ts';
+import { AdapterError, STALE_HISTORY_RETRY_AFTER_SECONDS } from '../src/adapters/types.ts';
 import {
   readPeerHeadInPage,
   resolveChannelInPage,
@@ -474,6 +474,13 @@ test('adapter.scan: 重载后仍落后 → AdapterError(stale_history)，事件�
           assert.match(error.message, /重载后仍落后/);
           assert.match(error.message, /拒绝把旧页当成成功/);
           assert.doesNotMatch(error.message, /access_hash|token|secret|\/vol3|browser-profile/i);
+          // S5/E1：retryAfterSeconds 是契约的一部分——扫描侧据此决定下次扫描时间
+          // （`scan-run` 的 retry window），不是装饰性的字段。
+          assert.equal(error.retryAfterSeconds, STALE_HISTORY_RETRY_AFTER_SECONDS);
+          assert.deepEqual(error.retry, {
+            kind: 'after',
+            afterMs: STALE_HISTORY_RETRY_AFTER_SECONDS * 1000,
+          });
           return true;
         },
       );
