@@ -1,6 +1,6 @@
 import { all, get, run } from '../db/index.ts';
 import { nowIso } from '../lib/util.ts';
-import { errors } from '../lib/errors.ts';
+import { AppError, errors } from '../lib/errors.ts';
 import { getAdapter } from '../runtime.ts';
 import { recordEvent } from '../events.ts';
 import {
@@ -42,6 +42,8 @@ export interface ScanSourceResult {
 interface SourceRow {
   id: number;
   channel_key: string;
+  /** `channel` | `bot`（migration 029）。机器人来源不参与扫描。 */
+  kind: string;
   title: string;
   username: string | null;
   health: string;
@@ -76,8 +78,15 @@ function getRowByChannelKey(channelKey: string): SourceRow | undefined {
   return get<SourceRow>('SELECT * FROM sources WHERE channel_key = ?', channelKey);
 }
 
+/**
+ * 频道来源列表。机器人来源（`kind='bot'`，feat-12-05-bot-query）是资源查询
+ * 入口而不是可扫描来源：它不出现在 `/api/sources`，扫描返回 409
+ * `bot_source_not_scannable`，调度也不会选中它（见 `applyAdapterStateToSources`）。
+ */
 export function listSources(): SourceDto[] {
-  return all<SourceRow>('SELECT * FROM sources ORDER BY id ASC').map(toDto);
+  return all<SourceRow>(
+    "SELECT * FROM sources WHERE kind = 'channel' ORDER BY id ASC",
+  ).map(toDto);
 }
 
 /**
@@ -98,7 +107,7 @@ export function applyAdapterStateToSources(
   if (state === 'ready') {
     run(
       `UPDATE sources SET health = 'unknown', last_error = NULL, updated_at = ?
-       WHERE health = 'reauth_required'`,
+       WHERE health = 'reauth_required' AND kind = 'channel'`,
       now,
     );
     return;
@@ -112,7 +121,7 @@ export function applyAdapterStateToSources(
     `UPDATE sources SET health = 'reauth_required',
        last_error = COALESCE(last_error, 'Telegram 授权已失效，请重新授权'),
        updated_at = ?
-     WHERE health != 'reauth_required'`,
+     WHERE health != 'reauth_required' AND kind = 'channel'`,
     now,
   );
 }
@@ -133,9 +142,11 @@ export async function syncSourcesWithAdapterState(): Promise<TelegramConnectionS
 }
 
 export function sourceHealthSummary(): { count: number; healthy: number } {
-  const countRow = get<{ n: number }>('SELECT COUNT(*) AS n FROM sources');
+  const countRow = get<{ n: number }>(
+    "SELECT COUNT(*) AS n FROM sources WHERE kind = 'channel'",
+  );
   const healthyRow = get<{ n: number }>(
-    "SELECT COUNT(*) AS n FROM sources WHERE health = 'healthy'",
+    "SELECT COUNT(*) AS n FROM sources WHERE health = 'healthy' AND kind = 'channel'",
   );
   return { count: Number(countRow?.n ?? 0), healthy: Number(healthyRow?.n ?? 0) };
 }
@@ -250,6 +261,15 @@ export function deleteSource(id: number): void {
 export async function scanSource(id: number): Promise<ScanSourceResult> {
   const row = getRow(id);
   if (!row) throw errors.notFound('来源不存在');
+  if (row.kind === 'bot') {
+    // 机器人来源不是频道：扫描它只会把片单消息误当成资源候选。
+    throw new AppError(
+      409,
+      'bot_source_not_scannable',
+      '机器人来源不能按频道扫描，请使用机器人查询接口',
+      { sourceId: row.id, channelKey: row.channel_key },
+    );
+  }
 
   try {
     await ensureReady();

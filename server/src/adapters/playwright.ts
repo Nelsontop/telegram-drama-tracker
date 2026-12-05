@@ -11,6 +11,11 @@ import {
   type AdapterErrorCode,
   type AdapterMode,
   type AttachmentInfo,
+  type BotMessage,
+  type BotReadRequest,
+  type BotSendRequest,
+  type BotSendResult,
+  type BotTokenRequest,
   type ChannelInfo,
   type DownloadRequest,
   type DownloadResult,
@@ -39,14 +44,19 @@ import {
 } from './playwright/browser.ts';
 import { resolveEffectiveProxy } from '../services/network.ts';
 import {
+  awaitPeerNewMessageInPage,
+  awaitPeerOwnMessageInPage,
   extractQrDataUrl,
   listChannelsInPage,
+  preparePeerChatInPage,
   readAuthErrorInPage,
   readBuildAssets,
   readDownloadBatchInPage,
   readPeerHeadInPage,
+  readPeerMessagesInPage,
   readWebCapabilities,
   resolveChannelInPage,
+  resolvePeerInPage,
   scanMessagesInPage,
   searchMessagesInPage,
   snapshotAuthState,
@@ -60,9 +70,12 @@ import {
   type ListChannelsResult,
   type PageFailure,
   type PasswordSubmitResult,
+  type PeerMessageRow,
+  type PeerReplyPageResult,
   type QrExtracted,
   type ResolveChannelArg,
   type ResolveChannelResult,
+  type ResolvePeerResult,
   type ScanResult,
   type StartDownloadResult,
 } from './playwright/web-state.ts';
@@ -94,6 +107,22 @@ interface MessageMeta {
   mimeType: string | null;
   sizeBytes: number | null;
 }
+
+/** A peer resolved through the bot path (factory user/bot, positive peerId). */
+interface ResolvedBotPeer {
+  peerId: string;
+  kind: string;
+  title: string;
+  username: string | null;
+}
+
+/**
+ * 单页会话互斥（design §1.3）：机器人查询与频道扫描/下载共用唯一一个页面，
+ * 任何时刻只允许一个动作持有它。两条文案都带「占用」，服务层据此映射
+ * 503 `adapter_busy`（`toTelegramAppError` 只认 error code，不认识业务文案）。
+ */
+export const BOT_CHAT_BUSY_MESSAGE = '浏览器会话正被机器人查询占用，请稍后重试';
+export const DOWNLOAD_BUSY_MESSAGE = '浏览器会话正被下载任务占用，请稍后重试';
 
 /* ------------------------------------------- task-14 download reliability */
 
@@ -220,6 +249,95 @@ function kindLabel(kind: string): string {
   if (kind === 'chat') return '群组';
   if (kind === 'channel') return '频道';
   return `未知类型（${kind}）`;
+}
+
+/**
+ * 聚焦机器人输入框并**复验** `document.activeElement`（可选重试）。
+ *
+ * 会话刚打开时 tiptap 会重挂编辑器，页面内 `el.focus()` 的结果随后失效
+ * （verify 探针 `20261205T052500Z`：`sameNode:false`、`activeElement=BODY`）。
+ * 所以聚焦必须在会话稳定后单独做，并且**每次都用协议级 `locator.focus()`**，
+ * 再用真实 `activeElement` 判定，而不是相信页面函数里的一次性断言。
+ *
+ * 失败时抛 `web_changed`（页面/焦点问题），绝不回落到 `unauthorized`。
+ */
+export interface FocusPeerInputOptions {
+  context: string;
+  selector?: string;
+  attempts?: number;
+  retryDelayMs?: number;
+}
+
+export interface FocusPeerInputResult {
+  attempts: number;
+  activeElement: string;
+}
+
+export async function focusPeerInput(
+  page: Page,
+  options: FocusPeerInputOptions,
+): Promise<FocusPeerInputResult> {
+  const selector = options.selector ?? '.input-message-input';
+  const attempts = Math.max(1, Math.trunc(options.attempts ?? 3));
+  const retryDelayMs = Math.max(0, Math.trunc(options.retryDelayMs ?? 150));
+  let activeElement = 'unknown';
+
+  // 页面可能同时留着隐藏的输入框（切会话后的旧编辑器）：优先可见的那个。
+  const candidates = [`${selector}:visible`, selector];
+
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    for (const candidate of candidates) {
+      try {
+        const locator = page.locator(candidate).first();
+        if ((await locator.count()) === 0) continue;
+        // 协议级 focus（实测比页面内 el.focus() 稳）：不依赖 evaluate 的返回值。
+        await locator.focus({ timeout: 2_000 });
+        break;
+      } catch {
+        /* 这个候选不可聚焦：换下一个，最后按 activeElement 复验 */
+      }
+    }
+    const state = await page.evaluate((sel) => {
+      const input = document.querySelector(sel) as HTMLElement | null;
+      const active = document.activeElement as HTMLElement | null;
+      const describe = (element: HTMLElement | null): string => {
+        if (!element) return 'none';
+        const tag = element.tagName.toLowerCase();
+        const cls =
+          typeof element.className === 'string' && element.className.trim() !== ''
+            ? `.${element.className.trim().split(/\s+/).join('.')}`
+            : '';
+        return `${tag}${cls}`;
+      };
+      return {
+        // contenteditable 里真实光标可能落在子节点（tiptap 的 <p>）上。
+        focused: Boolean(input && active && (input === active || input.contains(active))),
+        activeElement: describe(active),
+      };
+    }, selector);
+    activeElement = state.activeElement;
+    if (state.focused) return { attempts: attempt, activeElement };
+    await sleep(retryDelayMs);
+  }
+
+  throw new AdapterError(
+    'web_changed',
+    `${options.context}失败：会话已打开但消息输入框聚焦失败（ActiveElement=${activeElement}）；` +
+      `已重试 ${attempts} 次。这是页面结构/焦点问题，不是授权失效。`,
+  );
+}
+
+/** Page-side peer message → public adapter contract (they are structurally equal). */
+function toBotMessage(row: PeerMessageRow): BotMessage {
+  return {
+    mid: row.mid,
+    date: row.date,
+    out: row.out,
+    text: row.text,
+    entities: row.entities,
+    buttons: row.buttons,
+    media: row.media,
+  };
 }
 
 /**
@@ -435,6 +553,14 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
   /** 每「频道 + 动作」在节流窗口内被压掉的事件次数，下一次记录时带出。 */
   private readonly headGuardSuppressed = new Map<string, number>();
   private activeDownload = false;
+  /** 机器人会话动作（发送/读取//start）进行中：扫描与下载必须让路。 */
+  private activeBotChat = false;
+  /**
+   * 已解析的机器人/用户 peer（正数 peerId）。下载链路只知道 `channelKey`
+   * （`sources.channel_key`），靠这张表把 bot 来源认成 user peer；`peerKind`
+   * 显式给出时优先用请求字段。
+   */
+  private readonly botPeers = new Map<string, ResolvedBotPeer>();
 
   constructor(config: AppConfig) {
     this.config = config;
@@ -859,9 +985,360 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     return info;
   }
 
+  // ------------------------------------------------------------------ bot peer
+
+  /**
+   * Resolve a bot/user peer and remember its **positive** peerId.
+   *
+   * `resolveChannel` deliberately rejects `kind === 'user'` so a normal user can
+   * never become a drama source; bots are users too, so the bot path needs its
+   * own resolver (design §1.2 / report §4).
+   */
+  private async resolvePeerRecord(peerKey: string): Promise<ResolvedBotPeer> {
+    const page = this.requireReadyPage();
+    const trimmed = String(peerKey ?? '').trim();
+    const target = normalizeChannelQuery(trimmed);
+    if (target.username === null && target.numericId === null) {
+      throw new AdapterError('unsupported', '会话标识为空或格式无法识别');
+    }
+    const lookupKey =
+      target.username !== null
+        ? `username:${target.username.toLowerCase()}`
+        : `id:${target.numericId}`;
+    const cached = this.botPeers.get(lookupKey);
+    if (cached) return cached;
+
+    let result: ResolvePeerResult;
+    try {
+      result = await page.evaluate(resolvePeerInPage, target);
+    } catch (error) {
+      throw this.classify(error, 'page');
+    }
+    if (!result.ok) {
+      if (result.code === 'not_found') {
+        throw new AdapterError('message_deleted', `机器人会话不存在或当前账号不可见：${trimmed}`);
+      }
+      if (result.code === 'no_capability') {
+        throw new AdapterError('web_changed', `机器人会话解析能力缺失：${result.reason}`);
+      }
+      throw await this.mapBotPageFailure(result, '解析机器人会话');
+    }
+    const peer = result.peer;
+    const numeric = Number(peer.peerId);
+    if (peer.kind === 'channel' || !Number.isFinite(numeric) || numeric <= 0) {
+      throw new AdapterError(
+        'unsupported',
+        `该标识对应${kindLabel(peer.kind)}而不是机器人，不能用于机器人查询`,
+      );
+    }
+    const record = {
+      peerId: peer.peerId,
+      kind: peer.kind,
+      title: peer.title,
+      username: peer.username,
+    };
+    this.botPeers.set(lookupKey, record);
+    return record;
+  }
+
+  /**
+   * 会话尾部（最高 mid + 它的文本）。`null` = 读不到，永不致命：调用方用
+   * `baselineMid` 区分「这次发送的」与「上次留下的」消息。
+   */
+  private async readPeerTail(
+    page: Page,
+    peerId: string,
+  ): Promise<{ mid: number; text: string; out: boolean } | null> {
+    try {
+      const result = await this.withTimeout(
+        page.evaluate(readPeerMessagesInPage, { peerId, limit: 1, offsetId: 0 }),
+        15_000,
+        '读取机器人会话最新消息超时',
+      );
+      if (!result.ok || result.messages.length === 0) return null;
+      const newest = result.messages[0]!;
+      return { mid: newest.mid, text: newest.text, out: newest.out };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 打开机器人会话（**不聚焦、不发消息**），然后等它稳定。
+   *
+   * 三条打开路径与判据都在页面函数里（setPeer → 会话列表 DOM click → hash）；
+   * 聚焦是单独一步（`focusPeerInput`），必须在会话稳定之后做——tiptap 会在会话
+   * 打开瞬间重挂编辑器，立刻 focus 会被替换掉（verify 探针 `20261205T052500Z`）。
+   */
+  private async preparePeerChat(
+    page: Page,
+    peer: ResolvedBotPeer,
+    context: string,
+  ): Promise<void> {
+    const result = await this.withTimeout(
+      page.evaluate(preparePeerChatInPage, {
+        peerId: peer.peerId,
+        expectedTitle: peer.title,
+      }),
+      25_000,
+      `${context}：打开会话超时`,
+    );
+    if (!result.ok) throw await this.mapBotPageFailure(result, `${context}（打开会话）`);
+    try {
+      recordEvent({
+        category: 'adapter',
+        refType: 'peer',
+        refId: peer.peerId,
+        message: `机器人会话已打开（${result.via}）：${result.title ?? peer.title}`,
+        data: {
+          via: result.via,
+          title: result.title,
+          lastOpenedPeerId: result.lastOpenedPeerId,
+        },
+      });
+    } catch {
+      /* event audit is best effort */
+    }
+    // 让 tiptap 把编辑器重挂完再聚焦（实测焦点抖动窗口 < 400ms）。
+    await sleep(250);
+  }
+
+  /**
+   * 把一条文本写进输入框并回车：先在会话稳定后聚焦并复验 `activeElement`，
+   * 再清掉残留草稿，最后用可信键盘事件发送。焦点不在输入框时绝不硬发。
+   */
+  private async typePeerMessage(page: Page, text: string, context: string): Promise<void> {
+    const selector = '.input-message-input';
+    const focused = await focusPeerInput(page, { context, selector });
+    try {
+      recordEvent({
+        category: 'adapter',
+        refType: 'peer',
+        message: `机器人会话输入框已聚焦（第 ${focused.attempts} 次尝试，ActiveElement=${focused.activeElement}）`,
+        data: { attempts: focused.attempts, activeElement: focused.activeElement },
+      });
+    } catch {
+      /* event audit is best effort */
+    }
+    // 可能有上一次尝试留下的草稿：先全选再 insertText 覆盖它。
+    const draft = await page
+      .locator(selector)
+      .first()
+      .textContent()
+      .catch(() => null);
+    if (draft !== null && draft.trim() !== '') {
+      await page.keyboard.press('Control+A');
+    }
+    await page.keyboard.insertText(text);
+    // tiptap 需要一拍把 insertText 折进编辑器状态，再收 Enter 才会发。
+    await sleep(150);
+    await page.keyboard.press('Enter');
+  }
+
+  /**
+   * bot 会话的页面失败 → AdapterError。
+   *
+   * `not_found`（打不开会话 / 没有输入框）**绝不能**变成 `unauthorized`：那会被
+   * HTTP 层翻成 409 `reauth_required`，把「会话打不开」误导成「需要重新登录」。
+   * 只有页面真的回到扫码/口令界面（`snapshotAuthState` 判据）才算授权失效。
+   */
+  private async mapBotPageFailure(failure: PageFailure, context: string): Promise<AdapterError> {
+    if (
+      failure.code === 'not_found' ||
+      failure.code === 'web_changed' ||
+      failure.code === 'no_capability'
+    ) {
+      const authorized = await this.pageLooksAuthorized();
+      if (!authorized) {
+        return new AdapterError(
+          'unauthorized',
+          `${context}失败：${failure.reason}（页面已回到登录/扫码状态，需要重新授权）`,
+        );
+      }
+      return new AdapterError(
+        'web_changed',
+        `${context}失败：${failure.reason}。这是页面结构/会话打开问题，不是授权失效，无需重新扫码。`,
+      );
+    }
+    return this.mapPageFailure(failure, { context });
+  }
+
+  /** `true` = 页面不在登录/扫码/口令界面（或无法判定）。 */
+  private async pageLooksAuthorized(): Promise<boolean> {
+    const page = this.page;
+    if (!page || page.isClosed()) return false;
+    try {
+      const snapshot = await this.refreshAuthSnapshot();
+      if (!snapshot) return true;
+      return snapshot.kind !== 'qr' && snapshot.kind !== 'password';
+    } catch {
+      return true;
+    }
+  }
+
+  private assertBotChatIdle(): void {
+    if (this.activeBotChat) throw new AdapterError('unsupported', BOT_CHAT_BUSY_MESSAGE);
+  }
+
+  private assertDownloadIdle(): void {
+    if (this.activeDownload) throw new AdapterError('unsupported', DOWNLOAD_BUSY_MESSAGE);
+  }
+
+  /**
+   * Send one text message through the DOM path (focus → insertText → Enter).
+   * The internal `appMessagesManager.sendText` is a verified no-op in the probed
+   * Web K build, so there is no API fallback on purpose (report §2 step 6).
+   */
+  async sendPeerText(request: BotSendRequest): Promise<BotSendResult> {
+    const page = this.requireReadyPage();
+    this.assertDownloadIdle();
+    this.assertBotChatIdle();
+    const text = typeof request.text === 'string' ? request.text.trim() : '';
+    if (!text) throw new AdapterError('unsupported', '发送内容不能为空');
+
+    this.activeBotChat = true;
+    try {
+      const peer = await this.resolvePeerRecord(request.peerKey);
+      const tail = await this.readPeerTail(page, peer.peerId);
+      await this.preparePeerChat(page, peer, '向机器人发送消息');
+      // 可信键盘事件（合成 KeyboardEvent 在 Web K 的 tiptap 上没有实证）。
+      await this.typePeerMessage(page, text, '向机器人发送消息');
+      let echo: Awaited<ReturnType<typeof awaitPeerOwnMessageInPage>>;
+      try {
+        echo = await this.withTimeout(
+          page.evaluate(awaitPeerOwnMessageInPage, {
+            peerId: peer.peerId,
+            text,
+            baselineMid: tail?.mid ?? null,
+            timeoutMs: 6_000,
+          }),
+          20_000,
+          '等待己方消息回显超时',
+        );
+      } catch (error) {
+        throw this.classify(error, 'page');
+      }
+      if (!echo.ok) throw await this.mapBotPageFailure(echo, '向机器人发送消息（读取回显）');
+      try {
+        recordEvent({
+          category: 'adapter',
+          refType: 'peer',
+          refId: peer.peerId,
+          message:
+            echo.mid === null
+              ? `向机器人「${peer.title}」发送消息后未读到己方消息回显`
+              : `已向机器人「${peer.title}」发送 ${text.length} 字消息（mid ${echo.mid}）`,
+          data: { delivered: echo.mid !== null, mid: echo.mid },
+        });
+      } catch {
+        /* event audit is best effort */
+      }
+      return { mid: echo.mid, delivered: echo.mid !== null };
+    } catch (error) {
+      throw this.classify(error, 'page');
+    } finally {
+      this.activeBotChat = false;
+    }
+  }
+
+  /** Newest messages of a bot/user peer, mapped (entities/buttons/media/out). */
+  async readPeerMessages(request: BotReadRequest): Promise<BotMessage[]> {
+    const page = this.requireReadyPage();
+    this.assertDownloadIdle();
+    this.assertBotChatIdle();
+    const limit = clampLimit(request.limit ?? 20);
+    const offsetId = Number.isFinite(Number(request.offsetId))
+      ? Math.max(0, Math.trunc(Number(request.offsetId)))
+      : 0;
+
+    this.activeBotChat = true;
+    try {
+      const peer = await this.resolvePeerRecord(request.peerKey);
+      const result = await this.withTimeout(
+        page.evaluate(readPeerMessagesInPage, { peerId: peer.peerId, limit, offsetId }),
+        30_000,
+        '读取机器人会话消息超时',
+      );
+      if (!result.ok) throw this.mapPageFailure(result, { context: '读取机器人会话消息' });
+      return result.messages.map(toBotMessage);
+    } catch (error) {
+      throw this.classify(error, 'page');
+    } finally {
+      this.activeBotChat = false;
+    }
+  }
+
+  /**
+   * Send `/start <token>` and return the reply carrying the document. `null`
+   * means "no new message arrived before the timeout"; the service turns that
+   * into 409 `bot_resource_unavailable`.
+   */
+  async openBotToken(request: BotTokenRequest): Promise<BotMessage | null> {
+    const page = this.requireReadyPage();
+    this.assertDownloadIdle();
+    this.assertBotChatIdle();
+    const token = typeof request.token === 'string' ? request.token.trim() : '';
+    if (!/^[A-Za-z0-9_-]{4,128}$/.test(token)) {
+      throw new AdapterError('unsupported', '资源 token 格式不合法');
+    }
+    const timeoutMs = Math.min(
+      Math.max(Math.trunc(Number(request.timeoutMs) || 20_000), 2_000),
+      120_000,
+    );
+
+    this.activeBotChat = true;
+    try {
+      const peer = await this.resolvePeerRecord(request.peerKey);
+      const tail = await this.readPeerTail(page, peer.peerId);
+      await this.preparePeerChat(page, peer, '打开机器人资源');
+      await this.typePeerMessage(page, `/start ${token}`, '打开机器人资源');
+
+      let result: PeerReplyPageResult;
+      try {
+        result = await this.withTimeout(
+          page.evaluate(awaitPeerNewMessageInPage, {
+            peerId: peer.peerId,
+            baselineMid: tail?.mid ?? null,
+            baselineText: tail && !tail.out ? tail.text : null,
+            timeoutMs,
+          }),
+          timeoutMs + 15_000,
+          '等待机器人回复超时',
+        );
+      } catch (error) {
+        throw this.classify(error, 'page');
+      }
+      if (!result.ok) throw await this.mapBotPageFailure(result, '打开机器人资源（读取回复）');
+      if (!result.message) return null;
+
+      const message = toBotMessage(result.message);
+      if (message.media) {
+        const meta = {
+          fileName: message.media.fileName,
+          mimeType: message.media.mimeType,
+          sizeBytes: message.media.sizeBytes,
+        };
+        // The download worker only knows `sources.channel_key`; seed the meta
+        // cache under both the caller's key and the canonical `@username`.
+        this.messageMeta.set(
+          `${request.peerKey}:${message.mid}:${message.media.documentId}`,
+          meta,
+        );
+        if (peer.username) {
+          this.messageMeta.set(`@${peer.username}:${message.mid}:${message.media.documentId}`, meta);
+        }
+      }
+      return message;
+    } finally {
+      this.activeBotChat = false;
+    }
+  }
+
   // ------------------------------------------------------------------ scanning
 
   async scan(request: ScanRequest): Promise<ScanPage> {
+    // 单页会话互斥：机器人查询进行中时扫描必须让路（design §1.3）。
+    this.assertBotChatIdle();
     const page = this.requireReadyPage();
     const limit = clampLimit(request.limit);
     const offsetId = this.parseCursor(request.cursor, '扫描');
@@ -1113,6 +1590,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
    * message objects; an empty result is only accepted when the page reports 0.
    */
   async search(request: SearchRequest): Promise<ScanPage> {
+    this.assertBotChatIdle();
     const page = this.requireReadyPage();
     const query = typeof request.query === 'string' ? request.query.trim() : '';
     if (!query) {
@@ -1255,9 +1733,43 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     );
   }
 
+  /**
+   * Download peer resolution. A bot resource lives in a *user* peer with a
+   * positive peerId, which the channel path rejects; `peerKind: 'bot'` (or a
+   * peer already resolved by a bot query in this process) switches paths.
+   */
+  private async resolvePeerForDownload(
+    channelKey: string,
+    peerKind: 'channel' | 'bot' | undefined,
+  ): Promise<string> {
+    if (peerKind === 'bot') {
+      const known = this.botPeerByKey(channelKey);
+      if (known) return known.peerId;
+      return (await this.resolvePeerRecord(channelKey)).peerId;
+    }
+    const known = this.botPeerByKey(channelKey);
+    if (known) return known.peerId;
+    return this.resolvePeerForScan(channelKey);
+  }
+
+  /** A peer this process already resolved through the bot path (if any). */
+  private botPeerByKey(channelKey: string): ResolvedBotPeer | null {
+    const target = normalizeChannelQuery(channelKey);
+    if (target.username !== null) {
+      const hit = this.botPeers.get(`username:${target.username.toLowerCase()}`);
+      if (hit) return hit;
+    }
+    if (target.numericId !== null) {
+      const hit = this.botPeers.get(`id:${target.numericId}`);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
   // ------------------------------------------------------------------ download
 
   async download(request: DownloadRequest): Promise<DownloadResult> {
+    this.assertBotChatIdle();
     const page = this.requireReadyPage();
     if (this.activeDownload) {
       throw new AdapterError(
@@ -1302,7 +1814,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
       const meta = this.messageMeta.get(
         `${request.channelKey}:${request.messageKey}:${request.attachmentKey}`,
       );
-      const peerId = await this.resolvePeerForScan(request.channelKey);
+      const peerId = await this.resolvePeerForDownload(request.channelKey, request.peerKind);
 
       let start: StartDownloadResult;
       try {

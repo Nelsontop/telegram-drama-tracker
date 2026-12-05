@@ -7,6 +7,12 @@ import {
   AdapterError,
   type AdapterMode,
   type AttachmentInfo,
+  type BotMedia,
+  type BotMessage,
+  type BotReadRequest,
+  type BotSendRequest,
+  type BotSendResult,
+  type BotTokenRequest,
   type ChannelInfo,
   type DownloadRequest,
   type DownloadResult,
@@ -49,6 +55,54 @@ interface MockMessageFixture {
   text: string;
   postedAt?: string;
   attachments?: MockAttachmentFixture[];
+}
+
+/* --------------------------------------------------------------- bot fixture */
+
+/**
+ * `<dataDir>/mock/telegram/bot.json` — the scripted @Youxiu_bot.
+ *
+ * `queries` maps the literal text of an outgoing query to the reply the bot
+ * would send; `resources` maps a deep-link token to the `/start <token>` reply
+ * (a message with `media.document`). `mediaFile` is relative to the fixture
+ * directory, exactly like `messages.json` attachments.
+ */
+interface MockBotMessageFixture {
+  mid: number;
+  date?: number;
+  out?: boolean;
+  text: string;
+  entities?: Array<{ kind: string; offset: number; length: number; url?: string | null }>;
+  buttons?: Array<{ text: string; type?: string; url?: string | null; data?: string | null }>;
+  media?: {
+    documentId: string;
+    fileName: string;
+    mimeType?: string | null;
+    sizeBytes?: number | null;
+  };
+  mediaFile?: string;
+}
+
+interface MockBotFixture {
+  peerKey?: string;
+  peerId?: number;
+  username?: string | null;
+  title?: string;
+  messages?: MockBotMessageFixture[];
+  queries?: Record<string, MockBotMessageFixture>;
+  resources?: Record<string, MockBotMessageFixture>;
+}
+
+/**
+ * What the mock adapter was asked to download. `services/download.ts` is the only
+ * caller that knows a source's `kind`, so tests assert the propagated
+ * `peerKind` here instead of inferring it from the fixture.
+ */
+export interface RecordedDownloadRequest {
+  channelKey: string;
+  messageKey: string;
+  attachmentKey: string;
+  peerKind: 'channel' | 'bot' | null;
 }
 
 export interface MockFaults {
@@ -94,6 +148,11 @@ export class MockTelegramAdapter implements WebAdapter {
   readonly mode: AdapterMode = 'mock';
   private state: MockSessionState = { ...DEFAULT_STATE };
   private loaded = false;
+  /** Scripted bot conversation (lazily loaded from bot.json). */
+  private botMessages: BotMessage[] | null = null;
+  private botNextMid = 0;
+  /** Every accepted `download()` call, in order (test assertion surface). */
+  readonly downloadRequests: RecordedDownloadRequest[] = [];
   private readonly dataDir: string;
   private readonly accountLabel: string;
   private readonly password: string;
@@ -342,6 +401,163 @@ export class MockTelegramAdapter implements WebAdapter {
     };
   }
 
+  /* -------------------------------------------------------------- bot peer */
+
+  /**
+   * `services/download.ts` only knows `sources.channel_key` and does not pass
+   * `peerKind`; mirror the Playwright adapter by treating a key that matches the
+   * configured bot fixture as a bot peer.
+   */
+  private async isBotDownload(request: DownloadRequest): Promise<boolean> {
+    if (request.peerKind === 'bot') return true;
+    if (request.peerKind === 'channel') return false;
+    const fixture = await readJsonIfExists<MockBotFixture>(
+      path.join(this.fixtureDir, 'bot.json'),
+    );
+    if (!fixture) return false;
+    const normalize = (value: string): string =>
+      value
+        .trim()
+        .toLowerCase()
+        .replace(/^@/, '')
+        .replace(/^https?:\/\/t\.me\//, '');
+    const wanted = normalize(request.channelKey);
+    if (!wanted) return false;
+    return [fixture.peerKey ?? '', fixture.username ?? '', String(fixture.peerId ?? '')].some(
+      (value) => value !== '' && normalize(value) === wanted,
+    );
+  }
+
+  private async loadBotFixture(): Promise<MockBotFixture> {
+    const fixture = await readJsonIfExists<MockBotFixture>(
+      path.join(this.fixtureDir, 'bot.json'),
+    );
+    if (!fixture) {
+      throw new AdapterError(
+        'message_deleted',
+        '机器人模拟数据不存在（mock/telegram/bot.json）',
+      );
+    }
+    return fixture;
+  }
+
+  /** In-memory conversation: replies are appended in the order they are sent. */
+  private async botConversation(): Promise<{ fixture: MockBotFixture; messages: BotMessage[] }> {
+    const fixture = await this.loadBotFixture();
+    if (this.botMessages === null) {
+      this.botMessages = (fixture.messages ?? []).map((item) => this.toBotMessage(item));
+      this.botNextMid = this.botMessages.reduce((max, item) => Math.max(max, item.mid), 0);
+    }
+    return { fixture, messages: this.botMessages };
+  }
+
+  private toBotMessage(item: MockBotMessageFixture): BotMessage {
+    const media = item.media
+      ? {
+          documentId: String(item.media.documentId),
+          fileName: item.media.fileName,
+          mimeType: item.media.mimeType ?? null,
+          sizeBytes: item.media.sizeBytes ?? null,
+        }
+      : null;
+    return {
+      mid: Number(item.mid),
+      date: item.date ?? Math.floor(Date.now() / 1000),
+      out: item.out === true,
+      text: item.text ?? '',
+      entities: (item.entities ?? []).map((entity) => ({
+        kind: entity.kind,
+        offset: entity.offset,
+        length: entity.length,
+        url: entity.url ?? null,
+      })),
+      buttons: (item.buttons ?? []).map((button) => ({
+        text: button.text,
+        type: button.type ?? 'keyboardInlineButton',
+        url: button.url ?? null,
+        data: button.data ?? null,
+      })),
+      media,
+    };
+  }
+
+  private async botFaults(): Promise<MockFaults> {
+    const faults = await this.faults();
+    if (faults.unauthorized) throw new AdapterError('unauthorized', '授权已失效');
+    if (faults.networkDown) throw new AdapterError('network', '模拟网络中断');
+    if (faults.floodWaitSeconds) {
+      throw new AdapterError('flood_wait', 'Telegram 请求过于频繁', faults.floodWaitSeconds);
+    }
+    return faults;
+  }
+
+  /**
+   * Send one message to the scripted bot. A configured reply (keyed by the exact
+   * outgoing text) is appended to the conversation immediately, which is what
+   * `searchBot` then reads back — the same "send, then poll history" shape as the
+   * real DOM path.
+   */
+  async sendPeerText(request: BotSendRequest): Promise<BotSendResult> {
+    await this.ensureReady();
+    await this.botFaults();
+    const text = typeof request.text === 'string' ? request.text.trim() : '';
+    if (!text) throw new AdapterError('unsupported', '发送内容不能为空');
+    const { fixture, messages } = await this.botConversation();
+    const now = Math.floor(Date.now() / 1000);
+    this.botNextMid = Math.max(
+      this.botNextMid,
+      messages.reduce((max, item) => Math.max(max, item.mid), 0),
+    ) + 1;
+    const ownMid = this.botNextMid;
+    messages.push({ mid: ownMid, date: now, out: true, text, entities: [], buttons: [], media: null });
+    const reply = fixture.queries?.[text];
+    if (reply) {
+      const mapped = this.toBotMessage({ ...reply, date: reply.date ?? now, out: false });
+      // A real bot reply is always newer than the message that triggered it; the
+      // fixture mid is "the first reply's mid", later replies must move forward.
+      const replyMid = Math.max(mapped.mid, ownMid + 1);
+      this.botNextMid = Math.max(this.botNextMid, replyMid);
+      messages.push({ ...mapped, mid: replyMid });
+    }
+    return { mid: ownMid, delivered: true };
+  }
+
+  async readPeerMessages(request: BotReadRequest): Promise<BotMessage[]> {
+    await this.ensureReady();
+    await this.botFaults();
+    const limit = Math.min(Math.max(Math.trunc(Number(request.limit) || 20), 1), 100);
+    const offsetId = Number.isFinite(Number(request.offsetId))
+      ? Math.trunc(Number(request.offsetId))
+      : 0;
+    const { messages } = await this.botConversation();
+    return messages
+      .filter((message) => (offsetId > 0 ? message.mid < offsetId : true))
+      .sort((left, right) => right.mid - left.mid)
+      .slice(0, limit)
+      .map((message) => ({ ...message }));
+  }
+
+  /** `/start <token>`: append the configured resource reply (null = unknown token). */
+  async openBotToken(request: BotTokenRequest): Promise<BotMessage | null> {
+    await this.ensureReady();
+    await this.botFaults();
+    const token = typeof request.token === 'string' ? request.token.trim() : '';
+    if (!token) throw new AdapterError('unsupported', '资源 token 为空');
+    const { fixture, messages } = await this.botConversation();
+    const entry = fixture.resources?.[token];
+    if (!entry) return null;
+    const mapped = this.toBotMessage({
+      ...entry,
+      date: entry.date ?? Math.floor(Date.now() / 1000),
+      out: false,
+    });
+    const replyMid = Math.max(mapped.mid, this.botNextMid + 1);
+    this.botNextMid = Math.max(this.botNextMid, replyMid);
+    const stored = { ...mapped, mid: replyMid };
+    messages.push(stored);
+    return { ...stored };
+  }
+
   private toMessage(
     channelKey: string,
     message: MockMessageFixture,
@@ -364,6 +580,12 @@ export class MockTelegramAdapter implements WebAdapter {
 
   async download(request: DownloadRequest): Promise<DownloadResult> {
     await this.ensureReady();
+    this.downloadRequests.push({
+      channelKey: request.channelKey,
+      messageKey: request.messageKey,
+      attachmentKey: request.attachmentKey,
+      peerKind: request.peerKind ?? null,
+    });
     const faults = await this.faults();
     if (faults.unauthorized) throw new AdapterError('unauthorized', '授权已失效');
     if (faults.networkDown) throw new AdapterError('network', '模拟网络中断');
@@ -373,22 +595,52 @@ export class MockTelegramAdapter implements WebAdapter {
     if ((faults.unavailableAttachments ?? []).includes(request.attachmentKey)) {
       throw new AdapterError('attachment_unavailable', '附件不可用或已被删除');
     }
-    const messagesByChannel =
-      (await readJsonIfExists<Record<string, MockMessageFixture[]>>(
-        path.join(this.fixtureDir, 'messages.json'),
-      )) ?? {};
-    const message = (messagesByChannel[request.channelKey] ?? []).find(
-      (item) => item.messageKey === request.messageKey,
-    );
-    if (!message) throw new AdapterError('message_deleted', '来源消息不存在');
-    const attachment = (message.attachments ?? []).find(
-      (item) => item.attachmentKey === request.attachmentKey,
-    );
-    if (!attachment) throw new AdapterError('attachment_unavailable', '附件不存在');
-    const mediaPath = path.resolve(this.fixtureDir, attachment.mediaFile ?? path.join('media', attachment.fileName));
-    const content = await readFile(mediaPath);
+    let content: Buffer;
+    let declaredBytes: number | null = null;
+    let declaredMime: string | null = null;
+    if (await this.isBotDownload(request)) {
+      // Bot resources are `/start <token>` replies whose attachment key is the
+      // document id (design §3 candidate columns), not a `messages.json` entry.
+      const fixture = await this.loadBotFixture();
+      const entry = Object.values(fixture.resources ?? {}).find(
+        (item) =>
+          String(item.mid) === request.messageKey &&
+          String(item.media?.documentId ?? '') === request.attachmentKey,
+      );
+      if (!entry) throw new AdapterError('attachment_unavailable', '机器人资源不存在或 token 已失效');
+      declaredBytes = entry.media?.sizeBytes ?? null;
+      declaredMime = entry.media?.mimeType ?? 'video/mp4';
+      const relative =
+        entry.mediaFile ??
+        path.join('media', entry.media?.fileName ?? `bot-${request.messageKey}.mp4`);
+      try {
+        content = await readFile(path.resolve(this.fixtureDir, relative));
+      } catch {
+        throw new AdapterError('attachment_unavailable', '机器人资源文件缺失');
+      }
+    } else {
+      const messagesByChannel =
+        (await readJsonIfExists<Record<string, MockMessageFixture[]>>(
+          path.join(this.fixtureDir, 'messages.json'),
+        )) ?? {};
+      const message = (messagesByChannel[request.channelKey] ?? []).find(
+        (item) => item.messageKey === request.messageKey,
+      );
+      if (!message) throw new AdapterError('message_deleted', '来源消息不存在');
+      const attachment = (message.attachments ?? []).find(
+        (item) => item.attachmentKey === request.attachmentKey,
+      );
+      if (!attachment) throw new AdapterError('attachment_unavailable', '附件不存在');
+      const mediaPath = path.resolve(
+        this.fixtureDir,
+        attachment.mediaFile ?? path.join('media', attachment.fileName),
+      );
+      content = await readFile(mediaPath);
+      declaredBytes = attachment.sizeBytes ?? null;
+      declaredMime = attachment.mimeType ?? null;
+    }
     const declared = content.length;
-    const total = attachment.sizeBytes ?? declared;
+    const total = declaredBytes ?? declared;
     request.onProgress?.(0, total);
     const dropAfter = faults.dropAfterBytes;
     const limit = dropAfter === undefined ? declared : Math.min(dropAfter, declared);
@@ -423,7 +675,7 @@ export class MockTelegramAdapter implements WebAdapter {
     return {
       bytes: payload.length,
       sha256: createHash('sha256').update(payload).digest('hex'),
-      mimeType: attachment.mimeType ?? 'video/mp4',
+      mimeType: declaredMime ?? 'video/mp4',
     };
   }
 
@@ -452,6 +704,9 @@ export class MockTelegramAdapter implements WebAdapter {
   async resetFixtures(): Promise<void> {
     this.state = { ...DEFAULT_STATE, lastStateAt: nowIso() };
     this.loaded = true;
+    this.botMessages = null;
+    this.botNextMid = 0;
+    this.downloadRequests.length = 0;
     await this.persistState();
     await mkdir(this.fixtureDir, { recursive: true });
     await unlink(path.join(this.fixtureDir, 'faults.json')).catch(() => undefined);

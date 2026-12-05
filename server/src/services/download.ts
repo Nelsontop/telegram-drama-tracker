@@ -119,6 +119,12 @@ export interface CandidateRow {
 export interface SourceRow {
   id: number;
   channel_key: string;
+  /**
+   * `channel` | `bot`（migration 029）。机器人来源的资源在 user peer 里（正数
+   * peerId），下载时必须显式告诉适配器，否则重启后回到队列的 bot 任务会被当成
+   * 频道解析（feat-12-05-bot-query design §1.3）。
+   */
+  kind: string;
   title: string;
   username: string | null;
   health: string;
@@ -168,6 +174,8 @@ export function findCandidate(candidateId: number): CandidateRow | null {
 }
 
 export function findSource(sourceId: number): SourceRow | null {
+  // `SELECT *` 已带上 `kind`（migration 029，旧行默认 'channel'）：下载链路靠它
+  // 决定 peerKind，bot 来源不能用频道路径解析。
   return (get<SourceRow>('SELECT * FROM sources WHERE id = ?', sourceId) ?? null);
 }
 
@@ -523,6 +531,8 @@ async function processTaskInner(task: TaskRow, options: ProcessOptions): Promise
     try {
       download = await getAdapter().download({
         channelKey: source.channel_key,
+        // 旧行由迁移 029 默认成 `channel`，行为不变；机器人来源走 user peer。
+        peerKind: source.kind === 'bot' ? 'bot' : 'channel',
         messageKey: candidate.message_key,
         attachmentKey: candidate.attachment_key,
         destPath: stagedFile,

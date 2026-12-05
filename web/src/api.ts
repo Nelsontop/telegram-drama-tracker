@@ -13,6 +13,12 @@ import type {
   AppEventDTO,
   AppSettings,
   BackupDTO,
+  BotImportResult,
+  BotResource,
+  BotResourceMetadata,
+  BotResultEntry,
+  BotSearchPage,
+  BotStatusDTO,
   CandidateDTO,
   CandidatePreviewResponse,
   ChannelInfoDTO,
@@ -429,8 +435,12 @@ async function updateDrama(id: number, payload: DramaPatchPayload): Promise<Dram
   return unwrapObject<DramaDTO>(data, ['drama']);
 }
 
-async function deleteDrama(id: number): Promise<void> {
-  await request<unknown>('DELETE', `/api/dramas/${id}`);
+async function deleteDrama(
+  id: number,
+  options: { deleteFiles?: boolean } = {},
+): Promise<void> {
+  const query = options.deleteFiles ? '?deleteFiles=1' : '';
+  await request<unknown>('DELETE', `/api/dramas/${id}${query}`);
 }
 
 /**
@@ -696,6 +706,102 @@ async function downloadMovieResource(
     duplicate: Boolean(record.duplicate),
     candidate: asRecord(record.candidate) as ManualTaskResponse['candidate'],
     scan: (record.scan ?? null) as ManualTaskResponse['scan'],
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* §4.5 机器人搜片（@Youxiu_bot）                                       */
+/* ------------------------------------------------------------------ */
+
+/** A row without an index or token can never be resolved, so it is dropped. */
+function normaliseBotResult(value: unknown): BotResultEntry | null {
+  const record = asRecord(value);
+  const token = asString(record.token);
+  const index = asNumber(record.index);
+  if (!token || index === undefined) return null;
+  return {
+    index,
+    title: asString(record.title) ?? '',
+    episode: asNumber(record.episode) ?? null,
+    year: asNumber(record.year) ?? null,
+    region: asNullableString(record.region),
+    token,
+  };
+}
+
+async function searchBot(query: string, page = 1): Promise<BotSearchPage> {
+  const data = await request<unknown>('POST', '/api/bot/search', { query, page });
+  const record = asRecord(data);
+  const results = asArray(record.results)
+    .map(normaliseBotResult)
+    .filter((item): item is BotResultEntry => item !== null);
+  return {
+    query: asString(record.query) ?? query,
+    page: asNumber(record.page) ?? page,
+    totalPages: Math.max(1, asNumber(record.totalPages) ?? 1),
+    totalCount: asNumber(record.totalCount) ?? results.length,
+    results,
+    cached: asBoolean(record.cached) ?? false,
+    fetchedAt: asString(record.fetchedAt) ?? '',
+  };
+}
+
+function normaliseBotMetadata(value: unknown): BotResourceMetadata {
+  const record = asRecord(value);
+  return {
+    title: asNullableString(record.title),
+    aliases: asArray(record.aliases).filter((item): item is string => typeof item === 'string'),
+    region: asNullableString(record.region),
+    premiere: asNullableString(record.premiere),
+    cast: asNullableString(record.cast),
+    director: asNullableString(record.director),
+    genre: asNullableString(record.genre),
+    synopsis: asNullableString(record.synopsis),
+  };
+}
+
+async function resolveBot(token: string): Promise<BotResource> {
+  const data = await request<unknown>('POST', '/api/bot/resolve', { token });
+  const record = asRecord(data);
+  const fileName = asString(record.fileName);
+  // The file metadata is what the panel shows; a payload without it is unusable.
+  if (!fileName) throw new ApiError(0, 'bad_response', '资源响应缺少文件名');
+  return {
+    token: asString(record.token) ?? token,
+    messageKey: asString(record.messageKey) ?? '',
+    attachmentKey: asString(record.attachmentKey) ?? '',
+    fileName,
+    sizeBytes: asNumber(record.sizeBytes) ?? null,
+    mimeType: asNullableString(record.mimeType),
+    caption: asString(record.caption) ?? '',
+    metadata: normaliseBotMetadata(record.metadata),
+  };
+}
+
+async function importBot(payload: {
+  token: string;
+  dramaId?: number | null;
+  episode?: number | null;
+}): Promise<BotImportResult> {
+  const data = await request<unknown>('POST', '/api/bot/import', payload);
+  const record = asRecord(data);
+  const dramaId = asNumber(record.dramaId);
+  const episodeId = asNumber(record.episodeId);
+  const candidateId = asNumber(record.candidateId);
+  if (dramaId === undefined || episodeId === undefined || candidateId === undefined) {
+    throw new ApiError(0, 'bad_response', '导入响应格式异常');
+  }
+  return { dramaId, episodeId, candidateId, duplicate: asBoolean(record.duplicate) ?? false };
+}
+
+async function getBotStatus(): Promise<BotStatusDTO> {
+  const data = await request<unknown>('GET', '/api/bot/status');
+  const record = asRecord(data);
+  return {
+    enabled: asBoolean(record.enabled) ?? false,
+    sessionReady: asBoolean(record.sessionReady) ?? false,
+    botUsername: asNullableString(record.botUsername),
+    cachedQueries: asNumber(record.cachedQueries) ?? 0,
   };
 }
 
@@ -1187,6 +1293,11 @@ export const api = {
   scanDrama,
   downloadEpisode,
   downloadMovieResource,
+  // bot query
+  searchBot,
+  resolveBot,
+  importBot,
+  getBotStatus,
   // tasks / library / home
   listTasks,
   listTasksPage,

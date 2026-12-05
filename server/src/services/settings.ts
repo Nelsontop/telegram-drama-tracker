@@ -6,6 +6,7 @@ import {
   QQ_LLM_DEFAULT_MODEL,
   QQ_LLM_DEFAULT_TIMEOUT_MS,
 } from '../../../shared/defaults.ts';
+import { errors } from '../lib/errors.ts';
 import { getConfig } from '../runtime.ts';
 import { getDb, transaction } from '../db/index.ts';
 import { nowIso } from '../lib/util.ts';
@@ -78,6 +79,21 @@ export interface AppSettings {
   qqDevHourlyPerGroup: number;
   qqDevClarifyTimeoutMinutes: number;
   qqDevMaxClarifyRounds: number;
+  /**
+   * 机器人查询（feat-12-05-bot-query §3）：@Youxiu_bot 发片名换片单、
+   * `/start <token>` 换资源。默认开启；每次查询都是一条真实消息（10s 内回复），
+   * 所以缓存 TTL 负责减少重复打扰 bot，最大页码限制单次交互成本
+   * （实测 20 条/页、最多 50 页）。
+   */
+  botQueryEnabled: boolean;
+  /** Bot username without the leading `@`. */
+  botQueryUsername: string;
+  /** How long to wait for the bot's reply to a query / `/start`. */
+  botQueryTimeoutMs: number;
+  /** `bot_queries` cache TTL; `0` always re-queries. */
+  botQueryCacheTtlSeconds: number;
+  /** Highest result page the API accepts (pages beyond it are refused). */
+  botQueryMaxPages: number;
 }
 
 type SettingKind = 'string' | 'boolean' | 'number';
@@ -124,6 +140,11 @@ const SETTING_KINDS: Record<keyof AppSettings, SettingKind> = {
   qqDevHourlyPerGroup: 'number',
   qqDevClarifyTimeoutMinutes: 'number',
   qqDevMaxClarifyRounds: 'number',
+  botQueryEnabled: 'boolean',
+  botQueryUsername: 'string',
+  botQueryTimeoutMs: 'number',
+  botQueryCacheTtlSeconds: 'number',
+  botQueryMaxPages: 'number',
 };
 
 /** Empty stored string means `null` for these keys. */
@@ -171,6 +192,83 @@ function envQqLlmTimeoutMs(): number {
   return Math.min(QQ_LLM_TIMEOUT_MAX_MS, Math.max(QQ_LLM_TIMEOUT_MIN_MS, Math.trunc(raw)));
 }
 
+/* ------------------------------------------------------------ bot query */
+
+export const BOT_QUERY_DEFAULT_USERNAME = 'Youxiu_bot';
+export const BOT_QUERY_TIMEOUT_MIN_MS = 2_000;
+export const BOT_QUERY_TIMEOUT_MAX_MS = 120_000;
+export const BOT_QUERY_TIMEOUT_DEFAULT_MS = 20_000;
+/** 7 days: an upper bound for keeping a result page around, not a policy. */
+export const BOT_QUERY_TTL_MAX_SECONDS = 7 * 24 * 3600;
+export const BOT_QUERY_TTL_DEFAULT_SECONDS = 1_800;
+export const BOT_QUERY_MAX_PAGES_MIN = 1;
+export const BOT_QUERY_MAX_PAGES_MAX = 20;
+export const BOT_QUERY_MAX_PAGES_DEFAULT = 3;
+
+/**
+ * Telegram username of the configured bot: trimmed, `@` dropped, shape checked.
+ * Kept next to the setting because every bot-query call needs the canonical form
+ * (it becomes `sources.channel_key = '@<username>'`).
+ */
+export function normalizeBotUsername(raw: string | null | undefined): string {
+  const value = typeof raw === 'string' ? raw.trim().replace(/^@+/, '') : '';
+  if (!value) throw errors.badRequest('机器人用户名不能为空');
+  if (!/^[A-Za-z][A-Za-z0-9_]{3,31}$/.test(value)) {
+    throw errors.badRequest('机器人用户名格式不正确（4–32 位字母/数字/下划线，以字母开头）');
+  }
+  return value;
+}
+
+function botQueryInt(value: unknown, label: string, min: number, max: number): number {
+  const parsed = typeof value === 'number' ? value : Number(value);
+  if (!Number.isInteger(parsed)) throw errors.badRequest(`${label}必须是整数`);
+  if (parsed < min || parsed > max) {
+    throw errors.badRequest(`${label}必须在 ${min}–${max} 之间`);
+  }
+  return parsed;
+}
+
+/**
+ * Bot-query settings validation lives here (not in `routes/settings.ts`) because
+ * every writer must be covered: a bad username would later become a source key
+ * and a bad timeout would hang a manual download behind a browser round-trip.
+ */
+function applyBotQueryPatch(next: AppSettings, patch: Partial<AppSettings>): void {
+  if (patch.botQueryEnabled !== undefined) {
+    if (typeof patch.botQueryEnabled !== 'boolean') {
+      throw errors.badRequest('机器人查询开关必须是布尔值');
+    }
+    next.botQueryEnabled = patch.botQueryEnabled;
+  }
+  if (patch.botQueryUsername !== undefined) {
+    next.botQueryUsername = normalizeBotUsername(patch.botQueryUsername);
+  }
+  if (patch.botQueryTimeoutMs !== undefined) {
+    next.botQueryTimeoutMs = botQueryInt(
+      patch.botQueryTimeoutMs,
+      '机器人查询超时（毫秒）',
+      BOT_QUERY_TIMEOUT_MIN_MS,
+      BOT_QUERY_TIMEOUT_MAX_MS,
+    );
+  }
+  if (patch.botQueryCacheTtlSeconds !== undefined) {
+    next.botQueryCacheTtlSeconds = botQueryInt(
+      patch.botQueryCacheTtlSeconds,
+      '机器人查询缓存有效期（秒）',
+      0,
+      BOT_QUERY_TTL_MAX_SECONDS,
+    );
+  }
+  if (patch.botQueryMaxPages !== undefined) {
+    next.botQueryMaxPages = botQueryInt(
+      patch.botQueryMaxPages,
+      '机器人查询最大页码',
+      BOT_QUERY_MAX_PAGES_MIN,
+      BOT_QUERY_MAX_PAGES_MAX,
+    );
+  }
+}
+
 export function defaultSettings(): AppSettings {
   const config = getConfig();
   return {
@@ -211,6 +309,11 @@ export function defaultSettings(): AppSettings {
     qqDevHourlyPerGroup: 1,
     qqDevClarifyTimeoutMinutes: 30,
     qqDevMaxClarifyRounds: 2,
+    botQueryEnabled: true,
+    botQueryUsername: BOT_QUERY_DEFAULT_USERNAME,
+    botQueryTimeoutMs: BOT_QUERY_TIMEOUT_DEFAULT_MS,
+    botQueryCacheTtlSeconds: BOT_QUERY_TTL_DEFAULT_SECONDS,
+    botQueryMaxPages: BOT_QUERY_MAX_PAGES_DEFAULT,
   };
 }
 
@@ -320,6 +423,7 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
     if (value === undefined) continue;
     (next as unknown as Record<string, unknown>)[key] = value;
   }
+  applyBotQueryPatch(next, patch);
   const db = getDb();
   const stamp = nowIso();
   const upsert = db.prepare(

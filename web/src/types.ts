@@ -831,6 +831,69 @@ export interface QqGroupsResponse {
 }
 
 /* ------------------------------------------------------------------ */
+/* §8.5 机器人搜片（@Youxiu_bot）                                      */
+/* ------------------------------------------------------------------ */
+
+/** One row of a bot result message. `token` is the `/start` payload, never rendered. */
+export interface BotResultEntry {
+  index: number;
+  title: string;
+  /** Episode number printed in the row; null for movies / unknown. */
+  episode: number | null;
+  year: number | null;
+  region: string | null;
+  token: string;
+}
+
+export interface BotSearchPage {
+  query: string;
+  page: number;
+  totalPages: number;
+  totalCount: number;
+  results: BotResultEntry[];
+  cached: boolean;
+  fetchedAt: string;
+}
+
+export interface BotResourceMetadata {
+  title: string | null;
+  aliases: string[];
+  region: string | null;
+  premiere: string | null;
+  cast: string | null;
+  director: string | null;
+  genre: string | null;
+  synopsis: string | null;
+}
+
+/** Media behind one result token (`POST /api/bot/resolve`). */
+export interface BotResource {
+  token: string;
+  messageKey: string;
+  attachmentKey: string;
+  fileName: string;
+  sizeBytes: number | null;
+  mimeType: string | null;
+  caption: string;
+  metadata: BotResourceMetadata;
+}
+
+/** `POST /api/bot/import` — the rows the bot resource produced. */
+export interface BotImportResult {
+  dramaId: number;
+  episodeId: number;
+  candidateId: number;
+  duplicate: boolean;
+}
+
+export interface BotStatusDTO {
+  enabled: boolean;
+  sessionReady: boolean;
+  botUsername: string | null;
+  cachedQueries: number;
+}
+
+/* ------------------------------------------------------------------ */
 /* §10 dev agent (QQ owner auto-development)                          */
 /* ------------------------------------------------------------------ */
 

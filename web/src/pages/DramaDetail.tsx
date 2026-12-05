@@ -44,6 +44,7 @@ import {
   EmptyState,
   Field,
   FlashBar,
+  Group,
   IconButton,
   InfoTip,
   Notice,
@@ -58,6 +59,7 @@ import {
   TextInput,
   Toggle,
 } from '../components/Ui.tsx';
+import { BotQueryPanel } from '../components/BotQueryPanel.tsx';
 
 const POSTER_GRADIENTS = [
   'linear-gradient(150deg, #0a84ff, #5e5ce6)',
@@ -325,6 +327,9 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [botOpen, setBotOpen] = useState(false);
+  /** Off by default: deleting the record never touches archived bytes unless asked. */
+  const [deleteFiles, setDeleteFiles] = useState(false);
 
   useEffect(() => {
     if (!drama) return;
@@ -696,7 +701,7 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
     setDeleting(true);
     setDeleteError(null);
     try {
-      await api.deleteDrama(dramaId);
+      await api.deleteDrama(dramaId, { deleteFiles });
       navigate('/library', { replace: true });
     } catch (reason) {
       setDeleteError(toApiError(reason).message);
@@ -874,8 +879,19 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
         backLabel="追剧库"
         actions={
           <>
+            <IconButton label="机器人搜片" icon="search" onClick={() => setBotOpen(true)} disabled={!drama} />
             <IconButton label="编辑剧集" icon="edit" onClick={openEdit} disabled={!drama} />
-            <IconButton label="删除剧集" icon="trash" variant="destructive" onClick={() => setDeleteOpen(true)} disabled={!drama} />
+            <IconButton
+              label="删除剧集"
+              icon="trash"
+              variant="destructive"
+              onClick={() => {
+                setDeleteError(null);
+                setDeleteFiles(false);
+                setDeleteOpen(true);
+              }}
+              disabled={!drama}
+            />
           </>
         }
       />
@@ -1691,9 +1707,33 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
       >
         {deleteError ? <Notice tone="error">{deleteError}</Notice> : null}
         <p>
-          确定删除《{drama?.title ?? ''}》吗？存在入库文件或任务时，服务端会返回 409 并保留数据。
+          确定删除《{drama?.title ?? ''}》吗？下载记录会一并清理，磁盘上的媒体文件默认保留。
         </p>
+        <Group>
+          <div className="row row-static">
+            <span className="row-main">
+              <span className="row-title">同时删除磁盘上的媒体文件</span>
+            </span>
+            <Toggle
+              checked={deleteFiles}
+              onChange={setDeleteFiles}
+              disabled={deleting}
+              label="同时删除磁盘上的媒体文件"
+            />
+          </div>
+        </Group>
+        {deleteFiles ? (
+          <Notice tone="warning">媒体文件将从磁盘永久删除，无法恢复。</Notice>
+        ) : null}
       </Sheet>
+
+      <BotQueryPanel
+        open={botOpen}
+        onClose={() => setBotOpen(false)}
+        defaultQuery={drama?.title}
+        dramaId={drama?.id}
+        onImported={() => detail.reload()}
+      />
     </>
   );
 }

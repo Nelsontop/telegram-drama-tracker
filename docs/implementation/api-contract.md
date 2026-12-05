@@ -789,3 +789,42 @@ Finalizer 加固（`scripts/dev-finalizer.mjs`）：
   待人工收尾的任务禁用删除。禁用按钮通过 `title` 说明原因。
 - 日志 Sheet 覆盖加载、刷新、空态与错误态；仅调用 `GET /api/dev/jobs/:id/logs`，
   不在前端拼接任何文件路径。
+
+---
+
+## 11. 机器人查询（@Youxiu_bot，2026-12-05）
+
+第三方影视索引机器人 `@Youxiu_bot`（id `7487350635`）通过同一 Telegram Web 会话查询：
+发片名 → 单条结果消息（20 条/页，页脚「第 n/N 页·影片 M 部」，每条结果带
+`t.me/Youxiu_bot?start=<token>`）→ 发 `/start <token>` → 回一条 `messageMediaDocument`
+视频（`video/mp4`，实测单集约 1.4 GiB）+ 元数据 caption。可行性证据见
+`artifacts/feasibility/youxiu-bot/20261205T031401Z/report.md`。
+
+### 路由（管理员会话）
+
+- `POST /api/bot/search` body `{query, page?}` → `{query, page, totalPages, totalCount, results:[{index,title,episode,year,region,token}], cached, fetchedAt}`。
+  仅第 1 页会真实查询；已写入 `bot_queries` 的页可直接读缓存，未缓存的 `page>1` 返回 `422 bot_no_result`。
+  广告行、广告按钮、标题命中黑名单（`JAV/无码/無碼/成人`，可配置）的条目不进入结果。
+- `POST /api/bot/resolve` body `{token}` → `{token, messageKey, attachmentKey, fileName, sizeBytes, mimeType, caption, metadata}`。
+  发 `/start <token>` 后取第一条新回复；若回复是「请先订阅」门槛 → `409 bot_subscription_required`；
+  无媒体 → `409 bot_resource_unavailable`。
+- `POST /api/bot/import` body `{token, dramaId?, episode?}` → `{dramaId, episodeId, candidateId, duplicate}`。
+  建剧（`title/year/region/synopsis/别名`）/建集/建候选（`verdict='matched'`, `review_state='confirmed'`）；
+  bot 来源 `sources.kind='bot'`，bot 订阅 `subscriptions.kind='bot'` 且 `enabled=0`，调度按 `kind <> 'bot'` 跳过。
+- `GET /api/bot/status` → `{enabled, sessionReady, botUsername, cachedQueries}`。
+
+### 错误与并发
+
+- `409 bot_disabled` / `not_connected` / `bot_subscription_required` / `bot_resource_unavailable`；
+  `422 bot_no_result`；`503 adapter_busy`（下载或扫描占用页面）、`503 web_changed`
+  （打不开会话/输入框聚焦失败，**不是**授权失效）。
+- 适配器层互斥：bot 会话动作与扫描/下载互斥；打开会话优先 `appImManager.setPeer`，其次点击会话行，
+  hash 仅兜底；发送使用适配器层可信键盘（`focus` → `insertText` → `Enter`），以 `pFlags.out` 回显判定送达。
+- `services/download.ts` 按 `sources.kind` 传 `peerKind`，保证进程重启后队列里的 bot 任务仍能下载。
+
+### 前端
+
+- 入口：剧集详情页操作区「机器人搜片」、媒体库「添加剧集」表单顶部「机器人搜片」。
+- 面板：片名 → 结果表（序号/片名/集数/年份/地区，单选）→ 文件名/大小/mime → 「建剧并下载」/「仅建剧」；
+  `not_connected` 提供「去连接」，`422` 走空状态，其余错误直接展示服务端文案。
+- 结果列表不渲染 `token`；长标题截断但保留 `title` 全文。

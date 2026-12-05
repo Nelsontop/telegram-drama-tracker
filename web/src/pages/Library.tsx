@@ -23,6 +23,7 @@ import {
   Toolbar,
 } from '../components/Ui.tsx';
 import { Icon } from '../components/Icons.tsx';
+import { BotQueryPanel } from '../components/BotQueryPanel.tsx';
 
 type StatusFilter = 'all' | 'watching' | 'completed' | 'paused';
 type MediaTypeFilter = 'all' | 'tv' | 'variety' | 'movie';
@@ -162,6 +163,7 @@ export function LibraryPage() {
   const missingOnly = missingParam === '1';
   const debouncedQuery = useDebouncedValue(query, 300);
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [botOpen, setBotOpen] = useState(false);
   const [form, setForm] = useState<CreateFormState>(EMPTY_FORM);
   const [formError, setFormError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -413,6 +415,17 @@ export function LibraryPage() {
         }
       >
         {formError ? <Notice tone="error">{formError}</Notice> : null}
+        <Button
+          variant="secondary"
+          icon="search"
+          fullWidth
+          onClick={() => {
+            setSheetOpen(false);
+            setBotOpen(true);
+          }}
+        >
+          机器人搜片
+        </Button>
         <div className="form-grid">
           <Field label="剧名">
             <TextInput
@@ -483,6 +496,13 @@ export function LibraryPage() {
           </Field>
         </div>
       </Sheet>
+
+      <BotQueryPanel
+        open={botOpen}
+        onClose={() => setBotOpen(false)}
+        defaultQuery={form.title}
+        onImported={() => dramas.reload()}
+      />
     </>
   );
 }

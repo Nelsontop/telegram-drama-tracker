@@ -1326,9 +1326,13 @@ export async function tickScheduler(
   }
   const now = options.now?.() ?? new Date();
   const result: SchedulerTickResult = { due: 0, scanned: 0, ingested: 0, tasksCreated: 0, errors: 0 };
+  // 机器人查询用的订阅行（feat-12-05-bot-query）只是 candidate 的归属载体：
+  // `kind='bot'` + `enabled=0`，无论如何都不能当频道扫描（design §3 的
+  // 「订阅 kind 双保险」；注意 `subscriptions.kind` 的取值是 primary/fallback，
+  // 所以这里排除 `bot` 而不是筛选 `channel`）。
   const due = all<SubscriptionRow>(
     `SELECT * FROM subscriptions
-     WHERE enabled = 1 AND (next_run_at IS NULL OR next_run_at <= ?)
+     WHERE enabled = 1 AND kind <> 'bot' AND (next_run_at IS NULL OR next_run_at <= ?)
      ORDER BY next_run_at IS NULL DESC, next_run_at ASC
      LIMIT ?`,
     now.toISOString(),

@@ -4,6 +4,7 @@
  * no default business data is invented.
  */
 import type {
+  BotResultEntry,
   CandidateDTO,
   CoverageDTO,
   CoverageMissing,
@@ -183,4 +184,21 @@ export function libraryTotalBytes(groups: LibraryGroupDTO[]): number {
     }
   }
   return total;
+}
+
+/**
+ * The bot prints the episode number both in the title and in its own column.
+ * Only an explicit marker that repeats `episode` is dropped; a bare trailing
+ * number stays, because it may be part of the name rather than an episode.
+ */
+export function botResultTitle(result: BotResultEntry): string {
+  const title = result.title.trim();
+  const episode = result.episode;
+  if (!title || episode === null) return title;
+  const match = /(?:^|[\s·._-]+)(?:第\s*0*(\d{1,4})\s*[集话期]|(?:EP?|E)\.?\s*0*(\d{1,4}))$/i.exec(title);
+  if (!match) return title;
+  const value = Number(match[1] ?? match[2]);
+  if (value !== episode) return title;
+  const stripped = title.slice(0, match.index).replace(/[\s·._-]+$/, '').trim();
+  return stripped || title;
 }

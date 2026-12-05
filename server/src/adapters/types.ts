@@ -118,8 +118,79 @@ export interface DownloadRequest {
   messageKey: string;
   attachmentKey: string;
   destPath: string;
+  /**
+   * Peer family of `channelKey`. `'channel'` (default) keeps the historic
+   * channel-only resolution; `'bot'` lets a bot/user peer (positive peerId) be
+   * downloaded — the resource path of the bot-query feature.
+   */
+  peerKind?: 'channel' | 'bot';
   signal?: AbortSignal;
   onProgress?: (bytes: number, totalBytes: number | null) => void;
+}
+
+/* ------------------------------------------------------------ bot peers */
+
+/** One `messageEntityTextUrl` of a bot reply (offset/length are UTF-16 units). */
+export interface BotEntity {
+  kind: string;
+  offset: number;
+  length: number;
+  url: string | null;
+}
+
+/** One inline keyboard button (`replyInlineMarkup` row, flattened). */
+export interface BotButton {
+  text: string;
+  type: string;
+  url: string | null;
+  data: string | null;
+}
+
+/** The downloadable document of a bot reply (`messageMediaDocument`). */
+export interface BotMedia {
+  /** `String(document.id)`; the download attachment key. */
+  documentId: string;
+  /** `documentAttributeFilename`, or `telegram-<id>` when absent. */
+  fileName: string;
+  mimeType: string | null;
+  sizeBytes: number | null;
+}
+
+/** One message read from a bot/user peer, mapped from the page object. */
+export interface BotMessage {
+  mid: number;
+  /** unix seconds */
+  date: number;
+  /** `pFlags.out` — true for messages this account sent. */
+  out: boolean;
+  text: string;
+  entities: BotEntity[];
+  buttons: BotButton[];
+  media: BotMedia | null;
+}
+
+export interface BotSendRequest {
+  /** `@name` / `name` / `id:123`; bot peers use positive peer ids. */
+  peerKey: string;
+  text: string;
+}
+
+export interface BotSendResult {
+  mid: number | null;
+  delivered: boolean;
+}
+
+export interface BotReadRequest {
+  peerKey: string;
+  limit?: number;
+  offsetId?: number;
+}
+
+export interface BotTokenRequest {
+  peerKey: string;
+  /** Deep-link token of one result entry (`https://t.me/<bot>?start=<token>`). */
+  token: string;
+  timeoutMs?: number;
 }
 
 export interface DownloadResult {
@@ -140,6 +211,17 @@ export interface WebAdapter {
   scan(request: ScanRequest): Promise<ScanPage>;
   search(request: SearchRequest): Promise<ScanPage>;
   download(request: DownloadRequest): Promise<DownloadResult>;
+  /**
+   * Bot-peer messaging (feat-12-05-bot-query §1.1). Optional so a fixtured
+   * adapter in an older test keeps satisfying the contract; callers must
+   * feature-detect and answer 503 instead of assuming the capability.
+   *
+   * Sending is DOM-only: `appMessagesManager.sendText` is a no-op in the
+   * probed Web K build (report §2 step 6).
+   */
+  sendPeerText?(request: BotSendRequest): Promise<BotSendResult>;
+  readPeerMessages?(request: BotReadRequest): Promise<BotMessage[]>;
+  openBotToken?(request: BotTokenRequest): Promise<BotMessage | null>;
   probe(): Promise<{ ok: boolean; reason: string | null }>;
   shutdown(): Promise<void>;
 }

@@ -1751,3 +1751,958 @@ export function readAuthErrorInPage(): AuthErrorProbe {
   }
   return { text: null };
 }
+
+/* ------------------------------------------------------------------ bot peer
+ *
+ * Bot/user peers (feat-12-05-bot-query, design §1.2). Everything below follows
+ * the same constraint as the rest of this file: the function body is serialised
+ * into the page, so it may not reference module scope and duplicates small
+ * mapping helpers on purpose. Hard facts from the 2026-12-05 probe
+ * (`artifacts/feasibility/youxiu-bot/20261205T031401Z/report.md`):
+ *   - opening a chat: `location.hash` is NOT reliable (verify probe
+ *     `artifacts/e2e/bot-query/20261205T044616Z/probe/open3`: 18s with
+ *     `hasInput:false`, `lastOpenedPeerId:"0"`, `title:null`). Preferred order is
+ *     `appImManager.setPeer(peerId)`, then a DOM click on
+ *     `#column-left [data-peer-id=…]`, and hash only as the last resort;
+ *   - the first use requires the START button inside the input plate (the
+ *     contenteditable is replaced by that button until it was clicked);
+ *   - sending must come from the adapter as trusted keyboard events
+ *     (`page.keyboard.insertText` + `press('Enter')`): a synthetic
+ *     `KeyboardEvent` (`isTrusted=false`) has no evidence of working in Web K,
+ *     and the internal `appMessagesManager.sendText` produces no message;
+ *   - own messages are flagged in `pFlags.out`, not `message.out`;
+ *   - `getHistory` only returns `history: [mid]` and every message object must
+ *     be resolved through `getMessageByPeer(peerId, mid)` with a POSITIVE peerId.
+ */
+
+export interface PeerResolveArg {
+  username: string | null;
+  numericId: number | null;
+}
+
+export interface ResolvedPeer {
+  kind: string;
+  /** Positive for users/bots, negative for channels/supergroups. */
+  peerId: string;
+  title: string;
+  username: string | null;
+}
+
+export type ResolvePeerResult = { ok: true; peer: ResolvedPeer } | PageFailure;
+
+/**
+ * 「打开会话 + 聚焦输入框」的入参。发送本身不在这里做：Web K 的
+ * tiptap/ProseMirror 对 `isTrusted=false` 的合成 KeyboardEvent 没有实证，
+ * 适配器改用 Playwright 的可信键盘事件（`page.keyboard.insertText` +
+ * `press('Enter')`）。
+ */
+export interface PeerChatArg {
+  peerId: string;
+  /** Header title of the peer, used to refuse focusing the wrong chat. */
+  expectedTitle?: string | null;
+  /** Total budget for opening the chat. */
+  openTimeoutMs?: number;
+}
+
+/** Which route actually opened the chat (diagnostics, adapter event log). */
+export type PeerOpenRoute = 'already_open' | 'set_peer' | 'dom_click' | 'hash';
+
+/**
+ * 只回报「会话是否打开」，**不做聚焦判据**：tiptap 在会话打开瞬间会重挂编辑器，
+ * 页面内 `el.focus()` 的结果随后会失效（verify 探针 `20261205T052500Z`：
+ * `sameNode:false`、`activeElement=BODY`）。聚焦由适配器在会话稳定后用
+ * `page.locator(...).focus()` + `activeElement` 复验完成。
+ */
+export type PeerChatPageResult =
+  | { ok: true; via: PeerOpenRoute; title: string | null; lastOpenedPeerId: string | null }
+  | PageFailure;
+
+/** 轮询己方消息回显（`pFlags.out`）的入参。 */
+export interface PeerEchoArg {
+  peerId: string;
+  text: string;
+  /** Highest mid already loaded before sending; the echo must be above it. */
+  baselineMid?: number | null;
+  timeoutMs?: number;
+}
+
+export type PeerEchoPageResult = { ok: true; mid: number | null } | PageFailure;
+
+export interface PeerReadArg {
+  peerId: string;
+  limit: number;
+  offsetId: number;
+}
+
+export interface PeerEntityRow {
+  kind: string;
+  offset: number;
+  length: number;
+  url: string | null;
+}
+
+export interface PeerButtonRow {
+  text: string;
+  type: string;
+  url: string | null;
+  data: string | null;
+}
+
+export interface PeerMediaRow {
+  documentId: string;
+  fileName: string;
+  mimeType: string | null;
+  sizeBytes: number | null;
+}
+
+export interface PeerMessageRow {
+  mid: number;
+  date: number;
+  out: boolean;
+  text: string;
+  entities: PeerEntityRow[];
+  buttons: PeerButtonRow[];
+  media: PeerMediaRow | null;
+}
+
+export type PeerReadResult = { ok: true; messages: PeerMessageRow[] } | PageFailure;
+
+/**
+ * 轮询机器人回复（`/start <token>` 之后的一条新 incoming 消息）。
+ *
+ * `baselineText` 覆盖「原地编辑同一条消息」的构建：mid 不变但文本变化时也算新回复。
+ */
+export interface PeerReplyArg {
+  peerId: string;
+  baselineMid?: number | null;
+  baselineText?: string | null;
+  timeoutMs?: number;
+}
+
+export type PeerReplyPageResult = { ok: true; message: PeerMessageRow | null } | PageFailure;
+
+/**
+ * Resolve any peer (bot/user/channel) and return its peerId with the sign the
+ * page expects: positive for users and bots, negative for channels.
+ *
+ * Deliberately a sibling of `resolveChannelInPage` instead of a call into it:
+ * Playwright serialises one function body, so "reuse" would be an undefined
+ * identifier in the page. The channel-only rejection lives in the adapter
+ * (`resolveChannel`), not here — this probe is the bot-capable variant.
+ */
+export async function resolvePeerInPage(arg: PeerResolveArg): Promise<ResolvePeerResult> {
+  const isObj = (value: unknown): value is Record<string, unknown> =>
+    typeof value === 'object' && value !== null;
+  const asText = (value: unknown): string => (typeof value === 'string' ? value : '');
+  const fail = (code: PageFailureCode, reason: string): PageFailure => ({ ok: false, code, reason });
+  const signedPeerId = (kind: string, rawId: unknown): string | null => {
+    const numeric =
+      typeof rawId === 'number' ? rawId : Number.parseInt(String(rawId ?? ''), 10);
+    if (!Number.isFinite(numeric) || numeric === 0) return null;
+    const absolute = Math.abs(Math.trunc(numeric));
+    const positive = kind === 'user' || kind === 'bot';
+    return String(positive ? absolute : -absolute);
+  };
+  const describe = (peer: Record<string, unknown>, fallback: string): ResolvedPeer => {
+    const kind = asText(peer._) || 'unknown';
+    const username = asText(peer.username) || null;
+    const title =
+      asText(peer.title) ||
+      [asText(peer.first_name), asText(peer.last_name)].filter(Boolean).join(' ') ||
+      username ||
+      fallback;
+    return { kind, peerId: signedPeerId(kind, peer.id) ?? '0', title, username };
+  };
+
+  const w = window as unknown as {
+    appImManager?: { managers?: Record<string, unknown> };
+  };
+  const managers = w.appImManager?.managers;
+  if (!isObj(managers)) {
+    return fail(
+      'no_capability',
+      '页面管理器 appImManager.managers 尚未就绪（浏览器未登录或 Telegram Web 未加载完成）',
+    );
+  }
+  const usersManager = isObj(managers.appUsersManager) ? managers.appUsersManager : undefined;
+  const chatsManager = isObj(managers.appChatsManager) ? managers.appChatsManager : undefined;
+  const peersManager = isObj(managers.appPeersManager) ? managers.appPeersManager : undefined;
+
+  if (arg.numericId !== null && arg.numericId !== undefined) {
+    const numeric = Number(arg.numericId);
+    if (!Number.isFinite(numeric) || numeric === 0) {
+      return fail('not_found', `无法识别的数字标识：${String(arg.numericId)}`);
+    }
+    // Users/bots and channels use opposite peerId signs, and the input side does
+    // not say which one a bare number is: probe both before giving up.
+    const attempts = numeric > 0 ? [numeric, -numeric] : [numeric, Math.abs(numeric)];
+    const getChat =
+      chatsManager && typeof chatsManager.getChat === 'function'
+        ? (chatsManager.getChat as unknown as (id: string) => unknown)
+        : undefined;
+    const getPeer =
+      peersManager && typeof peersManager.getPeer === 'function'
+        ? (peersManager.getPeer as unknown as (peerIdValue: number) => unknown)
+        : undefined;
+    try {
+      for (const candidate of attempts) {
+        let peer: unknown;
+        if (getPeer) peer = await getPeer.call(peersManager, candidate);
+        if (!isObj(peer) && getChat) peer = await getChat.call(chatsManager, String(candidate));
+        if (!isObj(peer)) continue;
+        const described = describe(peer, String(numeric));
+        if (described.peerId === '0') continue;
+        return { ok: true, peer: described };
+      }
+    } catch (error) {
+      return fail('resolve_error', `读取数字标识失败：${String((error as Error)?.message ?? error)}`);
+    }
+    return fail('not_found', `页面会话中找不到 id=${numeric} 的会话`);
+  }
+
+  const username = asText(arg.username).replace(/^@/, '');
+  if (!username) return fail('not_found', '会话用户名为空');
+  if (!usersManager || typeof usersManager.resolveUsername !== 'function') {
+    return fail('no_capability', '页面管理器缺少 appUsersManager.resolveUsername，无法解析会话');
+  }
+  try {
+    const resolve = usersManager.resolveUsername as unknown as (name: string) => Promise<unknown>;
+    const peer = await resolve.call(usersManager, username);
+    if (!isObj(peer)) return fail('not_found', `未找到 @${username} 对应的会话`);
+    const described = describe(peer, username);
+    if (described.peerId === '0') {
+      return fail('resolve_error', `@${username} 解析结果缺少可用的 peerId`);
+    }
+    return { ok: true, peer: described };
+  } catch (error) {
+    return fail('resolve_error', `解析 @${username} 失败：${String((error as Error)?.message ?? error)}`);
+  }
+}
+
+/**
+ * 打开会话（**不聚焦、不发消息**）。
+ *
+ * 发送由适配器用可信键盘事件完成（`page.keyboard.insertText` + `press('Enter')`）：
+ * Web K 的 tiptap/ProseMirror 对 `isTrusted=false` 的合成 KeyboardEvent 没有实证，
+ * `.btn-send` 也不一定存在。
+ *
+ * 聚焦故意不在这里做：会话刚打开时 tiptap 会重挂编辑器，页面内 `el.focus()`
+ * 之后 `activeElement` 会回落到 `BODY`（verify 探针 `20261205T052500Z/probe/page-1`
+ * 实测 `sameNode:false`；idle 400ms 仍是 BODY）。适配器的做法是「本函数返回 →
+ * 等 250ms 让会话稳定 → `locator.focus()` + `activeElement` 复验（3 次重试）」。
+ *
+ * 打开会话三条路径，按证据排序（verify 探针
+ * `artifacts/e2e/bot-query/20261205T044616Z/probe/open3`：本机构建上 hash 路由
+ * 18s 拿不到输入框，`lastOpenedPeerId=0`、`title=null`）：
+ *   1. `appImManager.setPeer(peerId)` / `setPeer({peerId})`：worker 代理可能返回
+ *      thenable，必须 await；两种签名都试，每次给 4s 窗口；
+ *   2. 点会话列表项 `#column-left [data-peer-id="<peerId>"]`：DOM click 不受滚动
+ *      可见性限制（探针第二轮就是这么点开的）；
+ *   3. 最后才 `location.hash`（本构建不可靠，仅兜底）。
+ *
+ * 判据：`appImManager.lastOpenedPeerId === String(peerId)` 或标题命中；两条都读不到
+ * 时接受输入框（否则永远打不开）。三条都失败返回 `web_changed`——这是页面/会话
+ * 打开问题，**不是**授权失效，不能映射成 `unauthorized`/`reauth_required`。
+ */
+export async function preparePeerChatInPage(arg: PeerChatArg): Promise<PeerChatPageResult> {
+  const isObj = (value: unknown): value is Record<string, unknown> =>
+    typeof value === 'object' && value !== null;
+  const fail = (code: PageFailureCode, reason: string): PageFailure => ({ ok: false, code, reason });
+  const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+  const w = window as unknown as {
+    appImManager?: {
+      managers?: Record<string, unknown>;
+      setPeer?: unknown;
+      lastOpenedPeerId?: unknown;
+    };
+  };
+  if (!isObj(w.appImManager) || !isObj(w.appImManager.managers)) {
+    return fail('no_capability', '页面管理器 appImManager.managers 尚未就绪，无法打开会话');
+  }
+  const peerId = Number(arg.peerId);
+  if (!Number.isFinite(peerId) || peerId === 0) {
+    return fail('no_capability', `无效的 peerId：${arg.peerId}`);
+  }
+  const peerIdText = String(peerId);
+
+  const findInput = (): HTMLElement | null => {
+    for (const selector of [
+      '.input-message-input[contenteditable="true"]',
+      '.input-message-input',
+      '#editable-message-text',
+    ]) {
+      const node = document.querySelector(selector) as HTMLElement | null;
+      if (node) return node;
+    }
+    return null;
+  };
+  const chatTitle = (): string => {
+    for (const selector of [
+      '.chat .top .peer-title',
+      '#column-center .peer-title',
+      '.chat-info .peer-title',
+      '.top .peer-title',
+    ]) {
+      const node = document.querySelector(selector);
+      const value = node && node.textContent ? node.textContent.trim() : '';
+      if (value) return value;
+    }
+    return '';
+  };
+  const normalize = (value: string): string => value.replace(/\s+/g, ' ').trim().toLowerCase();
+  const wantedTitle = typeof arg.expectedTitle === 'string' ? normalize(arg.expectedTitle) : '';
+
+  /** `lastOpenedPeerId` 可能是 number/string/peer 对象；`0`/空视为「没有会话」。 */
+  const openedPeerId = (): string | null => {
+    const raw = w.appImManager ? w.appImManager.lastOpenedPeerId : undefined;
+    if (raw === null || raw === undefined) return null;
+    if (typeof raw === 'number' || typeof raw === 'string') {
+      const text = String(raw);
+      return text === '' || text === '0' ? null : text;
+    }
+    if (isObj(raw)) {
+      for (const key of ['peerId', 'peer_id', 'id', 'user_id', 'chat_id']) {
+        const value = raw[key];
+        if (typeof value === 'number' || typeof value === 'string') {
+          const text = String(value);
+          if (text !== '' && text !== '0') return text;
+        }
+      }
+    }
+    return null;
+  };
+
+  const openState = (): HTMLElement | null => {
+    const input = findInput();
+    if (!input) return null;
+    if (openedPeerId() === peerIdText) return input;
+    const title = normalize(chatTitle());
+    if (title !== '') {
+      return !wantedTitle || title.includes(wantedTitle) || wantedTitle.includes(title)
+        ? input
+        : null;
+    }
+    // 两个判据都读不到：接受输入框（best effort），否则永远打不开。
+    return openedPeerId() === null ? input : null;
+  };
+
+  /** START 挡道时只点一次；会话不对就绝不点（否则会订阅错的 bot）。 */
+  const gateButton = (): HTMLElement | null => {
+    const button = document.querySelector(
+      '#column-center .chat-input button.btn-primary, .chat-input-plate button.btn-primary',
+    ) as HTMLElement | null;
+    if (!button) return null;
+    const opened = openedPeerId();
+    if (opened !== null && opened !== peerIdText) return null;
+    const title = normalize(chatTitle());
+    if (wantedTitle && title && !title.includes(wantedTitle) && !wantedTitle.includes(title)) {
+      return null;
+    }
+    return button;
+  };
+
+  let startClicked = false;
+  const waitForOpen = async (deadline: number): Promise<HTMLElement | null> => {
+    while (Date.now() < deadline) {
+      const input = openState();
+      if (input) return input;
+      if (!startClicked) {
+        const button = gateButton();
+        if (button) {
+          // `c-ripple` 会吞掉真实指针点击，DOM click 有效（探针 §2.5）。
+          try {
+            button.click();
+          } catch {
+            /* keep polling */
+          }
+          startClicked = true;
+        }
+      }
+      await sleep(200);
+    }
+    return openState();
+  };
+
+  const findDialogRow = (): HTMLElement | null => {
+    for (const selector of [
+      `#column-left [data-peer-id="${peerIdText}"]`,
+      `#column-left .chatlist-chat[data-peer-id="${peerIdText}"]`,
+      `.chatlist-chat[data-peer-id="${peerIdText}"]`,
+      `[data-peer-id="${peerIdText}"]`,
+    ]) {
+      const node = document.querySelector(selector) as HTMLElement | null;
+      if (node) return node;
+    }
+    return null;
+  };
+
+  const attempts: string[] = [];
+  const openDeadline = Date.now() + Math.max(1000, Number(arg.openTimeoutMs) || 15000);
+  let via: PeerOpenRoute | null = null;
+  let input = openState();
+  if (input) via = 'already_open';
+
+  // 1) 内部 API（首选）：先数字，再对象签名。
+  const setPeer =
+    w.appImManager && typeof w.appImManager.setPeer === 'function'
+      ? (w.appImManager.setPeer as unknown as (value: unknown) => unknown)
+      : undefined;
+  if (!input && setPeer) {
+    const forms: Array<{ label: string; value: unknown }> = [
+      { label: 'setPeer(peerId)', value: peerId },
+      { label: 'setPeer({peerId})', value: { peerId } },
+    ];
+    for (const form of forms) {
+      try {
+        // worker 代理：返回 thenable，必须 await。
+        await setPeer.call(w.appImManager, form.value);
+      } catch (thrown) {
+        attempts.push(`${form.label} 调用失败（${String((thrown as Error)?.message ?? thrown)}）`);
+        continue;
+      }
+      input = await waitForOpen(Math.min(openDeadline, Date.now() + 4000));
+      attempts.push(input ? `${form.label} 打开成功` : `${form.label} 已调用但会话未打开`);
+      if (input) {
+        via = 'set_peer';
+        break;
+      }
+    }
+  } else if (!input) {
+    attempts.push('页面没有可用的 appImManager.setPeer');
+  }
+
+  // 2) 次选：点会话列表项。
+  if (!input) {
+    const row = findDialogRow();
+    if (row) {
+      try {
+        row.scrollIntoView({ block: 'center' });
+      } catch {
+        /* scroll is best effort */
+      }
+      try {
+        row.click();
+      } catch {
+        /* keep polling */
+      }
+      input = await waitForOpen(Math.min(openDeadline, Date.now() + 5000));
+      attempts.push(input ? '点击会话列表打开成功' : '点击会话列表后会话未打开');
+      if (input) via = 'dom_click';
+    } else {
+      attempts.push('会话列表里找不到该 peer 的行');
+    }
+  }
+
+  // 3) 最后：hash 路由（本构建实测不稳定）。
+  if (!input) {
+    if (location.hash !== `#${peerIdText}`) location.hash = peerIdText;
+    input = await waitForOpen(openDeadline);
+    attempts.push(input ? 'hash 路由打开成功' : 'hash 路由未打开会话');
+    if (input) via = 'hash';
+  }
+
+  if (!input) {
+    return fail(
+      'web_changed',
+      `无法打开会话 ${peerIdText}：${attempts.join('；')}。` +
+        '（已依次尝试内部 API、会话列表点击与 hash；本构建的 hash 路由不可靠，' +
+        '属于页面结构/会话打开问题，不是授权失效）',
+    );
+  }
+
+  return {
+    ok: true,
+    via: via ?? 'already_open',
+    title: chatTitle() || null,
+    lastOpenedPeerId: openedPeerId(),
+  };
+}
+
+/** Read the newest messages of a peer (bot/user), mapped for the service layer. */
+export async function readPeerMessagesInPage(arg: PeerReadArg): Promise<PeerReadResult> {
+  const isObj = (value: unknown): value is Record<string, unknown> =>
+    typeof value === 'object' && value !== null;
+  const fail = (code: PageFailureCode, reason: string): PageFailure => ({ ok: false, code, reason });
+
+  const w = window as unknown as {
+    appImManager?: { managers?: Record<string, unknown> };
+  };
+  const managers = w.appImManager?.managers;
+  if (!isObj(managers)) {
+    return fail('no_capability', '页面管理器 appImManager.managers 尚未就绪，无法读取会话消息');
+  }
+  const messagesManager = isObj(managers.appMessagesManager)
+    ? managers.appMessagesManager
+    : undefined;
+  if (!messagesManager || typeof messagesManager.getHistory !== 'function') {
+    return fail('no_capability', '页面管理器缺少 appMessagesManager.getHistory，无法读取会话消息');
+  }
+  const peerId = Number(arg.peerId);
+  if (!Number.isFinite(peerId) || peerId === 0) {
+    return fail('no_capability', `无效的 peerId：${arg.peerId}`);
+  }
+  const limit = Math.min(Math.max(Math.trunc(Number(arg.limit) || 20), 1), 100);
+  const offsetId = Number.isFinite(Number(arg.offsetId)) ? Math.trunc(Number(arg.offsetId)) : 0;
+
+  const mapMessage = (raw: Record<string, unknown>): PeerMessageRow | null => {
+    const mid = Number(raw.mid);
+    if (!Number.isFinite(mid)) return null;
+    const entities: PeerEntityRow[] = [];
+    if (Array.isArray(raw.entities)) {
+      for (const entity of raw.entities) {
+        if (!isObj(entity)) continue;
+        const offset = Number(entity.offset);
+        const length = Number(entity.length);
+        if (!Number.isFinite(offset) || !Number.isFinite(length)) continue;
+        entities.push({
+          kind: typeof entity._ === 'string' ? entity._ : 'unknown',
+          offset: Math.trunc(offset),
+          length: Math.trunc(length),
+          url: typeof entity.url === 'string' ? entity.url : null,
+        });
+      }
+    }
+    const buttons: PeerButtonRow[] = [];
+    const markup = isObj(raw.replyInlineMarkup)
+      ? raw.replyInlineMarkup
+      : isObj(raw.replyMarkup)
+        ? raw.replyMarkup
+        : null;
+    if (markup && Array.isArray(markup.rows)) {
+      for (const row of markup.rows) {
+        if (!isObj(row)) continue;
+        const list = Array.isArray(row.buttons) ? row.buttons : [];
+        for (const button of list) {
+          if (!isObj(button)) continue;
+          const label =
+            typeof button.text === 'string'
+              ? button.text
+              : typeof button.buttonText === 'string'
+                ? button.buttonText
+                : '';
+          let data: string | null = null;
+          const rawData = button.data;
+          if (typeof rawData === 'string') {
+            data = rawData;
+          } else if (rawData instanceof Uint8Array) {
+            let binary = '';
+            for (let index = 0; index < rawData.length && index < 64; index += 1) {
+              binary += String.fromCharCode(rawData[index] as number);
+            }
+            data = binary;
+          } else if (isObj(rawData) && typeof rawData.bytes === 'string') {
+            data = rawData.bytes;
+          }
+          buttons.push({
+            text: label.trim(),
+            type: typeof button._ === 'string' ? button._ : 'unknown',
+            url: typeof button.url === 'string' ? button.url : null,
+            data,
+          });
+        }
+      }
+    }
+    let media: PeerMediaRow | null = null;
+    const mediaObject = isObj(raw.media) ? raw.media : null;
+    const document = mediaObject && isObj(mediaObject.document) ? mediaObject.document : null;
+    if (document) {
+      const attributes = Array.isArray(document.attributes) ? document.attributes : [];
+      let fileName = '';
+      for (const attribute of attributes) {
+        if (
+          isObj(attribute) &&
+          attribute._ === 'documentAttributeFilename' &&
+          typeof attribute.file_name === 'string'
+        ) {
+          fileName = attribute.file_name;
+        }
+      }
+      const documentId = String(document.id ?? mid);
+      if (!fileName) fileName = `telegram-${documentId}`;
+      media = {
+        documentId,
+        fileName,
+        mimeType: typeof document.mime_type === 'string' ? document.mime_type : null,
+        sizeBytes:
+          typeof document.size === 'number' && Number.isFinite(document.size)
+            ? document.size
+            : null,
+      };
+    }
+    return {
+      mid,
+      date: typeof raw.date === 'number' ? raw.date : 0,
+      out: (isObj(raw.pFlags) && raw.pFlags.out === true) || raw.out === true,
+      text: typeof raw.message === 'string' ? raw.message : '',
+      entities,
+      buttons,
+      media,
+    };
+  };
+
+  let result: unknown;
+  try {
+    const getHistory = messagesManager.getHistory as unknown as (
+      options: Record<string, unknown>,
+    ) => Promise<unknown>;
+    result = await getHistory.call(messagesManager, { peerId, limit, offsetId });
+  } catch (error) {
+    return fail('unknown', `读取会话历史失败：${String((error as Error)?.message ?? error)}`);
+  }
+  if (!isObj(result)) return fail('unknown', '读取会话历史返回了无法识别的结果');
+  if (isObj(result.flood)) {
+    const flood = result.flood;
+    const seconds =
+      Number(flood.seconds) ||
+      Number(flood.wait) ||
+      Number(flood.remaining) ||
+      Number(flood.next_rate) ||
+      0;
+    return {
+      ...fail('flood_wait', 'Telegram 限制读取频率，请稍后重试'),
+      floodWaitSeconds: seconds || 60,
+    };
+  }
+
+  const legacy = Array.isArray(result.messages) ? result.messages : [];
+  const rawMessages: Record<string, unknown>[] = [];
+  for (const raw of legacy) if (isObj(raw)) rawMessages.push(raw);
+
+  let historyCount = 0;
+  let missingCount = 0;
+  if (rawMessages.length === 0 && Array.isArray(result.history) && result.history.length > 0) {
+    const mids: number[] = [];
+    for (const entry of result.history) {
+      const rawEntry = String(entry);
+      const tail = rawEntry.includes('_') ? (rawEntry.split('_').pop() ?? '') : rawEntry;
+      const mid = Number(tail);
+      if (Number.isFinite(mid)) mids.push(mid);
+    }
+    historyCount = mids.length;
+    const getMessageByPeer =
+      typeof messagesManager.getMessageByPeer === 'function'
+        ? (messagesManager.getMessageByPeer as unknown as (
+            peerIdValue: number,
+            mid: number,
+          ) => unknown)
+        : undefined;
+    if (!getMessageByPeer) {
+      return fail(
+        'no_capability',
+        '当前 Web 构建的历史分页只返回消息 mid，但页面管理器缺少 getMessageByPeer，无法组装消息',
+      );
+    }
+    for (const mid of mids) {
+      try {
+        const message = await getMessageByPeer.call(messagesManager, peerId, mid);
+        if (isObj(message)) rawMessages.push(message);
+        else missingCount += 1;
+      } catch {
+        missingCount += 1;
+      }
+    }
+    if (rawMessages.length === 0) {
+      return fail(
+        'web_changed',
+        `读取会话历史返回 ${historyCount} 个 mid，但逐条 getMessageByPeer 一条都取不到（页面可能已重载或 Web 内部对象已变更）`,
+      );
+    }
+  }
+
+  const messages: PeerMessageRow[] = [];
+  for (const raw of rawMessages) {
+    const mapped = mapMessage(raw);
+    if (mapped) messages.push(mapped);
+  }
+  messages.sort((left, right) => right.mid - left.mid);
+  return { ok: true, messages };
+}
+
+/**
+ * 轮询 `getHistory` 找这次发送的己方回显（`pFlags.out`），返回它的 mid。
+ *
+ * 键盘事件由适配器发出（见 `preparePeerChatInPage`），这里只读，不合成任何事件。
+ * `baselineMid` 是发送前的最高 mid：没有它会把上一次查询的己方消息当成这次的回显。
+ */
+export async function awaitPeerOwnMessageInPage(arg: PeerEchoArg): Promise<PeerEchoPageResult> {
+  const isObj = (value: unknown): value is Record<string, unknown> =>
+    typeof value === 'object' && value !== null;
+  const fail = (code: PageFailureCode, reason: string): PageFailure => ({ ok: false, code, reason });
+  const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+  const w = window as unknown as {
+    appImManager?: { managers?: Record<string, unknown> };
+  };
+  const managers = w.appImManager?.managers;
+  if (!isObj(managers)) {
+    return fail('no_capability', '页面管理器 appImManager.managers 尚未就绪，无法读取会话');
+  }
+  const messagesManager = isObj(managers.appMessagesManager)
+    ? managers.appMessagesManager
+    : undefined;
+  if (!messagesManager || typeof messagesManager.getHistory !== 'function') {
+    return fail('no_capability', '页面管理器缺少 appMessagesManager.getHistory，无法读取会话');
+  }
+  const peerId = Number(arg.peerId);
+  if (!Number.isFinite(peerId) || peerId === 0) {
+    return fail('no_capability', `无效的 peerId：${arg.peerId}`);
+  }
+  const text = typeof arg.text === 'string' ? arg.text : '';
+  if (text.trim() === '') return fail('unsupported', '发送内容为空');
+  const baselineMid = typeof arg.baselineMid === 'number' ? arg.baselineMid : null;
+  const timeoutMs = Math.max(300, Number(arg.timeoutMs) || 6000);
+  const sentAt = Math.floor(Date.now() / 1000) - 2;
+  const probe = text.length > 16 ? text.slice(0, 16) : text;
+
+  const getMessageByPeer =
+    typeof messagesManager.getMessageByPeer === 'function'
+      ? (messagesManager.getMessageByPeer as unknown as (
+          peerIdValue: number,
+          mid: number,
+        ) => unknown)
+      : undefined;
+  const getHistory = messagesManager.getHistory as unknown as (
+    options: Record<string, unknown>,
+  ) => unknown;
+  const readRecent = async (limit: number): Promise<Record<string, unknown>[]> => {
+    const result = await getHistory.call(messagesManager, { peerId, limit, offsetId: 0 });
+    if (!isObj(result)) return [];
+    const collected: Record<string, unknown>[] = [];
+    for (const raw of Array.isArray(result.messages) ? result.messages : []) {
+      if (isObj(raw)) collected.push(raw);
+    }
+    if (collected.length === 0 && Array.isArray(result.history) && getMessageByPeer) {
+      for (const entry of result.history) {
+        const rawEntry = String(entry);
+        const tail = rawEntry.includes('_') ? (rawEntry.split('_').pop() ?? '') : rawEntry;
+        const mid = Number(tail);
+        if (!Number.isFinite(mid)) continue;
+        try {
+          const message = await getMessageByPeer.call(messagesManager, peerId, mid);
+          if (isObj(message)) collected.push(message);
+        } catch {
+          /* a single unresolved mid must not abort the poll */
+        }
+      }
+    }
+    return collected;
+  };
+
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    let recent: Record<string, unknown>[];
+    try {
+      recent = await readRecent(10);
+    } catch {
+      recent = [];
+    }
+    for (const raw of recent) {
+      const mid = Number(raw.mid);
+      if (!Number.isFinite(mid)) continue;
+      if (baselineMid !== null ? mid <= baselineMid : Number(raw.date) < sentAt) continue;
+      const out = (isObj(raw.pFlags) && raw.pFlags.out === true) || raw.out === true;
+      if (!out) continue;
+      const body = typeof raw.message === 'string' ? raw.message : '';
+      if (body !== text && !body.includes(probe)) continue;
+      return { ok: true, mid };
+    }
+    await sleep(250);
+  }
+  return { ok: true, mid: null };
+}
+
+/**
+ * 轮询机器人对 `/start <token>` 的回复：发送前最高 mid 之上的第一条 incoming。
+ *
+ * 证据（report R1）：一条 `/start` 对应一条回复（mid 2474，`messageMediaDocument`）；
+ * 门槛消息同样是「一条新消息」。翻页是原地编辑，所以另外认「baseline mid 的文本变了」。
+ * 返回的消息可能没有 media（门槛/异常文案），由服务层决定 409 的具体码。
+ */
+export async function awaitPeerNewMessageInPage(arg: PeerReplyArg): Promise<PeerReplyPageResult> {
+  const isObj = (value: unknown): value is Record<string, unknown> =>
+    typeof value === 'object' && value !== null;
+  const fail = (code: PageFailureCode, reason: string): PageFailure => ({ ok: false, code, reason });
+  const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+  const w = window as unknown as {
+    appImManager?: { managers?: Record<string, unknown> };
+  };
+  const managers = w.appImManager?.managers;
+  if (!isObj(managers)) {
+    return fail('no_capability', '页面管理器 appImManager.managers 尚未就绪，无法读取会话');
+  }
+  const messagesManager = isObj(managers.appMessagesManager)
+    ? managers.appMessagesManager
+    : undefined;
+  if (!messagesManager || typeof messagesManager.getHistory !== 'function') {
+    return fail('no_capability', '页面管理器缺少 appMessagesManager.getHistory，无法读取会话');
+  }
+  const peerId = Number(arg.peerId);
+  if (!Number.isFinite(peerId) || peerId === 0) {
+    return fail('no_capability', `无效的 peerId：${arg.peerId}`);
+  }
+  const baselineMid = typeof arg.baselineMid === 'number' ? arg.baselineMid : null;
+  const baselineText = typeof arg.baselineText === 'string' ? arg.baselineText : null;
+  const timeoutMs = Math.max(500, Number(arg.timeoutMs) || 20000);
+
+  const mapMessage = (raw: Record<string, unknown>): PeerMessageRow | null => {
+    const mid = Number(raw.mid);
+    if (!Number.isFinite(mid)) return null;
+    const entities: PeerEntityRow[] = [];
+    if (Array.isArray(raw.entities)) {
+      for (const entity of raw.entities) {
+        if (!isObj(entity)) continue;
+        const offset = Number(entity.offset);
+        const length = Number(entity.length);
+        if (!Number.isFinite(offset) || !Number.isFinite(length)) continue;
+        entities.push({
+          kind: typeof entity._ === 'string' ? entity._ : 'unknown',
+          offset: Math.trunc(offset),
+          length: Math.trunc(length),
+          url: typeof entity.url === 'string' ? entity.url : null,
+        });
+      }
+    }
+    const buttons: PeerButtonRow[] = [];
+    const markup = isObj(raw.replyInlineMarkup)
+      ? raw.replyInlineMarkup
+      : isObj(raw.replyMarkup)
+        ? raw.replyMarkup
+        : null;
+    if (markup && Array.isArray(markup.rows)) {
+      for (const row of markup.rows) {
+        if (!isObj(row)) continue;
+        const list = Array.isArray(row.buttons) ? row.buttons : [];
+        for (const button of list) {
+          if (!isObj(button)) continue;
+          const label =
+            typeof button.text === 'string'
+              ? button.text
+              : typeof button.buttonText === 'string'
+                ? button.buttonText
+                : '';
+          let data: string | null = null;
+          const rawData = button.data;
+          if (typeof rawData === 'string') {
+            data = rawData;
+          } else if (rawData instanceof Uint8Array) {
+            let binary = '';
+            for (let index = 0; index < rawData.length && index < 64; index += 1) {
+              binary += String.fromCharCode(rawData[index] as number);
+            }
+            data = binary;
+          } else if (isObj(rawData) && typeof rawData.bytes === 'string') {
+            data = rawData.bytes;
+          }
+          buttons.push({
+            text: label.trim(),
+            type: typeof button._ === 'string' ? button._ : 'unknown',
+            url: typeof button.url === 'string' ? button.url : null,
+            data,
+          });
+        }
+      }
+    }
+    let media: PeerMediaRow | null = null;
+    const mediaObject = isObj(raw.media) ? raw.media : null;
+    const document = mediaObject && isObj(mediaObject.document) ? mediaObject.document : null;
+    if (document) {
+      const attributes = Array.isArray(document.attributes) ? document.attributes : [];
+      let fileName = '';
+      for (const attribute of attributes) {
+        if (
+          isObj(attribute) &&
+          attribute._ === 'documentAttributeFilename' &&
+          typeof attribute.file_name === 'string'
+        ) {
+          fileName = attribute.file_name;
+        }
+      }
+      const documentId = String(document.id ?? mid);
+      if (!fileName) fileName = `telegram-${documentId}`;
+      media = {
+        documentId,
+        fileName,
+        mimeType: typeof document.mime_type === 'string' ? document.mime_type : null,
+        sizeBytes:
+          typeof document.size === 'number' && Number.isFinite(document.size) ? document.size : null,
+      };
+    }
+    return {
+      mid,
+      date: typeof raw.date === 'number' ? raw.date : 0,
+      out: (isObj(raw.pFlags) && raw.pFlags.out === true) || raw.out === true,
+      text: typeof raw.message === 'string' ? raw.message : '',
+      entities,
+      buttons,
+      media,
+    };
+  };
+
+  const getMessageByPeer =
+    typeof messagesManager.getMessageByPeer === 'function'
+      ? (messagesManager.getMessageByPeer as unknown as (
+          peerIdValue: number,
+          mid: number,
+        ) => unknown)
+      : undefined;
+  const getHistory = messagesManager.getHistory as unknown as (
+    options: Record<string, unknown>,
+  ) => unknown;
+  const readRecent = async (limit: number): Promise<Record<string, unknown>[]> => {
+    const result = await getHistory.call(messagesManager, { peerId, limit, offsetId: 0 });
+    if (!isObj(result)) return [];
+    const collected: Record<string, unknown>[] = [];
+    for (const raw of Array.isArray(result.messages) ? result.messages : []) {
+      if (isObj(raw)) collected.push(raw);
+    }
+    if (collected.length === 0 && Array.isArray(result.history) && getMessageByPeer) {
+      for (const entry of result.history) {
+        const rawEntry = String(entry);
+        const tail = rawEntry.includes('_') ? (rawEntry.split('_').pop() ?? '') : rawEntry;
+        const mid = Number(tail);
+        if (!Number.isFinite(mid)) continue;
+        try {
+          const message = await getMessageByPeer.call(messagesManager, peerId, mid);
+          if (isObj(message)) collected.push(message);
+        } catch {
+          /* ignore a single unresolved mid */
+        }
+      }
+    }
+    return collected;
+  };
+
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    let recent: Record<string, unknown>[];
+    try {
+      recent = await readRecent(10);
+    } catch {
+      recent = [];
+    }
+    const fresh: PeerMessageRow[] = [];
+    for (const raw of recent) {
+      const mapped = mapMessage(raw);
+      if (!mapped || mapped.out) continue;
+      if (baselineMid !== null && mapped.mid <= baselineMid) continue;
+      fresh.push(mapped);
+    }
+    if (fresh.length > 0) {
+      fresh.sort((left, right) => left.mid - right.mid);
+      return { ok: true, message: fresh[0]! };
+    }
+    if (baselineMid !== null && baselineText !== null) {
+      for (const raw of recent) {
+        const mapped = mapMessage(raw);
+        if (!mapped || mapped.out) continue;
+        if (mapped.mid !== baselineMid) continue;
+        if (mapped.text.trim() === '' || mapped.text === baselineText) continue;
+        return { ok: true, message: mapped };
+      }
+    }
+    await sleep(500);
+  }
+  return { ok: true, message: null };
+}
