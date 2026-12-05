@@ -2421,3 +2421,54 @@ npm run build:web
   `scripts/e2e-controlled.mjs` 未加 watchdog 段（计划中为可选）。
 - 相邻异常可能产生多条 fingerprint，由单活跃任务、180 分钟全局冷却、每日 2 条上限兜底；
   一期不做跨 fingerprint 合并。
+
+#### 2026-12-05 追加修复：对账遇 adapter 离线不再消耗当日额度、不再建代码任务
+
+现象（生产库 `data/app.db` 只读核对）：
+
+- `reconcile_runs` #38（`2026-12-04T03:04:56Z`）、#39（`2026-12-05T03:04:57Z`）都是
+  `status='failed'`、`errors=1`、`error_message='Telegram 尚未授权（error），对账跳过'`；
+  此前 #34–#37 均为 `completed`。也就是说，只剩「当日唯一一次对账额度」被 adapter 离线吃掉，
+  且每天重复。
+- 值守据此建了 `ops_incidents#1`（`business.reconcile_failed`，`escalated`，`dev_job_id=10`，
+  dev job `[值守] 对账任务失败` 终态 `failed`）：一次登录失效被误升级成「改代码」任务。
+
+根因：`maybeRunDailyReconcile` 把「adapter 非 ready」当作普通异常走 `catch → status='failed'`，
+而旧的每日 guard 只认「任何已结束的运行」；同时 `business.reconcile_failed` 规则不看
+`error_message`，任何 recent failed 都产 P0 finding + 自动建 job。
+
+修复：
+
+- `services/reconcile.ts`：新增 `RECONCILE_DEFERRED_RETRY_MS = 30 * 60_000`；adapter `status()`
+  抛错或 `state !== 'ready'` 时写 `status='deferred'`、`errors=0`、`error_message` 说明原因并
+  `recordEvent`（category `reconcile`，含「延后」「30 分钟后重试」），返回
+  `{ skipped: true, reason: 'adapter_offline' }`；每日 guard 只认 `completed/failed`，
+  `deferred` 另走 30 分钟节流（`force` 跳过）；`DailyReconcileOptions.adapter` 可注入 adapter。
+  真正的代码/DB 错误仍走 `catch → failed`。
+- `services/watchdog/rules.ts`：`business.reconcile_failed` 在 `trigger='failed'` 且
+  `error_message` 命中 `尚未授权|adapter_offline|浏览器会话已关闭|页面已崩溃|ERR_CONNECTION|web.telegram.org`
+  时不产 finding（实时离线由 `network.telegram_error` 负责）；`running` 卡住与
+  `database is locked` 这类真错误仍是 P0 + `autoFixable=true`。
+
+验证（隔离 worktree `/tmp/reconcile-offline-verify` @ `63ae76b` + 6 个改动文件）：
+
+```bash
+node --test --test-concurrency=1 \
+  server/test/32-missing-episode-governance.test.ts server/test/100-watchdog-rules.test.ts
+node --test --test-concurrency=1 \
+  server/test/06-recovery.test.ts server/test/07-storage.test.ts \
+  server/test/31-storage-free-bytes.test.ts server/test/33-json-compression.test.ts \
+  server/test/101-watchdog-store.test.ts server/test/102-watchdog-tick.test.ts server/test/103-watchdog-route.test.ts
+npx tsc -p tsconfig.json --noEmit
+```
+
+结果：
+
+- `32` + `100`：**tests 38 / pass 38 / fail 0**。新增用例覆盖：首次离线 → `deferred`/`errors=0`/
+  `error_message` 含「尚未授权」/事件含「延后」；10 分钟后仍 `adapter_offline` 且 `reconcile_runs`
+  不新增行（节流）；31 分钟后新增一条 `deferred`（而不是 `failed`）。
+- 关联回归（`06/07/31-storage/33-json/101/102/103-watchdog-*`）：**tests 69 / pass 69 / fail 0**。
+- `tsc --noEmit` exit 0。
+- 证据：`artifacts/implementation/ops-watchdog/reconcile-offline/`（`tests-32-100.log`、
+  `tests-module-regression.log`、`tsc.log`、`patch.diff`）。
+- 部署后待观察：`ops_incidents#1` 不再被新 finding 刷新，连续 3 次未见 + 15 分钟窗口后自愈。

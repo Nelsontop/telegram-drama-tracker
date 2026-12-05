@@ -504,6 +504,11 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 /** Package 1: bounded lookback for the daily source-vs-media reconciliation. */
 export const DEFAULT_RECONCILE_LOOKBACK_DAYS = 7;
 export const DEFAULT_RECONCILE_MAX_PAGES = 20;
+/**
+ * Telegram 离线 / 未授权时对账的退避窗口：写 `deferred` 后 30 分钟内不再尝试，
+ * 避免把当天唯一一次对账机会消耗在基础设施故障上（adapter 恢复后正常完成）。
+ */
+export const RECONCILE_DEFERRED_RETRY_MS = 30 * 60_000;
 /** Package 1: waiting_network / waiting_auth tasks older than this go manual. */
 export const WAITING_TASK_MANUAL_AFTER_MS = 3 * DAY_MS;
 
@@ -519,8 +524,10 @@ export interface DailyReconcileOptions {
   now?: Date;
   lookbackDays?: number;
   maxPages?: number;
-  /** Used by tests / operators; bypasses the once-per-day and age guards. */
+  /** Used by tests / operators; bypasses the once-per-day, deferred and age guards. */
   force?: boolean;
+  /** 覆盖 runtime adapter（测试注入离线/未授权状态用）；缺省取 `getAdapter()`。 */
+  adapter?: WebAdapter;
 }
 
 export interface DailyReconcileSummary {
@@ -565,17 +572,31 @@ export async function maybeRunDailyReconcile(
     if (!earliest?.created_at) return { ...empty, reason: 'no_enabled_subscription' };
     const age = now.getTime() - Date.parse(earliest.created_at);
     if (!Number.isFinite(age) || age < DAY_MS) return { ...empty, reason: 'subscription_too_new' };
-    // Any finished attempt (successful or not) counts as today's run: a broken
-    // adapter must not be hammered on every worker tick.
+    // Only a finished *scan* counts as today's run: a `deferred` row means the
+    // adapter was offline / unauthorized, which must not burn the single daily
+    // slot — it retries after RECONCILE_DEFERRED_RETRY_MS instead.
     const last = get<{ finished_at: string }>(
       `SELECT finished_at FROM reconcile_runs
-        WHERE finished_at IS NOT NULL
+        WHERE finished_at IS NOT NULL AND status IN ('completed', 'failed')
         ORDER BY finished_at DESC LIMIT 1`,
     );
     if (last?.finished_at) {
       const sinceLast = now.getTime() - Date.parse(last.finished_at);
       if (Number.isFinite(sinceLast) && sinceLast < DAY_MS) {
         return { ...empty, reason: 'already_ran_today' };
+      }
+    }
+    // Deferred backoff: a turn that only observed "adapter not ready" retries
+    // after 30 minutes instead of burning the day.
+    const lastDeferred = get<{ finished_at: string }>(
+      `SELECT finished_at FROM reconcile_runs
+        WHERE status = 'deferred' AND finished_at IS NOT NULL
+        ORDER BY finished_at DESC LIMIT 1`,
+    );
+    if (lastDeferred?.finished_at) {
+      const since = now.getTime() - Date.parse(lastDeferred.finished_at);
+      if (Number.isFinite(since) && since < RECONCILE_DEFERRED_RETRY_MS) {
+        return { ...empty, reason: 'adapter_offline' };
       }
     }
   }
@@ -607,10 +628,46 @@ export async function maybeRunDailyReconcile(
   };
 
   try {
-    const adapter = getAdapter();
-    const status = await adapter.status();
+    const adapter = options.adapter ?? getAdapter();
+    // Infrastructure failures (adapter offline / unauthorized) are not code
+    // bugs and must not consume the daily slot: they write `deferred` and retry
+    // in 30 minutes, which also keeps the watchdog from filing a dev job.
+    let status: Awaited<ReturnType<WebAdapter['status']>>;
+    try {
+      status = await adapter.status();
+    } catch (error) {
+      const message = `Telegram 状态读取失败：${(error as Error).message}`;
+      run(
+        `UPDATE reconcile_runs
+            SET finished_at = ?, status = 'deferred', errors = 0, error_message = ?
+          WHERE id = ?`,
+        now.toISOString(),
+        message,
+        runId,
+      );
+      recordEvent({
+        severity: 'warning',
+        category: 'reconcile',
+        message: `每日对账延后：${message}；${RECONCILE_DEFERRED_RETRY_MS / 60_000} 分钟后重试`,
+      });
+      return { ...summary, skipped: true, reason: 'adapter_offline' };
+    }
     if (status.state !== 'ready') {
-      throw new Error(`Telegram 尚未授权（${status.state}），对账跳过`);
+      const message = `Telegram 尚未授权（${status.state}），对账延后`;
+      run(
+        `UPDATE reconcile_runs
+            SET finished_at = ?, status = 'deferred', errors = 0, error_message = ?
+          WHERE id = ?`,
+        now.toISOString(),
+        message,
+        runId,
+      );
+      recordEvent({
+        severity: 'warning',
+        category: 'reconcile',
+        message: `每日对账延后：${message}；${RECONCILE_DEFERRED_RETRY_MS / 60_000} 分钟后重试`,
+      });
+      return { ...summary, skipped: true, reason: 'adapter_offline' };
     }
     const sources = all<{ id: number; channel_key: string }>(
       `SELECT DISTINCT s.id, s.channel_key

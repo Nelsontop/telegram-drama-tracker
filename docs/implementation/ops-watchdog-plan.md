@@ -102,6 +102,7 @@ CREATE INDEX IF NOT EXISTS idx_ops_incident_events ON ops_incident_events(incide
 - `queue.retry_overdue` 还并入「`waiting_network` 超过 30 分钟且 ≥3 条」。
 - `business.alert_backlog` 的 P1 退避逾期阈值为 3 条。
 - `business.qq_final_reply_stuck` 仅在 `qqBotEnabled=true` 时评估。
+- `business.reconcile_failed`：`error_message` 含「尚未授权 / adapter_offline / 浏览器会话已关闭」时只由 `network.telegram_error` 处理，不建代码任务；对账在 adapter 非 ready 时写 `deferred` 并 30 分钟后重试，不消耗当日额度（`RECONCILE_DEFERRED_RETRY_MS`）。
 - `download.retry_storm` 窗口是「任务最近 30 分钟内有更新」，不是重试次数的窗口增量；文案必须写“累计”。
 - 无真实 error_code 的 `download.failure_spike:unknown` 只是聚合兜底，不可自动修复。
 

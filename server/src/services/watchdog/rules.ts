@@ -156,6 +156,18 @@ const ACTIVE_TASK_STATES: readonly string[] = ['archiving', 'downloading', 'veri
 /** P1 告警逾期条数下限（阈值表里没有单独字段，按计划固定 3）。 */
 const P1_OVERDUE_MIN = 3;
 
+/**
+ * 对账的「基础设施 / 授权」类失败文本（adapter 离线、会话关闭、页面崩溃）。
+ *
+ * 这类失败不是代码缺陷：实时 Telegram 离线由 `network.telegram_error` 规则负责，
+ * 对账自身会在 adapter 非 ready 时写 `deferred` 并 30 分钟后重试。因此
+ * `business.reconcile_failed` 命中这段文本时**不产 finding**，也就不会自动建
+ * dev job —— 否则一次登录失效就会把「重新授权」误升级成代码修复任务，且 adapter
+ * 恢复后历史失败仍会继续触发建单。
+ */
+const RECONCILE_OFFLINE_ERROR =
+  /尚未授权|adapter_offline|浏览器会话已关闭|页面已崩溃|ERR_CONNECTION|web\.telegram\.org/i;
+
 /* ------------------------------------------------------- 快照数据形状 */
 
 export interface TaskLite {
@@ -1161,7 +1173,11 @@ export function evaluateRules(
           trigger = 'running';
         }
       }
-      if (trigger) {
+      // `failed` 只有「真代码/DB 错误」才算代码任务候选；离线/未授权类失败
+      // 交给 `network.telegram_error`（实时）与 reconcile 自身 deferred 重试。
+      const infraFailure =
+        trigger === 'failed' && RECONCILE_OFFLINE_ERROR.test(reconcile.errorMessage ?? '');
+      if (trigger && !infraFailure) {
         const errorHint = sanitizeWatchdogText(reconcile.errorMessage, 200);
         const detail =
           trigger === 'failed'

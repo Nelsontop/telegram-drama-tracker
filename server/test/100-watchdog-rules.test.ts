@@ -673,6 +673,47 @@ test('100 规则 10：reconcile failed 24h 内触发，超窗静默；running �
   assert.equal(failed[0]?.evidence.status, 'failed');
   assert.equal(failed[0]?.evidence.errors, 3);
 
+  // 基础设施/授权类失败（离线、未授权、会话关闭）不产 finding：
+  // 实时离线由 network.telegram_error 负责，且这些历史失败在 adapter 恢复后
+  // 不应再被自动升级成代码修复任务。
+  for (const errorMessage of ['Telegram 尚未授权（error），对账跳过', 'adapter_offline']) {
+    const infra = evaluateRules(
+      snap({
+        reconcile: {
+          status: 'failed',
+          startedAt: iso(-70 * MIN),
+          finishedAt: iso(-65 * MIN),
+          errors: 0,
+          errorMessage,
+        },
+        telegram: null,
+      }),
+    );
+    assert.equal(
+      infra.some((finding) => finding.fingerprint === 'business.reconcile_failed'),
+      false,
+      `${errorMessage} 必须只由 network.telegram_error 处理`,
+    );
+  }
+
+  // 真正的代码/DB 错误仍然产 P0 且可自动修复。
+  const dbError = evaluateRules(
+    snap({
+      reconcile: {
+        status: 'failed',
+        startedAt: iso(-70 * MIN),
+        finishedAt: iso(-65 * MIN),
+        errors: 1,
+        errorMessage: 'database is locked',
+      },
+      telegram: null,
+    }),
+  );
+  const dbFinding = dbError.find((finding) => finding.fingerprint === 'business.reconcile_failed');
+  assert.ok(dbFinding, 'database is locked 仍是代码类失败');
+  assert.equal(dbFinding.severity, 'P0');
+  assert.equal(dbFinding.autoFixable, true);
+
   const tooOld = evaluateRules(
     snap({
       reconcile: {

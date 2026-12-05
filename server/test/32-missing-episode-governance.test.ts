@@ -6,6 +6,7 @@ import { getDb } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
 import { replaceSubscriptionKeywords } from '../src/services/catalog.ts';
 import { updateSettings } from '../src/services/settings.ts';
+import type { WebAdapter } from '../src/adapters/types.ts';
 import {
   maybeRunDailyReconcile,
   promoteWaitingTasks,
@@ -620,6 +621,70 @@ test('包一: 每日对账默认每日只跑一次，新装订阅首日跳过', 
     const again = await maybeRunDailyReconcile({ now: new Date(now.getTime() + 3600_000) });
     assert.equal(again.skipped, true);
     assert.equal(again.reason, 'already_ran_today');
+  } finally {
+    await scene.close();
+  }
+});
+
+test('包一: adapter 离线时每日对账写 deferred、不消耗当日额度，30 分钟后重试', async () => {
+  const scene = await createScene([episodeMessage('off1', '离线剧', 1)]);
+  try {
+    scene.addDrama({ title: '离线剧', totalEpisodes: 1 });
+    const now = new Date('2026-12-05T12:00:00.000Z');
+    getDb()
+      .prepare('UPDATE subscriptions SET created_at = ?')
+      .run(new Date(now.getTime() - 2 * 24 * 3600_000).toISOString());
+
+    const offline = {
+      status: async () => ({
+        state: 'error',
+        mode: 'mock',
+        accountLabel: null,
+        accountId: null,
+        lastError: '浏览器会话已关闭',
+        lastStateAt: new Date().toISOString(),
+        buildFingerprint: null,
+        capabilities: { qrLogin: true, scan: true, download: true, linkProbe: true },
+      }),
+      scan: async () => {
+        throw new Error('should not scan');
+      },
+    } as unknown as WebAdapter;
+
+    const runs = () => count('SELECT COUNT(*) AS n FROM reconcile_runs');
+    const latest = () =>
+      row<{ status: string; errors: number; error_message: string | null }>(
+        'SELECT status, errors, error_message FROM reconcile_runs ORDER BY id DESC LIMIT 1',
+      );
+
+    const first = await maybeRunDailyReconcile({ now, adapter: offline });
+    assert.equal(first.reason, 'adapter_offline');
+    assert.equal(first.skipped, true);
+    assert.equal(first.errors, 0, '基础设施失败不算错误，也不消耗当日额度');
+    assert.equal(first.tasksCreated, 0);
+    const firstRow = latest();
+    assert.equal(firstRow?.status, 'deferred');
+    assert.equal(firstRow?.errors, 0);
+    assert.match(firstRow?.error_message ?? '', /尚未授权/);
+    const deferredEvents = eventRows('reconcile').filter((event) => event.message.includes('延后'));
+    assert.equal(deferredEvents.length, 1);
+    const baseline = runs();
+    assert.equal(baseline, 1);
+
+    // 10 分钟后：仍在 30 分钟退避窗口内，不写新行（不重复打 adapter）。
+    const again = await maybeRunDailyReconcile({ now: new Date(now.getTime() + 10 * 60_000), adapter: offline });
+    assert.equal(again.reason, 'adapter_offline');
+    assert.equal(again.skipped, true);
+    assert.equal(runs(), baseline, '节流窗口内不新增 reconcile_runs 行');
+
+    // 31 分钟后：窗口已过，重新尝试一次 → 又写一条 deferred（而不是 failed）。
+    const retried = await maybeRunDailyReconcile({
+      now: new Date(now.getTime() + 31 * 60_000),
+      adapter: offline,
+    });
+    assert.equal(retried.reason, 'adapter_offline');
+    assert.equal(runs(), baseline + 1);
+    assert.equal(latest()?.status, 'deferred');
   } finally {
     await scene.close();
   }
