@@ -21,6 +21,7 @@ import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { test } from 'node:test';
+import { readFileSync } from 'node:fs';
 import { getDb } from '../src/db/index.ts';
 import { AppError } from '../src/lib/errors.ts';
 import { nowIso } from '../src/lib/util.ts';
@@ -31,6 +32,7 @@ import {
 } from '../src/services/bot-query.ts';
 import { resetActiveMessageStateForTests } from '../src/services/qq/active-message.ts';
 import {
+  ambiguousHint,
   botFallbackDownload,
   resetBotFallbackCooldownForTests,
   type BotFallbackDeps,
@@ -40,6 +42,7 @@ import {
   BOT_FALLBACK_QUEUE_MAX_PENDING_PER_GROUP,
   BOT_FALLBACK_QUEUE_RETRY_BACKOFF_MS,
   BOT_FALLBACK_QUEUE_TTL_MS,
+  ambiguousText,
   botFallbackQueueStats,
   enqueueBotFallbackRequest,
   processBotFallbackQueue,
@@ -1003,6 +1006,82 @@ test('worker：排队 pump 抛错只记 incident，tick 不失败也不产生未
   } finally {
     process.off('unhandledRejection', onUnhandled);
     resetDownloadWorkerDepsForTests();
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* 7) 近失配文案：与频道侧同一条规则（ADR-0008）                        */
+/* ------------------------------------------------------------------ */
+
+test('近失配文案：规则只在 bot-fallback 里，排队侧与频道侧打印同一句', async () => {
+  // The queue prefix + the shared clause.
+  assert.equal(
+    ambiguousText('黑手党', ['黑手党时代']),
+    '排队任务完成：《黑手党》机器人里有相近结果（黑手党时代），请回复更完整的片名。',
+  );
+  assert.equal(
+    ambiguousText('黑手党', ['黑手党时代', '黑手党家族']),
+    '排队任务完成：《黑手党》机器人里有多个相近结果（黑手党时代 / 黑手党家族），请回复更完整的片名。',
+  );
+  assert.ok(
+    ambiguousText('黑手党', ['黑手党时代']).endsWith(ambiguousHint(['黑手党时代'])),
+    'the queue must reuse the shared clause verbatim',
+  );
+  assert.ok(
+    ambiguousText('黑手党', ['黑手党时代', '黑手党家族']).endsWith(
+      ambiguousHint(['黑手党时代', '黑手党家族']),
+    ),
+  );
+  assert.equal(ambiguousHint([]), '有相近结果，请回复更完整的片名。');
+
+  // Cross-surface: the channel ladder prints the same sentence behind its own
+  // prefix, driven end to end through `executeWatchPlan` (a fresh `想看 X` plan
+  // whose bot lookup answers `ambiguous`).
+  const plan = await planWatch({
+    title: '黑手党',
+    allowBotFallback: true,
+    settings: {
+      qqDefaultSourceId: null,
+      qqDefaultQuality: '2160p',
+      schedulerIntervalSeconds: 3600,
+      timezone: 'Asia/Shanghai',
+    },
+    deps: { bind: async () => bindResult({ status: 'no_match' }) },
+  });
+  assert.equal(plan.kind, 'no_match');
+  const patches: WatchCommandPatch[] = [];
+  const outcome = await executeWatchPlan(
+    {
+      commandId: 1,
+      settings: {
+        qqDefaultSourceId: null,
+        qqDefaultQuality: '2160p',
+        schedulerIntervalSeconds: 3600,
+        timezone: 'Asia/Shanghai',
+      },
+      updateCommand: (patch) => patches.push(patch),
+      deps: {
+        botFallback: async () => ({ kind: 'ambiguous', titles: ['黑手党时代'] }),
+      },
+    },
+    plan,
+  );
+  assert.equal(outcome.kind, 'no_match');
+  if (outcome.kind !== 'no_match') return;
+  assert.ok(
+    outcome.reply[outcome.reply.length - 1]?.endsWith(ambiguousHint(['黑手党时代'])),
+    'the channel ladder must print the same clause',
+  );
+  assert.match(outcome.reply[outcome.reply.length - 1] ?? '', /^机器人里/);
+
+  // Only the owner may spell the rule out: the closing request exists once.
+  for (const file of ['watch-plan.ts', 'bot-fallback-queue.ts']) {
+    const source = readFileSync(new URL(`../src/services/qq/${file}`, import.meta.url), 'utf8');
+    assert.equal(
+      source.includes('请回复更完整的片名'),
+      false,
+      `${file} must use bot-fallback.ambiguousHint instead of restating the rule`,
+    );
   }
 });
 

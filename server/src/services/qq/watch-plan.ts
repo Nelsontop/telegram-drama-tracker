@@ -14,12 +14,21 @@
  *    messages, no 4K rescan because the quality filter was never applied).
  *  - `sourceChoicePlan(dramaId, title, bind)` builds the subscribe plan of an
  *    explicit `选 N` source choice (never rewrites `media_type`).
- *  - `executeWatchPlan(ctx, plan)` is the only writer for every kind: creating
- *    the drama (new title only), the media-type re-bind, the inferred media-type
- *    backfill, the subscription, the pending size question together with its
- *    command state (one transaction), the seed messages, the rescan-on-empty-4K
- *    fallback, the resume ladder (enable → optional search seed → scan → retry)
- *    and the command bookkeeping.
+ *  - `executeWatchPlan(ctx, plan)` is the only writer for every kind, and it is
+ *    three layers instead of one 700-line procedure (S4):
+ *      1. **facts** — `WatchFactsReader` (`readWatchFacts`) takes one snapshot
+ *         (`mediaType` / `varietyFormat` / `coverage` / `archivedCount` /
+ *         `latestTask` / `candidateStats`) plus three cheap scalars. No decision
+ *         reads state anywhere else.
+ *      2. **decision** — `decideWatchStep(facts, phase)` is pure: the resume
+ *         ladder (all eight conclusions), the 4K downgrade, the media-type
+ *         backfill and the metadata re-bind. Its discriminated union is the only
+ *         thing the writer is allowed to branch on.
+ *      3. **writer** — `WatchWriter` (create the drama, persist aliases, backfill
+ *         the media type, save the subscription, seed, drop judged candidates,
+ *         request a scan) plus `bind` / `scan` / `retryTask` / `botFallback` /
+ *         `composeReply`. Seven seams instead of the 24 the old
+ *         `WatchExecuteDeps` + `ResolvedExecuteDeps` restated twice.
  *
  * The execution result is a `WatchOutcome`: one branch per decision, each
  * carrying only its own data (`subscribed` / `asked_size` / `no_match` with a
@@ -28,10 +37,10 @@
  * instead of the caller guessing from a nullable drama id.
  *
  * The resume outcome (`already_done` / `catching_up` / `started` / `active` /
- * `retried` / `retry_failed` / `no_candidate` / `scan_failed`) is decided here
- * as well. It depends on the scan — which is a write — so it is decided during
- * execution and reported on `WatchOutcome.action`; callers no longer re-derive
- * it from coverage/task rows.
+ * `retried` / `retry_failed` / `no_candidate` / `scan_failed`) is decided by the
+ * pure ladder as well. It depends on the scan — which is a write — so the ladder
+ * is asked during execution and reported on `WatchOutcome.action`; callers no
+ * longer re-derive it from coverage/task rows.
  *
  * Reply text is byte-identical to the pre-refactor flow: the builders moved
  * here unchanged.
@@ -87,7 +96,11 @@ import {
   type SizeAcceptArgs,
 } from './pending.ts';
 import { createDramaForTitle, getDramaById, normalizeDramaTitle } from './resolve.ts';
-import { botFallbackDownload, type BotFallbackOutcome } from './bot-fallback.ts';
+import {
+  ambiguousHint,
+  botFallbackDownload,
+  type BotFallbackOutcome,
+} from './bot-fallback.ts';
 
 export type DramaMediaType = 'tv' | 'variety' | 'movie' | 'unknown';
 
@@ -576,13 +589,13 @@ function buildBotStartedLine(
 }
 
 /**
- * Ambiguity line. R3 之后 `ambiguous` 也可能只有一个候选（近失配：包含成立但没过
- * 确定性命据），所以「多个」只在真有多个标题时说；单条用「有相近结果（X）」。
+ * Ambiguity line. The clause itself (and the "多个 only when there really are
+ * several" rule after R3) lives in `bot-fallback.ambiguousHint` — the queued
+ * re-check prints the same sentence behind its own prefix. This function owns
+ * only the channel-side prefix.
  */
 function buildAmbiguousLine(titles: readonly string[]): string {
-  const head = titles.length > 1 ? '机器人里有多个相近结果' : '机器人里有相近结果';
-  if (titles.length === 0) return `${head}，请回复更完整的片名。`;
-  return `${head}（${titles.join(' / ')}），请回复更完整的片名。`;
+  return `机器人里${ambiguousHint(titles)}`;
 }
 
 /**
@@ -628,14 +641,14 @@ function buildBotFallbackNote(title: string, outcome: BotFallbackOutcome | null)
  */
 async function runBotFallback(
   ctx: WatchExecutionContext,
-  deps: ResolvedExecuteDeps,
+  exec: WatchExecution,
   plan: Extract<WatchPlan, { kind: 'no_match' | 'no_sources' }>,
 ): Promise<BotFallbackOutcome | null> {
   if (plan.allowBotFallback !== true) return null;
   if (ctx.settings.qqWatchBotFallbackEnabled === false) return null;
   const groupOpenId = ctx.groupOpenId ?? ctx.replyContext?.groupOpenId;
   try {
-    return await deps.botFallback({
+    return await exec.botFallback({
       title: plan.title,
       ...(groupOpenId === undefined ? {} : { groupOpenId }),
     });
@@ -1038,35 +1051,29 @@ export interface WatchReplyComposition {
   source: 'llm' | 'template';
 }
 
+/**
+ * The replaceable side effects of one execution. Everything here is a *write* or
+ * an external call; every read goes through `WatchFactsReader` instead.
+ *
+ * Seven seams, down from the former 24 injection holes (`WatchExecuteDeps` +
+ * `ResolvedExecuteDeps` twice restated the same 24 readers/writers, and 22 of
+ * the 24 tests had to hand-write 10–14 of them). The read holes are gone because
+ * they are no longer decisions: `readWatchFacts` takes one snapshot and
+ * `decideWatchStep` answers from it.
+ */
 export interface WatchExecuteDeps {
-  bind?: (input: BindInput) => Promise<BindResult>;
-  /** One explicit source (resume search seed / source choice). */
-  bindSource?: (input: BindInput, sourceId: number) => Promise<BindResult>;
-  getDrama?: (dramaId: number) => DramaDTO;
-  createDrama?: (title: string) => DramaDTO;
-  refreshMetadata?: (dramaId: number) => Promise<void>;
-  readMediaType?: (dramaId: number) => DramaMediaType;
-  backfillMediaType?: (
-    dramaId: number,
-    inferred: 'tv' | 'variety' | 'movie',
-    bind: BindResult,
-  ) => boolean;
-  persistAliases?: (drama: DramaDTO, bind: BindResult) => DramaDTO;
-  saveSubscription?: (dramaId: number, input: SubscriptionInput) => WatchSubscription;
-  seedBackfill?: (subscriptionId: number, cursor: string | null) => void;
-  /** Re-ingests an accepted size question's discovery messages. */
-  seedDiscovered?: (subscriptionId: number, messages: WebMessage[]) => void;
+  /**
+   * Read-only facts. Replaced wholesale by unit tests (no DB, no clock):
+   * `drama` / `mediaType` are the cheap pre-write probes, `snapshot` is the one
+   * read a post-scan decision needs.
+   */
+  facts?: Partial<WatchFactsReader>;
+  /** Discovery: one bind, optionally pinned to an explicit source (`选 N`). */
+  bind?: (input: BindInput, sourceId?: number) => Promise<BindResult>;
+  /** One scan of one subscription. */
   scan?: ScanRunner;
-  candidateStats?: (subscriptionId: number) => { matched: number; needsReview: number };
-  requestScan?: (subscriptionId: number) => void;
-  countArchived?: (dramaId: number) => number;
-  varietyFormat?: (dramaId: number) => 'episode' | 'date' | null;
-  coverage?: (dramaId: number) => WatchCoverage;
-  deleteCandidates?: (subscriptionId: number) => void;
-  minDownloadSize?: () => number;
-  /** Pages the first-creation catch-up still has to read (resume ladder). */
-  initialCatchupRemaining?: (subscriptionId: number) => number;
-  latestTask?: (dramaId: number) => DramaTaskSummary | null;
+  /** Subscription / drama writes (see `WatchWriter`). */
+  writer?: Partial<WatchWriter>;
   /** Re-uses a failed/cancelled task (budgets reset). */
   retryTask?: (taskId: number) => { ok: boolean };
   /**
@@ -1158,32 +1165,273 @@ export type WatchOutcome =
       reply: string[];
     };
 
-interface ResolvedExecuteDeps {
-  bind: (input: BindInput) => Promise<BindResult>;
-  bindSource: (input: BindInput, sourceId: number) => Promise<BindResult>;
-  getDrama: (dramaId: number) => DramaDTO;
-  createDrama: (title: string) => DramaDTO;
-  refreshMetadata: (dramaId: number) => Promise<void>;
-  readMediaType: (dramaId: number) => DramaMediaType;
-  backfillMediaType: (
+/* ------------------------------------------------------------------ facts */
+
+/**
+ * Read-only facts about one drama, read in one place.
+ *
+ * The former execution asked `deps` for eight separate readers
+ * (`readMediaType` / `coverage` / `countArchived` / `latestTask` /
+ * `varietyFormat` / `candidateStats` / `initialCatchupRemaining` /
+ * `minDownloadSize`) at the exact spots where the code happened to need them,
+ * which is why every test had to fake all eight and why a decision could not be
+ * read without tracing the flow. A snapshot makes the decision legible: the
+ * ladder and the reply builders take `WatchScanFacts`, nothing else.
+ */
+export interface WatchScanFacts {
+  mediaType: DramaMediaType;
+  varietyFormat: 'episode' | 'date' | null;
+  /** Coverage of the drama (`computeDramaCoverage`). */
+  coverage: WatchCoverage;
+  /** Complete units already archived (== `coverage.have`, read separately for the reply). */
+  archivedCount: number;
+  /** Latest download task of the drama, or `null`. */
+  latestTask: DramaTaskSummary | null;
+  /** Matched / needs-review candidates of the subscription. */
+  candidateStats: CandidateStats;
+}
+
+/** The read seam. One hole in `WatchExecuteDeps`, four cheap facts. */
+export interface WatchFactsReader {
+  /** The drama row (id/title/aliases/totalEpisodes/…). */
+  drama(dramaId: number): DramaDTO;
+  /** `dramas.media_type`. */
+  mediaType(dramaId: number): DramaMediaType;
+  /** Configured smallest accepted file size. */
+  minDownloadSizeBytes(): number;
+  /** Pages the first-creation catch-up still has to read. */
+  initialCatchupRemaining(subscriptionId: number): number;
+  /** One snapshot for one post-scan decision. */
+  snapshot(input: { dramaId: number; subscriptionId: number }): WatchScanFacts;
+}
+
+/** Create-path metadata enrichment: enqueue, then wait the bounded time. */
+async function refreshNewDramaMetadata(dramaId: number): Promise<void> {
+  await waitForMetadataBeforeBind(enqueueMetadataForNewDrama(dramaId));
+}
+
+/** DB-backed reader (the production implementation). */
+export function readWatchFacts(): WatchFactsReader {
+  return {
+    drama: getDramaById,
+    mediaType: readDramaMediaType,
+    minDownloadSizeBytes,
+    initialCatchupRemaining: getInitialCatchupRemaining,
+    snapshot: ({ dramaId, subscriptionId }) => {
+      const coverage = computeDramaCoverage(dramaId);
+      return {
+        mediaType: readDramaMediaType(dramaId),
+        varietyFormat: resolveDramaVarietyFormat(dramaId),
+        coverage,
+        archivedCount: countArchivedMedia(dramaId),
+        latestTask: latestDramaTask(dramaId),
+        candidateStats: candidateStats(subscriptionId),
+      };
+    },
+  };
+}
+
+/* -------------------------------------------------------------- decisions */
+
+/** The eight resume conclusions (`QqReplyActionTaken` minus the plan-stage ones). */
+export type ResumeAction =
+  | 'already_done'
+  | 'catching_up'
+  | 'started'
+  | 'active'
+  | 'retried'
+  | 'retry_failed'
+  | 'no_candidate'
+  | 'scan_failed';
+
+/**
+ * What one decision point produced. Each phase owns its own branches:
+ *
+ *  - `resume` → `resume` (a settled action) | `retry-task` (a write is required
+ *    before the action is knowable: retrying an exhausted task row);
+ *  - `subscribe-after-scan` → `rescan-without-quality` | `stay`;
+ *  - `media-type` → `backfill-media-type` | `keep-media-type`;
+ *  - `rebind` → `rebind` | `keep-bind`.
+ */
+export type WatchDecision =
+  | { kind: 'resume'; action: ResumeAction; retryTaskId: number | null }
+  | { kind: 'retry-task'; taskId: number }
+  | { kind: 'rescan-without-quality' }
+  | { kind: 'stay' }
+  | { kind: 'backfill-media-type'; mediaType: 'tv' | 'variety' | 'movie' }
+  | { kind: 'keep-media-type' }
+  | { kind: 'rebind'; mediaType: 'tv' | 'variety' | 'movie' }
+  | { kind: 'keep-bind' };
+
+/** Facts of one decision point, discriminated by `phase` (see `WatchDecision`). */
+export type DecideInput =
+  | {
+      phase: 'resume';
+      facts: WatchScanFacts;
+      /** The scan's sanitized error (`null` = the scan ran). */
+      scanError: string | null;
+      /** Tasks the scan created. */
+      tasksCreated: number;
+      /** Pages the first-creation catch-up still has to read. */
+      catchupRemaining: number;
+      /** `null` until the retry write happened; then whether it succeeded. */
+      retry: { ok: boolean } | null;
+    }
+  | {
+      phase: 'subscribe-after-scan';
+      facts: WatchScanFacts;
+      /** The bind already flagged "no 4K" (nothing to re-evaluate). */
+      qualityFallback: boolean;
+      scanError: string | null;
+    }
+  | {
+      phase: 'media-type';
+      origin: SubscribeOrigin['kind'];
+      /** Media type the bind inferred from the scanned resources. */
+      inferred: 'tv' | 'variety' | 'movie' | null;
+      /** Media type stored on the drama. */
+      mediaType: DramaMediaType;
+    }
+  | {
+      phase: 'rebind';
+      /** Media type the metadata provider classified the created drama as. */
+      metadataType: DramaMediaType;
+      /** Media type the discovery bind implied. */
+      hitType: DramaMediaType;
+    };
+
+/**
+ * The one pure decision entry: facts in, value out, no I/O.
+ *
+ * The resume ladder is the former inline `if/else` chain, in the same order and
+ * with the same precedence, but it is now answerable without executing anything:
+ *
+ *   scan error → scan_failed
+ *   complete → already_done
+ *   catch-up pending → catching_up
+ *   tasks created → started
+ *   latest task in flight → active
+ *   latest task failed/cancelled → retry (retried / retry_failed)
+ *   otherwise → no_candidate
+ *
+ * `retry` is the only rung that needs a write result, so the ladder is asked
+ * twice: `retry: null` yields `retry-task`, and the same call with
+ * `retry: { ok }` yields the settled `retried` / `retry_failed`.
+ */
+export function decideWatchStep(input: DecideInput): WatchDecision {
+  switch (input.phase) {
+    case 'resume': {
+      if (input.scanError !== null) {
+        return { kind: 'resume', action: 'scan_failed', retryTaskId: null };
+      }
+      const complete = resumeComplete(
+        input.facts.mediaType,
+        input.facts.archivedCount,
+        input.facts.coverage,
+      );
+      if (complete) return { kind: 'resume', action: 'already_done', retryTaskId: null };
+      if (input.catchupRemaining > 0) {
+        return { kind: 'resume', action: 'catching_up', retryTaskId: null };
+      }
+      if (input.tasksCreated > 0) {
+        return { kind: 'resume', action: 'started', retryTaskId: null };
+      }
+      const latest = input.facts.latestTask;
+      if (latest !== null && isTaskInFlight(latest.state)) {
+        return { kind: 'resume', action: 'active', retryTaskId: null };
+      }
+      if (latest !== null && (latest.state === 'failed' || latest.state === 'cancelled')) {
+        if (input.retry === null) return { kind: 'retry-task', taskId: latest.id };
+        return input.retry.ok
+          ? { kind: 'resume', action: 'retried', retryTaskId: latest.id }
+          : { kind: 'resume', action: 'retry_failed', retryTaskId: null };
+      }
+      return { kind: 'resume', action: 'no_candidate', retryTaskId: null };
+    }
+
+    case 'subscribe-after-scan': {
+      const { facts } = input;
+      const downgrade =
+        input.qualityFallback !== true &&
+        input.scanError === null &&
+        facts.mediaType !== 'movie' &&
+        facts.candidateStats.matched === 0;
+      return downgrade ? { kind: 'rescan-without-quality' } : { kind: 'stay' };
+    }
+
+    case 'media-type': {
+      // Only the discovery ladder may infer, and only while the drama is still
+      // `unknown` (task-11: a chosen source never rewrote media_type).
+      if (input.origin !== 'discovery') return { kind: 'keep-media-type' };
+      if (input.inferred === null || input.mediaType !== 'unknown') {
+        return { kind: 'keep-media-type' };
+      }
+      return { kind: 'backfill-media-type', mediaType: input.inferred };
+    }
+
+    case 'rebind': {
+      // A metadata-classified media type may require one more bind with that
+      // rule set (an `unknown` probe inferred a different kind).
+      if (input.metadataType === 'unknown' || input.hitType === 'unknown') {
+        return { kind: 'keep-bind' };
+      }
+      if (input.metadataType === input.hitType) return { kind: 'keep-bind' };
+      return { kind: 'rebind', mediaType: input.metadataType };
+    }
+  }
+}
+
+/* ---------------------------------------------------------------- writers */
+
+/**
+ * Every business row the execution writes. Grouped into one seam so a test can
+ * record the writes instead of stubbing eight unrelated functions, and so the
+ * command row writer (`WatchExecutionContext.updateCommand`) stays the only
+ * other write path.
+ */
+export interface WatchWriter {
+  createDrama(title: string): DramaDTO;
+  refreshMetadata(dramaId: number): Promise<void>;
+  persistAliases(drama: DramaDTO, bind: BindResult): DramaDTO;
+  backfillMediaType(
     dramaId: number,
     inferred: 'tv' | 'variety' | 'movie',
     bind: BindResult,
-  ) => boolean;
-  persistAliases: (drama: DramaDTO, bind: BindResult) => DramaDTO;
-  saveSubscription: (dramaId: number, input: SubscriptionInput) => WatchSubscription;
-  seedBackfill: (subscriptionId: number, cursor: string | null) => void;
-  seedDiscovered: (subscriptionId: number, messages: WebMessage[]) => void;
+  ): boolean;
+  saveSubscription(dramaId: number, input: SubscriptionInput): WatchSubscription;
+  seedBackfill(subscriptionId: number, cursor: string | null): void;
+  seedDiscovered(subscriptionId: number, messages: WebMessage[]): void;
+  /** Drops the candidates a wrong quality rule judged, before a rescan. */
+  dropCandidates(subscriptionId: number): void;
+  /** Marks the subscription due on the next scheduler tick. */
+  requestScan(subscriptionId: number): void;
+}
+
+/** DB-backed writer (the production implementation). */
+export function defaultWriter(): WatchWriter {
+  return {
+    createDrama: (title) => createDramaForTitle(title, 'QQ 群'),
+    refreshMetadata: refreshNewDramaMetadata,
+    persistAliases: persistSearchAliases,
+    backfillMediaType: backfillInferredMediaType,
+    saveSubscription,
+    seedBackfill: seedSubscriptionBackfill,
+    seedDiscovered: (subscriptionId, messages) => {
+      seedDiscoveredMessages(subscriptionId, messages, { queueMissing: true });
+    },
+    dropCandidates: (subscriptionId) => {
+      run('DELETE FROM candidates WHERE subscription_id = ?', subscriptionId);
+    },
+    requestScan: requestImmediateScan,
+  };
+}
+
+/** The seams of one execution, with defaults filled in (private to this module). */
+interface WatchExecution {
+  facts: WatchFactsReader;
+  bind: (input: BindInput, sourceId?: number) => Promise<BindResult>;
   scan: ScanRunner;
-  candidateStats: (subscriptionId: number) => { matched: number; needsReview: number };
-  requestScan: (subscriptionId: number) => void;
-  countArchived: (dramaId: number) => number;
-  varietyFormat: (dramaId: number) => 'episode' | 'date' | null;
-  coverage: (dramaId: number) => WatchCoverage;
-  deleteCandidates: (subscriptionId: number) => void;
-  minDownloadSize: () => number;
-  initialCatchupRemaining: (subscriptionId: number) => number;
-  latestTask: (dramaId: number) => DramaTaskSummary | null;
+  writer: WatchWriter;
   retryTask: (taskId: number) => { ok: boolean };
   botFallback: (input: { title: string; groupOpenId?: string }) => Promise<BotFallbackOutcome>;
   composeReply: (input: {
@@ -1193,45 +1441,21 @@ interface ResolvedExecuteDeps {
   }) => Promise<WatchReplyComposition>;
 }
 
+const DEFAULT_FACTS = readWatchFacts();
+const DEFAULT_WRITER = defaultWriter();
 
-async function refreshNewDramaMetadata(dramaId: number): Promise<void> {
-  await waitForMetadataBeforeBind(enqueueMetadataForNewDrama(dramaId));
-}
-
-function resolveExecuteDeps(
+function resolveExecution(
   deps: WatchExecuteDeps = {},
   commandId?: number,
-): ResolvedExecuteDeps {
+): WatchExecution {
   return {
-    bind: deps.bind ?? bindSourceForDrama,
-    bindSource: deps.bindSource ?? bindToSource,
-    getDrama: deps.getDrama ?? getDramaById,
-    createDrama: deps.createDrama ?? ((title: string) => createDramaForTitle(title, 'QQ 群')),
-    refreshMetadata: deps.refreshMetadata ?? refreshNewDramaMetadata,
-    readMediaType: deps.readMediaType ?? readDramaMediaType,
-    backfillMediaType: deps.backfillMediaType ?? backfillInferredMediaType,
-    persistAliases: deps.persistAliases ?? persistSearchAliases,
-    saveSubscription: deps.saveSubscription ?? saveSubscription,
-    seedBackfill: deps.seedBackfill ?? seedSubscriptionBackfill,
-    seedDiscovered:
-      deps.seedDiscovered ??
-      ((subscriptionId: number, messages: WebMessage[]) => {
-        seedDiscoveredMessages(subscriptionId, messages, { queueMissing: true });
-      }),
+    facts: { ...DEFAULT_FACTS, ...deps.facts },
+    bind:
+      deps.bind ??
+      ((input, sourceId) =>
+        sourceId === undefined ? bindSourceForDrama(input) : bindToSource(input, sourceId)),
     scan: deps.scan ?? scanSafely,
-    candidateStats: deps.candidateStats ?? candidateStats,
-    requestScan: deps.requestScan ?? requestImmediateScan,
-    countArchived: deps.countArchived ?? countArchivedMedia,
-    varietyFormat: deps.varietyFormat ?? resolveDramaVarietyFormat,
-    coverage: deps.coverage ?? ((dramaId: number) => computeDramaCoverage(dramaId)),
-    deleteCandidates:
-      deps.deleteCandidates ??
-      ((subscriptionId: number) => {
-        run('DELETE FROM candidates WHERE subscription_id = ?', subscriptionId);
-      }),
-    minDownloadSize: deps.minDownloadSize ?? minDownloadSizeBytes,
-    initialCatchupRemaining: deps.initialCatchupRemaining ?? getInitialCatchupRemaining,
-    latestTask: deps.latestTask ?? latestDramaTask,
+    writer: { ...DEFAULT_WRITER, ...deps.writer },
     retryTask: deps.retryTask ?? retryTask,
     botFallback:
       deps.botFallback ??
@@ -1290,98 +1514,117 @@ export async function executeWatchPlan(
   ctx: WatchExecutionContext,
   plan: WatchPlan,
 ): Promise<WatchOutcome> {
-  const deps = resolveExecuteDeps(ctx.deps, ctx.commandId);
+  const exec = resolveExecution(ctx.deps, ctx.commandId);
 
   switch (plan.kind) {
     case 'no_sources':
-    case 'no_match': {
-      // ADR-0004 branches: the only place the bot index is consulted (ADR-0008),
-      // once, before the zero-hit bookkeeping. A deterministic match is a real
-      // write; everything else keeps the channel-side outcome and reply.
-      const fallback = await runBotFallback(ctx, deps, plan);
-      if (fallback !== null && fallback.kind === 'queued') {
-        // design §4：排队没有业务行可记账，命令直接 done；群里先回「已排队」，
-        // 结果由下载 worker 的空闲 tick 主动发回。
-        ctx.updateCommand({ state: 'done', error: null });
-        return {
-          kind: 'bot_queued',
-          pending: fallback.pending,
-          reply: [
-            ...plan.reply,
-            `当前机器人会话正忙，《${plan.title}》已排队，等空档自动查并回复。`,
-          ],
-        };
-      }
-      if (fallback !== null && fallback.kind === 'started') {
-        ctx.updateCommand({
-          state: 'done',
-          error: null,
-          dramaId: fallback.dramaId,
-          subscriptionId: fallback.subscriptionId,
-          taskIds: [fallback.taskId],
-        });
-        return {
-          kind: 'bot_started',
-          dramaId: fallback.dramaId,
-          episode: fallback.episode,
-          taskId: fallback.taskId,
-          duplicate: fallback.duplicate,
-          reply: [buildBotStartedLine(fallback)],
-        };
-      }
-      const note = buildBotFallbackNote(plan.title, fallback);
-      const reply = note === null ? plan.reply : [...plan.reply, note];
-      if (plan.kind === 'no_sources') {
-        ctx.updateCommand({ state: 'no_source', error: 'no_sources' });
-        return { kind: 'no_source', reply };
-      }
-      ctx.updateCommand({ state: 'no_match', error: 'no_match' });
-      return { kind: 'no_match', reason: 'bind', dramaId: null, reply };
-    }
+    case 'no_match':
+      return executeZeroHit(ctx, exec, plan);
 
-    case 'ask_size': {
-      const candidate = plan.candidate;
-      // One floor read: the question row and the prompt text can never disagree.
-      const floorBytes = deps.minDownloadSize();
-      const pending: SizeAcceptArgs = {
-        kind: 'size_accept',
-        title: plan.title,
-        sourceId: candidate.sourceId,
-        sourceTitle: candidate.sourceTitle,
-        sizeFloorBytes: floorBytes,
-        dramaId: plan.dramaId,
-        episodes: candidate.sizeBlocked.map((episode) => ({ ...episode })),
-        messages: serializeSizeBlockedMessages(candidate.sizeBlockedMessages),
-      };
-      // The question and the command state travel in ONE patch: the caller's
-      // writer persists the pending scalars/child rows and the state inside the
-      // same transaction (the old flow committed the question, then the state).
-      ctx.updateCommand({
-        state: 'awaiting_size_accept',
-        ...(plan.dramaId === null ? {} : { dramaId: plan.dramaId }),
-        pending,
-      });
-      return {
-        kind: 'asked_size',
-        title: plan.title,
-        sourceId: candidate.sourceId,
-        reply: [buildSizeFloorPrompt(plan.title, candidate.sizeBlocked, floorBytes)],
-      };
-    }
+    case 'ask_size':
+      return executeAskSize(ctx, exec, plan);
 
     case 'resume':
-      return executeResume(ctx, plan, deps);
+      return executeResume(ctx, exec, plan);
 
     case 'subscribe':
-      return executeSubscribe(ctx, plan, deps);
+      return executeSubscribe(ctx, exec, plan);
   }
+}
+
+/**
+ * The two ADR-0004 zero-hit branches: consult the bot index once (ADR-0008), then
+ * book the command. No fact snapshot — nothing here reads state.
+ */
+async function executeZeroHit(
+  ctx: WatchExecutionContext,
+  exec: WatchExecution,
+  plan: Extract<WatchPlan, { kind: 'no_match' | 'no_sources' }>,
+): Promise<WatchOutcome> {
+  // ADR-0004 branches: the only place the bot index is consulted (ADR-0008),
+  // once, before the zero-hit bookkeeping. A deterministic match is a real
+  // write; everything else keeps the channel-side outcome and reply.
+  const fallback = await runBotFallback(ctx, exec, plan);
+  if (fallback !== null && fallback.kind === 'queued') {
+    // design §4：排队没有业务行可记账，命令直接 done；群里先回「已排队」，
+    // 结果由下载 worker 的空闲 tick 主动发回。
+    ctx.updateCommand({ state: 'done', error: null });
+    return {
+      kind: 'bot_queued',
+      pending: fallback.pending,
+      reply: [...plan.reply, `当前机器人会话正忙，《${plan.title}》已排队，等空档自动查并回复。`],
+    };
+  }
+  if (fallback !== null && fallback.kind === 'started') {
+    ctx.updateCommand({
+      state: 'done',
+      error: null,
+      dramaId: fallback.dramaId,
+      subscriptionId: fallback.subscriptionId,
+      taskIds: [fallback.taskId],
+    });
+    return {
+      kind: 'bot_started',
+      dramaId: fallback.dramaId,
+      episode: fallback.episode,
+      taskId: fallback.taskId,
+      duplicate: fallback.duplicate,
+      reply: [buildBotStartedLine(fallback)],
+    };
+  }
+  const note = buildBotFallbackNote(plan.title, fallback);
+  const reply = note === null ? plan.reply : [...plan.reply, note];
+  if (plan.kind === 'no_sources') {
+    ctx.updateCommand({ state: 'no_source', error: 'no_sources' });
+    return { kind: 'no_source', reply };
+  }
+  ctx.updateCommand({ state: 'no_match', error: 'no_match' });
+  return { kind: 'no_match', reason: 'bind', dramaId: null, reply };
+}
+
+/**
+ * The size-floor question. A pure decision (`plan.kind === 'ask_size'`), one fact
+ * (the floor), one write: the question and the command state travel in ONE patch
+ * so the caller's writer persists the pending scalars/child rows and the state in
+ * the same transaction.
+ */
+async function executeAskSize(
+  ctx: WatchExecutionContext,
+  exec: WatchExecution,
+  plan: Extract<WatchPlan, { kind: 'ask_size' }>,
+): Promise<WatchOutcome> {
+  const candidate = plan.candidate;
+  // One floor read: the question row and the prompt text can never disagree.
+  const floorBytes = exec.facts.minDownloadSizeBytes();
+  const pending: SizeAcceptArgs = {
+    kind: 'size_accept',
+    title: plan.title,
+    sourceId: candidate.sourceId,
+    sourceTitle: candidate.sourceTitle,
+    sizeFloorBytes: floorBytes,
+    dramaId: plan.dramaId,
+    episodes: candidate.sizeBlocked.map((episode) => ({ ...episode })),
+    messages: serializeSizeBlockedMessages(candidate.sizeBlockedMessages),
+  };
+  ctx.updateCommand({
+    state: 'awaiting_size_accept',
+    ...(plan.dramaId === null ? {} : { dramaId: plan.dramaId }),
+    pending,
+  });
+  return {
+    kind: 'asked_size',
+    title: plan.title,
+    sourceId: candidate.sourceId,
+    reply: [buildSizeFloorPrompt(plan.title, candidate.sizeBlocked, floorBytes)],
+  };
 }
 
 async function executeSubscribe(
   ctx: WatchExecutionContext,
+  exec: WatchExecution,
   plan: Extract<WatchPlan, { kind: 'subscribe' }>,
-  deps: ResolvedExecuteDeps,
 ): Promise<WatchOutcome> {
+  const { writer, facts } = exec;
   const origin = plan.origin;
   let bind = plan.bind;
   let drama: DramaDTO;
@@ -1389,23 +1632,26 @@ async function executeSubscribe(
   if (plan.dramaId === null) {
     // ADR 0004: creating the drama is only reachable from a plan that already
     // proved hits exist, so a zero-hit watch never gets here.
-    drama = deps.createDrama(plan.title);
+    drama = writer.createDrama(plan.title);
     ctx.updateCommand({ dramaId: drama.id });
-    await deps.refreshMetadata(drama.id);
+    await writer.refreshMetadata(drama.id);
 
     if (origin.kind === 'accepted_size') {
       // The size question came from a new title: the question row learns the
       // drama id (the old answer flow wrote it right after creating the drama).
       ctx.updatePendingCommand?.({ dramaId: drama.id });
-      return runAcceptedSize(ctx, deps, plan, origin.messages, drama);
+      return runAcceptedSize(ctx, exec, plan, origin.messages, drama);
     }
 
     // A metadata-classified media type may require one more bind with that rule
-    // set (unknown probe inferred a different kind).
-    const metadataType = deps.readMediaType(drama.id);
-    const hitType = bindMediaType(bind);
-    if (metadataType !== 'unknown' && hitType !== 'unknown' && metadataType !== hitType) {
-      bind = await deps.bind(bindInputForNewTitle(drama.title, metadataType, ctx.settings));
+    // set (the `unknown` probe inferred a different kind).
+    const rebind = decideWatchStep({
+      phase: 'rebind',
+      metadataType: facts.mediaType(drama.id),
+      hitType: bindMediaType(bind),
+    });
+    if (rebind.kind === 'rebind') {
+      bind = await exec.bind(bindInputForNewTitle(drama.title, rebind.mediaType, ctx.settings));
       if (bind.status === 'no_match' || bind.status === 'no_sources') {
         const failedCount = bind.candidates.filter(
           (candidate) => typeof candidate.scanError === 'string' && candidate.scanError !== '',
@@ -1418,9 +1664,9 @@ async function executeSubscribe(
       }
     }
   } else {
-    drama = deps.getDrama(plan.dramaId);
+    drama = facts.drama(plan.dramaId);
     if (origin.kind === 'accepted_size') {
-      return runAcceptedSize(ctx, deps, plan, origin.messages, drama);
+      return runAcceptedSize(ctx, exec, plan, origin.messages, drama);
     }
   }
 
@@ -1429,19 +1675,24 @@ async function executeSubscribe(
   // user-set type) and keep using this very bind result for the subscription.
   // Only the discovery plan may do this: a chosen source never rewrote
   // media_type, and an accepted size question short-circuits above.
-  const mediaType = deps.readMediaType(drama.id);
-  const inferred =
-    origin.kind === 'discovery' && bind.inferredMediaType !== null && mediaType === 'unknown'
-      ? bind.inferredMediaType
-      : null;
+  const backfill = decideWatchStep({
+    phase: 'media-type',
+    origin: origin.kind,
+    inferred: bind.inferredMediaType,
+    mediaType: facts.mediaType(drama.id),
+  });
   const inferredApplied =
-    inferred !== null ? deps.backfillMediaType(drama.id, inferred, bind) : false;
+    backfill.kind === 'backfill-media-type'
+      ? writer.backfillMediaType(drama.id, backfill.mediaType, bind)
+      : false;
 
-  return runSubscription(ctx, deps, {
+  return runSubscription(ctx, exec, {
     dramaId: drama.id,
     bind,
     seed: seedMessagesFromBind(bind),
-    inferredMediaType: inferredApplied ? inferred : null,
+    inferredMediaType: backfill.kind === 'backfill-media-type' && inferredApplied
+      ? backfill.mediaType
+      : null,
     autoPick: origin.kind === 'discovery' ? origin.autoPick : null,
   });
 }
@@ -1455,17 +1706,19 @@ interface SubscribeRun {
 }
 
 /**
- * Create/refresh the subscription and the first scan, then build the reply. This
- * is the former `startSubscriptionForSource` body, unchanged apart from being
- * driven by a `subscribe` plan and returning the reply instead of sending it.
+ * Create/refresh the subscription and the first scan, then build the reply. The
+ * 4K downgrade is a pure decision on a fact snapshot: when the first scan matched
+ * nothing under the 4K rule, the subscription loses the quality filter and the
+ * same messages are re-judged once (`rescan-without-quality`), never more.
  */
 async function runSubscription(
   ctx: WatchExecutionContext,
-  deps: ResolvedExecuteDeps,
+  exec: WatchExecution,
   run: SubscribeRun,
 ): Promise<WatchOutcome> {
+  const { facts: readers, writer } = exec;
   const settings = ctx.settings;
-  let drama = deps.getDrama(run.dramaId);
+  let drama = readers.drama(run.dramaId);
   const bind = run.bind;
   if (bind.status !== 'bound' || typeof bind.sourceId !== 'number') {
     // ADR 0004: no matched resources means no subscription. A `subscribe` plan
@@ -1482,7 +1735,7 @@ async function runSubscription(
   // Persist those keywords as drama aliases *before* the subscription rule and
   // the seed scan: the scheduler's title gate reads title+aliases only, so
   // without this the seeded messages (and future translated posts) are excluded.
-  drama = deps.persistAliases(drama, bind);
+  drama = writer.persistAliases(drama, bind);
   const selected = bind.candidates.find((candidate) => candidate.sourceId === bind.sourceId);
   // Slice 4: the keywords that produced the search hits join the subscription
   // rule so later sweeps recognize the same posts (cap 12 to keep it bounded).
@@ -1505,14 +1758,14 @@ async function runSubscription(
     timezone: settings.timezone,
     enabled: true,
   };
-  let sub = deps.saveSubscription(drama.id, subInput);
+  let sub = writer.saveSubscription(drama.id, subInput);
 
   // Search-first seed (slice 4): the keyword search already located the older
   // episodes, so anchor the hourly backfill at the oldest hit and ingest those
   // messages in the first scan. `runSubscription` then skips the 100-page
   // first-creation catch-up and queues every discovered gap immediately.
   const seed = run.seed;
-  if (seed.length > 0) deps.seedBackfill(sub.id, oldestNumericMessageKey(seed));
+  if (seed.length > 0) writer.seedBackfill(sub.id, oldestNumericMessageKey(seed));
 
   // Without a seed a new subscription may have an initial catch-up pending (up to
   // `INITIAL_CATCHUP_PAGES` older pages). Its first scan only confirms the head:
@@ -1523,8 +1776,8 @@ async function runSubscription(
     backfillPages: 0,
     ...(seed.length > 0 ? { seedMessages: seed } : {}),
   };
-  let { scan, error } = await deps.scan(sub.id, scanOptions);
-  let stats = deps.candidateStats(sub.id);
+  let { scan, error } = await exec.scan(sub.id, scanOptions);
+  let facts = readers.snapshot({ dramaId: drama.id, subscriptionId: sub.id });
   let fallback = bind.qualityFallback || selected?.qualityFallback || false;
   const fallbackQuality = bind.bestQuality ?? selected?.bestQuality ?? null;
 
@@ -1532,37 +1785,38 @@ async function runSubscription(
   // preference and explain the downgrade (research §0 / task requirement).
   // With the catch-up pending no task exists yet, so candidate matches are what
   // proves the quality filter wrong. Movies have no episode numbers, so
-  // `stats.matched` is always 0 there and they never take this path. The seed is
-  // passed again: dropping the candidates would otherwise lose the old hits.
-  if (
-    !fallback &&
-    !error &&
-    deps.readMediaType(drama.id) !== 'movie' &&
-    stats.matched === 0
-  ) {
+  // `candidateStats.matched` is always 0 there and they never take this path.
+  // The seed is passed again: dropping the candidates would otherwise lose the
+  // old hits.
+  const afterScan = decideWatchStep({
+    phase: 'subscribe-after-scan',
+    facts,
+    qualityFallback: fallback,
+    scanError: error,
+  });
+  if (afterScan.kind === 'rescan-without-quality') {
     qualityPref = null;
-    sub = deps.saveSubscription(
+    sub = writer.saveSubscription(
       drama.id,
       subscriptionInputFrom(sub, { qualityPref: null, enabled: true }),
     );
     // Candidates were judged against the 4K rule; drop them so the rescan can
     // re-evaluate the same messages without the quality filter.
-    deps.deleteCandidates(sub.id);
-    const rescan = await deps.scan(sub.id, scanOptions);
+    writer.dropCandidates(sub.id);
+    const rescan = await exec.scan(sub.id, scanOptions);
     scan = rescan.scan;
     error = rescan.error;
-    stats = deps.candidateStats(sub.id);
-    if (stats.matched > 0) fallback = true;
+    facts = readers.snapshot({ dramaId: drama.id, subscriptionId: sub.id });
+    if (facts.candidateStats.matched > 0) fallback = true;
   }
 
   // Same catch-up hand-off as the existing-subscription path: the next tick
   // continues any remaining backfill immediately.
-  deps.requestScan(sub.id);
+  writer.requestScan(sub.id);
 
-  const lines = buildSubscribeReply(deps, drama, bind, {
+  const lines = buildSubscribeReply(facts, drama, bind, {
     scan,
     error,
-    stats,
     fallback,
     fallbackQuality,
     qualityPref,
@@ -1609,13 +1863,14 @@ async function runSubscription(
  */
 async function runAcceptedSize(
   ctx: WatchExecutionContext,
-  deps: ResolvedExecuteDeps,
+  exec: WatchExecution,
   plan: Extract<WatchPlan, { kind: 'subscribe' }>,
   messages: WebMessage[],
   drama: DramaDTO,
 ): Promise<WatchOutcome> {
+  const { writer } = exec;
   const settings = ctx.settings;
-  const sub = deps.saveSubscription(drama.id, {
+  const sub = writer.saveSubscription(drama.id, {
     sourceId: plan.bind.sourceId as number,
     include: uniqueKeywords([drama.title, ...drama.aliases]).slice(0, 12),
     exclude: [],
@@ -1631,8 +1886,8 @@ async function runAcceptedSize(
   // under the new subscription (matcher floor disabled, quality null) and their
   // episodes are queued immediately. The scheduled catch-up still runs later for
   // other content; task idempotency keys prevent duplicates.
-  if (messages.length > 0) deps.seedDiscovered(sub.id, messages);
-  deps.requestScan(sub.id);
+  if (messages.length > 0) writer.seedDiscovered(sub.id, messages);
+  writer.requestScan(sub.id);
 
   // The question row keeps its payload and records the answer (`accept`).
   ctx.updatePendingCommand?.({
@@ -1658,7 +1913,6 @@ async function runAcceptedSize(
 interface SubscribeReplyFacts {
   scan: ManualScanResult | null;
   error: string | null;
-  stats: CandidateStats;
   fallback: boolean;
   fallbackQuality: string | null;
   qualityPref: Quality | null;
@@ -1667,19 +1921,18 @@ interface SubscribeReplyFacts {
 
 /** User-visible subscribe reply (contract §5.3: plain words, no source names). */
 function buildSubscribeReply(
-  deps: ResolvedExecuteDeps,
+  facts: WatchScanFacts,
   drama: DramaDTO,
   bind: BindResult,
-  facts: SubscribeReplyFacts,
+  reply: SubscribeReplyFacts,
 ): string[] {
-  const { scan, error, stats, fallback, fallbackQuality, qualityPref, inferredMediaType } = facts;
+  const { scan, error, fallback, fallbackQuality, qualityPref, inferredMediaType } = reply;
   const tasksCreated = scan?.tasksCreated ?? 0;
   const catchUpRemaining = scan?.initialCatchupRemaining ?? 0;
   const effectiveQuality = fallback ? fallbackQuality : qualityPref;
   // Date-named variety counts 期 and names the units by date.
-  const dateMode =
-    deps.readMediaType(drama.id) === 'variety' && deps.varietyFormat(drama.id) === 'date';
-  const dateLabels = dateMode ? deps.coverage(drama.id).missingDates : [];
+  const dateMode = facts.mediaType === 'variety' && facts.varietyFormat === 'date';
+  const dateLabels = dateMode ? facts.coverage.missingDates : [];
   const lines: string[] = [];
   if (error) {
     lines.push(`《${drama.title}》找到了，但刚才检查频道时出了点问题，稍后我再试。`);
@@ -1699,7 +1952,7 @@ function buildSubscribeReply(
     );
   } else {
     // task-19: an empty task count must reflect reality, not "maybe already done".
-    const archivedCount = deps.countArchived(drama.id);
+    const archivedCount = facts.archivedCount;
     if (archivedCount > 0) {
       lines.push(`《${drama.title}》已经下载好了，不用再下啦。`);
     } else {
@@ -1709,8 +1962,8 @@ function buildSubscribeReply(
   }
   // The detected kind is user-visible in plain words (no jargon, contract §5.3).
   if (inferredMediaType === 'variety') lines.push('已自动识别为综艺节目。');
-  if (!error && stats.needsReview > 0) {
-    lines.push(`还有 ${stats.needsReview} 条我不太确定，之后可以在网页端确认。`);
+  if (!error && facts.candidateStats.needsReview > 0) {
+    lines.push(`还有 ${facts.candidateStats.needsReview} 条我不太确定，之后可以在网页端确认。`);
   }
   return lines;
 }
@@ -1751,14 +2004,12 @@ function resumeComplete(
 
 /** Facts of a resume reply (contract §5.4): the model may only rephrase these. */
 function resumeReplyFacts(
-  deps: ResolvedExecuteDeps,
+  facts: WatchScanFacts,
   drama: DramaDTO,
   subscription: WatchSubscription,
-  coverage: WatchCoverage,
-  latest: DramaTaskSummary | null,
-  archivedCount: number,
   action: QqReplyActionTaken,
 ): QqReplyFacts {
+  const { coverage, latestTask: latest, archivedCount } = facts;
   const downloadPercent =
     latest !== null && latest.progress_bytes > 0 && latest.total_bytes !== null && latest.total_bytes > 0
       ? Math.min(100, Math.round((latest.progress_bytes / latest.total_bytes) * 100))
@@ -1778,7 +2029,7 @@ function resumeReplyFacts(
   const dateMode = coverage.mode === 'date';
   return {
     title: drama.title,
-    mediaType: deps.readMediaType(drama.id),
+    mediaType: facts.mediaType,
     ...(dateMode
       ? {
           dateMode: true,
@@ -1812,14 +2063,14 @@ function resumeReplyFacts(
  * scan; a search miss (or an error) keeps the catch-up. Never throws.
  */
 async function searchSeedForExistingSource(
-  deps: ResolvedExecuteDeps,
+  exec: WatchExecution,
   drama: { id: number; title: string; aliases: string[]; totalEpisodes: number | null },
   mediaType: DramaMediaType,
   settings: WatchSettings,
   sourceId: number,
 ): Promise<BindResult | null> {
   try {
-    const bind = await deps.bindSource(bindInputForDrama(drama, mediaType, settings), sourceId);
+    const bind = await exec.bind(bindInputForDrama(drama, mediaType, settings), sourceId);
     if (bind.status !== 'bound' || bind.sourceId !== sourceId) return null;
     return bind;
   } catch {
@@ -1829,22 +2080,24 @@ async function searchSeedForExistingSource(
 
 /**
  * Resume one existing subscription. The former `continueWatch` body, now driven
- * by a `resume` plan: re-enable, optional search seed, one scan, the status-aware
- * ladder (already done / catching up / started / active / retried / retry failed /
- * no candidate), the composed reply and the command bookkeeping. Returns the
- * decided action so the caller never re-derives it from coverage/task rows.
+ * by a `resume` plan and the pure ladder: re-enable, optional search seed, one
+ * scan, one fact snapshot, `decideWatchStep({ phase: 'resume' })`, at most one
+ * task retry (whose success is the only input the ladder cannot see in advance),
+ * the composed reply and the command bookkeeping. The caller never re-derives the
+ * action from coverage/task rows.
  */
 async function executeResume(
   ctx: WatchExecutionContext,
+  exec: WatchExecution,
   plan: Extract<WatchPlan, { kind: 'resume' }>,
-  deps: ResolvedExecuteDeps,
 ): Promise<WatchOutcome> {
-  const drama = deps.getDrama(plan.dramaId);
+  const { facts: readers, writer } = exec;
+  const drama = readers.drama(plan.dramaId);
   const settings = ctx.settings;
   ctx.updateCommand({ dramaId: drama.id });
-  const mediaType = deps.readMediaType(drama.id);
+  const mediaType = readers.mediaType(drama.id);
 
-  const sub = deps.saveSubscription(
+  const sub = writer.saveSubscription(
     drama.id,
     subscriptionInputFrom(plan.subscription, {
       enabled: true,
@@ -1855,7 +2108,7 @@ async function executeResume(
   // answer from the REAL state instead of a fixed template. While the
   // first-creation catch-up is pending this only confirms the head; the
   // scheduler sweep keeps creating tasks afterwards.
-  const catchUpPending = deps.initialCatchupRemaining(sub.id) > 0;
+  const catchUpPending = readers.initialCatchupRemaining(sub.id) > 0;
   // Slice 4: while the first-creation catch-up is pending, one search-first
   // re-bind against the subscription's own source can locate the older episodes.
   // A real hit persists its matched translation aliases (the scheduler's title
@@ -1864,18 +2117,18 @@ async function executeResume(
   // the existing bounded catch-up unchanged.
   let seed: WebMessage[] = [];
   if (catchUpPending) {
-    const rebound = await searchSeedForExistingSource(deps, drama, mediaType, settings, sub.sourceId);
+    const rebound = await searchSeedForExistingSource(exec, drama, mediaType, settings, sub.sourceId);
     if (rebound !== null && !rebound.usedFallbackScan) {
-      deps.persistAliases(drama, rebound);
+      writer.persistAliases(drama, rebound);
       const include = uniqueKeywords([...sub.include, ...rebound.matchedKeywords]).slice(0, 12);
       if (include.length > sub.include.length) {
-        deps.saveSubscription(drama.id, subscriptionInputFrom(sub, { include, enabled: true }));
+        writer.saveSubscription(drama.id, subscriptionInputFrom(sub, { include, enabled: true }));
       }
       seed = rebound.matchedMessages;
-      if (seed.length > 0) deps.seedBackfill(sub.id, oldestNumericMessageKey(seed));
+      if (seed.length > 0) writer.seedBackfill(sub.id, oldestNumericMessageKey(seed));
     }
   }
-  const { scan, error } = await deps.scan(
+  const { scan, error } = await exec.scan(
     sub.id,
     catchUpPending
       ? {
@@ -1888,74 +2141,54 @@ async function executeResume(
   // Catch-up is not finished in one scan: keep the subscription due so the next
   // scheduler tick continues the bounded backfill instead of waiting a full
   // schedule interval.
-  deps.requestScan(sub.id);
-  const stats = deps.candidateStats(sub.id);
+  writer.requestScan(sub.id);
+
+  // One snapshot for the whole ladder and the reply: the decision, the reply
+  // facts and the command audit can no longer disagree about coverage/tasks.
+  const facts = readers.snapshot({ dramaId: drama.id, subscriptionId: sub.id });
+  const tasksCreated = scan?.tasksCreated ?? 0;
+  const catchupRemaining = scan?.initialCatchupRemaining ?? 0;
+  const ladderInput: DecideInput = {
+    phase: 'resume',
+    facts,
+    scanError: error,
+    tasksCreated,
+    catchupRemaining,
+    retry: null,
+  };
+  let decision = decideWatchStep(ladderInput);
+
   if (error) {
     // The sanitized error stays in the command audit; the group sees plain text.
-    const composed = await composeResumeReply(
-      ctx,
-      deps,
-      drama,
-      sub,
-      mediaType,
-      deps.latestTask(drama.id),
-      deps.countArchived(drama.id),
-      'scan_failed',
-    );
+    const composed = await composeResumeReply(ctx, exec, drama, sub, facts, 'scan_failed');
     ctx.updateCommand({
       state: 'scan_failed',
       subscriptionId: sub.id,
       error,
       factsJson: JSON.stringify({ source: composed.source, action: 'scan_failed' }),
     });
-    return {
-      kind: 'resumed',
-      action: 'scan_failed',
-      reply: [composed.text],
-    };
+    return { kind: 'resumed', action: 'scan_failed', reply: [composed.text] };
   }
 
-  const archivedCount = deps.countArchived(drama.id);
-  const coverage = deps.coverage(drama.id);
-  const latest = deps.latestTask(drama.id);
-  const tasksCreated = scan?.tasksCreated ?? 0;
-  const complete = resumeComplete(mediaType, archivedCount, coverage);
-
-  let action: QqReplyActionTaken;
-  let retriedTaskId: number | null = null;
-  if (complete) {
-    action = 'already_done';
-  } else if ((scan?.initialCatchupRemaining ?? 0) > 0) {
-    // First-creation sweep still running: tasks are queued only when it ends.
-    action = 'catching_up';
-  } else if (tasksCreated > 0) {
-    action = 'started';
-  } else if (latest !== null && isTaskInFlight(latest.state)) {
-    action = 'active';
-  } else if (latest !== null && (latest.state === 'failed' || latest.state === 'cancelled')) {
-    // The failed task occupies its idempotency key, so the scan above could not
-    // create a new one (tasksCreated=0). Reuse it via retry (budgets reset).
-    const retried = deps.retryTask(latest.id);
-    action = retried.ok ? 'retried' : 'retry_failed';
-    if (retried.ok) retriedTaskId = latest.id;
-  } else {
-    action = 'no_candidate';
+  // The only rung that needs a write result: a failed/cancelled task occupies its
+  // idempotency key, so reuse it through the retry policy (budgets reset) — and
+  // ask the same ladder again with the outcome.
+  if (decision.kind === 'retry-task') {
+    const retried = exec.retryTask(decision.taskId);
+    decision = decideWatchStep({ ...ladderInput, retry: { ok: retried.ok } });
   }
+  if (decision.kind !== 'resume') {
+    // Unreachable: the second call always settles. Kept as a total-function guard.
+    throw new Error(`resume ladder did not settle: ${decision.kind}`);
+  }
+  const action = decision.action;
 
-  const composed = await composeResumeReply(
-    ctx,
-    deps,
-    drama,
-    sub,
-    mediaType,
-    latest,
-    archivedCount,
-    action,
-  );
+  const composed = await composeResumeReply(ctx, exec, drama, sub, facts, action);
   const reply = [composed.text];
-  if (stats.needsReview > 0) {
-    reply.push(`还有 ${stats.needsReview} 条我不太确定，之后可以在网页端确认。`);
+  if (facts.candidateStats.needsReview > 0) {
+    reply.push(`还有 ${facts.candidateStats.needsReview} 条我不太确定，之后可以在网页端确认。`);
   }
+  const retriedTaskId = decision.retryTaskId;
   ctx.updateCommand({
     state: 'done',
     subscriptionId: sub.id,
@@ -1964,9 +2197,9 @@ async function executeResume(
     factsJson: JSON.stringify({
       source: composed.source,
       action,
-      archivedCount,
-      latestTaskState: latest?.state ?? null,
-      latestTaskId: latest?.id ?? null,
+      archivedCount: facts.archivedCount,
+      latestTaskState: facts.latestTask?.state ?? null,
+      latestTaskId: facts.latestTask?.id ?? null,
       retriedTaskId,
       tasksCreated,
     }),
@@ -1977,29 +2210,18 @@ async function executeResume(
 /** Compose one resume reply (LLM wording, deterministic template fallback). */
 async function composeResumeReply(
   ctx: WatchExecutionContext,
-  deps: ResolvedExecuteDeps,
+  exec: WatchExecution,
   drama: DramaDTO,
   subscription: WatchSubscription,
-  mediaType: DramaMediaType,
-  latest: DramaTaskSummary | null,
-  archivedCount: number,
+  facts: WatchScanFacts,
   action: QqReplyActionTaken,
 ): Promise<WatchReplyComposition> {
-  const coverage = deps.coverage(drama.id);
-  const facts = resumeReplyFacts(
-    deps,
-    drama,
-    subscription,
-    coverage,
-    latest,
-    archivedCount,
-    action,
-  );
-  return deps.composeReply({
+  const replyFacts = resumeReplyFacts(facts, drama, subscription, action);
+  return exec.composeReply({
     text: ctx.replyContext?.text ?? '',
     ...(ctx.replyContext?.groupOpenId === undefined
       ? {}
       : { groupOpenId: ctx.replyContext.groupOpenId }),
-    facts,
+    facts: replyFacts,
   });
 }

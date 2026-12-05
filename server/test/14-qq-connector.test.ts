@@ -1079,7 +1079,7 @@ test('QQ runtime：qq_bot_state 镜像随连接状态迁移（connected / 断连
   }
 });
 
-test('QQ runtime：未启用即 disabled，启用后启动/停止 transport 并容忍缺失模块', async () => {
+test('QQ runtime：未启用不连接，启用后启停 transport，入站消息不因后台任务异常拖垮进程', async () => {
   const t = await createTestApp({ initialized: true });
   const fake = createFakeTransport();
   setQqTransportForTests(fake);
@@ -1101,12 +1101,16 @@ test('QQ runtime：未启用即 disabled，启用后启动/停止 transport 并�
     assert.equal(onStatus.transport.state, 'connected');
     assert.equal(fake.startedCount(), 1);
     assert.equal(fake.stoppedCount(), 1);
-    // QQ02/QQ03 modules may or may not exist yet — the runtime must tolerate both.
-    assert.equal(typeof onStatus.modules.workflow, 'boolean');
-    assert.equal(typeof onStatus.modules.progress, 'boolean');
+    // S9a removed the optional-module shadow layer: the workflow module is a
+    // static import, so "armed" is the only honest value once the runtime runs.
+    // The progress notifier is armed by the same start path.
+    assert.equal(onStatus.modules.workflow, true, 'workflow module is armed when enabled');
+    assert.equal(onStatus.modules.progress, true, 'progress notifier is armed when enabled');
     assert.equal(onStatus.realNetworkVerified, false);
 
-    // Incoming messages must never crash the runtime when modules are missing.
+    // An incoming message is handled fire-and-forget; the runtime must never be
+    // taken down by a background command failure (S9c also covers the case where
+    // the DB is already closed by the time the command finishes).
     fake.emit({
       provider: 'official',
       groupOpenId: 'group-1',

@@ -110,24 +110,42 @@ function nextUtcMidnightMs(nowMs: number): number {
 }
 
 /**
- * How long a caller should wait before retrying a deferred send. A daily-cap
- * deferral must not be re-polled on the next tick (the cap only resets at UTC
- * midnight), so it waits for `min(next UTC midnight, now + 30min)`, floored at
- * five minutes.
+ * How long a caller should wait before retrying a deferred send — one answer per
+ * reason, exhaustive (the switch has no default, so a new reason stops `tsc`):
+ *
+ *  - `daily_cap`: never re-polled on the next tick (the cap only resets at UTC
+ *    midnight), so `min(next UTC midnight, now + 30min)` floored at five minutes;
+ *  - `throttle`: the throttle window itself (60s);
+ *  - `cooldown`: the group's *real* remaining cooldown — the cooldown map lives in
+ *    this module, so the caller does not need a second read (S9a/S4: the caller
+ *    used to special-case `cooldown` with `activeCooldownRemaining`);
+ *  - `duplicate`: the dedupe window (30min).
  */
 export function activeDeferHorizonMs(
   reason: ActiveDeferralReason,
+  groupOpenId?: string,
   nowMs = Date.now(),
 ): number {
-  if (reason === 'daily_cap') {
-    const untilMidnight = nextUtcMidnightMs(nowMs) - nowMs;
-    return Math.max(
-      MIN_DEFER_HORIZON_MS,
-      Math.min(untilMidnight, MAX_DEFER_HORIZON_MS),
-    );
+  switch (reason) {
+    case 'daily_cap': {
+      const untilMidnight = nextUtcMidnightMs(nowMs) - nowMs;
+      return Math.max(
+        MIN_DEFER_HORIZON_MS,
+        Math.min(untilMidnight, MAX_DEFER_HORIZON_MS),
+      );
+    }
+    case 'throttle':
+      return 60_000;
+    case 'cooldown': {
+      // Without a group there is no cooldown to read; the lower bound keeps a
+      // caller from turning this into a per-tick re-poll (no production path
+      // reaches it — `sendActiveOnce` always knows its group).
+      if (groupOpenId === undefined) return MIN_DEFER_HORIZON_MS;
+      return Math.max(1, cooldownRemainingAt(groupOpenId, nowMs));
+    }
+    case 'duplicate':
+      return MAX_DEFER_HORIZON_MS;
   }
-  if (reason === 'throttle') return 60_000;
-  return MAX_DEFER_HORIZON_MS;
 }
 
 interface CooldownEntry {

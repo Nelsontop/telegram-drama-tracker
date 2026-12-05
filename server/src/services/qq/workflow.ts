@@ -9,7 +9,7 @@
  * replies are capped at the platform's 5-per-message limit.
  */
 
-import { all, get, getDb, run, transaction } from '../../db/index.ts';
+import { all, get, getDb, isDbInitialized, run, transaction } from '../../db/index.ts';
 import { recordEvent } from '../../events.ts';
 import { formatAirDateUnitLabel } from '../../lib/dates.ts';
 import { nowIso } from '../../lib/util.ts';
@@ -511,6 +511,36 @@ function recordReply(
   return appendQqReply({ commandId, kind, text, ok, error });
 }
 
+/**
+ * Audit a command failure that may outlive its app. The per-group queue is
+ * fire-and-forget, so `stopQqRuntime()` / `t.close()` can close the DB while a
+ * command is still running; `recordEvent` would then throw inside a promise that
+ * nobody awaits — an unhandled rejection that fails the whole process (S9c,
+ * formerly `test/14`'s "容忍缺失模块" red). A closed DB has no row to audit, so
+ * skip instead of throwing; a write racing the close is swallowed for the same
+ * reason (the command row already carries the error).
+ */
+function auditCommandFailure(commandId: number, message: string): void {
+  if (!isDbInitialized()) return;
+  try {
+    recordEvent({
+      severity: 'error',
+      category: 'qq',
+      refType: 'qq_command',
+      refId: commandId,
+      message,
+    });
+  } catch {
+    /* the DB closed between the check and the insert */
+  }
+}
+
+/** Write the command row's failure state, unless the DB is already gone. */
+function markCommandError(commandId: number, error: unknown): void {
+  if (!isDbInitialized()) return;
+  updateCommand(commandId, { state: 'error', error: errorSummary(error) });
+}
+
 function errorSummary(error: unknown): string {
   const code = (error as { code?: string } | null)?.code;
   if (typeof code === 'string' && code !== '') return `错误码 ${code}`;
@@ -695,11 +725,9 @@ export async function deliverFinalReply(commandId: number): Promise<
     // (another sender burned the shared quota, the throttle is still warm, or
     // the daily cap only returns at UTC midnight) instead of counting it as a
     // delivery attempt — and never re-poll every flush tick.
-    const reason = result.reason;
-    const horizon =
-      reason === 'cooldown'
-        ? Math.max(1, activeCooldownRemaining(row.groupOpenId))
-        : activeDeferHorizonMs(reason);
+    // One call for all four reasons: `cooldown` reads the group's real remaining
+    // time inside active-message (the ternary that used to special-case it is gone).
+    const horizon = activeDeferHorizonMs(result.reason, row.groupOpenId);
     noteFinalReplyDeferred(row.groupOpenId);
     settleFinalReply(commandId, { status: 'deferred', backoffMs: horizon });
     return 'deferred';
@@ -1580,25 +1608,16 @@ export async function enqueueIncomingMessage(
     try {
       await processCommand(ctx, parsed);
     } catch (error) {
-      updateCommand(command.id, { state: 'error', error: errorSummary(error) });
-      recordEvent({
-        severity: 'error',
-        category: 'qq',
-        refType: 'qq_command',
-        refId: command.id,
-        message: `QQ 指令后台处理失败：${errorSummary(error)}`,
-      });
+      // Order kept: the row first (the authoritative fact), then the event.
+      markCommandError(command.id, error);
+      auditCommandFailure(command.id, `QQ 指令后台处理失败：${errorSummary(error)}`);
     } finally {
       await finalizeCommand(command.id, ctx.replies);
     }
   }).catch((error: unknown) => {
-    recordEvent({
-      severity: 'error',
-      category: 'qq',
-      refType: 'qq_command',
-      refId: command.id,
-      message: `QQ 指令后台任务异常：${errorSummary(error)}`,
-    });
+    // Also reached when the DB is already closed (`finalizeCommand` /
+    // `markCommandError` throwing): audit only while there is a database.
+    auditCommandFailure(command.id, `QQ 指令后台任务异常：${errorSummary(error)}`);
   });
 
   return {

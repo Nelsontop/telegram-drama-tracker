@@ -309,6 +309,47 @@ test('配额码只审计一次退避事件，冷却结束后恢复发送', async
 });
 
 /* ------------------------------------------------------------------ */
+/* defer horizons: one exhaustive answer per reason                    */
+/* ------------------------------------------------------------------ */
+
+test('延迟视界：四种 reason 各有确定答案；cooldown 由 active-message 自己算真实剩余', async () => {
+  await withApp(async ({ fake }) => {
+    // daily_cap: floored at five minutes, never past the next UTC midnight.
+    const capHorizon = activeDeferHorizonMs('daily_cap');
+    assert.ok(capHorizon >= 5 * 60 * 1000 && capHorizon <= 30 * 60 * 1000, String(capHorizon));
+    // A cap deferral never comes back within a minute (no per-tick re-poll).
+    assert.ok(activeDeferHorizonMs('daily_cap') > 60_000);
+    // throttle: the throttle window itself.
+    assert.equal(activeDeferHorizonMs('throttle'), 60_000);
+    // duplicate: the dedupe window (used to fall through the old default branch).
+    assert.equal(activeDeferHorizonMs('duplicate'), 30 * 60 * 1000);
+
+    // cooldown: the module that arms the cooldown also reports its remaining
+    // time, so the caller needs no second read (the old `activeCooldownRemaining`
+    // ternary in `workflow.ts` is gone).
+    const commandId = seedCommand('group-horizon', 'horizon');
+    fake.pushResult(QUOTA_FAILURE);
+    const burned = await sendActiveOnce({
+      groupOpenId: 'group-horizon',
+      text: '最终回复',
+      commandId,
+    });
+    assert.equal(burned.outcome, 'quota');
+    const remaining = activeCooldownRemaining('group-horizon');
+    assert.ok(remaining > 0, 'the quota rejection must arm the cooldown');
+    const horizon = activeDeferHorizonMs('cooldown', 'group-horizon');
+    assert.ok(
+      Math.abs(horizon - remaining) <= 1,
+      `the cooldown horizon must be the real remaining time (${horizon} vs ${remaining})`,
+    );
+    // A group with no cooldown is not stretched into a 30-minute poll.
+    assert.equal(activeDeferHorizonMs('cooldown', 'group-never-cooled'), 1);
+    // Without a group there is nothing to read: the lower bound, never a re-poll.
+    assert.equal(activeDeferHorizonMs('cooldown'), 5 * 60 * 1000);
+  });
+});
+
+/* ------------------------------------------------------------------ */
 /* daily cap + dedupe                                                 */
 /* ------------------------------------------------------------------ */
 
