@@ -58,6 +58,10 @@ const DEFAULTS = {
   lanListen: { hosts: [], username: '', password: '' },
   // v2rayA 透明代理的标记位（`fwmark 0x40/0xc0`）；打上后本机出站不会被它劫持。
   outboundMark: 64,
+  // v2rayA 面板是节点选择的单一事实来源：优先照它的当前出站建链路，
+  // 读不到/不可用时再退回订阅扫描。
+  preferV2raya: true,
+  v2raya: { container: 'v2raya', configPath: '/etc/v2raya/config.json' },
 };
 
 /** Neither links nor uuid/password may reach the log; track them for scrub(). */
@@ -155,6 +159,12 @@ function loadConfig() {
   if (cfg.lanListen.password) secrets.add(cfg.lanListen.password);
   const mark = Number(cfg.outboundMark);
   cfg.outboundMark = Number.isInteger(mark) && mark > 0 && mark <= 0xffffff ? mark : DEFAULTS.outboundMark;
+  cfg.preferV2raya = cfg.preferV2raya !== false;
+  const va = cfg.v2raya && typeof cfg.v2raya === 'object' ? cfg.v2raya : {};
+  cfg.v2raya = {
+    container: typeof va.container === 'string' && va.container.trim() ? va.container.trim() : DEFAULTS.v2raya.container,
+    configPath: typeof va.configPath === 'string' && va.configPath.trim() ? va.configPath.trim() : DEFAULTS.v2raya.configPath,
+  };
   return cfg;
 }
 
@@ -413,6 +423,7 @@ function buildXrayConfig(node, {
   listenHosts = ['127.0.0.1'],
   lanListen = { hosts: [], username: '', password: '' },
   outboundMark = null,
+  proxyOutbound = null,
 }) {
   // One inbound per listen host: containers reach the host through a docker
   // bridge gateway (e.g. 172.24.0.1), while host-local tools use 127.0.0.1.
@@ -457,7 +468,10 @@ function buildXrayConfig(node, {
   return {
     log: { loglevel: 'warning' },
     inbounds,
-    outbounds: [buildProxyOutbound(node, outboundMark), { tag: 'direct', protocol: 'freedom' }],
+    outbounds: [
+      proxyOutbound ? withMark(proxyOutbound, outboundMark) : buildProxyOutbound(node, outboundMark),
+      { tag: 'direct', protocol: 'freedom' },
+    ],
     routing: {
       rules: [{ type: 'field', inboundTag: inbounds.map((i) => i.tag), outboundTag: 'proxy' }],
     },
@@ -696,6 +710,48 @@ async function probeNode(node, index, cfg) {
   }
 }
 
+/** Stamp the fwmark onto an outbound object we did not build ourselves. */
+function withMark(outbound, mark) {
+  const copy = JSON.parse(JSON.stringify(outbound));
+  copy.tag = 'proxy';
+  if (Number.isInteger(mark) && mark > 0) {
+    copy.streamSettings = { ...(copy.streamSettings ?? {}), sockopt: { ...(copy.streamSettings?.sockopt ?? {}), mark } };
+  }
+  return copy;
+}
+
+/**
+ * The node v2rayA is currently running, straight out of the config it generated
+ * for its own core. That panel is the single source of truth for node choice;
+ * this only reads, never writes.
+ */
+function readV2rayaNode(cfg) {
+  const r = spawnSync('docker', ['exec', cfg.v2raya.container, 'cat', cfg.v2raya.configPath], {
+    encoding: 'utf8',
+    timeout: 8000,
+  });
+  if (r.status !== 0) return { error: `docker exec failed (${(r.stderr ?? '').trim().split('\n')[0] || r.status})` };
+  let conf;
+  try {
+    conf = JSON.parse(r.stdout);
+  } catch {
+    return { error: 'v2rayA config is not JSON' };
+  }
+  const outbounds = Array.isArray(conf.outbounds) ? conf.outbounds : [];
+  const systemPorts = new Set([20170, 20171, 20172]);
+  const inbound = (conf.inbounds ?? []).find((i) => systemPorts.has(i.port));
+  let tag = null;
+  if (inbound) {
+    const rule = (conf.routing?.rules ?? []).find((x) => (x.inboundTag ?? []).includes(inbound.tag));
+    tag = rule?.outboundTag ?? null;
+  }
+  let outbound = outbounds.find((o) => o.tag === tag) ?? outbounds.find((o) => o.tag === 'proxy');
+  if (!outbound) return { error: 'no proxy outbound in v2rayA config' };
+  const server = outbound.settings?.vnext?.[0] ?? outbound.settings?.servers?.[0];
+  if (!server?.address) return { error: 'v2rayA outbound has no server address' };
+  return { outbound, host: server.address, port: server.port, protocol: outbound.protocol };
+}
+
 // ---------------------------------------------------------------------------
 // systemd helpers
 // ---------------------------------------------------------------------------
@@ -752,6 +808,48 @@ async function runSync(cfg, { reason, triggerEndpointOk }) {
   info(`sync start (reason=${reason})`);
   const beforeOk = triggerEndpointOk ?? (await probeEndpoint({ socksPort: cfg.socksPort, probeUrl: cfg.probeUrl, probeTimeoutMs: Math.min(4000, cfg.probeTimeoutMs) })).ok;
   info(`sync: current endpoint ${beforeOk ? 'healthy' : 'broken'}`);
+
+  // v2rayA 面板优先：面板里选的是哪个节点，就用哪个节点建链路。
+  if (cfg.preferV2raya) {
+    const chosen = readV2rayaNode(cfg);
+    if (chosen.error) {
+      warn(`v2raya: cannot read its active node (${chosen.error}); falling back to the subscription scan`);
+    } else {
+      const label = `${chosen.protocol} ${chosen.host}:${chosen.port}`;
+      info(`v2raya: panel selects ${label}`);
+      const config = buildXrayConfig(null, {
+        socksPort: cfg.socksPort,
+        httpPort: cfg.httpPort,
+        listenHosts: cfg.listenHosts,
+        lanListen: cfg.lanListen,
+        outboundMark: cfg.outboundMark,
+        proxyOutbound: chosen.outbound,
+      });
+      writeFileAtomic(XRAY_CONFIG_PATH, `${JSON.stringify(config, null, 2)}\n`);
+      const test = spawnSync(cfg.xrayBin, ['-test', '-c', XRAY_CONFIG_PATH], { encoding: 'utf8', timeout: 15000 });
+      if (test.status !== 0) {
+        warn(`v2raya: generated config rejected by xray (${(test.stderr ?? '').trim().split('\n').pop() || test.status}); falling back`);
+      } else {
+        restartService(PROXY_SERVICE);
+        await sleep(2000);
+        const live = await verifyLive(cfg);
+        if (live.ok) {
+          info(`v2raya: tunnel ok via ${label} (http ${live.status} in ${live.ms}ms)`);
+          writeState({
+            mode: 'v2raya',
+            source: 'v2raya',
+            node: { host: chosen.host, port: chosen.port, protocol: chosen.protocol },
+            configPath: XRAY_CONFIG_PATH,
+            lastError: null,
+            tried: [],
+          });
+          await maybeRestartApp(beforeOk, true);
+          return { mode: 'v2raya', endpointOk: true };
+        }
+        warn(`v2raya: ${label} not reachable through our tunnel; falling back to the subscription scan`);
+      }
+    }
+  }
 
   let links;
   try {
@@ -852,6 +950,7 @@ async function runSync(cfg, { reason, triggerEndpointOk }) {
   info(`sync: live verification ok (http ${live.status} in ${live.ms}ms on 127.0.0.1:${cfg.socksPort})`);
   writeState({
     mode: 'synced',
+    source: 'subscription',
     node: { host: bestNode.host, port: bestNode.port, protocol: bestNode.protocol },
     configPath: XRAY_CONFIG_PATH,
     lastError: null,
@@ -937,12 +1036,22 @@ async function main() {
     const probe = await probeEndpoint(cfg);
     if (probe.ok) {
       info(`check: proxy healthy (http ${probe.status} in ${probe.ms}ms on 127.0.0.1:${cfg.socksPort})`);
+      if (cfg.preferV2raya) {
+        const chosen = readV2rayaNode(cfg);
+        const state = readState();
+        const same = !chosen.error && state?.node && chosen.host === state.node.host && Number(chosen.port) === Number(state.node.port);
+        if (!chosen.error && !same) {
+          info(`check: v2rayA panel is on ${chosen.host}:${chosen.port} (we are on ${state?.node?.host ?? '?'}), following the panel`);
+          await runSync(cfg, { reason: 'follow-panel', triggerEndpointOk: true });
+        }
+      }
       return 0;
     }
     warn(`check: proxy broken (${probe.error ?? `http ${probe.status}`}), running full sync`);
     const result = await runSync(cfg, { reason: 'check', triggerEndpointOk: false });
     if (result.endpointOk) {
       if (result.mode === 'sticky') warn('check: recovered with the preserved node (no fresh node in subscription)');
+      if (result.mode === 'v2raya') info('check: recovered with the node selected in the v2rayA panel');
       return 0;
     }
     error('check: proxy still broken after sync');
@@ -950,7 +1059,7 @@ async function main() {
   }
 
   const result = await runSync(cfg, { reason: 'once' });
-  if (result.mode === 'synced') return 0;
+  if (result.mode === 'synced' || result.mode === 'v2raya') return 0;
   warn(`sync finished in mode=${result.mode}; previous config kept`);
   return 1;
 }

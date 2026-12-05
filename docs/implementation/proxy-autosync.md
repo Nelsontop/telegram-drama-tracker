@@ -256,3 +256,31 @@ systemctl --user daemon-reload && systemctl --user restart drama-tracker
 - 两套各开连接，若共用同一套机场凭据，机场侧会算两份并发/流量；
 - v2rayA 的节点要在它自己的面板里选，`tg-proxy` 的节点由 `--once` 自动挑，两边互不影响；
 - v2rayA 若打开透明代理会插 `ip rule fwmark 0x40/0xc0 table 100`，主出口已带同样标记（见第 11 节），不会被打环。
+
+## 13. 节点选择以 v2rayA 面板为准
+
+`tg-proxy` 不再自己拍板选节点。默认 `preferV2raya: true`，每次同步先读 v2rayA
+为它自己的 core 生成的配置（`docker exec v2raya cat /etc/v2raya/config.json`），
+从中取出「`20170/20171/20172` 入站实际路由到的那个 outbound」，**原样复用**该出站
+（连 UUID / REALITY 参数一起），只补上 `sockopt.mark`。面板里换节点，我们就跟着换。
+
+回退顺序（每一层都会写日志说明原因）：
+
+1. **v2rayA 面板当前节点** —— 读得到、`xray -test` 通过、隧道实测 302 → 采用，`source: v2raya`；
+2. **订阅扫描** —— 读不到 v2rayA（容器停了/配置异常）或该节点不通时，退回"拉订阅 + 逐节点实测选最快"，`source: subscription`；
+3. **sticky** —— 上面都不行就用上一份可用配置。
+
+`--check` 每 15 分钟除了探活，还会比对「面板当前节点 vs 我们正在用的节点」，
+不一致就立刻跟随（`reason=follow-panel`），无需等每日同步。
+
+配置项：
+
+```json
+"preferV2raya": true,
+"v2raya": { "container": "v2raya", "configPath": "/etc/v2raya/config.json" }
+```
+
+实测（2026-12-05 23:52）：面板在 `us33do.dnscloudcloud.top:56702` → `--once` 采到
+`mode=v2raya / source=v2raya`，重启后 `20970 → 302 / 2.17s`；把 state 伪造成旧节点再
+跑 `--check`，日志出现 `panel is on us33do… (we are on stale.example), following the
+panel`，随后自动切回并 302。
