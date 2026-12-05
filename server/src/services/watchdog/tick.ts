@@ -107,6 +107,8 @@ export interface WatchdogHealth {
 const STORAGE_PROBE_INTERVAL_MS = 15 * 60_000;
 /** 同一拒绝原因最多每 30 分钟写一次 `auto_fix_skipped`，避免刷事件表。 */
 const SKIP_EVENT_INTERVAL_MS = 30 * 60_000;
+/** 连续失败到第几轮才发 P1 告警（计划 §8：连续 3 次）。 */
+const SCAN_FAILURE_ALERT_STREAK = 3;
 /** 自愈结案：open / fix_queued 的门槛。 */
 const SELF_CLEAR_ABSENT_SCANS = 3;
 const SELF_CLEAR_QUIET_MS = 15 * 60_000;
@@ -186,6 +188,10 @@ let scanState: {
 let inFlightRun: Promise<void> | null = null;
 let lastScanStartedAt = 0;
 const skipLoggedAt = new Map<string, number>();
+/** 连续失败轮数（成功即清零）；只在内存里，进程重启后重新累计。 */
+let scanFailureStreak = 0;
+/** 本轮连续失败是否已经告过警，避免每轮刷同一条 P1。 */
+let scanFailureAlerted = false;
 
 /** 测试注入点：覆盖探针/告警/时钟，生产不设置。 */
 export function setWatchdogDepsForTests(deps: WatchdogScanDeps): void {
@@ -204,6 +210,8 @@ export function resetWatchdogForTests(): void {
   inFlightRun = null;
   lastScanStartedAt = 0;
   skipLoggedAt.clear();
+  scanFailureStreak = 0;
+  scanFailureAlerted = false;
 }
 
 /* ---------------------------------------------------------------- 小工具 */
@@ -743,6 +751,51 @@ export async function runWatchdogScan(deps: WatchdogScanDeps = {}): Promise<Watc
 /* ------------------------------------------------------------ tick 宿主 */
 
 /**
+ * 记录一次扫描失败（计划 §8）：每轮都写 `watchdog.scan_failed` 事件，连续第
+ * 3 轮才发一条 P1 告警——值守器自己坏掉时，只有告警能让人知道；但每轮都告警
+ * 会把「检测停摆」刷成噪音，所以同一轮连续失败只告一次，直到恢复成功。
+ *
+ * 告警走和规则告警同一个 `enqueueAlert`（P1 每日汇总窗口），不新增通道。
+ */
+export async function recordWatchdogScanFailure(
+  error: unknown,
+  deps: WatchdogScanDeps = overrides,
+): Promise<void> {
+  scanFailureStreak += 1;
+  const detail = sanitizeWatchdogText(errorMessage(error), 200);
+
+  try {
+    recordEvent({
+      severity: 'error',
+      category: 'watchdog.scan_failed',
+      message: '值守扫描失败',
+      data: { error: detail },
+    });
+  } catch {
+    // 事件写入失败不能再抛：失败记录本身不能变成新的失败源。
+  }
+
+  if (scanFailureStreak < SCAN_FAILURE_ALERT_STREAK || scanFailureAlerted) return;
+  scanFailureAlerted = true;
+
+  const enqueue = deps.enqueueAlert ?? enqueueAlert;
+  try {
+    await enqueue({
+      level: 'P1',
+      eventType: 'watchdog.scan_failed',
+      dedupeKey: 'watchdog:scan_failed:consecutive',
+      title: '[值守] 扫描连续失败',
+      content: sanitizeAlertText(
+        `值守扫描连续 ${scanFailureStreak} 次失败，自动检测可能已停摆，请检查 /api/health 与日志。最近错误：${detail}`,
+        900,
+      ),
+    });
+  } catch {
+    // 告警通道故障不能盖住「扫描已经失败」这个事实。
+  }
+}
+
+/**
  * 常驻 tick：只负责「现在能不能扫描」，真正的扫描在后台跑。
  * 已有 inFlight、开关关闭、或未到 `opsWatchdogIntervalSeconds` 都直接返回。
  */
@@ -766,18 +819,13 @@ export async function watchdogTick(): Promise<void> {
   lastScanStartedAt = startedAt;
 
   inFlightRun = runWatchdogScan(overrides)
-    .then(() => undefined)
-    .catch((error: unknown) => {
-      try {
-        recordEvent({
-          severity: 'error',
-          category: 'watchdog.scan_failed',
-          message: '值守扫描失败',
-          data: { error: sanitizeWatchdogText(errorMessage(error), 200) },
-        });
-      } catch {
-        // 事件写入失败不能再抛：tick 必须永远安静地结束。
-      }
+    .then(() => {
+      // 一次成功扫描（含 skipped）即视为恢复：清零连续失败计数，允许下次再告警。
+      scanFailureStreak = 0;
+      scanFailureAlerted = false;
+    })
+    .catch(async (error: unknown) => {
+      await recordWatchdogScanFailure(error, overrides);
     })
     .finally(() => {
       inFlightRun = null;

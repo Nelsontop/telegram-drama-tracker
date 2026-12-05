@@ -41,6 +41,7 @@ import {
 import {
   awaitWatchdogIdle,
   getWatchdogHealth,
+  recordWatchdogScanFailure,
   resetWatchdogForTests,
   runWatchdogScan,
   setWatchdogDepsForTests,
@@ -887,6 +888,52 @@ test('102 watchdogTick 节流：间隔内第二次 tick 不再扫描', async () 
     await watchdogTick();
     await awaitWatchdogIdle();
     assert.equal(getIncident(incident.id)?.occurrences, 1);
+  });
+});
+
+test('102 扫描连续失败：第 3 次才发一条 P1 告警，之后不重复，成功即重置', async () => {
+  await withWatchdogApp(async (_app, clock) => {
+    updateSettings({ opsWatchdogEnabled: true });
+    const { deps, alerts } = makeDeps(clock);
+    const boom = new Error(
+      '扫描炸了 /vol3/1000/workspace/telegram-drama-tracker/data/app.db token=abcdef123456',
+    );
+
+    await recordWatchdogScanFailure(boom, deps);
+    await recordWatchdogScanFailure(boom, deps);
+    assert.equal(alerts.length, 0, '前两次失败只写事件，不发告警');
+
+    await recordWatchdogScanFailure(boom, deps);
+    assert.equal(alerts.length, 1, '连续第 3 次失败必须发 P1');
+    const alert = alerts[0];
+    assert.ok(alert);
+    assert.equal(alert.level, 'P1');
+    assert.equal(alert.eventType, 'watchdog.scan_failed');
+    assert.equal(alert.dedupeKey, 'watchdog:scan_failed:consecutive');
+    assert.equal(alert.content.includes('/vol3'), false);
+    assert.equal(alert.content.includes('token='), false);
+    assert.ok(alert.content.length <= 900);
+
+    await recordWatchdogScanFailure(boom, deps);
+    assert.equal(alerts.length, 1, '同一轮连续失败不重复告警');
+
+    // 每轮失败仍然留一条事件（告警去重不影响可追溯性）
+    const eventRow = get<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM events WHERE category = 'watchdog.scan_failed'",
+    );
+    assert.equal(Number(eventRow?.n ?? 0), 4);
+
+    // 一次成功扫描即恢复：再连续失败两次不告警，第三次重新告警一次
+    setWatchdogDepsForTests(deps);
+    await watchdogTick();
+    await awaitWatchdogIdle();
+    assert.equal(getWatchdogHealth().lastScanOk, true);
+
+    await recordWatchdogScanFailure(boom, deps);
+    await recordWatchdogScanFailure(boom, deps);
+    assert.equal(alerts.length, 1, '成功扫描后计数已清零');
+    await recordWatchdogScanFailure(boom, deps);
+    assert.equal(alerts.length, 2, '恢复后再连续 3 次失败应重新告警');
   });
 });
 
