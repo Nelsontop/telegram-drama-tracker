@@ -100,6 +100,12 @@ export interface AppSettings {
    * 接受并持久化它，否则内部写入会被下一次保存丢掉。
    */
   qqWatchBotFallbackEnabled: boolean;
+  /**
+   * 机器人兜底排队（feat-12-05-bot-fallback-queue design §4）：兜底遇到适配器
+   * busy 时入队，等下载/扫描空闲自动查并把结果发回群。默认开启；本轮不开放
+   * 设置页/API 写入（PUT 不暴露），但 `updateSettings` 必须接受并持久化。
+   */
+  qqBotFallbackQueueEnabled: boolean;
 }
 
 type SettingKind = 'string' | 'boolean' | 'number';
@@ -152,6 +158,7 @@ const SETTING_KINDS: Record<keyof AppSettings, SettingKind> = {
   botQueryCacheTtlSeconds: 'number',
   botQueryMaxPages: 'number',
   qqWatchBotFallbackEnabled: 'boolean',
+  qqBotFallbackQueueEnabled: 'boolean',
 };
 
 /** Empty stored string means `null` for these keys. */
@@ -288,6 +295,12 @@ function applyWatchFallbackPatch(next: AppSettings, patch: Partial<AppSettings>)
     }
     next.qqWatchBotFallbackEnabled = patch.qqWatchBotFallbackEnabled;
   }
+  if (patch.qqBotFallbackQueueEnabled !== undefined) {
+    if (typeof patch.qqBotFallbackQueueEnabled !== 'boolean') {
+      throw errors.badRequest('机器人兜底排队开关必须是布尔值');
+    }
+    next.qqBotFallbackQueueEnabled = patch.qqBotFallbackQueueEnabled;
+  }
 }
 
 export function defaultSettings(): AppSettings {
@@ -336,6 +349,7 @@ export function defaultSettings(): AppSettings {
     botQueryCacheTtlSeconds: BOT_QUERY_TTL_DEFAULT_SECONDS,
     botQueryMaxPages: BOT_QUERY_MAX_PAGES_DEFAULT,
     qqWatchBotFallbackEnabled: true,
+    qqBotFallbackQueueEnabled: true,
   };
 }
 

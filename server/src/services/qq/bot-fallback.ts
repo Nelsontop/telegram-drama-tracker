@@ -37,6 +37,8 @@ import {
   type QueueUnitRequest,
   type UnitOutcome,
 } from '../queueing.ts';
+import { getSettings } from '../settings.ts';
+import { enqueueBotFallbackRequest } from './bot-fallback-queue.ts';
 
 /* ------------------------------------------------------------------ 契约类型 */
 
@@ -66,6 +68,12 @@ export type BotFallbackOutcome =
   | { kind: 'cooldown' }
   /** 适配器页面被扫描/下载占用。 */
   | { kind: 'busy' }
+  /**
+   * busy 且允许排队（feat-12-05-bot-fallback-queue design §4）：请求已写入
+   * `bot_fallback_requests`，下载 worker 的空闲 tick 会执行并把结果主动发回群。
+   * `pending` 是该群当前 pending 条数（含这条）。
+   */
+  | { kind: 'queued'; pending: number }
   | { kind: 'failed'; message: string };
 
 export interface BotFallbackInput {
@@ -73,6 +81,16 @@ export interface BotFallbackInput {
   title: string;
   /** QQ 群 openid：冷却键的维度，缺省时退化为全局键。 */
   groupOpenId?: string;
+  /**
+   * 触发这次兜底的 QQ 命令 id（feat-12-05-bot-fallback-queue）。只有
+   * `executeWatchPlan` 的默认接线会带上它；独立调用可以省略，排队行里记 null。
+   */
+  commandId?: number | null;
+  /**
+   * busy 时是否允许入队。默认允许；队列自身执行时传 `false`，否则忙结果会被
+   * 重新入队（同群同片命中去重后会得到 `queued`，永远重试不到成功）。
+   */
+  queueOnBusy?: boolean;
 }
 
 /* -------------------------------------------------------------------- 常量 */
@@ -321,6 +339,59 @@ function recordFallbackEvent(
   }
 }
 
+/* ---------------------------------------------------------------- 忙时排队 */
+
+/**
+ * busy → 排队（feat-12-05-bot-fallback-queue design §4）。
+ *
+ * 三个前置条件：
+ *  1. 有群 openid：没有群就没有「回群」的落点；
+ *  2. `qqBotFallbackQueueEnabled`（默认开）：产品开关；
+ *  3. `qqBotEnabled`：排队结果靠主动消息回群，QQ bot 关着时这条路径不可能送达。
+ *     真实 QQ「想看」命令只在 bot 启用时才会被工作流处理，因此这条在生产里是
+ *     恒真；它同时让 112 的服务层直调（QQ 未启用）保持在原来的 `busy` 语义。
+ *
+ * 入队自身失败（例如每群 3 条 pending 已满）不改变群里的回复：退回 `busy`，
+ * 用户看到「当前有下载/扫描在跑，稍后再试」。绝不因为排队出错而吞掉兜底结论。
+ */
+function enqueueBusyOutcome(
+  requested: string,
+  input: BotFallbackInput,
+  outcome: BotFallbackOutcome,
+): BotFallbackOutcome | null {
+  if (outcome.kind !== 'busy') return null;
+  if (input.queueOnBusy === false) return null;
+  const groupOpenId = typeof input.groupOpenId === 'string' ? input.groupOpenId.trim() : '';
+  if (groupOpenId === '') return null;
+  try {
+    const settings = getSettings();
+    if (settings.qqBotFallbackQueueEnabled !== true) return null;
+    if (settings.qqBotEnabled !== true) return null;
+    const queued = enqueueBotFallbackRequest({
+      groupOpenId,
+      commandId: input.commandId ?? null,
+      title: requested,
+    });
+    recordFallbackEvent('info', `机器人兜底已排队：「${requested}」`, {
+      groupOpenId,
+      commandId: input.commandId ?? null,
+      title: requested,
+      requestId: queued.id,
+      pending: queued.pending,
+      duplicate: queued.duplicate,
+    });
+    return { kind: 'queued', pending: queued.pending };
+  } catch (error) {
+    recordFallbackEvent('warning', `机器人兜底排队失败：「${requested}」`, {
+      groupOpenId,
+      title: requested,
+      reason: errorCodeOf(error),
+      error: sanitizeErrorMessage(error),
+    });
+    return null;
+  }
+}
+
 /* ------------------------------------------------------------------ 主流程 */
 
 /**
@@ -441,6 +512,7 @@ export async function botFallbackDownload(
       reason: outcome.kind,
       error: outcome.kind === 'failed' ? outcome.message : errorCodeOf(error),
     });
-    return outcome;
+    // busy 且允许排队：请求落库，群里回「已排队」；否则保持原来的 busy 语义。
+    return enqueueBusyOutcome(requested, input, outcome) ?? outcome;
   }
 }

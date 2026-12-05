@@ -596,6 +596,9 @@ function buildBotFallbackNote(title: string, outcome: BotFallbackOutcome | null)
       return `刚查过《${title}》，请稍后再试。`;
     case 'busy':
       return '当前有下载/扫描在跑，稍后再试。';
+    case 'queued':
+      // 排队分支有自己的 outcome/回复（`bot_queued`），不会走到这里。
+      return null;
     case 'failed':
       // 内部 message 只进 events（ADR-0008），群里永远是这句。
       return '机器人查询失败，稍后再试。';
@@ -1129,6 +1132,16 @@ export type WatchOutcome =
       reply: string[];
     }
   | {
+      /**
+       * 机器人会话正忙，请求已入队（feat-12-05-bot-fallback-queue design §4）。
+       * 命令直接记 `done`：没有可归属的剧/任务，后续结果由 worker 主动发回群。
+       */
+      kind: 'bot_queued';
+      /** 该群当前的排队条数（含这条）。 */
+      pending: number;
+      reply: string[];
+    }
+  | {
       kind: 'resumed';
       /** The resume ladder outcome; the caller never re-derives it. */
       action: QqReplyActionTaken;
@@ -1175,7 +1188,10 @@ async function refreshNewDramaMetadata(dramaId: number): Promise<void> {
   await waitForMetadataBeforeBind(enqueueMetadataForNewDrama(dramaId));
 }
 
-function resolveExecuteDeps(deps: WatchExecuteDeps = {}): ResolvedExecuteDeps {
+function resolveExecuteDeps(
+  deps: WatchExecuteDeps = {},
+  commandId?: number,
+): ResolvedExecuteDeps {
   return {
     bind: deps.bind ?? bindSourceForDrama,
     bindSource: deps.bindSource ?? bindToSource,
@@ -1207,7 +1223,15 @@ function resolveExecuteDeps(deps: WatchExecuteDeps = {}): ResolvedExecuteDeps {
     initialCatchupRemaining: deps.initialCatchupRemaining ?? getInitialCatchupRemaining,
     latestTask: deps.latestTask ?? latestDramaTask,
     retryTask: deps.retryTask ?? retryTask,
-    botFallback: deps.botFallback ?? ((input) => botFallbackDownload(input)),
+    botFallback:
+      deps.botFallback ??
+      ((input) =>
+        botFallbackDownload({
+          ...input,
+          // 排队的主动回执要挂到原命令的审计行上；注入的 fake 不接收这个字段，
+          // 保持既有测试对调用参数的逐字断言（112）。
+          ...(commandId === undefined ? {} : { commandId }),
+        })),
     composeReply: deps.composeReply ?? composeQqUserReply,
   };
 }
@@ -1256,7 +1280,7 @@ export async function executeWatchPlan(
   ctx: WatchExecutionContext,
   plan: WatchPlan,
 ): Promise<WatchOutcome> {
-  const deps = resolveExecuteDeps(ctx.deps);
+  const deps = resolveExecuteDeps(ctx.deps, ctx.commandId);
 
   switch (plan.kind) {
     case 'no_sources':
@@ -1265,6 +1289,19 @@ export async function executeWatchPlan(
       // once, before the zero-hit bookkeeping. A deterministic match is a real
       // write; everything else keeps the channel-side outcome and reply.
       const fallback = await runBotFallback(ctx, deps, plan);
+      if (fallback !== null && fallback.kind === 'queued') {
+        // design §4：排队没有业务行可记账，命令直接 done；群里先回「已排队」，
+        // 结果由下载 worker 的空闲 tick 主动发回。
+        ctx.updateCommand({ state: 'done', error: null });
+        return {
+          kind: 'bot_queued',
+          pending: fallback.pending,
+          reply: [
+            ...plan.reply,
+            `当前机器人会话正忙，《${plan.title}》已排队，等空档自动查并回复。`,
+          ],
+        };
+      }
       if (fallback !== null && fallback.kind === 'started') {
         ctx.updateCommand({
           state: 'done',
