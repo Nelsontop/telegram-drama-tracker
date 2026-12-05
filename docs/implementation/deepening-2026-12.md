@@ -245,12 +245,15 @@ node --test server/test/{54-auto-switch-source,44-search-seed,40-*,38-*,36-*,05-
 | S9d | `download.DramaRow` 补 `aired_episodes`/`variety_format`；`media_file_id` 用命名投影（非列）；reconcile / progress 直连 units；coverage 最后两个重导出删除 | **接受**。`media_file_id` 不进正典是事实（迁移里无此列），投影类型命名 `EpisodeWithMediaFile` |
 | S5-wrap2 | unsupported 剩余 5 处三义拆完；删除零读者 `AdapterCapabilities`（`/api/telegram/status` 少一个字段）；token 规则两份实现 20 条对拍；`test/115` 退避上界 10.5s → 11s | **接受**。capabilities 删除是唯一 DTO 减少（无读者，web 类型本就 optional）；对外收紧项记录在案 |
 
-**最终全量**：1547 tests / 1544 pass / 3 fail（`test/10` ×2 Chromium 环境、`test/69` adapter 码值，
+**最终全量**：1549 tests / 1546 pass / 3 fail（`test/10` ×2 Chromium 环境、`test/69` adapter 码值，
 均在 pristine HEAD 复现）；`tsc` 0；`build:web` 通过；`e2e` 9/9（与同机 pristine HEAD 基线一致）。
 
-**距目标的剩余项（均已单独决定，不属本轮范围）**：
-- S8.6 `scripts/dev-finalizer.mjs` 的 `TERMINAL_STATUSES` 暂不收口（test/86 三方对拍兜住）。
-- S6.3 QQ status/config 的 web 类型别名化（S7 已落地，可另开）。
-- S6.5 `EpisodeDTO` 与 `WireTaskDetailEpisode` 双形状统一（会改 JSON 字段名，需单独授权）。
-- `catalog.ts` 本地 `SubscriptionRow` 行形状迁出编排层（S9b.2 后续）。
-- `web/src/api.ts` 的 `verdict?: string` 收窄到 `CandidateVerdict`（仓内无调用点）。
+**尾片（第三轮）闭合**：S8.6（finalizer 改为 import `shared/taxonomy.ts`，test/86 增加结构守卫 +
+顺序 deepEqual）、S9b.2（`SubscriptionRow` 迁到 `subscriptions.ts`，catalog 本地副本删除，
+scheduler 保留 compat re-export）、S6.3（QQ status/config/group/payload 的 web 类型全部改为
+`WireQq*` 别名，四个归一化函数补全到全键，test/93 双向对拍）、`verdict?: string` 收窄到
+`CandidateVerdict`、`QqBotState` 删除（零引用）。
+
+**距目标的剩余项**：仅 **S6.5**（`EpisodeDTO` 与 `WireTaskDetailEpisode` 双形状统一）——
+它会改 JSON 字段名，属对外行为变化，需要单独授权后另开切片。S3b（事件 data 其余分支快照：
+date-mode / search-seeded / catch-up-progress）记录为后续增强，不影响本轮目标。
