@@ -185,3 +185,31 @@ updatedAt, lastError, tried:[{host,port,protocol,ok,ms,status|error}] }`。
 注意：这只对那一个 docker 网桥开放（`172.24.0.0/16`），局域网其它设备仍连不上；
 要对外提供再加对应网卡地址，**不要**直接写 `0.0.0.0`（xray 的 socks/http 入站是
 无认证的）。
+
+## 10. 局域网设备使用（带认证）
+
+手机/电脑要过这个代理时，走 NAS 的局域网地址，**必须带认证**——xray 的 socks/http
+入站没有账号就是开放代理，等于给整个局域网开了个出口。
+
+配置（`~/.config/tg-proxy/config.json`，600）：
+
+```json
+"lanListen": {
+  "hosts": ["192.168.0.105", "192.168.0.114", "10.147.17.100"],
+  "username": "drama",
+  "password": "<随机>"
+}
+```
+
+生成器为每个 LAN 地址额外产出：
+- `http-lan@<host>:20971` —— `protocol: http` + `settings.accounts`（HTTP Basic）
+- `socks-lan@<host>:20970` —— `protocol: socks` + `auth: password` + `accounts`
+
+`hosts` 与账号缺一不可：只填 hosts 不填账号会被忽略并告警（拒绝暴露无认证代理）。
+回环（`127.0.0.1`）与 docker 网桥仍是无认证的，只服务本机与容器。
+
+实测：无认证 `192.168.0.105:20971` 被拒；带认证 http `204 / 2.13s`、socks `302 / 1.78s`；
+`192.168.0.114`（WiFi 网卡）同样 `204`；`127.0.0.1:20970`（应用）不受影响 `302`。
+
+> 换密码：改 config 的 `password` 后跑一次 `node tools/tg-proxy/sync.mjs --once`，
+> 或直接重建 `xray.json` 并 `systemctl --user restart tg-proxy`。

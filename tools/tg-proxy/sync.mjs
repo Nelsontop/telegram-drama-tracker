@@ -53,6 +53,9 @@ const DEFAULTS = {
   // Extra interfaces the socks/http inbounds bind to. Containers reach the host
   // through a docker bridge gateway, so deployments add that address here.
   listenHosts: ['127.0.0.1'],
+  // LAN devices (phones/laptops) may use the proxy too — always behind basic
+  // auth, because an xray socks/http inbound without accounts is an open proxy.
+  lanListen: { hosts: [], username: '', password: '' },
 };
 
 /** Neither links nor uuid/password may reach the log; track them for scrub(). */
@@ -135,6 +138,19 @@ function loadConfig() {
   cfg.listenHosts = [...new Set(hosts.filter((h) => typeof h === 'string' && h.trim()).map((h) => h.trim()))];
   if (!cfg.listenHosts.includes('127.0.0.1')) cfg.listenHosts.unshift('127.0.0.1');
   if (cfg.subscriptionUrl) secrets.add(cfg.subscriptionUrl);
+  const lan = cfg.lanListen && typeof cfg.lanListen === 'object' ? cfg.lanListen : DEFAULTS.lanListen;
+  const lanHosts = Array.isArray(lan.hosts)
+    ? [...new Set(lan.hosts.filter((h) => typeof h === 'string' && h.trim()).map((h) => h.trim()))]
+    : [];
+  const lanUsername = typeof lan.username === 'string' ? lan.username.trim() : '';
+  const lanPassword = typeof lan.password === 'string' ? lan.password : '';
+  cfg.lanListen = lanHosts.length > 0 && lanUsername && lanPassword
+    ? { hosts: lanHosts, username: lanUsername, password: lanPassword }
+    : { hosts: [], username: '', password: '' };
+  if (cfg.lanListen.hosts.length === 0 && lanHosts.length > 0) {
+    warn('lanListen ignored: username/password missing (refusing to expose an unauthenticated proxy)');
+  }
+  if (cfg.lanListen.password) secrets.add(cfg.lanListen.password);
   return cfg;
 }
 
@@ -380,7 +396,13 @@ function buildProxyOutbound(node) {
   };
 }
 
-function buildXrayConfig(node, { socksPort, httpPort, withHttp = true, listenHosts = ['127.0.0.1'] }) {
+function buildXrayConfig(node, {
+  socksPort,
+  httpPort,
+  withHttp = true,
+  listenHosts = ['127.0.0.1'],
+  lanListen = { hosts: [], username: '', password: '' },
+}) {
   // One inbound per listen host: containers reach the host through a docker
   // bridge gateway (e.g. 172.24.0.1), while host-local tools use 127.0.0.1.
   const inbounds = [];
@@ -401,6 +423,25 @@ function buildXrayConfig(node, { socksPort, httpPort, withHttp = true, listenHos
         settings: {},
       });
     }
+  }
+  for (const host of lanListen.hosts ?? []) {
+    const account = { user: lanListen.username, pass: lanListen.password };
+    if (withHttp) {
+      inbounds.push({
+        tag: `http-lan@${host}`,
+        protocol: 'http',
+        listen: host,
+        port: httpPort,
+        settings: { accounts: [account] },
+      });
+    }
+    inbounds.push({
+      tag: `socks-lan@${host}`,
+      protocol: 'socks',
+      listen: host,
+      port: socksPort,
+      settings: { auth: 'password', accounts: [account], udp: false },
+    });
   }
   return {
     log: { loglevel: 'warning' },
@@ -764,6 +805,7 @@ async function runSync(cfg, { reason, triggerEndpointOk }) {
     socksPort: cfg.socksPort,
     httpPort: cfg.httpPort,
     listenHosts: cfg.listenHosts,
+    lanListen: cfg.lanListen,
   });
   writeFileAtomic(XRAY_CONFIG_PATH, `${JSON.stringify(config, null, 2)}\n`);
 
