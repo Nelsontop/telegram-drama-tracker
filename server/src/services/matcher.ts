@@ -11,6 +11,13 @@
  * - `needs_review` means "a human must decide"; it never auto-downloads.
  */
 
+import {
+  bitrateBps,
+  isBelowBitrateFloor,
+  resolutionTier,
+  type ResolutionTier,
+} from './resolution.ts';
+
 export type Quality = '2160p' | '1080p' | '720p' | '480p';
 
 /**
@@ -66,17 +73,104 @@ export interface RankableCandidate {
   quality: string | null;
   sizeBytes?: number | null;
   updatedAt?: string | null;
+  /**
+   * 实测分辨率（migration 032）。存在时优先用 `resolutionTier(width, height)`
+   * 作为档位键，缺失时退回 `quality` 标签 —— 老候选的排序语义因此保持不变。
+   */
+  width?: number | null;
+  height?: number | null;
+  /** 实测时长（秒），只用于算码率，判断"小文件是不是压得太狠"。 */
+  durationSeconds?: number | null;
+}
+
+/** Ordering switches. 缺省全程沿用历史语义（同档位取最大）。 */
+export interface CandidateOrderOptions {
+  /**
+   * 同档位优先取小：档位键相同（实测档位或标签之一）时按体积**升序**挑。
+   * 默认 `false`，由调用方（`queueing` / `scheduler`）按设置显式打开。
+   */
+  preferSmallerSameResolution?: boolean;
+}
+
+/** 档位键：实测算得出就用实测，算不出（无尺寸/非法值）就用发布标签。 */
+function effectiveTierKey(candidate: RankableCandidate): string | null {
+  return resolutionTier(candidate.width, candidate.height) ?? candidate.quality;
+}
+
+/** 只接受枚举内的档位（`quality` 列可能是 `4k` 之类历史脏值）。 */
+function asTier(value: string | null): ResolutionTier | null {
+  return value === '2160p' || value === '1080p' || value === '720p' || value === '480p'
+    ? value
+    : null;
+}
+
+/** 已知体积（正数）；未知/非正返回 `null`，两种模式都排最后。 */
+function knownSize(sizeBytes: number | null | undefined): number | null {
+  return typeof sizeBytes === 'number' && Number.isFinite(sizeBytes) && sizeBytes > 0
+    ? sizeBytes
+    : null;
+}
+
+/**
+ * 同档位的"小优先"排序（`preferSmallerSameResolution: true`）。
+ *
+ * 1. 档位键仍走 `qualityPreferenceRank`：偏好/降级链和旧实现完全一致，变的只是
+ *    "同一档位内部谁先"；
+ * 2. 码率低于档位下限的先排后面（`isBelowBitrateFloor` 判不出来时不拦），
+ *    避免"最小的那个其实是压糊的抢版"；
+ * 3. 其余按体积升序；体积未知的排在已知的后面（未知不是 0 字节）；
+ * 4. 同体积再按 `updatedAt` 降序，和历史 tie-break 一致。
+ */
+function compareSmallerFirst(
+  left: RankableCandidate,
+  right: RankableCandidate,
+  pref: Quality | null,
+): number {
+  const leftKey = effectiveTierKey(left);
+  const rightKey = effectiveTierKey(right);
+  const rankDiff =
+    qualityPreferenceRank(rightKey, pref) - qualityPreferenceRank(leftKey, pref);
+  if (rankDiff !== 0) return rankDiff;
+
+  const leftTier = asTier(leftKey);
+  const rightTier = asTier(rightKey);
+  const leftBelow = isBelowBitrateFloor(
+    leftTier,
+    bitrateBps(left.sizeBytes, left.durationSeconds),
+  );
+  const rightBelow = isBelowBitrateFloor(
+    rightTier,
+    bitrateBps(right.sizeBytes, right.durationSeconds),
+  );
+  if (leftBelow !== rightBelow) return leftBelow ? 1 : -1;
+
+  const leftSize = knownSize(left.sizeBytes);
+  const rightSize = knownSize(right.sizeBytes);
+  if (leftSize !== null && rightSize !== null) {
+    if (leftSize !== rightSize) return leftSize - rightSize;
+  } else if (leftSize !== null) {
+    return -1;
+  } else if (rightSize !== null) {
+    return 1;
+  }
+  return (right.updatedAt ?? '').localeCompare(left.updatedAt ?? '');
 }
 
 /**
  * Candidate ordering: quality preference first, then the largest file (more
  * bitrate/less recompression for the same label), then the newest post.
+ *
+ * `opts.preferSmallerSameResolution` flips **only** the same-tier size direction
+ * (see `compareSmallerFirst`); without it this function keeps its historical
+ * behaviour verbatim.
  */
 export function compareCandidatesByPreference(
   left: RankableCandidate,
   right: RankableCandidate,
   pref: Quality | null,
+  opts: CandidateOrderOptions = {},
 ): number {
+  if (opts.preferSmallerSameResolution === true) return compareSmallerFirst(left, right, pref);
   const rankDiff =
     qualityPreferenceRank(right.quality, pref) - qualityPreferenceRank(left.quality, pref);
   if (rankDiff !== 0) return rankDiff;

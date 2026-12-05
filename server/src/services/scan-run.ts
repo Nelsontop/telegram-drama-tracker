@@ -42,6 +42,7 @@ import {
 import { matchContextFor } from './match-context.ts';
 import { missingUnits, requestMovie, requestUnits } from './queueing.ts';
 import { planScan, recordScan, settleScan, type ScanMode } from './scan-plan.ts';
+import { mediaMetaOf, type MediaMeta } from './resolution.ts';
 import { identify } from './units.ts';
 import type { SubscriptionRow } from './scheduler.ts';
 
@@ -195,6 +196,8 @@ interface PreparedCandidate {
   decision: MatchDecision;
   /** Segment group key for variety rows; `null` for non-segment files. */
   segmentBase: string | null;
+  /** 实测媒体元数据（migration 032）；适配器没给就是四个 `null`。 */
+  media: MediaMeta;
 }
 
 /** Identity tuple a segment continuation inherits from its seg1 anchor. */
@@ -455,6 +458,9 @@ export function ingestCandidateMessages(
         attachment,
         decision,
         segmentBase: isVariety ? segmentGroupKey(attachment.fileName) : null,
+        // 实测尺寸走可选读取（`AttachmentInfo` 的字段由上游切片补，本切片不改
+        // adapters/types.ts）：字段还没合入时四个 null，合入后自动带上真实值。
+        media: mediaMetaOf(attachment),
       });
     }
   }
@@ -479,15 +485,17 @@ export function ingestCandidateMessages(
     // `seg1` in a TV file name never turns into multi-file semantics.
     const segmentIndex = isVariety ? decision.segment : null;
     const segmentBase = isVariety ? entry.segmentBase : null;
+    const media = entry.media;
     const inserted = run(
       `INSERT INTO candidates
          (subscription_id, source_id, drama_id, message_key, message_link, raw_text,
           parsed_season, parsed_episode, parsed_range_from, parsed_range_to,
           parsed_quality, parsed_collection,
-          quality, size_bytes, attachment_key, attachment_name, verdict, reason, review_state,
+          quality, size_bytes, width, height, duration_seconds, video_codec,
+          attachment_key, attachment_name, verdict, reason, review_state,
           season_number, episode_number, air_date, part, segment_index, segment_base,
           first_seen_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(subscription_id, message_key, attachment_key) DO UPDATE SET
          verdict = excluded.verdict,
          reason = excluded.reason,
@@ -504,6 +512,13 @@ export function ingestCandidateMessages(
          part = excluded.part,
          segment_index = excluded.segment_index,
          segment_base = excluded.segment_base,
+         -- 实测元数据只在**新值非空**时刷新：重扫一条老消息（这次没读到
+         -- document 属性）不该把已有的分辨率擦成 NULL。size_bytes 的刷新语义
+         -- 保持不变（历史上它本来就不在这个 DO UPDATE 里）。
+         width = COALESCE(excluded.width, candidates.width),
+         height = COALESCE(excluded.height, candidates.height),
+         duration_seconds = COALESCE(excluded.duration_seconds, candidates.duration_seconds),
+         video_codec = COALESCE(excluded.video_codec, candidates.video_codec),
          updated_at = excluded.updated_at
        WHERE candidates.review_state = 'auto'
          AND (candidates.verdict <> excluded.verdict
@@ -513,7 +528,18 @@ export function ingestCandidateMessages(
               OR candidates.air_date IS NOT excluded.air_date
               OR candidates.part IS NOT excluded.part
               OR candidates.segment_index IS NOT excluded.segment_index
-              OR candidates.segment_base IS NOT excluded.segment_base)`,
+              OR candidates.segment_base IS NOT excluded.segment_base
+              -- 纯元数据补写也要落库：老行没有分辨率、这次读到了，就该补上
+              -- （否则 COALESCE 只对"恰好还改了什么"的行生效）。
+              -- 前置 excluded IS NOT NULL 是必须的：只有新值非空才算变化，否则
+              -- 「库里有值 + 这次读不到」会变成一次空转 UPDATE（COALESCE 保住旧值，
+              -- 但 updated_at 被顶新、ingested 多算一条，而 updated_at 是候选排序的
+              -- 最后一级 tie-break）。
+              OR (excluded.width IS NOT NULL AND candidates.width IS NOT excluded.width)
+              OR (excluded.height IS NOT NULL AND candidates.height IS NOT excluded.height)
+              OR (excluded.duration_seconds IS NOT NULL
+                  AND candidates.duration_seconds IS NOT excluded.duration_seconds)
+              OR (excluded.video_codec IS NOT NULL AND candidates.video_codec IS NOT excluded.video_codec))`,
       subscription.id,
       source.id,
       drama.id,
@@ -528,6 +554,10 @@ export function ingestCandidateMessages(
       decision.parsed.collection ? 1 : 0,
       decision.quality,
       attachment.sizeBytes ?? null,
+      media.width,
+      media.height,
+      media.durationSeconds,
+      media.videoCodec,
       attachment.attachmentKey,
       attachment.fileName,
       decision.verdict,
@@ -614,6 +644,11 @@ interface CrossSourceCandidateRow {
   parsed_quality: string | null;
   parsed_collection: number;
   size_bytes: number | null;
+  /** 实测元数据（migration 032）：跨来源复用时随行带过去，不然会被写成 NULL。 */
+  width: number | null;
+  height: number | null;
+  duration_seconds: number | null;
+  video_codec: string | null;
   attachment_key: string;
   attachment_name: string | null;
   first_seen_at: string;
@@ -663,6 +698,7 @@ export function refreshCrossSourceCandidates(
     `SELECT c.id, c.source_id, c.message_key, c.message_link, c.raw_text,
             c.parsed_season, c.parsed_episode, c.parsed_range_from, c.parsed_range_to,
             c.parsed_quality, c.parsed_collection, c.size_bytes,
+            c.width, c.height, c.duration_seconds, c.video_codec,
             c.attachment_key, c.attachment_name, c.first_seen_at
        FROM candidates c
       WHERE c.drama_id <> ?
@@ -722,9 +758,10 @@ export function refreshCrossSourceCandidates(
          (subscription_id, source_id, drama_id, message_key, message_link, raw_text,
           parsed_season, parsed_episode, parsed_range_from, parsed_range_to,
           parsed_quality, parsed_collection,
-          quality, size_bytes, attachment_key, attachment_name, verdict, reason, review_state,
+          quality, size_bytes, width, height, duration_seconds, video_codec,
+          attachment_key, attachment_name, verdict, reason, review_state,
           season_number, episode_number, first_seen_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'matched', ?, 'auto', ?, ?, ?, ?)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'matched', ?, 'auto', ?, ?, ?, ?)
        ON CONFLICT(subscription_id, message_key, attachment_key) DO NOTHING`,
       subscription.id,
       // Never the subscription's own source: the download worker resolves the
@@ -742,6 +779,11 @@ export function refreshCrossSourceCandidates(
       decision.parsed.collection ? 1 : 0,
       decision.quality,
       row.size_bytes,
+      // 复用的行带着原扫描时落库的实测元数据：新行没有重读消息，不 copy 就丢了。
+      row.width,
+      row.height,
+      row.duration_seconds,
+      row.video_codec,
       row.attachment_key,
       row.attachment_name,
       decision.reason,

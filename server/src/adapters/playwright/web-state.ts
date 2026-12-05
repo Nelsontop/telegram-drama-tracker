@@ -143,6 +143,14 @@ export interface ScanAttachmentRow {
   fileName: string;
   sizeBytes: number | null;
   mimeType: string | null;
+  /*
+   * 实测媒体元数据（圆视频/动图/纯文件/图片各按自己的规则给值，判不出来一律 null）。
+   * 可选是因为这些 row 也被测试与老调用方手工构造；缺字段与 null 等价。
+   */
+  width?: number | null;
+  height?: number | null;
+  durationSeconds?: number | null;
+  videoCodec?: string | null;
 }
 
 export interface ScanMessageRow {
@@ -1025,6 +1033,77 @@ export async function scanMessagesInPage(arg: ScanArg): Promise<ScanResult> {
   if (!w.__dramaAdapterMessages) w.__dramaAdapterMessages = new Map<string, unknown>();
   const cache = w.__dramaAdapterMessages;
 
+  /*
+   * 实测媒体元数据（分辨率/时长/编码）。必须定义在本函数体内：Playwright 只序列化
+   * 这个函数，模块作用域的符号在页面里是 undefined（同 `isObj`/`fail`）。
+   *
+   * 规则（对应 `document.attributes` 的一手事实）：
+   *  - `documentAttributeVideo` 且不是圆视频 → w/h/duration/video_codec；
+   *  - `documentAttributeImageSize`（图片）→ 只有 w/h；
+   *  - `documentAttributeAnimated`（动图/无声 webm）或圆视频 → 四字段全 null：它们不是
+   *    剧集画质的依据，但附件本身照常返回（不许因此丢消息）；
+   *  - 纯文件名文档（.mkv/.ts 这类）→ 四字段全 null，不报错。
+   * 数值只接受有限正数并取整：Telegram 对未知尺寸会填 0，0 必须输出 null。
+   */
+  const mediaMetaOfDocument = (
+    doc: Record<string, unknown>,
+  ): {
+    width: number | null;
+    height: number | null;
+    durationSeconds: number | null;
+    videoCodec: string | null;
+  } => {
+    const positiveInt = (value: unknown): number | null => {
+      if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null;
+      const truncated = Math.trunc(value);
+      return truncated > 0 ? truncated : null;
+    };
+    const empty = {
+      width: null as number | null,
+      height: null as number | null,
+      durationSeconds: null as number | null,
+      videoCodec: null as string | null,
+    };
+    const attributes = Array.isArray(doc.attributes) ? doc.attributes : [];
+    let video: Record<string, unknown> | null = null;
+    let imageSize: Record<string, unknown> | null = null;
+    let animated = false;
+    let round = false;
+    for (const attribute of attributes) {
+      if (!isObj(attribute)) continue;
+      if (attribute._ === 'documentAttributeVideo') {
+        if (video === null) video = attribute;
+        if (attribute.round_message === true) round = true;
+      } else if (attribute._ === 'documentAttributeImageSize') {
+        if (imageSize === null) imageSize = attribute;
+      } else if (attribute._ === 'documentAttributeAnimated') {
+        animated = true;
+      }
+    }
+    // `appDocsManager.saveDoc()` 把这些属性提升成了 `document.type`。
+    if (doc.type === 'round') round = true;
+    if (doc.type === 'gif') animated = true;
+    if (round || animated) return empty;
+    if (video !== null) {
+      const codec = video.video_codec;
+      return {
+        width: positiveInt(video.w),
+        height: positiveInt(video.h),
+        durationSeconds: positiveInt(video.duration),
+        videoCodec: typeof codec === 'string' && codec.trim() !== '' ? codec.trim() : null,
+      };
+    }
+    if (imageSize !== null) {
+      return {
+        width: positiveInt(imageSize.w),
+        height: positiveInt(imageSize.h),
+        durationSeconds: null,
+        videoCodec: null,
+      };
+    }
+    return empty;
+  };
+
   const rows: ScanMessageRow[] = [];
   for (const raw of rawMessages) {
     if (!isObj(raw)) continue;
@@ -1074,6 +1153,7 @@ export async function scanMessagesInPage(arg: ScanArg): Promise<ScanResult> {
         fileName,
         sizeBytes,
         mimeType,
+        ...mediaMetaOfDocument(documentMedia),
       });
     }
 
@@ -1189,6 +1269,77 @@ export async function searchMessagesInPage(arg: SearchArg): Promise<ScanResult> 
   if (!w.__dramaAdapterMessages) w.__dramaAdapterMessages = new Map<string, unknown>();
   const cache = w.__dramaAdapterMessages;
 
+  /*
+   * 实测媒体元数据（分辨率/时长/编码）。必须定义在本函数体内：Playwright 只序列化
+   * 这个函数，模块作用域的符号在页面里是 undefined（同 `isObj`/`fail`）。
+   *
+   * 规则（对应 `document.attributes` 的一手事实）：
+   *  - `documentAttributeVideo` 且不是圆视频 → w/h/duration/video_codec；
+   *  - `documentAttributeImageSize`（图片）→ 只有 w/h；
+   *  - `documentAttributeAnimated`（动图/无声 webm）或圆视频 → 四字段全 null：它们不是
+   *    剧集画质的依据，但附件本身照常返回（不许因此丢消息）；
+   *  - 纯文件名文档（.mkv/.ts 这类）→ 四字段全 null，不报错。
+   * 数值只接受有限正数并取整：Telegram 对未知尺寸会填 0，0 必须输出 null。
+   */
+  const mediaMetaOfDocument = (
+    doc: Record<string, unknown>,
+  ): {
+    width: number | null;
+    height: number | null;
+    durationSeconds: number | null;
+    videoCodec: string | null;
+  } => {
+    const positiveInt = (value: unknown): number | null => {
+      if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null;
+      const truncated = Math.trunc(value);
+      return truncated > 0 ? truncated : null;
+    };
+    const empty = {
+      width: null as number | null,
+      height: null as number | null,
+      durationSeconds: null as number | null,
+      videoCodec: null as string | null,
+    };
+    const attributes = Array.isArray(doc.attributes) ? doc.attributes : [];
+    let video: Record<string, unknown> | null = null;
+    let imageSize: Record<string, unknown> | null = null;
+    let animated = false;
+    let round = false;
+    for (const attribute of attributes) {
+      if (!isObj(attribute)) continue;
+      if (attribute._ === 'documentAttributeVideo') {
+        if (video === null) video = attribute;
+        if (attribute.round_message === true) round = true;
+      } else if (attribute._ === 'documentAttributeImageSize') {
+        if (imageSize === null) imageSize = attribute;
+      } else if (attribute._ === 'documentAttributeAnimated') {
+        animated = true;
+      }
+    }
+    // `appDocsManager.saveDoc()` 把这些属性提升成了 `document.type`。
+    if (doc.type === 'round') round = true;
+    if (doc.type === 'gif') animated = true;
+    if (round || animated) return empty;
+    if (video !== null) {
+      const codec = video.video_codec;
+      return {
+        width: positiveInt(video.w),
+        height: positiveInt(video.h),
+        durationSeconds: positiveInt(video.duration),
+        videoCodec: typeof codec === 'string' && codec.trim() !== '' ? codec.trim() : null,
+      };
+    }
+    if (imageSize !== null) {
+      return {
+        width: positiveInt(imageSize.w),
+        height: positiveInt(imageSize.h),
+        durationSeconds: null,
+        videoCodec: null,
+      };
+    }
+    return empty;
+  };
+
   const rows: ScanMessageRow[] = [];
   const pageMids: number[] = [];
   for (const raw of rawMessages) {
@@ -1240,6 +1391,7 @@ export async function searchMessagesInPage(arg: SearchArg): Promise<ScanResult> 
         fileName,
         sizeBytes,
         mimeType,
+        ...mediaMetaOfDocument(documentMedia),
       });
     }
 
@@ -1989,6 +2141,11 @@ export interface PeerMediaRow {
   fileName: string;
   mimeType: string | null;
   sizeBytes: number | null;
+  /** 实测媒体元数据；圆视频/动图/纯文件/图片各按自己的规则给值，判不出来是 null。 */
+  width?: number | null;
+  height?: number | null;
+  durationSeconds?: number | null;
+  videoCodec?: string | null;
 }
 
 export interface PeerMessageRow {
@@ -2381,6 +2538,77 @@ export async function readPeerMessagesInPage(arg: PeerReadArg): Promise<PeerRead
   const limit = Math.min(Math.max(Math.trunc(Number(arg.limit) || 20), 1), 100);
   const offsetId = Number.isFinite(Number(arg.offsetId)) ? Math.trunc(Number(arg.offsetId)) : 0;
 
+  /*
+   * 实测媒体元数据（分辨率/时长/编码）。必须定义在本函数体内：Playwright 只序列化
+   * 这个函数，模块作用域的符号在页面里是 undefined（同 `isObj`/`fail`）。
+   *
+   * 规则（对应 `document.attributes` 的一手事实）：
+   *  - `documentAttributeVideo` 且不是圆视频 → w/h/duration/video_codec；
+   *  - `documentAttributeImageSize`（图片）→ 只有 w/h；
+   *  - `documentAttributeAnimated`（动图/无声 webm）或圆视频 → 四字段全 null：它们不是
+   *    剧集画质的依据，但附件本身照常返回（不许因此丢消息）；
+   *  - 纯文件名文档（.mkv/.ts 这类）→ 四字段全 null，不报错。
+   * 数值只接受有限正数并取整：Telegram 对未知尺寸会填 0，0 必须输出 null。
+   */
+  const mediaMetaOfDocument = (
+    doc: Record<string, unknown>,
+  ): {
+    width: number | null;
+    height: number | null;
+    durationSeconds: number | null;
+    videoCodec: string | null;
+  } => {
+    const positiveInt = (value: unknown): number | null => {
+      if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null;
+      const truncated = Math.trunc(value);
+      return truncated > 0 ? truncated : null;
+    };
+    const empty = {
+      width: null as number | null,
+      height: null as number | null,
+      durationSeconds: null as number | null,
+      videoCodec: null as string | null,
+    };
+    const attributes = Array.isArray(doc.attributes) ? doc.attributes : [];
+    let video: Record<string, unknown> | null = null;
+    let imageSize: Record<string, unknown> | null = null;
+    let animated = false;
+    let round = false;
+    for (const attribute of attributes) {
+      if (!isObj(attribute)) continue;
+      if (attribute._ === 'documentAttributeVideo') {
+        if (video === null) video = attribute;
+        if (attribute.round_message === true) round = true;
+      } else if (attribute._ === 'documentAttributeImageSize') {
+        if (imageSize === null) imageSize = attribute;
+      } else if (attribute._ === 'documentAttributeAnimated') {
+        animated = true;
+      }
+    }
+    // `appDocsManager.saveDoc()` 把这些属性提升成了 `document.type`。
+    if (doc.type === 'round') round = true;
+    if (doc.type === 'gif') animated = true;
+    if (round || animated) return empty;
+    if (video !== null) {
+      const codec = video.video_codec;
+      return {
+        width: positiveInt(video.w),
+        height: positiveInt(video.h),
+        durationSeconds: positiveInt(video.duration),
+        videoCodec: typeof codec === 'string' && codec.trim() !== '' ? codec.trim() : null,
+      };
+    }
+    if (imageSize !== null) {
+      return {
+        width: positiveInt(imageSize.w),
+        height: positiveInt(imageSize.h),
+        durationSeconds: null,
+        videoCodec: null,
+      };
+    }
+    return empty;
+  };
+
   const mapMessage = (raw: Record<string, unknown>): PeerMessageRow | null => {
     const mid = Number(raw.mid);
     if (!Number.isFinite(mid)) return null;
@@ -2464,6 +2692,7 @@ export async function readPeerMessagesInPage(arg: PeerReadArg): Promise<PeerRead
           typeof document.size === 'number' && Number.isFinite(document.size)
             ? document.size
             : null,
+        ...mediaMetaOfDocument(document),
       };
     }
     return {
@@ -2682,6 +2911,77 @@ export async function awaitPeerNewMessageInPage(arg: PeerReplyArg): Promise<Peer
   const baselineText = typeof arg.baselineText === 'string' ? arg.baselineText : null;
   const timeoutMs = Math.max(500, Number(arg.timeoutMs) || 20000);
 
+  /*
+   * 实测媒体元数据（分辨率/时长/编码）。必须定义在本函数体内：Playwright 只序列化
+   * 这个函数，模块作用域的符号在页面里是 undefined（同 `isObj`/`fail`）。
+   *
+   * 规则（对应 `document.attributes` 的一手事实）：
+   *  - `documentAttributeVideo` 且不是圆视频 → w/h/duration/video_codec；
+   *  - `documentAttributeImageSize`（图片）→ 只有 w/h；
+   *  - `documentAttributeAnimated`（动图/无声 webm）或圆视频 → 四字段全 null：它们不是
+   *    剧集画质的依据，但附件本身照常返回（不许因此丢消息）；
+   *  - 纯文件名文档（.mkv/.ts 这类）→ 四字段全 null，不报错。
+   * 数值只接受有限正数并取整：Telegram 对未知尺寸会填 0，0 必须输出 null。
+   */
+  const mediaMetaOfDocument = (
+    doc: Record<string, unknown>,
+  ): {
+    width: number | null;
+    height: number | null;
+    durationSeconds: number | null;
+    videoCodec: string | null;
+  } => {
+    const positiveInt = (value: unknown): number | null => {
+      if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null;
+      const truncated = Math.trunc(value);
+      return truncated > 0 ? truncated : null;
+    };
+    const empty = {
+      width: null as number | null,
+      height: null as number | null,
+      durationSeconds: null as number | null,
+      videoCodec: null as string | null,
+    };
+    const attributes = Array.isArray(doc.attributes) ? doc.attributes : [];
+    let video: Record<string, unknown> | null = null;
+    let imageSize: Record<string, unknown> | null = null;
+    let animated = false;
+    let round = false;
+    for (const attribute of attributes) {
+      if (!isObj(attribute)) continue;
+      if (attribute._ === 'documentAttributeVideo') {
+        if (video === null) video = attribute;
+        if (attribute.round_message === true) round = true;
+      } else if (attribute._ === 'documentAttributeImageSize') {
+        if (imageSize === null) imageSize = attribute;
+      } else if (attribute._ === 'documentAttributeAnimated') {
+        animated = true;
+      }
+    }
+    // `appDocsManager.saveDoc()` 把这些属性提升成了 `document.type`。
+    if (doc.type === 'round') round = true;
+    if (doc.type === 'gif') animated = true;
+    if (round || animated) return empty;
+    if (video !== null) {
+      const codec = video.video_codec;
+      return {
+        width: positiveInt(video.w),
+        height: positiveInt(video.h),
+        durationSeconds: positiveInt(video.duration),
+        videoCodec: typeof codec === 'string' && codec.trim() !== '' ? codec.trim() : null,
+      };
+    }
+    if (imageSize !== null) {
+      return {
+        width: positiveInt(imageSize.w),
+        height: positiveInt(imageSize.h),
+        durationSeconds: null,
+        videoCodec: null,
+      };
+    }
+    return empty;
+  };
+
   const mapMessage = (raw: Record<string, unknown>): PeerMessageRow | null => {
     const mid = Number(raw.mid);
     if (!Number.isFinite(mid)) return null;
@@ -2763,6 +3063,7 @@ export async function awaitPeerNewMessageInPage(arg: PeerReplyArg): Promise<Peer
         mimeType: typeof document.mime_type === 'string' ? document.mime_type : null,
         sizeBytes:
           typeof document.size === 'number' && Number.isFinite(document.size) ? document.size : null,
+        ...mediaMetaOfDocument(document),
       };
     }
     return {

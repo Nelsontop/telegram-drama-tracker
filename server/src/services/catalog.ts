@@ -34,6 +34,7 @@ import {
   type CoverageDTO,
 } from './coverage.ts';
 import { cursorState, resetForSourceChange } from './scan-plan.ts';
+import { mediaMetaOf, type MediaMeta } from './resolution.ts';
 import { unitKey } from './units.ts';
 import type { WireDrama, WireDramaProgress } from '../../../shared/wire.ts';
 
@@ -1321,6 +1322,8 @@ interface CandidateWrite {
   parsed: ParsedInfo;
   quality: Quality | null;
   sizeBytes: number | null;
+  /** 实测分辨率/时长/编码（migration 032）；适配器没给就是 `null`。 */
+  media: MediaMeta;
   attachmentKey: string;
   attachmentName: string | null;
   verdict: Verdict;
@@ -1337,9 +1340,10 @@ function upsertCandidate(subscriptionId: number, sourceId: number, dramaId: numb
        subscription_id, source_id, drama_id, message_key, message_link, raw_text,
        parsed_season, parsed_episode, parsed_range_from, parsed_range_to,
        parsed_quality, parsed_collection,
-       quality, size_bytes, attachment_key, attachment_name, verdict, reason, review_state,
+       quality, size_bytes, width, height, duration_seconds, video_codec,
+       attachment_key, attachment_name, verdict, reason, review_state,
        season_number, episode_number, first_seen_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(subscription_id, message_key, attachment_key) DO UPDATE SET
        message_link = excluded.message_link,
        raw_text = excluded.raw_text,
@@ -1351,6 +1355,11 @@ function upsertCandidate(subscriptionId: number, sourceId: number, dramaId: numb
        parsed_collection = excluded.parsed_collection,
        quality = excluded.quality,
        size_bytes = excluded.size_bytes,
+       -- 实测元数据：新值非空才刷新，预览读不到 document 属性时不会擦掉已有值。
+       width = COALESCE(excluded.width, candidates.width),
+       height = COALESCE(excluded.height, candidates.height),
+       duration_seconds = COALESCE(excluded.duration_seconds, candidates.duration_seconds),
+       video_codec = COALESCE(excluded.video_codec, candidates.video_codec),
        attachment_name = excluded.attachment_name,
        verdict = excluded.verdict,
        reason = excluded.reason,
@@ -1381,6 +1390,10 @@ function upsertCandidate(subscriptionId: number, sourceId: number, dramaId: numb
     write.parsed.collection ? 1 : 0,
     write.quality,
     write.sizeBytes,
+    write.media.width,
+    write.media.height,
+    write.media.durationSeconds,
+    write.media.videoCodec,
     write.attachmentKey,
     write.attachmentName,
     write.verdict,
@@ -1466,6 +1479,7 @@ export async function previewCandidates(
           parsed: decision.parsed,
           quality: decision.quality,
           sizeBytes: attachment.sizeBytes,
+          media: mediaMetaOf(attachment),
           attachmentKey: attachment.attachmentKey,
           attachmentName: attachment.fileName,
           verdict: decision.verdict,

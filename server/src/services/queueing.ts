@@ -56,6 +56,7 @@ import {
   type DramaRow,
 } from './download.ts';
 import { compareCandidatesByPreference, normalizeQuality, type Quality } from './matcher.ts';
+import { getSettings } from './settings.ts';
 import {
   isSizeBlockedCandidate,
   pickSizeBlockedCandidateForEpisode,
@@ -502,15 +503,32 @@ function rankCandidates(
   if (rows.length === 0) return null;
   const pref = subscriptionQualityPref(subscriptionId);
   const floorBytes = sizeFloorBytesForSubscription(subscriptionId);
+  // 开关只读一次：同一批候选必须用同一个排序方向，否则 sort 的返回不一致。
+  const preferSmallerSameResolution = getSettings().preferSmallerSameResolution;
   const eligible = rows.filter(
     (row) => floorBytes <= 0 || row.size_bytes === null || row.size_bytes >= floorBytes,
   );
   if (eligible.length === 0) return null;
   const best = eligible.sort((left, right) =>
     compareCandidatesByPreference(
-      { quality: left.quality, sizeBytes: left.size_bytes, updatedAt: left.updated_at },
-      { quality: right.quality, sizeBytes: right.size_bytes, updatedAt: right.updated_at },
+      {
+        quality: left.quality,
+        sizeBytes: left.size_bytes,
+        updatedAt: left.updated_at,
+        width: left.width,
+        height: left.height,
+        durationSeconds: left.duration_seconds,
+      },
+      {
+        quality: right.quality,
+        sizeBytes: right.size_bytes,
+        updatedAt: right.updated_at,
+        width: right.width,
+        height: right.height,
+        durationSeconds: right.duration_seconds,
+      },
       pref,
+      { preferSmallerSameResolution },
     ),
   )[0];
   return best ?? null;

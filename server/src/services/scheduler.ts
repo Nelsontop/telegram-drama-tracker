@@ -18,7 +18,15 @@ import {
   subscriptionFallbackEpisodes,
   subscriptionKeywords,
 } from './catalog.ts';
-import { matchMessage, qualityRank, type MatchContext } from './matcher.ts';
+import {
+  compareCandidatesByPreference,
+  matchMessage,
+  qualityRank,
+  type MatchContext,
+  type Quality,
+} from './matcher.ts';
+import { mediaMetaOf } from './resolution.ts';
+import { getSettings } from './settings.ts';
 import { isUsable, maxUsableEpisode } from './candidates.ts';
 import {
   alreadyHave,
@@ -712,16 +720,31 @@ interface AutoSwitchSource {
   channel_key: string;
 }
 
-/** One accepted search hit: the message plus its episode/quality. */
+/** One accepted search hit: the message plus its episode/quality + measured media. */
 interface AutoSwitchHit {
   message: WebMessage;
   episode: number;
   quality: number;
+  /** 实测体积/分辨率/时长（migration 032 的列）；适配器没给就是 null。 */
+  sizeBytes: number | null;
+  width: number | null;
+  height: number | null;
+  durationSeconds: number | null;
 }
 
 interface AutoSwitchSourceHit extends AutoSwitchProbeSource {
   /** Seed messages of this source (`matched` hits above the baseline). */
   messages: WebMessage[];
+  /**
+   * 该来源"代表条目"的实测媒体数据（最高画质那条）：跨来源比较画质打平时，
+   * 用它跑与选源相同的比较器，避免换源换到一个体积更大的同档位文件。
+   */
+  representative: {
+    sizeBytes: number | null;
+    width: number | null;
+    height: number | null;
+    durationSeconds: number | null;
+  };
 }
 
 interface AutoSwitchProbeOutcome {
@@ -940,11 +963,20 @@ async function searchSourceForAutoSwitch(
         const episode = decision.episodeNumber;
         if (decision.verdict !== 'matched' || episode === null || episode <= baseline) continue;
         const quality = qualityRank(decision.quality);
+        const meta = mediaMetaOf(attachment);
         const existing = hits.get(message.messageKey);
         // The same message can show up for both queries (title + alias): keep
         // the best rated attachment instead of counting it twice.
         if (!existing || quality > existing.quality) {
-          hits.set(message.messageKey, { message, episode, quality });
+          hits.set(message.messageKey, {
+            message,
+            episode,
+            quality,
+            sizeBytes: attachment.sizeBytes ?? null,
+            width: meta.width,
+            height: meta.height,
+            durationSeconds: meta.durationSeconds,
+          });
         }
       }
     }
@@ -963,13 +995,25 @@ function rankAutoSwitchHits(
 ): AutoSwitchSourceHit | null {
   if (hits.length === 0) return null;
   const episodes = [...new Set(hits.map((hit) => hit.episode))].sort((left, right) => left - right);
+  // 代表条目 = 画质最高的那条（同画质取最先出现的）；只有它的实测数据参与跨来源
+  // 体积比较，聚合值没法比"某个文件多大"。
+  let best = hits[0] as AutoSwitchHit;
+  for (const hit of hits) {
+    if (hit.quality > best.quality) best = hit;
+  }
   return {
     sourceId: source.id,
     sourceTitle: source.title,
     maxEpisode: episodes[episodes.length - 1] as number,
     episodes,
-    qualityRank: hits.reduce((best, hit) => Math.max(best, hit.quality), 0),
+    qualityRank: hits.reduce((hitBest, hit) => Math.max(hitBest, hit.quality), 0),
     messages: hits.map((hit) => hit.message),
+    representative: {
+      sizeBytes: best.sizeBytes,
+      width: best.width,
+      height: best.height,
+      durationSeconds: best.durationSeconds,
+    },
   };
 }
 
@@ -1001,6 +1045,12 @@ async function probeAutoSwitchSources(
           episodes: [],
           qualityRank: 0,
           messages: [],
+          representative: {
+            sizeBytes: null,
+            width: null,
+            height: null,
+            durationSeconds: null,
+          },
         },
       );
     } catch (error) {
@@ -1029,21 +1079,64 @@ async function probeAutoSwitchSources(
   return { hits, floodWait: false };
 }
 
+/**
+ * 画质 rank 数字 → 标签。`qualityRank` 是聚合值（数字），比较器要标签；映射不回去
+ * （0 = 无标签）时给 `null`，档位键就退回实测分辨率，两个都不行就排最后。
+ */
+function qualityLabelOfRank(rank: number): Quality | null {
+  if (rank === 4) return '2160p';
+  if (rank === 3) return '1080p';
+  if (rank === 2) return '720p';
+  if (rank === 1) return '480p';
+  return null;
+}
+
 /** Negative when `left` is the better source (see the comment for the order). */
-function compareAutoSwitchHits(left: AutoSwitchSourceHit, right: AutoSwitchSourceHit): number {
-  // Furthest ahead → more new episodes → better quality → smaller source id.
+function compareAutoSwitchHits(
+  left: AutoSwitchSourceHit,
+  right: AutoSwitchSourceHit,
+  opts: { preferSmallerSameResolution?: boolean } = {},
+): number {
+  // Furthest ahead → more new episodes → better quality → smaller file → smaller source id.
   if (left.maxEpisode !== right.maxEpisode) return right.maxEpisode - left.maxEpisode;
   if (left.episodes.length !== right.episodes.length) {
     return right.episodes.length - left.episodes.length;
   }
   if (left.qualityRank !== right.qualityRank) return right.qualityRank - left.qualityRank;
+  // 同画质跨来源：用**同一个**比较器与**同一个**开关，避免换源换到同档位里更大
+  // 的那个文件。没有偏好（`pref: null`）时档位排序就是绝对顺序，与上面刚比过的
+  // `qualityRank` 语义一致；体积相同则落回来源 id（历史语义）。
+  if (opts.preferSmallerSameResolution === true) {
+    const mediaDiff = compareCandidatesByPreference(
+      {
+        quality: qualityLabelOfRank(left.qualityRank),
+        sizeBytes: left.representative.sizeBytes,
+        width: left.representative.width,
+        height: left.representative.height,
+        durationSeconds: left.representative.durationSeconds,
+      },
+      {
+        quality: qualityLabelOfRank(right.qualityRank),
+        sizeBytes: right.representative.sizeBytes,
+        width: right.representative.width,
+        height: right.representative.height,
+        durationSeconds: right.representative.durationSeconds,
+      },
+      null,
+      { preferSmallerSameResolution: true },
+    );
+    if (mediaDiff !== 0) return mediaDiff;
+  }
   return left.sourceId - right.sourceId;
 }
 
-function pickAutoSwitchWinner(hits: AutoSwitchSourceHit[]): AutoSwitchSourceHit | null {
+function pickAutoSwitchWinner(
+  hits: AutoSwitchSourceHit[],
+  opts: { preferSmallerSameResolution?: boolean } = {},
+): AutoSwitchSourceHit | null {
   let winner: AutoSwitchSourceHit | null = null;
   for (const hit of hits) {
-    if (winner === null || compareAutoSwitchHits(hit, winner) < 0) winner = hit;
+    if (winner === null || compareAutoSwitchHits(hit, winner, opts) < 0) winner = hit;
   }
   return winner;
 }
@@ -1188,7 +1281,10 @@ async function checkAndSwitchLaggingSource(
     return { ...probed, reason: 'flood_wait' };
   }
 
-  const winner = pickAutoSwitchWinner(probe.hits);
+  // 开关只读一次：换源决策要么全程取小，要么全程取大。
+  const winner = pickAutoSwitchWinner(probe.hits, {
+    preferSmallerSameResolution: getSettings().preferSmallerSameResolution,
+  });
   if (!winner || winner.maxEpisode <= baseline) {
     // No better source: only remember the probe. An info event every cooldown
     // would be pure noise; probe failures already wrote their own warning.

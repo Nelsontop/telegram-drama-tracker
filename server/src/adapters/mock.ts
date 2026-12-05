@@ -45,6 +45,16 @@ interface MockAttachmentFixture {
   fileName: string;
   sizeBytes?: number | null;
   mimeType?: string | null;
+  /**
+   * 实测媒体元数据（migration 032）。真实适配器从
+   * `documentAttributeVideo` / `documentAttributeImageSize` 读到它们；mock 用
+   * fixture 直接造出来，让扫描落库路径（`width/height/duration_seconds/
+   * video_codec`）可以被测试覆盖。
+   */
+  width?: number | null;
+  height?: number | null;
+  durationSeconds?: number | null;
+  videoCodec?: string | null;
   mediaFile?: string;
   unavailable?: boolean;
 }
@@ -98,6 +108,24 @@ interface MockBotFixture {
  * caller that knows a source's `kind`, so tests assert the propagated
  * `peerKind` here instead of inferring it from the fixture.
  */
+/**
+ * 实测媒体字段的 spread 载体。
+ *
+ * `AttachmentInfo` 目前还没有 `width/height/durationSeconds/videoCodec`（由上游
+ * 切片加），所以这里用一个宽类型拼进去：字段声明之后行为不变，声明之前也不会
+ * 因为"多余属性"而编译失败。
+ */
+function mediaFixtureFields(attachment: MockAttachmentFixture): Record<string, unknown> {
+  const fields: Record<string, unknown> = {};
+  if (attachment.width !== undefined) fields.width = attachment.width;
+  if (attachment.height !== undefined) fields.height = attachment.height;
+  if (attachment.durationSeconds !== undefined) {
+    fields.durationSeconds = attachment.durationSeconds;
+  }
+  if (attachment.videoCodec !== undefined) fields.videoCodec = attachment.videoCodec;
+  return fields;
+}
+
 export interface RecordedDownloadRequest {
   channelKey: string;
   messageKey: string;
@@ -578,6 +606,7 @@ export class MockTelegramAdapter implements WebAdapter {
       fileName: attachment.fileName,
       sizeBytes: attachment.sizeBytes ?? null,
       mimeType: attachment.mimeType ?? null,
+      ...mediaFixtureFields(attachment),
     }));
     return {
       messageKey: message.messageKey,

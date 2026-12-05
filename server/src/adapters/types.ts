@@ -77,6 +77,18 @@ export interface AttachmentInfo {
   fileName: string;
   sizeBytes: number | null;
   mimeType: string | null;
+  /*
+   * 实测媒体元数据：页面对象的 `documentAttributeVideo` / `documentAttributeImageSize`
+   * 带出来的真实像素尺寸、时长与编码。选源时用它算分辨率档位（`services/resolution.ts`），
+   * 不再只信发布者手写的 `1080p` 标签。
+   *
+   * 全部可选（`undefined` = 本适配器不知道，与 `null` 同义，收敛在 `mediaMetaOf`）：
+   * mock、机器人来源、圆视频/动图、以及纯文件名文档都没有可信的实测值。
+   */
+  width?: number | null;
+  height?: number | null;
+  durationSeconds?: number | null;
+  videoCodec?: string | null;
 }
 
 export interface WebMessage {

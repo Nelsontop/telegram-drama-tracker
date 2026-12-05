@@ -36,6 +36,13 @@ export interface AppSettings {
    * is how the settings page asks for it.
    */
   minDownloadSizeMb: number;
+  /**
+   * 同档位优先取小（migration 032 的实测分辨率配套开关）。开启后选源在
+   * 「同一分辨率档位」内部按体积**升序**取最小的候选（带码率下限守卫：压得过狠
+   * 的小文件排在合规文件后面），关闭则回到历史上「同档位取最大」的语义。
+   * 默认开启：同一集不同候选体积 p50 差 1.10 倍、max 1.91 倍，取小约省 19% 流量。
+   */
+  preferSmallerSameResolution: boolean;
   allowLanAccess: boolean;
   /** Outbound proxy for the Telegram browser adapter (IP + port only). */
   networkProxyEnabled: boolean;
@@ -135,6 +142,7 @@ const SETTING_KINDS: Record<keyof AppSettings, SettingKind> = {
   autoArchive: 'boolean',
   workerConcurrency: 'number',
   minDownloadSizeMb: 'number',
+  preferSmallerSameResolution: 'boolean',
   allowLanAccess: 'boolean',
   networkProxyEnabled: 'boolean',
   networkProxyHost: 'string',
@@ -320,6 +328,19 @@ function applyWatchFallbackPatch(next: AppSettings, patch: Partial<AppSettings>)
   }
 }
 
+/**
+ * 同档位取小开关（migration 032）。校验放在服务层：这个开关直接决定选源方向，
+ * 一个 truthy 字符串（例如 `'0'`）会让它静默保持开启，比拒绝写入更难排查。
+ */
+function applyCandidateOrderPatch(next: AppSettings, patch: Partial<AppSettings>): void {
+  if (patch.preferSmallerSameResolution !== undefined) {
+    if (typeof patch.preferSmallerSameResolution !== 'boolean') {
+      throw errors.badRequest('同档位优先取小开关必须是布尔值');
+    }
+    next.preferSmallerSameResolution = patch.preferSmallerSameResolution;
+  }
+}
+
 /* -------------------------------------------------------- ops watchdog */
 
 export const OPS_WATCHDOG_INTERVAL_MIN_SECONDS = 60;
@@ -426,6 +447,7 @@ export function defaultSettings(): AppSettings {
     autoArchive: true,
     workerConcurrency: 1,
     minDownloadSizeMb: 500,
+    preferSmallerSameResolution: true,
     allowLanAccess: true,
     networkProxyEnabled: false,
     networkProxyHost: '',
@@ -578,6 +600,7 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
   }
   applyBotQueryPatch(next, patch);
   applyWatchFallbackPatch(next, patch);
+  applyCandidateOrderPatch(next, patch);
   applyWatchdogPatch(next, patch);
   const db = getDb();
   const stamp = nowIso();

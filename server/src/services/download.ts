@@ -117,6 +117,15 @@ export interface CandidateRow {
   parsed_collection: number;
   quality: string | null;
   size_bytes: number | null;
+  /**
+   * 实测媒体元数据（migration 032）。老候选、机器人来源为 `null`；四条读取路径
+   * （`candidates.ts` / `queueing` / `catalog` / `task-queue`）都是 `SELECT *`，
+   * 所以拿到行就有这些列，不需要额外 SELECT。
+   */
+  width: number | null;
+  height: number | null;
+  duration_seconds: number | null;
+  video_codec: string | null;
   attachment_key: string;
   attachment_name: string | null;
   verdict: string;

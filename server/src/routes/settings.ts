@@ -128,7 +128,11 @@ export function register(app: FastifyInstance): void {
       patch.minDownloadSizeMb = minDownloadSizeMb;
     }
 
-    for (const field of ['autoArchive', 'allowLanAccess'] as const) {
+    for (const field of [
+      'autoArchive',
+      'allowLanAccess',
+      'preferSmallerSameResolution',
+    ] as const) {
       const value = optionalBool(body, field, field);
       if (value !== undefined) patch[field] = value;
     }

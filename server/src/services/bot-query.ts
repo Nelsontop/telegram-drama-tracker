@@ -1047,12 +1047,17 @@ export async function importBotResource(input: {
     candidateId = Number(existing.id);
   } else {
     const inserted = run(
+      // 分辨率/时长/编码（migration 032）在这一路上没有实测来源：机器人搜索结果只
+      // 有文件大小，没有 document 属性 → 四列显式写 NULL，让"没有实测"这件事在库里
+      // 可见（而不是留下一堆不知道是不是真值的空）。已有的 UPDATE 分支不动它，
+      // 这样同一条候选之后被真实扫描补写的分辨率不会被一次重导入擦掉。
       `INSERT INTO candidates
          (subscription_id, source_id, drama_id, message_key, message_link, raw_text,
-          quality, size_bytes, attachment_key, attachment_name, verdict, reason, review_state,
+          quality, size_bytes, width, height, duration_seconds, video_codec,
+          attachment_key, attachment_name, verdict, reason, review_state,
           season_number, episode_number, parsed_season, parsed_episode, parsed_quality,
           parsed_collection, first_seen_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 'matched', ?, 'confirmed', 1, ?, 1, ?, NULL, 0, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, NULL, ?, ?, 'matched', ?, 'confirmed', 1, ?, 1, ?, NULL, 0, ?, ?)`,
       subscriptionId,
       source.id,
       dramaId,

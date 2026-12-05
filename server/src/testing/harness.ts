@@ -179,6 +179,11 @@ export interface MockAttachmentSpec {
   mimeType?: string | null;
   sizeBytes?: number;
   content?: Buffer | string;
+  /** 实测媒体元数据（migration 032）：写到 fixture 的附件上，扫描时会落库。 */
+  width?: number | null;
+  height?: number | null;
+  durationSeconds?: number | null;
+  videoCodec?: string | null;
 }
 
 export interface MockMessageSpec {
@@ -225,6 +230,14 @@ export async function seedTelegramFixtures(
           mimeType: attachment.mimeType ?? 'video/mp4',
           sizeBytes: content.length,
           mediaFile: path.join('media', fileName),
+          ...(attachment.width === undefined ? {} : { width: attachment.width }),
+          ...(attachment.height === undefined ? {} : { height: attachment.height }),
+          ...(attachment.durationSeconds === undefined
+            ? {}
+            : { durationSeconds: attachment.durationSeconds }),
+          ...(attachment.videoCodec === undefined
+            ? {}
+            : { videoCodec: attachment.videoCodec }),
         });
       }
       (messages[channelKey] as unknown[]).push({

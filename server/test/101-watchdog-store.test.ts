@@ -87,7 +87,7 @@ function assertAppError(fn: () => unknown, statusCode: number, pattern: RegExp):
   });
 }
 
-test('101 迁移：ops_incidents / ops_incident_events 存在且记录 031 版本', async () => {
+test('101 迁移：ops_incidents / ops_incident_events 存在且记录 031/032 版本', async () => {
   await withApp(() => {
     const tables = all<{ name: string }>(
       `SELECT name FROM sqlite_master
@@ -101,7 +101,10 @@ test('101 迁移：ops_incidents / ops_incident_events 存在且记录 031 版�
       (row) => row.version,
     );
     assert.ok(applied.includes('031_ops_watchdog.sql'), applied.join(','));
-    assert.equal(schemaVersion(), '031_ops_watchdog.sql');
+    // 031 仍是这个切片的迁移；`schemaVersion()` 返回**最新**一条，所以这里随新迁移
+    // 一起推进（032 = candidates 实测媒体元数据）。
+    assert.ok(applied.includes('032_candidate_media_meta.sql'), applied.join(','));
+    assert.equal(schemaVersion(), '032_candidate_media_meta.sql');
 
     const incidentColumns = (
       getDb().prepare(`SELECT name FROM pragma_table_info('ops_incidents')`).all() as {

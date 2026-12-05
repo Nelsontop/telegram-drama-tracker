@@ -108,6 +108,15 @@ interface MessageMeta {
   fileName: string;
   mimeType: string | null;
   sizeBytes: number | null;
+  /*
+   * 实测媒体元数据，只做缓存透传（下载流程不读它们，语义不变）。留着是为了让
+   * 这条缓存与 `AttachmentInfo` 的字段集合一致：将来下载后落库或者对账时不需要
+   * 再回页面取一次尺寸。
+   */
+  width?: number | null;
+  height?: number | null;
+  durationSeconds?: number | null;
+  videoCodec?: string | null;
 }
 
 /** A peer resolved through the bot path (factory user/bot, positive peerId). */
@@ -1752,6 +1761,10 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
           fileName: attachment.fileName,
           mimeType: attachment.mimeType,
           sizeBytes: attachment.sizeBytes,
+          width: attachment.width ?? null,
+          height: attachment.height ?? null,
+          durationSeconds: attachment.durationSeconds ?? null,
+          videoCodec: attachment.videoCodec ?? null,
         });
       }
     }
@@ -1770,6 +1783,12 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
           fileName: attachment.fileName,
           sizeBytes: attachment.sizeBytes,
           mimeType: attachment.mimeType,
+          // 实测分辨率/时长/编码直接透传：`scan-run` 用 `mediaMetaOf` 落库
+          // （`candidates.width/height/duration_seconds/video_codec`）。
+          width: attachment.width ?? null,
+          height: attachment.height ?? null,
+          durationSeconds: attachment.durationSeconds ?? null,
+          videoCodec: attachment.videoCodec ?? null,
         }),
       ),
     }));
