@@ -440,6 +440,13 @@ test('bot 查询 → 取资源 → 建剧导入 → 候选下载归档（数据�
     const detail = await scene.api.get(`/api/tasks/${taskId}`);
     assert.equal(detail.status, 200);
     assert.equal(detail.body.task.state, 'completed', JSON.stringify(detail.body.task));
+    const list = await scene.api.get('/api/tasks?state=completed&limit=1');
+    assert.equal(list.status, 200);
+    assert.equal(list.body.tasks[0]?.id, taskId);
+    assert.deepEqual(list.body.tasks[0]?.source, {
+      kind: 'bot', title: '优影臻享（机器人）', username: 'Youxiu_bot',
+    });
+    assert.deepEqual(detail.body.task.source, list.body.tasks[0]?.source);
     assert.equal(detail.body.task.progressBytes, scene.media.length);
     assert.equal(detail.body.mediaFile.sizeBytes, scene.media.length);
     assert.equal(detail.body.mediaFile.sha256, sha256(scene.media));
@@ -633,6 +640,13 @@ test('频道来源仍传 peerKind=channel（下载链路回归）', async () => 
     const detail = await scene.api.get(`/api/tasks/${download.body.task.id}`);
     assert.equal(detail.status, 200);
     assert.equal(detail.body.task.state, 'completed', JSON.stringify(detail.body.task));
+    const list = await scene.api.get('/api/tasks?state=completed&limit=1');
+    assert.equal(list.status, 200);
+    assert.equal(list.body.tasks[0]?.id, download.body.task.id);
+    assert.deepEqual(list.body.tasks[0]?.source, {
+      kind: 'channel', title: added.body.source.title, username: added.body.source.username,
+    });
+    assert.deepEqual(detail.body.task.source, list.body.tasks[0]?.source);
   } finally {
     await scene.close();
   }

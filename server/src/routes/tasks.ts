@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { rm } from 'node:fs/promises';
 import path from 'node:path';
-import { get, run, transaction } from '../db/index.ts';
+import { all, get, run, transaction } from '../db/index.ts';
 import { recordEvent } from '../events.ts';
 import { errors } from '../lib/errors.ts';
 import { bodyObject, idParam, optionalInt, optionalString } from '../lib/validate.ts';
@@ -52,14 +52,36 @@ function candidateDto(candidate: CandidateRow & CandidateParsedColumns): Record<
   };
 }
 
-/** Task DTOs are enriched with the drama title for the task list UI. */
-function taskWithDramaTitle(row: TaskRow): Record<string, unknown> {
-  const dto = queue.taskToDto(row);
-  const drama =
-    row.drama_id === null
-      ? null
-      : get<{ title: string }>('SELECT title FROM dramas WHERE id = ?', row.drama_id);
-  return { ...dto, dramaTitle: drama?.title ?? null };
+interface TaskMetadataRow {
+  taskId: number;
+  dramaTitle: string | null;
+  sourceKind: string | null;
+  sourceTitle: string | null;
+  sourceUsername: string | null;
+}
+
+/** Enrich only the selected page without changing queue ordering or counts. */
+function taskMetadataById(taskIds: readonly number[]): Map<number, TaskMetadataRow> {
+  if (taskIds.length === 0) return new Map();
+  const ids = taskIds.map(() => '?').join(', ');
+  const metadata = all<TaskMetadataRow>(
+    `SELECT task.id AS taskId, drama.title AS dramaTitle,
+            source.kind AS sourceKind, source.title AS sourceTitle, source.username AS sourceUsername
+       FROM download_tasks AS task
+       LEFT JOIN dramas AS drama ON drama.id = task.drama_id
+       LEFT JOIN candidates AS candidate ON candidate.id = task.candidate_id
+       LEFT JOIN sources AS source ON source.id = candidate.source_id
+      WHERE task.id IN (${ids})`,
+    ...taskIds,
+  );
+  return new Map(metadata.map((entry) => [entry.taskId, entry]));
+}
+
+function taskWithMetadata(row: TaskRow, metadata: TaskMetadataRow | undefined): Record<string, unknown> {
+  const source = metadata?.sourceKind
+    ? { kind: metadata.sourceKind, title: metadata.sourceTitle, username: metadata.sourceUsername }
+    : null;
+  return { ...queue.taskToDto(row), dramaTitle: metadata?.dramaTitle ?? null, source };
 }
 
 function taskDetail(task: TaskRow): Record<string, unknown> {
@@ -67,7 +89,7 @@ function taskDetail(task: TaskRow): Record<string, unknown> {
   const candidate = task.candidate_id ? findCandidate(task.candidate_id) : null;
   const mediaFile = get<MediaFileRow>('SELECT * FROM media_files WHERE task_id = ?', task.id);
   return {
-    task: taskWithDramaTitle(task),
+    task: taskWithMetadata(task, taskMetadataById([task.id]).get(task.id)),
     attempts: queue.listAttempts(task.id).map(queue.attemptToDto),
     candidate: candidate ? candidateDto(candidate) : null,
     episode: episode
@@ -198,8 +220,9 @@ export function register(app: FastifyInstance): void {
       ? Math.min(Math.max(Math.trunc(offsetRaw), 0), 100000)
       : 0;
     const rows = queue.listTaskRows({ state, kind, limit, offset });
+    const metadata = taskMetadataById(rows.map((row) => row.id));
     return {
-      tasks: rows.map(taskWithDramaTitle),
+      tasks: rows.map((row) => taskWithMetadata(row, metadata.get(row.id))),
       total: queue.countTaskRows({ state, kind }),
       counts: queue.taskStateCounts(kind),
     };

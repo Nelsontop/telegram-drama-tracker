@@ -585,6 +585,12 @@ export interface DownloadCandidatePayload {
 /** Derived from `taskStatus.ts`, which owns the single list of states. */
 export type { TaskState };
 
+export interface TaskSourceDTO {
+  kind: string;
+  title: string | null;
+  username: string | null;
+}
+
 /**
  * Task row: the wire fields come from `shared/wire.ts` (single declaration
  * shared with the server). The extras are joins the task list/detail routes add
@@ -595,6 +601,7 @@ export interface TaskDTO extends WireTask {
   drama?: { id?: number; title?: string } | null;
   candidate?: CandidateDTO | null;
   episode?: EpisodeDTO | null;
+  source?: TaskSourceDTO | null;
 }
 
 /** Paginated task list: `total`/`counts` describe the server-side filtered set. */

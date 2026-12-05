@@ -39,7 +39,7 @@ function insertTask(index: number, state: string, kind: string): void {
 }
 
 interface TaskListBody {
-  tasks: { id: number; state: string; kind?: string }[];
+  tasks: { id: number; state: string; kind?: string; source?: unknown }[];
   total: number;
   counts: Record<string, number>;
 }
@@ -73,6 +73,10 @@ test('task pagination: limit/offset/total/counts', async (t) => {
       assert.equal(body.total, 130);
       assert.equal(sumCounts(body.counts), 130);
       assert.deepEqual(body.counts, expectedCounts());
+      assert.ok(body.tasks.every((task) => task.source === null), 'unlinked tasks have no source');
+      const detail = await app.client.get(`/api/tasks/${body.tasks[0]!.id}`);
+      assert.equal(detail.status, 200);
+      assert.equal((detail.body as { task: { source: unknown } }).task.source, null);
     });
 
     await t.test('successive pages are stable and do not repeat rows', async () => {

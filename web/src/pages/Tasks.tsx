@@ -23,7 +23,7 @@ import {
 } from '../taskStatus.ts';
 import { useAsyncData, useFlash } from '../hooks.ts';
 import { useEnumSearchParam, useSearchParam } from '../router.tsx';
-import type { TaskAttemptDTO, TaskDTO } from '../types.ts';
+import type { TaskAttemptDTO, TaskDTO, TaskSourceDTO } from '../types.ts';
 import {
   AsyncSection,
   Button,
@@ -206,9 +206,12 @@ function taskArchiveText(task: TaskDTO): string | null {
   return `正在写入媒体库${suffix}`;
 }
 
-function taskSourceLabel(sourceId: number | undefined, candidateId: number | null, sources: ReadonlyMap<number, string>): string {
-  if (typeof sourceId === 'number') return sources.get(sourceId) || `来源 #${sourceId}`;
-  return typeof candidateId === 'number' ? 'Telegram' : '—';
+function taskSourceLabel(source: TaskSourceDTO | null | undefined): string {
+  const title = source?.title?.trim();
+  const username = source?.username?.trim().replace(/^@/, '');
+  const label = title && !/^telegram(?: bot)?$/i.test(title) ? title : username ? `@${username}` : null;
+  if (!label) return '来源未记录';
+  return source?.kind === 'bot' && !/(?:（机器人）|\(机器人\))$/.test(label) ? `${label}（机器人）` : label;
 }
 
 function taskSizeLabel(...sizes: Array<number | null | undefined>): string {
@@ -295,11 +298,6 @@ export function TasksPage() {
     }
     return map;
   }, [dramas.data]);
-  const sources = useAsyncData(() => api.listSources(), []);
-  const sourceNames = useMemo(
-    () => new Map((sources.data ?? []).map((source) => [source.id, source.title || source.channelKey])),
-    [sources.data],
-  );
 
   // Live updates: SSE first, automatic 3s task polling when the stream drops (§9).
   useEffect(() => {
@@ -569,7 +567,6 @@ export function TasksPage() {
               onToggle={() => toggleGroup(group.key)}
               actionId={actionId}
               expandedAttempts={expandedAttempts}
-              sourceNames={sourceNames}
               onToggleAttempts={toggleAttempts}
               onCancel={(task) => void runTaskAction(task, 'cancel')}
               onRetry={(task) => void runTaskAction(task, 'retry')}
@@ -630,7 +627,6 @@ function TaskGroupCard({
   onToggle,
   actionId,
   expandedAttempts,
-  sourceNames,
   onToggleAttempts,
   onCancel,
   onRetry,
@@ -642,7 +638,6 @@ function TaskGroupCard({
   onToggle: () => void;
   actionId: number | null;
   expandedAttempts: Set<number>;
-  sourceNames: ReadonlyMap<number, string>;
   onToggleAttempts: (taskId: number) => void;
   onCancel: (task: TaskDTO) => void;
   onRetry: (task: TaskDTO) => void;
@@ -728,7 +723,6 @@ function TaskGroupCard({
               task={task}
               busy={actionId === task.id}
               attemptsOpen={expandedAttempts.has(task.id)}
-              sourceNames={sourceNames}
               onToggleAttempts={() => onToggleAttempts(task.id)}
               onCancel={() => onCancel(task)}
               onRetry={() => onRetry(task)}
@@ -745,7 +739,6 @@ function TaskItem({
   task,
   busy,
   attemptsOpen,
-  sourceNames,
   onToggleAttempts,
   onCancel,
   onRetry,
@@ -754,7 +747,6 @@ function TaskItem({
   task: TaskDTO;
   busy: boolean;
   attemptsOpen: boolean;
-  sourceNames: ReadonlyMap<number, string>;
   onToggleAttempts: () => void;
   onCancel: () => void;
   onRetry: () => void;
@@ -776,6 +768,7 @@ function TaskItem({
   const progressPercent = typeof total === 'number' && total > 0 ? percent(transferred, total) : null;
   const archiveText = taskArchiveText(task);
   const time = task.updatedAt || task.createdAt;
+  const source = taskSourceLabel(task.source);
   const relativeTime = formatRelative(time);
   const updated = <time dateTime={time} title={formatDateTime(time)}>{relativeTime}</time>;
 
@@ -789,6 +782,7 @@ function TaskItem({
             {episode || fileName ? <span>#{task.id}</span> : null}
             {quality ? <span>{quality}</span> : null}
             {task.automated ? <span>订阅自动</span> : null}
+            <span className="mobile-only">{source}</span>
             {typeof task.attempts === 'number' ? (
               <span>尝试 {task.attempts}{typeof task.maxAttempts === 'number' ? `/${task.maxAttempts}` : ''}</span>
             ) : null}
@@ -797,7 +791,7 @@ function TaskItem({
         </div>
 
         <div className="task-cell-source" role="cell">
-          {taskSourceLabel(task.candidate?.sourceId, task.candidateId, sourceNames)}
+          {source}
         </div>
 
         <div className="task-cell-progress" role="cell">
@@ -855,7 +849,7 @@ function TaskItem({
       {attemptsOpen ? (
         <div className="task-item-extra" id={detailId} role="row">
           <div role="cell" aria-colspan={7}>
-            <TaskDetailPanel taskId={task.id} sourceNames={sourceNames} />
+            <TaskDetailPanel taskId={task.id} />
           </div>
         </div>
       ) : null}
@@ -863,7 +857,7 @@ function TaskItem({
   );
 }
 
-function TaskDetailPanel({ taskId, sourceNames }: { taskId: number; sourceNames: ReadonlyMap<number, string> }) {
+function TaskDetailPanel({ taskId }: { taskId: number }) {
   const detail = useAsyncData(() => api.getTask(taskId), [taskId]);
   return (
     <div className="task-detail">
@@ -891,7 +885,7 @@ function TaskDetailPanel({ taskId, sourceNames }: { taskId: number; sourceNames:
               ) : null}
               <div className="kv">
                 <span className="kv-label">来源</span>
-                <span className="kv-value">{taskSourceLabel(detail.data.candidate?.sourceId, detail.data.task.candidateId, sourceNames)}</span>
+                <span className="kv-value">{taskSourceLabel(detail.data.task.source)}</span>
               </div>
               <div className="kv">
                 <span className="kv-label">体积</span>
