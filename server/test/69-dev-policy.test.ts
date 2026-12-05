@@ -382,6 +382,30 @@ test('verify：selectVerification 按 AGENTS §7.2 映射 S/M/L', () => {
   assert.equal(empty.level, 'L');
 });
 
+test('verify：watchdog 模块/worker/路由映射（路由用例 103 待 Slice 4 补回）', () => {
+  const module = selectVerification(['server/src/services/watchdog/tick.ts']);
+  assert.equal(module.level, 'M');
+  for (const testFile of [
+    'server/test/100-watchdog-rules.test.ts',
+    'server/test/101-watchdog-store.test.ts',
+    'server/test/102-watchdog-tick.test.ts',
+  ]) {
+    assert.ok(module.testFiles.includes(testFile), `missing ${testFile}`);
+  }
+  // 103 尚未落地：映射里不能指向不存在的测试文件。
+  assert.equal(module.testFiles.includes('server/test/103-watchdog-route.test.ts'), false);
+
+  const worker = selectVerification(['server/src/workers/watchdog-worker.ts']);
+  assert.equal(worker.level, 'M');
+  assert.deepEqual(worker.testFiles, ['server/test/102-watchdog-tick.test.ts']);
+
+  const route = selectVerification(['server/src/routes/watchdog.ts']);
+  assert.equal(route.level, 'M');
+  assert.ok(route.testFiles.includes('server/test/00-smoke.test.ts'));
+  assert.ok(route.testFiles.includes('server/test/01-access.test.ts'));
+  assert.equal(route.testFiles.includes('server/test/103-watchdog-route.test.ts'), false);
+});
+
 test('verify：仅构建产物（或含文档）按前端 S 验收，不判无法收窄', () => {
   const mixed = selectVerification([
     'web/src/pages/Settings.tsx',
@@ -448,6 +472,13 @@ test('policy：受保护路径强制 branch-only', () => {
     'server/src/services/settings.ts',
     'server/src/routes/settings.ts',
     'server/src/services/auth.ts',
+    // 自动值守：检测/规则/状态机/worker/路由全部只能出分支，避免 agent 通过
+    // 关闭检测或放宽阈值来「修复」异常。
+    'server/src/services/watchdog/probe.ts',
+    'server/src/services/watchdog/tick.ts',
+    'server/src/workers/watchdog-worker.ts',
+    'server/src/routes/watchdog.ts',
+    'server/src/workers/registry.ts',
   ];
   for (const file of protectedPaths) {
     const result = evaluateDiff({ files: [file], diffText: '' });

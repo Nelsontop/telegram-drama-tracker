@@ -6,6 +6,7 @@ import { schemaVersion } from '../db/index.ts';
 import { getRuntime } from '../runtime.ts';
 import { getBuildCommit } from '../services/build-info.ts';
 import { getSettings } from '../services/settings.ts';
+import { getWatchdogHealth } from '../services/watchdog/tick.ts';
 import { getWorkerHeartbeat } from '../workers/registry.ts';
 
 export function register(app: FastifyInstance): void {
@@ -24,6 +25,9 @@ export function register(app: FastifyInstance): void {
         startedAt: runtime.startedAt,
       },
       worker: getWorkerHeartbeat(),
+      // 值守是内存态 + 只读计数；`getWatchdogHealth` 内部吞掉 DB 异常，
+      // 检测关闭或库不可用时只是返回保守值，不能让健康检查本身失败。
+      watchdog: getWatchdogHealth(),
     };
   });
 

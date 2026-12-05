@@ -96,6 +96,10 @@ const TEST_FILES: Record<string, string> = {
   '73': '73-dev-health.test.ts',
   '74': '74-dev-finalizer.test.ts',
   '75': '75-dev-automerge.test.ts',
+  '100': '100-watchdog-rules.test.ts',
+  '101': '101-watchdog-store.test.ts',
+  '102': '102-watchdog-tick.test.ts',
+  '103': '103-watchdog-route.test.ts',
 };
 
 interface ModuleRule {
@@ -176,6 +180,29 @@ const MODULE_RULES: readonly ModuleRule[] = [
     level: 'S',
     tests: ['02', '10', '12'],
     reason: 'Telegram 适配/恢复',
+  },
+  {
+    // 值守自带检测/规则/状态机/自动建单四层；豁免清单必须覆盖它们的全部用例，
+    // 否则「改坏检测」能被更小的测试集合放行。路由用例 103 由 Slice 4 落地后补回。
+    id: 'watchdog',
+    pattern: /^server\/src\/services\/watchdog\//,
+    level: 'M',
+    tests: ['100', '101', '102'],
+    reason: '自动值守（检测/规则/状态机/自动修复）',
+  },
+  {
+    id: 'watchdog-worker',
+    pattern: /^server\/src\/workers\/watchdog-worker\.ts$/,
+    level: 'M',
+    tests: ['102'],
+    reason: '自动值守 worker',
+  },
+  {
+    id: 'watchdog-route',
+    pattern: /^server\/src\/routes\/watchdog\.ts$/,
+    level: 'M',
+    tests: ['00', '01'],
+    reason: '自动值守路由',
   },
   {
     id: 'access',

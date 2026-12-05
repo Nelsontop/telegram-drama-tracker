@@ -62,6 +62,10 @@ interface ProtectedRule {
 const PROTECTED_PATHS: readonly ProtectedRule[] = [
   { pattern: /^server\/src\/services\/qq\//, reason: 'QQ 工作流模块' },
   { pattern: /^server\/src\/services\/dev\//, reason: 'Dev 执行器模块' },
+  { pattern: /^server\/src\/services\/watchdog\//, reason: '自动值守模块' },
+  { pattern: /^server\/src\/workers\/watchdog-worker\.ts$/, reason: '自动值守 worker' },
+  { pattern: /^server\/src\/routes\/watchdog\.ts$/, reason: '自动值守路由' },
+  { pattern: /^server\/src\/workers\/registry\.ts$/, reason: 'worker 注册表（值守 tick 绑定）' },
   { pattern: /^server\/src\/routes\/auth\.ts$/, reason: '认证路由' },
   { pattern: /^server\/src\/services\/settings\.ts$/, reason: '设置服务' },
   { pattern: /^server\/src\/routes\/settings\.ts$/, reason: '设置路由' },
