@@ -84,8 +84,19 @@ const ATTACHMENT_KEY = 'bot-resource:0';
  * corrupts the verdict: `首映：2017-05-17` becomes an air date (⇒ variety wins
  * over movie), and `简介：…第5集…` becomes an episode number (⇒ a movie is read
  * as tv).
+ *
+ * `原名`/`英文名` are the same kind of evidence as `又名`/`别名`: another name for
+ * the same work, used by the title gate. They carry no date or episode structure,
+ * so keeping them cannot leak identity-like numbers into the matcher.
  */
-const IDENTITY_LABELS: ReadonlySet<string> = new Set(['片名', '又名', '别名', '中文名']);
+const IDENTITY_LABELS: ReadonlySet<string> = new Set([
+  '片名',
+  '又名',
+  '别名',
+  '中文名',
+  '原名',
+  '英文名',
+]);
 
 /**
  * `标签：值` line, label ≤12 chars without whitespace. Deliberately *not* a copy

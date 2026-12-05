@@ -384,3 +384,61 @@ test('14. 只有元数据字段（无身份字段）→ 身份文本为空，靠
     'movie',
   );
 });
+
+/* ------------------------------------------------------------------ */
+/* 15–16) 身份字段表补充 `英文名` / `原名`                             */
+/* ------------------------------------------------------------------ */
+
+test('15. `英文名` 的值进入标题闸门：片名中文 + 英文名英文 + 英文名文件名 → movie', () => {
+  // 用户确认的形态：`title` 只传中文片名，英文名只能通过 caption 里的 `英文名` 字段进来。
+  assert.equal(
+    inferMediaTypeFromResource({
+      caption: '片名：某中文名\n英文名：Undercover',
+      fileName: 'Undercover.2017.1080p.mkv',
+      title: '某中文名',
+    }),
+    'movie',
+  );
+  // 判别性对照：这条 caption 里没有中文片名、文件名也不带名字，只有 `英文名` 一个身份字段。
+  // `英文名` 被当成未知标签丢弃时结果是 null（未收录前的实测行为），收录后才判得出 movie。
+  assert.equal(
+    inferMediaTypeFromResource({
+      caption: '英文名：Undercover',
+      fileName: 'x.mkv',
+      title: null,
+      aliases: ['Undercover'],
+    }),
+    'movie',
+  );
+  // 非身份字段仍被丢弃：同一份证据只换成 `地区` 就判不出任何档（不能靠元数据凑命中）。
+  assert.equal(
+    inferMediaTypeFromResource({
+      caption: '地区：韩国',
+      fileName: 'x.mkv',
+      title: null,
+      aliases: ['Undercover'],
+    }),
+    null,
+  );
+});
+
+test('16. `原名`（韩语原名）同样进标题闸门：片名中文 + 原名 + 原名文件名 → movie', () => {
+  assert.equal(
+    inferMediaTypeFromResource({
+      caption: '片名：某中文名\n原名：어떤 이름',
+      fileName: '어떤 이름.2017.1080p.mkv',
+      title: '某中文名',
+    }),
+    'movie',
+  );
+  // 判别性对照：只有 `原名` 一个身份字段时，未收录前是 null，收录后判 movie。
+  assert.equal(
+    inferMediaTypeFromResource({
+      caption: '原名：어떤 이름',
+      fileName: 'x.mkv',
+      title: null,
+      aliases: ['어떤 이름'],
+    }),
+    'movie',
+  );
+});
