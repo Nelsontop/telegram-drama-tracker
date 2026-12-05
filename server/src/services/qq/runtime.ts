@@ -5,12 +5,11 @@
  *  - read settings, build the official transport when enabled/configured,
  *    otherwise install the safe disabled transport;
  *  - forward normalized messages to the command workflow (./workflow.ts) and
- *    start the progress notifier (./progress.ts). Both modules belong to later
- *    slices (QQ02/QQ03), hence the tolerated dynamic imports.
+ *    start the progress notifier (./progress.ts). Both are static imports: the
+ *    "sibling module may not exist yet" state (tolerated dynamic import) ended
+ *    when QQ02/QQ03 shipped.
  */
 
-import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { run } from '../../db/index.ts';
 import { recordEvent } from '../../events.ts';
 import { nowIso } from '../../lib/util.ts';
@@ -27,6 +26,13 @@ import {
 } from './transport.ts';
 import { createOfficialQqTransport, sanitizeQqError } from './official.ts';
 import { loadQqCredentials } from './credentials.ts';
+import { startProgressNotifier, stopProgressNotifier } from './progress.ts';
+import {
+  enqueueIncomingMessage,
+  startFinalReplyFlusher,
+  stopFinalReplyFlusher,
+  type QqAsyncDispatchResult,
+} from './workflow.ts';
 
 export interface QqRuntimeModules {
   workflow: boolean;
@@ -46,66 +52,13 @@ export interface QqRuntimeStatus {
   note: string;
 }
 
-interface WorkflowModule {
-  /** Package 3 production entry: ack now, final active reply in the background. */
-  enqueueIncomingMessage?: (message: QqIncomingMessage) => unknown;
-  startFinalReplyFlusher?: () => unknown;
-  stopFinalReplyFlusher?: () => unknown;
-}
-
-interface ProgressModule {
-  startProgressNotifier?: () => unknown;
-  stopProgressNotifier?: () => unknown;
-}
-
 const REAL_ACCEPTANCE_NOTE = '真实 QQ 平台接入待验收（需真实 AppID/AppSecret 与机器人进群后 @ 测试）';
 
 let started = false;
 let startedAt: string | null = null;
 let unsubscribe: (() => void) | null = null;
-let workflow: WorkflowModule | null = null;
-let progress: ProgressModule | null = null;
-let stopProgressNotifier: (() => void) | null = null;
-let workflowLoadInFlight = false;
-let workflowMissingWarned = false;
 
 const modules: QqRuntimeModules = { workflow: false, progress: false };
-
-function qqModuleUrl(fileName: string): string {
-  return pathToFileURL(path.join(import.meta.dirname, fileName)).href;
-}
-
-function isModuleMissing(error: unknown, fileName: string): boolean {
-  const code = (error as { code?: string } | null)?.code;
-  const message = (error as Error | null)?.message ?? String(error);
-  return (
-    code === 'ERR_MODULE_NOT_FOUND' ||
-    (message.includes('Cannot find module') && message.includes(fileName)) ||
-    message.includes(`Failed to load url ${fileName}`)
-  );
-}
-
-/** Dynamic import of an optional sibling module; missing files are expected. */
-async function importOptional<T>(fileName: string): Promise<T | null> {
-  try {
-    return (await import(qqModuleUrl(fileName))) as T;
-  } catch (error) {
-    if (isModuleMissing(error, fileName)) {
-      recordEvent({
-        severity: 'warning',
-        category: 'qq',
-        message: `QQ 模块 ${fileName} 尚未实现，已跳过`,
-      });
-      return null;
-    }
-    recordEvent({
-      severity: 'error',
-      category: 'qq',
-      message: `QQ 模块 ${fileName} 加载失败: ${sanitizeQqError(error)}`,
-    });
-    return null;
-  }
-}
 
 function recordQqEvent(
   severity: 'info' | 'warning' | 'error',
@@ -131,71 +84,45 @@ const transportLogger = {
   },
 };
 
-async function loadWorkflowModule(): Promise<void> {
-  if (modules.workflow || workflowLoadInFlight) return;
-  workflowLoadInFlight = true;
-  try {
-    const loaded = await importOptional<WorkflowModule>('workflow.ts');
-    workflow =
-      loaded && typeof loaded.enqueueIncomingMessage === 'function' ? loaded : null;
-    modules.workflow = workflow !== null;
-    if (!modules.workflow) {
-      recordQqEvent('warning', 'QQ 指令工作流模块未就绪（QQ02 尚未交付），群消息暂不处理');
-    } else {
-      try {
-        workflow?.startFinalReplyFlusher?.();
-      } catch (error) {
-        recordQqEvent('warning', 'QQ 最终回复补发器启动失败', {
-          error: sanitizeQqError(error),
-        });
-      }
-    }
-  } finally {
-    workflowLoadInFlight = false;
-  }
+/**
+ * Arm the final-reply retry loop (ADR-0002 "exactly once"). This is a start-order
+ * precondition, not a detail: the gateway may hand over a message the moment it
+ * connects, and a final reply enqueued at that point is only ever delivered by
+ * this loop — see `startQqRuntime`.
+ *
+ * A failure only degrades final-reply delivery (the pre-existing behaviour), it
+ * does not abort the connection.
+ */
+function startWorkflowModule(): void {
+  startFinalReplyFlusher();
+  modules.workflow = true;
 }
 
+/**
+ * Transport → workflow edge. The transport callback is synchronous and
+ * fire-and-forget while `enqueueIncomingMessage` acks now and finishes in the
+ * per-group queue, so this returns nothing.
+ *
+ * `QqAsyncDispatchResult` (the `acked` / `queued` facts) is deliberately not
+ * consumed here: the workflow already persists both facts into
+ * `qq_commands.state` and `qq_replies`, and a second copy in the runtime would
+ * be a second truth for the same fact. What matters on this edge is only that a
+ * rejection is never lost, hence the explicit `void` + `catch`.
+ */
 function forwardToWorkflow(message: QqIncomingMessage): void {
-  const handler = workflow?.enqueueIncomingMessage;
-  if (typeof handler !== 'function') {
-    if (!workflowMissingWarned) {
-      workflowMissingWarned = true;
-      recordQqEvent('warning', 'QQ 群消息未处理：指令工作流模块缺失', {
-        messageId: message.messageId,
-      });
-    }
-    void loadWorkflowModule();
-    return;
-  }
-  try {
-    const result = handler(message);
-    if (result && typeof (result as Promise<unknown>).then === 'function') {
-      (result as Promise<unknown>).catch((error: unknown) => {
-        recordQqEvent('error', 'QQ 指令处理失败', {
-          messageId: message.messageId,
-          error: sanitizeQqError(error),
-        });
-      });
-    }
-  } catch (error) {
-    recordQqEvent('error', 'QQ 指令处理异常', {
+  const dispatched: Promise<QqAsyncDispatchResult> = enqueueIncomingMessage(message);
+  void dispatched.catch((error: unknown) => {
+    recordQqEvent('error', 'QQ 指令处理失败', {
       messageId: message.messageId,
       error: sanitizeQqError(error),
     });
-  }
+  });
 }
 
-async function startProgressModule(): Promise<void> {
-  const loaded = await importOptional<ProgressModule>('progress.ts');
-  progress = loaded && typeof loaded.startProgressNotifier === 'function' ? loaded : null;
-  modules.progress = progress !== null;
-  if (!progress) {
-    recordQqEvent('info', 'QQ 进展通知模块未就绪（QQ03 尚未交付），已跳过');
-    return;
-  }
+function startProgressModule(): void {
   try {
-    const stop = await progress.startProgressNotifier?.();
-    stopProgressNotifier = typeof stop === 'function' ? (stop as () => void) : null;
+    startProgressNotifier();
+    modules.progress = true;
   } catch (error) {
     modules.progress = false;
     recordQqEvent('error', 'QQ 进展通知模块启动失败', { error: sanitizeQqError(error) });
@@ -203,33 +130,24 @@ async function startProgressModule(): Promise<void> {
 }
 
 function stopProgressModule(): void {
-  if (stopProgressNotifier) {
-    try {
-      stopProgressNotifier();
-    } catch (error) {
-      recordQqEvent('warning', 'QQ 进展通知模块停止时出错', { error: sanitizeQqError(error) });
-    }
-    stopProgressNotifier = null;
-  } else if (progress && typeof progress.stopProgressNotifier === 'function') {
-    try {
-      void progress.stopProgressNotifier();
-    } catch {
-      /* best effort */
-    }
+  // `startProgressNotifier` returns `stopProgressNotifier` itself, so this one
+  // idempotent call covers both "subscribed" and "never started".
+  try {
+    stopProgressNotifier();
+  } catch (error) {
+    recordQqEvent('warning', 'QQ 进展通知模块停止时出错', { error: sanitizeQqError(error) });
   }
-  progress = null;
   modules.progress = false;
 }
 
 function stopWorkflowModule(): void {
   try {
-    workflow?.stopFinalReplyFlusher?.();
+    stopFinalReplyFlusher();
   } catch (error) {
     recordQqEvent('warning', 'QQ 最终回复补发器停止失败', {
       error: sanitizeQqError(error),
     });
   }
-  workflow = null;
   modules.workflow = false;
 }
 
@@ -237,11 +155,7 @@ function resetModuleState(): void {
   unsubscribe?.();
   unsubscribe = null;
   stopWorkflowModule();
-  progress = null;
-  stopProgressNotifier = null;
   modules.progress = false;
-  workflowMissingWarned = false;
-  workflowLoadInFlight = false;
 }
 
 function persistState(input: {
@@ -372,13 +286,22 @@ export async function startQqRuntime(): Promise<QqRuntimeStatus> {
 
   const transport = resolveTransport();
   unsubscribe = transport.onMessage(forwardToWorkflow);
-  await loadWorkflowModule();
+  // Start order is a contract, spelled out instead of hidden in a loader:
+  // the subscription exists, then the final-reply flusher is armed, and only
+  // then may the transport connect and hand over the first message.
+  try {
+    startWorkflowModule();
+  } catch (error) {
+    recordQqEvent('warning', 'QQ 最终回复补发器启动失败', {
+      error: sanitizeQqError(error),
+    });
+  }
   try {
     await transport.start();
   } catch (error) {
     recordQqEvent('error', 'QQ 机器人启动失败', { error: sanitizeQqError(error) });
   }
-  await startProgressModule();
+  startProgressModule();
   persistFromTransport(transport);
   recordQqEvent('info', 'QQ 机器人运行时已启动', {
     provider: settings.qqBotProvider,

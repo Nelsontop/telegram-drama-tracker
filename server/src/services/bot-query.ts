@@ -91,6 +91,17 @@ const FOOTER_PATTERN = /第\s*(\d+)\s*\/\s*(\d+)\s*页\s*[·・.]?\s*影片\s*([
 /** 结果正文首行是轮换广告，实体指向外部域名——白名单 host/path 已挡掉。 */
 const BOT_START_HOSTS = new Set(['t.me', 'www.t.me', 'telegram.me', 'www.telegram.me']);
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{4,128}$/;
+
+/**
+ * 资源 token 的唯一校验规则（4–128 位字母/数字/下划线/连字符）。
+ *
+ * `botStartToken`（解析 `/start` 链接）、`normalizeToken`（resolve/import 入参）
+ * 与 `routes/bot.ts`（请求体校验）都问这一处，避免三份正则各自漂移。
+ */
+export function isBotResourceToken(value: unknown): boolean {
+  return typeof value === 'string' && TOKEN_PATTERN.test(value.trim());
+}
+
 /** 退订后的门槛文案（report R1 / §3）。 */
 const SUBSCRIPTION_GATE_PATTERN = /请先订阅|订阅以下|请先关注|成功订阅以上/;
 /** 第三方内容池混入成人条目（report §3 第 3 页 41 号）。 */
@@ -199,7 +210,7 @@ export function botStartToken(url: string | null, botUsername = DEFAULT_BOT_USER
   const path = parsed.pathname.replace(/^\/+/, '').replace(/\/+$/, '').toLowerCase();
   if (path !== botUsername.toLowerCase()) return null;
   const token = (parsed.searchParams.get('start') ?? '').trim();
-  return TOKEN_PATTERN.test(token) ? token : null;
+  return isBotResourceToken(token) ? token : null;
 }
 
 /** The whole line containing the entity (the anchor text is only part of it). */
@@ -670,7 +681,7 @@ function maskToken(token: string): string {
 
 function normalizeToken(token: string): string {
   const value = typeof token === 'string' ? token.trim() : '';
-  if (!TOKEN_PATTERN.test(value)) {
+  if (!isBotResourceToken(value)) {
     throw errors.badRequest('资源 token 格式不正确（4–128 位字母/数字/下划线/连字符）');
   }
   return value;

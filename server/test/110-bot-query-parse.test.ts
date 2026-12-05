@@ -23,6 +23,7 @@ import {
 import {
   DEFAULT_BOT_TITLE_BLACKLIST,
   botStartToken,
+  isBotResourceToken,
   parseBotCaption,
   parseBotResultLine,
   parseBotResults,
@@ -277,6 +278,21 @@ test('botStartToken：域名/路径/token 形状严格校验', () => {
   assert.equal(botStartToken('https://evil.example/Youxiu_bot?start=abcd1234'), null);
   assert.equal(botStartToken('not a url'), null);
   assert.equal(botStartToken(null), null);
+});
+
+test('isBotResourceToken：token 形状的唯一校验入口（首尾空白归一、4–128 位）', () => {
+  assert.equal(isBotResourceToken('abcd1234'), true);
+  assert.equal(isBotResourceToken('abcd-1234'), true);
+  assert.equal(isBotResourceToken('ab_cd'), true);
+  assert.equal(isBotResourceToken('a'.repeat(128)), true);
+  assert.equal(isBotResourceToken('abcdefgh'.padEnd(129, 'a')), false, '超过 128 位');
+  assert.equal(isBotResourceToken('abc'), false, '不足 4 位');
+  assert.equal(isBotResourceToken('ab cd'), false, '空格不属于 token 字符集');
+  assert.equal(isBotResourceToken('abcd/efg'), false, '斜杠不属于 token 字符集');
+  assert.equal(isBotResourceToken('  abcd1234  '), true, '调用方传入原始值时忽略首尾空白');
+  assert.equal(isBotResourceToken(''), false);
+  assert.equal(isBotResourceToken(null), false);
+  assert.equal(isBotResourceToken(42), false, '非字符串一律不合法');
 });
 
 /* ---------------------------------------------------------------- 正文解析 */

@@ -220,6 +220,8 @@ function replacePendingChildren(commandId: number, pending: PendingQuestion | nu
  *
  * `updated_at` is deliberately not touched: the caller owns that column (the
  * workflow sets it in the surrounding command update).
+ *
+ * S9a: no production caller passes `null` (only `test/82` covers the clear path), so the `null` branch below is a later deletion candidate.
  */
 export function savePendingQuestion(
   commandId: number,

@@ -539,6 +539,16 @@ test('错误映射：bot_disabled / not_connected / bot_no_result / 无效 token
     const badToken = await scene.api.post('/api/bot/resolve', { token: 'a' });
     assert.equal(badToken.status, 400, JSON.stringify(badToken.body));
 
+    // 字符集由 `services/bot-query.ts` 的 `isBotResourceToken` 独占（路由不自带
+    // 正则）：长度合法但含非法字符 → 400，且 resolve/import 走同一处、文案不变。
+    const badCharset = await scene.api.post('/api/bot/resolve', { token: 'ab cd' });
+    assert.equal(badCharset.status, 400, JSON.stringify(badCharset.body));
+    assert.equal(badCharset.body.error.code, 'bad_request');
+    assert.equal(badCharset.body.error.message, '资源 token 格式不正确');
+    const badCharsetImport = await scene.api.post('/api/bot/import', { token: 'abcd/efg' });
+    assert.equal(badCharsetImport.status, 400, JSON.stringify(badCharsetImport.body));
+    assert.equal(badCharsetImport.body.error.message, '资源 token 格式不正确');
+
     // 未知 token：机器人没有可下载资源
     const unknown = await scene.api.post('/api/bot/resolve', { token: UNKNOWN_TOKEN });
     assert.equal(unknown.status, 409, JSON.stringify(unknown.body));

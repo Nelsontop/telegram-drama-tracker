@@ -11,15 +11,24 @@
  */
 
 import type { FastifyInstance } from 'fastify';
+import { errors } from '../lib/errors.ts';
 import { bodyObject, optionalInt, requiredString } from '../lib/validate.ts';
 import {
   botStatus,
   importBotResource,
+  isBotResourceToken,
   resolveBotResource,
   searchBot,
 } from '../services/bot-query.ts';
 
-const TOKEN_PATTERN = /^[A-Za-z0-9_-]{4,128}$/;
+/** Token shape is owned by `services/bot-query.ts` (`isBotResourceToken`). */
+function tokenField(body: Record<string, unknown>): string {
+  // Length bounds stay here so the empty/short/long messages are unchanged;
+  // the character set comes from the single owner in bot-query.
+  const token = requiredString(body, 'token', { min: 4, max: 128, label: '资源 token' });
+  if (!isBotResourceToken(token)) throw errors.badRequest('资源 token 格式不正确');
+  return token;
+}
 
 export function register(app: FastifyInstance): void {
   app.post('/api/bot/search', async (request) => {
@@ -31,23 +40,12 @@ export function register(app: FastifyInstance): void {
 
   app.post('/api/bot/resolve', async (request) => {
     const body = bodyObject(request.body);
-    const token = requiredString(body, 'token', {
-      min: 4,
-      max: 128,
-      label: '资源 token',
-      pattern: TOKEN_PATTERN,
-    });
-    return resolveBotResource(token);
+    return resolveBotResource(tokenField(body));
   });
 
   app.post('/api/bot/import', async (request) => {
     const body = bodyObject(request.body);
-    const token = requiredString(body, 'token', {
-      min: 4,
-      max: 128,
-      label: '资源 token',
-      pattern: TOKEN_PATTERN,
-    });
+    const token = tokenField(body);
     const dramaId = optionalInt(body, 'dramaId', { min: 1, label: '剧集 ID' });
     const episode = optionalInt(body, 'episode', { min: 1, max: 9999, label: '集号' });
     return importBotResource({
