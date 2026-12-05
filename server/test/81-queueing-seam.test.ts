@@ -697,6 +697,48 @@ test('81: 电影仅剩 missing 行时重新建任务，有可用行时仍是 alr
   }
 });
 
+test('81: requestMovie 遵守 create:false——扫描不排队时电影也不建任务', async () => {
+  const scene = await createScene();
+  try {
+    const { dramaId, subscriptionId, sourceId } = scene.addDrama({ mediaType: 'movie' });
+    scene.addCandidate({ subscriptionId, sourceId, dramaId, episode: 1 });
+    const subscription = scene.subscription(subscriptionId);
+    const drama = scene.drama(dramaId);
+    const key = `subscription:${subscriptionId}:movie`;
+
+    // The read half of the seam (`scanSubscriptionNow({queueMissing:false})`):
+    // every mode reports the gap and writes nothing. Before this, `requestMovie`
+    // ignored `create` and the scan had to short-circuit the call itself.
+    for (const mode of ['scheduled', 'manual', 'forced'] as const) {
+      const readOnly = requestMovie(subscription, drama, {
+        mode,
+        automated: mode === 'scheduled',
+        create: false,
+      });
+      assert.equal(readOnly.created, 0, `${mode}: create:false 不建任务`);
+      assert.deepEqual(readOnly.taskIds, [], `${mode}: 没有任务 id`);
+      assert.deepEqual(readOnly.blocked, [], `${mode}: 可下载的缺口不是拒绝`);
+      assert.equal(readOnly.units[0]?.status, 'skipped', `${mode}: 报告为 skipped`);
+      assert.equal(readOnly.units[0]?.taskId, null);
+    }
+    assert.equal(taskByKey(key), undefined, '只读请求绝不写电影任务');
+
+    // The write half is unchanged, and a live task still answers read-only.
+    const created = requestMovie(subscription, drama, { mode: 'scheduled', automated: true });
+    assert.equal(created.created, 1);
+    const live = requestMovie(subscription, drama, {
+      mode: 'scheduled',
+      automated: true,
+      create: false,
+    });
+    assert.equal(live.created, 0);
+    assert.deepEqual(live.blocked.map((blocked) => blocked.reason), ['live_task']);
+    assert.equal(taskRows(subscriptionId).length, 1, '仍然只有一个电影任务');
+  } finally {
+    await scene.close();
+  }
+});
+
 /* ------------------------------------------------ 8. queueUnit: one decision */
 
 /** One `media_files` row for a tv episode (`verifyState` decides availability). */
@@ -1231,7 +1273,7 @@ test('81: size-blocked 救护清单与队列同一条 live 规则（needs_review
     assert.deepEqual(rescues(), []);
 
     // `cancelled` is a user decision that does not own the unit either (the scan
-    // may record it again), exactly like `queueing.findLiveTask` — the rescue
+    // may record it again), exactly like `units.liveOwner` — the rescue
     // stays on offer (unchanged behaviour).
     setState('cancelled', null);
     assert.deepEqual(rescues(), [candidateId]);

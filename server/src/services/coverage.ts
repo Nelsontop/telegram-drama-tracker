@@ -2,8 +2,8 @@
  * Coverage + "aired boundary" calculation (VS03/VS05, task-21 v2).
  *
  * "已入库" means the episode actually has an archived file (`media_files`), not
- * merely a confirmed `episodes` row. Rows flagged `verify_state='missing'` do not
- * count as available.
+ * merely a confirmed `episodes` row. Rows flagged `missing` by reconciliation do
+ * not count as available (the rule is `units.usableMediaSql`).
  *
  * Aired boundary (Lead rule v2):
  *   1. `dramas.aired_episodes` (manual) wins; `0` means "nothing aired yet";
@@ -15,8 +15,8 @@
  *
  * Movie exception (task-37): `media_type='movie'` is a single resource, so the
  * boundary is driven by archived media instead of episodes — a usable archived
- * media row (`media_files.verify_state <> 'missing'`, the same rule as coverage,
- * QQ and reconcile) means "已完结" (boundary `1`, source `auto_completed`); no
+ * media row (`units.usableMediaSql`, the same rule as coverage, QQ and
+ * reconcile) means "已完结" (boundary `1`, source `auto_completed`); no
  * such row means "nothing yet" (boundary `0`, source `observed`). Movies never
  * auto-revert.
  *
@@ -51,6 +51,7 @@ import {
   unitComplete,
   unitKey,
   unitState,
+  usableMediaSql,
   type SegmentMaps,
 } from './units.ts';
 import type { WireCoverage } from '../../../shared/wire.ts';
@@ -363,7 +364,7 @@ export function primarySeason(dramaId: number, fallback = 1): number {
  *   expected(unit) = DISTINCT COALESCE(segment_index,1) of matched/confirmed
  *                    candidates (no candidate → {1});
  *   archived(unit) = DISTINCT COALESCE(segment_index,1) of usable media_files
- *                    (`verify_state <> 'missing'`) plus `1..merged_segment_count`
+ *                    (`units.usableMediaSql`) plus `1..merged_segment_count`
  *                    of a merge product;
  *   unit complete ⇔ expected ⊆ archived.
  *
@@ -424,7 +425,7 @@ function queryArchivedEpisodes(dramaId: number, season: number): Set<number> {
 
 /**
  * Sorted distinct episode numbers of `season` that already have a usable
- * archived file (same `verify_state <> 'missing'` rule as coverage).
+ * archived file (same `units.usableMediaSql` rule as coverage).
  *
  * Used by the QQ completion card so it can name the episodes instead of only
  * counting them. Multi-season limitation: coverage is primary-season based, so
@@ -460,15 +461,14 @@ const AUTO_REVERT_EVENT_PREFIX = '已自动回退';
  * task-37: movie completion anchor. A movie is a single resource, so the first
  * usable archived `media_files` row means "已完结".
  *
- * "Archived" uses the system-wide rule `verify_state <> 'missing'` (same as
- * `queryArchivedEpisodes`, QQ's `countArchivedMedia` and `reconcile`, which flags
- * lost files as `missing`): a row whose file disappeared must not complete the
- * movie.
+ * "Archived" uses the one availability rule (`units.usableMediaSql`, ADR 0007; the
+ * same answer `units.alreadyHave` gives the download decisions): a row whose file
+ * disappeared must not complete the movie.
  */
 function firstArchivedMediaFileId(dramaId: number): number | null {
   const row = get<{ id: number }>(
     `SELECT id FROM media_files
-      WHERE drama_id = ? AND verify_state <> 'missing'
+      WHERE drama_id = ? AND ${usableMediaSql('media_files')}
       ORDER BY id ASC LIMIT 1`,
     dramaId,
   );
@@ -500,7 +500,7 @@ export interface AiredSyncResult {
 
 /**
  * task-37: persists the movie rule — a usable archived file (the
- * `verify_state <> 'missing'` rule above) means "已完结".
+ * `units.usableMediaSql` rule above) means "已完结".
  *
  * Only `watching` moves; `paused`/`dropped`/`planned` keep their status. A
  * completed movie is never auto-reverted, not even when its media row becomes
@@ -815,7 +815,7 @@ export function computeCoverage(input: CoverageInput): WireCoverage {
   // task-36: a movie is a single resource. It has no missing/upcoming episodes and
   // never participates in aired-boundary accounting; `have` counts archived files
   // (the internal single-resource anchor) only.
-  // task-37: a usable archived file (`verify_state <> 'missing'`) is what makes a
+  // task-37: a usable archived file (`units.usableMediaSql`) is what makes a
   // movie "已完结" (auto-detected).
   if (mediaType === 'movie') {
     const completed = firstArchivedMediaFileId(input.dramaId) !== null;

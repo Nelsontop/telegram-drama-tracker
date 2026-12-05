@@ -29,7 +29,7 @@ import {
 import { matchContextFor } from './match-context.ts';
 import { requestMovie, requestUnits } from './queueing.ts';
 import { queryMultiSegmentUnits } from './coverage.ts';
-import { identify, unitKey } from './units.ts';
+import { identify, unitKey, usableMediaSql } from './units.ts';
 import { matchMessage } from './matcher.ts';
 
 /**
@@ -472,7 +472,7 @@ function toMediaRelativePath(absolutePath: string): string {
 /** Flag media rows whose file is no longer visible; never delete the row. */
 export async function syncMediaFileStates(): Promise<number> {
   const rows = all<{ id: number; path: string; size_bytes: number }>(
-    "SELECT id, path, size_bytes FROM media_files WHERE verify_state != 'missing'",
+    `SELECT id, path, size_bytes FROM media_files WHERE ${usableMediaSql('media_files')}`,
   );
   let missing = 0;
   for (const row of rows) {

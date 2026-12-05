@@ -37,7 +37,13 @@ import {
   resolveMediaAbsolutePath,
   type MediaFileRow,
 } from './archive.ts';
-import { segmentMaps, unitComplete, unitKey, type SegmentMaps } from './units.ts';
+import {
+  segmentMaps,
+  unitComplete,
+  unitKey,
+  usableMediaSql,
+  type SegmentMaps,
+} from './units.ts';
 import { usableCandidates } from './candidates.ts';
 import { isMaintenanceActive } from './task-queue.ts';
 import {
@@ -400,7 +406,7 @@ function selectDueJob(
 function loadSegmentRows(episodeId: number): MediaFileRow[] {
   const rows = all<MediaFileRow>(
     `SELECT * FROM media_files
-      WHERE episode_id = ? AND verify_state <> 'missing' AND merged_at IS NULL
+      WHERE episode_id = ? AND ${usableMediaSql('media_files')} AND merged_at IS NULL
       ORDER BY id ASC`,
     episodeId,
   );
@@ -418,7 +424,7 @@ function loadSegmentRows(episodeId: number): MediaFileRow[] {
 function loadMergedRow(episodeId: number): MediaFileRow | undefined {
   return get<MediaFileRow>(
     `SELECT * FROM media_files
-      WHERE episode_id = ? AND verify_state <> 'missing' AND merged_at IS NOT NULL
+      WHERE episode_id = ? AND ${usableMediaSql('media_files')} AND merged_at IS NOT NULL
       ORDER BY id ASC LIMIT 1`,
     episodeId,
   );
@@ -467,7 +473,7 @@ function discoverCandidateUnits(): MergeCandidateUnit[] {
        FROM episodes e
        JOIN dramas d ON d.id = e.drama_id
        JOIN media_files m ON m.episode_id = e.id
-      WHERE m.verify_state <> 'missing'
+      WHERE ${usableMediaSql('m')}
         AND d.media_type = 'variety'
       GROUP BY e.id
      HAVING (MAX(CASE WHEN m.merged_at IS NOT NULL THEN 1 ELSE 0 END) = 1
@@ -484,7 +490,7 @@ function discoverCandidateUnits(): MergeCandidateUnit[] {
 function loadCoveredSegmentRows(episodeId: number, maxSegment: number): MediaFileRow[] {
   return all<MediaFileRow>(
     `SELECT * FROM media_files
-      WHERE episode_id = ? AND verify_state <> 'missing' AND merged_at IS NULL
+      WHERE episode_id = ? AND ${usableMediaSql('media_files')} AND merged_at IS NULL
         AND COALESCE(segment_index, 1) <= ?
       ORDER BY id ASC`,
     episodeId,

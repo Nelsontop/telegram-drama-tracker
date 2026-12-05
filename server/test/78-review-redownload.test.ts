@@ -737,7 +737,7 @@ test('78: 电影手动下载复活 automated 失败任务（同 id / queued / �
   }
 });
 
-/* ------------------------------- hasLiveTask: media-invalid is not live */
+/* ------------------------------ units.liveOwner: media-invalid is not live */
 
 test('78: 不同幂等键且目标不冲突的 media_invalid 任务不再阻塞扫描建任务', async () => {
   const scene = await createScene([episodeMessage('h1', 1)]);

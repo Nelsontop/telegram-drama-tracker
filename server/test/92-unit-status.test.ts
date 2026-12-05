@@ -13,7 +13,8 @@
  *  - `none`      — no task.
  *
  * The vocabulary is `task-queue.isRevivableTask` and nothing else, which is also
- * what `queueing.findLiveTask` applies and what the auto-switch baseline needs.
+ * what `units.liveOwner` applies (the decision `queueing` asks before it may
+ * create a task) and what the auto-switch baseline needs.
  * The regression test at the bottom pins the two read paths to the same answer:
  * `needs_review(media_invalid)` used to be "covered" for the scheduler
  * (`state NOT IN ('failed','cancelled')`) while the scan treated it as
@@ -25,12 +26,12 @@ import { test } from 'node:test';
 import { getDb } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
 import { ensureEpisode } from '../src/services/download.ts';
-import { findLiveTask } from '../src/services/queueing.ts';
 import { updateSettings } from '../src/services/settings.ts';
 import { createTestApp } from '../src/testing/harness.ts';
 import {
   alreadyHave,
   isUnitCovered,
+  liveOwner,
   maxLiveEpisode,
   unitKey,
   unitOwners,
@@ -217,13 +218,44 @@ test('92: live 优先于 retryable（同一 unit 多分段、多任务）', asyn
   }
 });
 
-test('92: 分段维度 — 只有 segment 2 有活任务，unit 的 owner 仍是 live', async () => {
+test('92: 分段维度 — 只有 segment 2 有活任务时 liveOwner 与 unitOwners 同答', async () => {
   const scene = await createScene({ mediaType: 'variety' });
   try {
-    scene.addTask({ episode: 1, segment: 2, state: 'downloading' });
+    const segment2TaskId = scene.addTask({ episode: 1, segment: 2, state: 'downloading' });
     // Segment 1 has no task at all; ownership is a unit question, not a segment one.
     assert.equal(scene.owner(1, 1), 'live');
     assert.equal(unitOwners(scene.dramaId).get(unitKey(1, 1)), 'live');
+    // The single-unit entry point answers exactly what the bulk map answers.
+    const unit = liveOwner({ dramaId: scene.dramaId, season: 1, episode: 1 });
+    assert.equal(unit.owner, unitOwners(scene.dramaId).get(unitKey(1, 1)));
+    assert.equal(unit.owner, 'live');
+    assert.equal(unit.task?.id, segment2TaskId, 'the owning row is reported');
+    // The segment-scoped narrow stays exact: a split 期 still gets one task per
+    // segment, so segment 1 is not "owned" by segment 2's task.
+    assert.equal(
+      liveOwner({ dramaId: scene.dramaId, season: 1, episode: 1, segment: 1 }).owner,
+      'none',
+    );
+    assert.equal(
+      liveOwner({ dramaId: scene.dramaId, season: 1, episode: 1, segment: 2 }).task?.id,
+      segment2TaskId,
+    );
+  } finally {
+    await scene.close();
+  }
+});
+
+test('92: 电影单元 — 整个 drama 是一个 owner 作用域（无集号也同答）', async () => {
+  const scene = await createScene({ mediaType: 'movie' });
+  try {
+    assert.equal(liveOwner({ dramaId: scene.dramaId }).owner, 'none');
+    assert.equal(liveOwner({ dramaId: scene.dramaId }).task, null);
+    const taskId = scene.addTask({ episode: 1, state: 'queued' });
+    assert.equal(liveOwner({ dramaId: scene.dramaId }).owner, 'live');
+    assert.equal(liveOwner({ dramaId: scene.dramaId }).task?.id, taskId);
+    // A revivable row never owns the unit, whatever the scope.
+    scene.addTask({ episode: 1, state: 'failed' });
+    assert.equal(liveOwner({ dramaId: scene.dramaId }).task?.id, taskId);
   } finally {
     await scene.close();
   }
@@ -281,11 +313,13 @@ test('92: 同 tick 一致性 — needs_review(media_invalid) 既不算覆盖也�
 
     // Scan side: nothing owns the unit, so it may be re-queued.
     assert.equal(unitState({ dramaId: scene.dramaId, season: 1, episode: 5 }).owner, 'retryable');
-    assert.equal(findLiveTask(scene.dramaId, 1, 5), undefined);
+    const parked = liveOwner({ dramaId: scene.dramaId, season: 1, episode: 5 });
+    assert.equal(parked.owner, 'retryable');
+    assert.equal(parked.task, null, 'a revivable row owns nothing');
 
     // Auto-switch side: the same unit must not raise the "covered" baseline.
     // The old `state NOT IN ('failed','cancelled')` query answered 5 here while
-    // `findLiveTask` answered "not owned" — the same tick, two answers.
+    // `liveOwner` answered "not owned" — the same tick, two answers.
     assert.equal(maxLiveEpisode(scene.dramaId), 0);
     assert.equal(maxLiveEpisode(scene.dramaId, 1), 0);
 

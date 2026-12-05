@@ -1204,17 +1204,18 @@ async function scanOnce(
       recordScan(subscription.id, { catchUp: settlement.catchUpToPersist, at: now });
     }
     const coverage = coverageFor(drama.id);
-    const queued: { created: number; taskIds: number[] } =
-      intent.queueMissing === false
-        ? { created: 0, taskIds: [] }
-        : requestMovie(subscription, drama, {
-            // A scan (manual or scheduled) owns the historical
-            // `subscription:{id}:movie` key; only the explicit click keys on
-            // the candidate.
-            mode: 'scheduled',
-            automated: intent.manual !== true,
-            now,
-          });
+    // A movie is one unit, so the same seam decides it: `create:false` is the
+    // read half ("scan without queueing"), which the movie decision honours like
+    // the episode path does. No hand-written short-circuit here.
+    const queued = requestMovie(subscription, drama, {
+      // A scan (manual or scheduled) owns the historical
+      // `subscription:{id}:movie` key; only the explicit click keys on
+      // the candidate.
+      mode: 'scheduled',
+      automated: intent.manual !== true,
+      create: intent.queueMissing !== false,
+      now,
+    });
     run(
       `UPDATE subscriptions
           SET last_scan_at = ?, next_run_at = ?, updated_at = ?

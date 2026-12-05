@@ -23,11 +23,22 @@
  *    combine "is it archived" with a second liveness query.
  *  - `unitOwners()` / `maxLiveEpisode()` — the same owner answer for a whole
  *    drama in one query (never call `unitState()` in a loop).
- *  - `archivedSegmentsByUnit()` — per-drama archived map for the read half of
- *    queueing (one grouped query, merges folded in).
+ *  - `liveOwner()` — the owner answer for one scope *and the row that owns it*:
+ *    one unit, one segment of a split 期, or the whole drama (the movie unit).
+ *    It is what `queueing`'s decision loop asks before it may create a task.
+ *  - `archivedSegmentsByUnit()` / `archivedSnapshot()` — the bulk archived fact
+ *    of one drama (one grouped read pair, merges folded in on demand).
+ *    `alreadyHave()` accepts a snapshot, so a caller looping over a drama's
+ *    units or candidates answers from one read; the negative short-circuit
+ *    ("nothing usable is archived for this unit, so it cannot be had") is part
+ *    of that answer and no longer a caller's pre-check.
  *  - `alreadyHave()` — the one answer to "do we already have this unit?"
  *    (ADR 0007). Policy (may this become a task, and why not) stays in
  *    `queueing.ts`; this module only answers the fact.
+ *  - `usableMediaSql()` — the SQL conjunct of that same availability rule, for
+ *    the modules that need the *rows* instead of the unit answer (merge
+ *    products, reconciliation's audit): they interpolate it instead of
+ *    restating the column.
  *
  * Rules (unchanged from the code this replaced):
  *  - archived means `media_files.verify_state <> 'missing'`; a row flagged
@@ -165,6 +176,21 @@ export function identify(
 
 /* ------------------------------------------------------ projection (SQL) */
 
+/**
+ * SQL conjunct of the one availability rule (ADR 0007): a media row counts only
+ * while reconciliation has not flagged it `missing`. A `missing` row is audit
+ * evidence, never availability.
+ *
+ * `alreadyHave()` / `archivedSnapshot()` answer for units; this form exists for
+ * the few modules that need the rows themselves (which segments can be merged,
+ * which files the reconcile audit should look at). They interpolate it with the
+ * `media_files` alias in scope — `WHERE ${usableMediaSql('m')} AND ...` — so the
+ * column/value pair stays here instead of being restated in six modules.
+ */
+export function usableMediaSql(alias: string): string {
+  return `${alias}.verify_state <> 'missing'`;
+}
+
 /** Which units a projection read covers. */
 export interface SegmentScope {
   dramaId: number;
@@ -234,7 +260,7 @@ function archivedRows(scope: SegmentScope): Map<string, Set<number>> {
                     COALESCE(m.segment_index, 1) AS segment
                FROM media_files m
                JOIN episodes e ON e.id = m.episode_id
-              WHERE e.drama_id = ? AND m.verify_state <> 'missing'
+              WHERE e.drama_id = ? AND ${usableMediaSql('m')}
                 AND m.merged_at IS NULL`;
   if (scope.dateOnly === true) sql += ' AND e.air_date IS NOT NULL';
   if (scope.season !== null && scope.season !== undefined) {
@@ -267,7 +293,7 @@ function mergedCounts(scope: SegmentScope): Map<string, number> {
                     MAX(m.merged_segment_count) AS merged_count
                FROM media_files m
                JOIN episodes e ON e.id = m.episode_id
-              WHERE e.drama_id = ? AND m.verify_state <> 'missing'
+              WHERE e.drama_id = ? AND ${usableMediaSql('m')}
                 AND m.merged_at IS NOT NULL
                 AND m.merged_segment_count IS NOT NULL`;
   if (scope.dateOnly === true) sql += ' AND e.air_date IS NOT NULL';
@@ -417,11 +443,13 @@ export function isUnitCovered(input: UnitStateInput): boolean {
  *
  *  - `live`: a task row owns the unit: a worker/queue holds it, or it is parked
  *    (`needs_review` with a non-media code, `awaiting_manual`). A scan will not
- *    re-queue it (`queueing.findLiveTask` reports the same row).
+ *    re-queue it (`liveOwner()` reports the same row).
  *  - `retryable`: every row is revivable by an explicit signal — `failed`,
  *    `cancelled`, or `needs_review(media_invalid)` — so nothing is working on it
  *    and the scan/manual click may rebuild it. This is why
  *    `needs_review(media_invalid)` must not count as coverage (ADR 0007 follow-up).
+ *    (The contract sketch spells this member `revivable`; the name stays
+ *    `retryable` because `unitState().owner` already exposes it.)
  *  - `none`: no task at all.
  *
  * The rule is `task-queue`'s own vocabulary and nothing else: a row owns its unit
@@ -430,7 +458,7 @@ export function isUnitCovered(input: UnitStateInput): boolean {
  */
 export type UnitOwner = 'live' | 'retryable' | 'none';
 
-/** The two columns the ownership rule reads (no full `TaskRow` load). */
+/** The two columns the ownership rule reads. */
 type OwnerRow = Pick<TaskRow, 'state' | 'error_code'>;
 
 function foldOwner(rows: readonly OwnerRow[]): UnitOwner {
@@ -443,24 +471,78 @@ function foldOwner(rows: readonly OwnerRow[]): UnitOwner {
 }
 
 /**
- * Owner of exactly one unit, resolved through the indexed episode identity
- * (`episodes (drama_id, season_number, episode_number)`) so a per-unit call
- * reads one unit's tasks. Bulk callers use `unitOwners()` instead.
+ * What an owner question is about.
+ *
+ * `season` + `episode` name one unit. Both absent name the whole drama — the
+ * movie case, where the single resource is anchored at `(1, 1)` but "is anything
+ * downloading this drama" is the question (that is what the retired
+ * `queueing.liveMovieTask` asked, and `size-blocked` still asks).
  */
+export interface LiveOwnerInput {
+  dramaId: number;
+  season?: number | null;
+  episode?: number | null;
+  /**
+   * Split-期 segment. Given = exactly that segment (every segment of a 期 gets its
+   * own task, so the scan needs the per-segment answer); absent = unit level,
+   * where a live segment owns the whole unit — the same fold `unitOwners()` and
+   * `unitState().owner` apply.
+   */
+  segment?: number | null;
+}
+
+export interface LiveOwnerAnswer {
+  /** Same vocabulary as `unitOwners()` / `unitState().owner`. */
+  owner: UnitOwner;
+  /** The oldest row that owns the scope when `owner === 'live'`; `null` otherwise. */
+  task: TaskRow | null;
+}
+
+/** Task rows of one ownership scope, oldest first. */
+function ownerTasks(input: LiveOwnerInput): TaskRow[] {
+  const season = input.season === null || input.season === undefined
+    ? null
+    : Math.trunc(input.season);
+  const episode = input.episode === null || input.episode === undefined
+    ? null
+    : Math.trunc(input.episode);
+  if (season === null || episode === null) {
+    return all<TaskRow>(
+      'SELECT t.* FROM download_tasks t WHERE t.drama_id = ? ORDER BY t.id ASC',
+      input.dramaId,
+    );
+  }
+  const segment = input.segment === null || input.segment === undefined
+    ? null
+    : normalizeSegmentIndex(input.segment);
+  const params: number[] = [input.dramaId, season, episode];
+  let sql = `SELECT t.* FROM download_tasks t
+               JOIN episodes e ON e.id = t.episode_id
+              WHERE t.drama_id = ? AND e.season_number = ? AND e.episode_number = ?`;
+  if (segment !== null) {
+    sql += ' AND COALESCE(t.segment_index, 1) = ?';
+    params.push(segment);
+  }
+  sql += ' ORDER BY t.id ASC';
+  return all<TaskRow>(sql, ...params);
+}
+
+/**
+ * Who owns one scope, plus the row that does — the single owner of the liveness
+ * rule for every "may this unit become a task" decision. `owner` is the verdict
+ * (`unitOwners()` is the bulk form of the same fold); `task` is the oldest
+ * owning row, because the caller reports its id.
+ */
+export function liveOwner(input: LiveOwnerInput): LiveOwnerAnswer {
+  const rows = ownerTasks(input);
+  const owner = foldOwner(rows);
+  if (owner !== 'live') return { owner, task: null };
+  return { owner, task: rows.find((row) => !isRevivableTask(row)) ?? null };
+}
+
+/** Owner of exactly one unit (the `unitState().owner` half). */
 function unitOwner(dramaId: number, season: number, episode: number): UnitOwner {
-  return foldOwner(
-    all<OwnerRow>(
-      `SELECT t.state AS state, t.error_code AS error_code
-         FROM episodes e
-         JOIN download_tasks t ON t.episode_id = e.id
-        WHERE e.drama_id = ? AND e.season_number = ? AND e.episode_number = ?
-          AND t.drama_id = ?`,
-      dramaId,
-      Math.trunc(season),
-      Math.trunc(episode),
-      dramaId,
-    ),
-  );
+  return liveOwner({ dramaId, season, episode }).owner;
 }
 
 /**
@@ -501,8 +583,8 @@ export function unitOwners(dramaId: number): Map<string, UnitOwner> {
  * unit (the scan may rebuild the row), so counting it would restore the old
  * disagreement — `scheduler` called a `needs_review(media_invalid)` episode
  * covered (`state NOT IN ('failed','cancelled')`) while
- * `queueing.findLiveTask` said the scan may re-queue it. `unitState().owner`
- * answers both. Named `maxLiveEpisode` (not "owned") so the next reader cannot
+ * `liveOwner()` said the scan may re-queue it. `unitState().owner` answers
+ * both. Named `maxLiveEpisode` (not "owned") so the next reader cannot
  * mistake it for "any owner", which would include `retryable`.
  */
 export function maxLiveEpisode(dramaId: number, season?: number | null): number {
@@ -521,13 +603,61 @@ export function maxLiveEpisode(dramaId: number, season?: number | null): number 
 /* ------------------------------------------------------------- bulk reads */
 
 /**
+ * The archived half of the projection, read once for a whole drama: which
+ * segments of which unit have usable media (`rows`), and how far a merge product
+ * reaches (`merged`).
+ *
+ * It is the bulk *fact* behind `alreadyHave()`, so a caller iterating a drama's
+ * units or candidates answers every one of them from a single read instead of
+ * paying a query per unit. Both maps are kept unfolded (like `SegmentMaps`) so a
+ * unit's coverage can still be asked per key; `snapshotSegments()` folds.
+ */
+export interface ArchivedSnapshot {
+  /** The drama this fact was read for. A snapshot never answers another drama. */
+  dramaId: number;
+  /** `unitKey` → usable archived segment rows (merge products excluded). */
+  rows: Map<string, Set<number>>;
+  /** `unitKey` → `MAX(merged_segment_count)` of a usable merge product. */
+  merged: Map<string, number>;
+}
+
+const NO_SEGMENTS: ReadonlySet<number> = new Set<number>();
+
+/**
+ * Archived segments of one unit with `1..mergedCount` folded in, read from a
+ * snapshot on demand: most units have no merge product, so pre-folding the whole
+ * map would allocate for every unit of the drama.
+ */
+function snapshotSegments(snapshot: ArchivedSnapshot, key: string): ReadonlySet<number> {
+  const rows = snapshot.rows.get(key);
+  const merged = snapshot.merged.get(key) ?? 0;
+  if (merged <= 0) return rows ?? NO_SEGMENTS;
+  const folded = new Set<number>(rows ?? []);
+  for (let segment = 1; segment <= merged; segment += 1) folded.add(segment);
+  return folded;
+}
+
+/**
+ * Bulk archived fact of one drama: one grouped query pair (segment rows + merge
+ * counts). Read it once per drama and pass it to `alreadyHave({snapshot})`.
+ */
+export function archivedSnapshot(dramaId: number): ArchivedSnapshot {
+  const scope: SegmentScope = { dramaId };
+  return {
+    dramaId,
+    rows: archivedRows(scope),
+    merged: mergedCounts(scope),
+  };
+}
+
+/**
  * Archived segments of every unit of a drama, merge products folded in. One
  * grouped query pair (rows + merge counts), so a caller iterating a whole
  * subscription never runs the projection per episode.
  */
 export function archivedSegmentsByUnit(dramaId: number): Map<string, Set<number>> {
-  const scope: SegmentScope = { dramaId };
-  return foldMerged(archivedRows(scope), mergedCounts(scope));
+  const snapshot = archivedSnapshot(dramaId);
+  return foldMerged(snapshot.rows, snapshot.merged);
 }
 
 /**
@@ -546,7 +676,7 @@ export function hasSegmentMedia(
     `SELECT COUNT(*) AS n FROM media_files m
      JOIN episodes e ON e.id = m.episode_id
      WHERE m.drama_id = ? AND e.season_number = ? AND e.episode_number = ?
-       AND m.verify_state <> 'missing'
+       AND ${usableMediaSql('m')}
        AND (COALESCE(m.segment_index, 1) = ?
             OR (? = 1 AND m.merged_at IS NOT NULL))`,
     dramaId,
@@ -573,6 +703,12 @@ export interface AlreadyHaveInput {
   episode?: number | null;
   /** Split-期 segment (defaults to 1). Ignored for a movie. */
   segment?: number | null;
+  /**
+   * Bulk archived fact of the *same* drama (`archivedSnapshot`). Omitted = this
+   * answer reads the projection itself. A snapshot of another drama is ignored
+   * (never mixed), so a stale/wrong one can only cost a query, not a wrong fact.
+   */
+  snapshot?: ArchivedSnapshot;
 }
 
 /**
@@ -583,7 +719,10 @@ export interface AlreadyHaveInput {
  *  - episodic: this segment has usable media, or the whole unit is covered
  *    (every expected segment archived, merge products folded in). The second
  *    half is what makes a fully merged 期 — which has no segment rows left —
- *    count as archived.
+ *    count as archived;
+ *  - a unit with no usable media at all cannot be had, whatever its expected
+ *    segments are. That negative short-circuit used to be each caller's own
+ *    `archivedByUnit.get(...).size === 0` pre-check; it lives here now.
  *
  * `verify_state = 'missing'` rows are audit evidence only: a unit whose media
  * is all `missing` is *not* had, so scan/manual/forced may download it again.
@@ -593,17 +732,35 @@ export interface AlreadyHaveInput {
  */
 export function alreadyHave(input: AlreadyHaveInput): boolean {
   if (input.mediaType === 'movie') {
+    // A movie is one resource and a snapshot is the episodic projection, so this
+    // answer is always the single count (callers looping over episodes never
+    // pass a movie here).
     const row = get<{ n: number }>(
       `SELECT COUNT(*) AS n FROM media_files
-        WHERE drama_id = ? AND verify_state <> 'missing'`,
+        WHERE drama_id = ? AND ${usableMediaSql('media_files')}`,
       input.dramaId,
     );
     return Number(row?.n ?? 0) > 0;
   }
   const season = Math.trunc(input.season ?? 1);
   const episode = Math.trunc(input.episode ?? 1);
-  if (hasSegmentMedia(input.dramaId, season, episode, input.segment ?? 1)) return true;
-  return isUnitCovered({ dramaId: input.dramaId, season, episode });
+  const snapshot = input.snapshot?.dramaId === input.dramaId ? input.snapshot : undefined;
+  if (snapshot === undefined) {
+    if (hasSegmentMedia(input.dramaId, season, episode, input.segment ?? 1)) return true;
+    return isUnitCovered({ dramaId: input.dramaId, season, episode });
+  }
+  const key = unitKey(season, episode);
+  const archived = snapshotSegments(snapshot, key);
+  if (archived.size === 0) return false;
+  // The same two halves as the read above, answered from the bulk fact: this
+  // segment has its own row (a merge product answers for segment 1 only), or
+  // every expected segment is covered.
+  const segment = normalizeSegmentIndex(input.segment ?? 1);
+  if (snapshot.rows.get(key)?.has(segment) === true) return true;
+  if (segment === 1 && (snapshot.merged.get(key) ?? 0) >= 1) return true;
+  return expectedSegments({ dramaId: input.dramaId, season, episode }).every((expected) =>
+    archived.has(expected),
+  );
 }
 
 /** Unit keys (`${season}x${episode}`) with more than one expected segment. */

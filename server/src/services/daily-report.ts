@@ -11,6 +11,7 @@ import { all, get } from '../db/index.ts';
 import { formatEpisodeRanges } from '../lib/episodes.ts';
 import { formatAirDateLabel } from './coverage.ts';
 import { getSettings } from './settings.ts';
+import { usableMediaSql } from './units.ts';
 
 export const DAILY_SUMMARY_HOUR = 19;
 
@@ -164,7 +165,7 @@ export function buildDailyAdditions(
        JOIN dramas d ON d.id = mf.drama_id
        LEFT JOIN episodes e ON e.id = mf.episode_id
       WHERE mf.archived_at >= ? AND mf.archived_at < ?
-        AND mf.verify_state != 'missing'
+        AND ${usableMediaSql('mf')}
       ORDER BY d.title ASC, d.id ASC, e.episode_number ASC`,
     startIso,
     endIso,

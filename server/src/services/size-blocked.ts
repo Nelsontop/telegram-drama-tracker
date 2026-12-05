@@ -15,7 +15,7 @@ import { all, get } from '../db/index.ts';
 import { isUsable } from './candidates.ts';
 import { minDownloadSizeBytes } from './settings.ts';
 import type { CandidateRow } from './download.ts';
-import { alreadyHave, archivedSegmentsByUnit, unitKey, unitOwners } from './units.ts';
+import { alreadyHave, archivedSnapshot, unitKey, unitOwners } from './units.ts';
 
 /** Matcher reason fragment for "below the size floor" exclusions. */
 const SIZE_FLOOR_REASON = '最小下载限制';
@@ -271,11 +271,11 @@ export function listSizeBlockedResources(input: {
   const subscription = readSubscription(input.subscriptionId);
   const startEpisode = subscription?.start_episode ?? 1;
   const totalEpisodes = drama.total_episodes;
-  // One grouped query for the archived side (missing rows excluded, merge
-  // products folded in). The per-candidate answer still comes from
-  // `units.alreadyHave()` so a partial 期 keeps offering its unarchived
-  // segments instead of the whole unit being written off by one row.
-  const archivedByUnit = archivedSegmentsByUnit(input.dramaId);
+  // One grouped read for the archived side of this drama (missing rows excluded,
+  // merge products folded in on demand). `units.alreadyHave()` answers every
+  // candidate from it, so a partial 期 keeps offering its unarchived segments
+  // instead of the whole unit being written off by one row.
+  const snapshot = archivedSnapshot(input.dramaId);
   const live = liveTaskEpisodeKeys(input.dramaId);
   // Only a variety drama can have date-keyed candidates; a tv/movie row that
   // happens to carry `air_date` remains a normal episode.
@@ -303,12 +303,12 @@ export function listSizeBlockedResources(input: {
     const season = seasonOf(row);
     const key = unitKey(season, episode);
     if (live.has(key)) continue;
-    // Cheap negative: nothing usable is archived for this unit, so it cannot be
-    // "already had". Otherwise ask the one availability rule per candidate so a
-    // partial 期 still offers the segment that is actually missing (the rescued
-    // unit is re-downloaded by segment, not by whole 期).
+    // One availability answer per candidate, read from the bulk fact: a unit with
+    // no usable media at all misses inside `alreadyHave()` (the negative
+    // pre-check used to live here), and a partial 期 still offers the segment
+    // that is actually missing (the rescued unit is re-downloaded by segment,
+    // not by whole 期).
     if (
-      (archivedByUnit.get(unitKey(season, episode))?.size ?? 0) > 0 &&
       alreadyHave({
         dramaId: input.dramaId,
         mediaType: drama.media_type ?? 'tv',
@@ -316,6 +316,7 @@ export function listSizeBlockedResources(input: {
         episode,
         // tv/movie rows are segment-free (`NULL` reads as segment 1).
         segment: row.segment_index,
+        snapshot,
       })
     ) {
       continue;

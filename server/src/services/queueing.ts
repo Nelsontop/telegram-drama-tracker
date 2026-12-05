@@ -3,8 +3,8 @@
  * not, why".
  *
  * Before this module the same question was answered three times with three
- * different liveness vocabularies: the scheduler's downloadable-gap scan + `hasLiveTask` in
- * the scheduler scan, a hand-rolled guard ladder in the manual download route,
+ * different liveness vocabularies: the scheduler's downloadable-gap scan + a second
+ * liveness SQL here, a hand-rolled guard ladder in the manual download route,
  * and `isTrackedTask` in the daily reconcile. The interface here is intent
  * (`QueueMode`) and blocked reasons (`BlockedReason`), not SQL patches:
  *
@@ -39,7 +39,7 @@
  *    below-floor fallback and the candidate-scoped idempotency key.
  */
 
-import { all, get, run } from '../db/index.ts';
+import { get, run } from '../db/index.ts';
 import { normalizeSegmentIndex } from './archive.ts';
 import { subscriptionFallbackEpisodes } from './catalog.ts';
 import { isUsable, usableCandidates } from './candidates.ts';
@@ -47,6 +47,7 @@ import {
   alreadyHave,
   archivedSegmentsByUnit,
   identify,
+  liveOwner,
   unitKey,
 } from './units.ts';
 import {
@@ -266,45 +267,6 @@ function resolveOptions(options: QueueOptions): ResolvedOptions {
  */
 
 /* ------------------------------------------------------- unit read helpers */
-
-/**
- * The one liveness rule: a row owns its unit exactly when it is **not**
- * revivable (`task-queue.isRevivableTask`) — `cancelled` is a user decision and
- * the scan may rebuild a `failed` / `needs_review(media_invalid)` row.
- *
- * `units.unitState().owner` carries the same answer per unit; this form keeps
- * the row because callers report its id.
- */
-export function findLiveTask(
-  dramaId: number,
-  season: number,
-  episode: number,
-  segment = 1,
-): TaskRow | undefined {
-  const rows = all<TaskRow>(
-    `SELECT t.* FROM download_tasks t
-     JOIN episodes e ON e.id = t.episode_id
-     WHERE t.drama_id = ? AND e.season_number = ? AND e.episode_number = ?
-       AND COALESCE(t.segment_index, 1) = ?
-     ORDER BY t.id ASC
-     LIMIT 20`,
-    dramaId,
-    season,
-    episode,
-    normalizeSegmentIndex(segment),
-  );
-  return rows.find((row) => !isRevivableTask(row));
-}
-
-/** Same rule, boolean form (kept for call sites that only need the answer). */
-export function hasLiveTask(
-  dramaId: number,
-  season: number,
-  episode: number,
-  segment = 1,
-): boolean {
-  return findLiveTask(dramaId, season, episode, segment) !== undefined;
-}
 
 /**
  * Unit idempotency key shared by the scheduler, manual download and reconcile
@@ -779,7 +741,16 @@ function resolveExistingTask(input: {
       ? { status: 'retired', taskId: existing.id }
       : { status: 'duplicate', taskId: existing.id, task: existing };
   }
-  const live = findLiveTask(input.dramaId, input.season, input.episode, input.segment);
+  // Ownership of exactly this segment: a split 期 gives every segment its own
+  // task, so the segment-scoped answer is the one this decision needs. The rule
+  // itself (a row owns unless `task-queue` calls it revivable) is `units`', not
+  // this module's.
+  const live = liveOwner({
+    dramaId: input.dramaId,
+    season: input.season,
+    episode: input.episode,
+    segment: input.segment,
+  }).task;
   if (live) {
     return { status: 'live', taskId: existing?.id ?? live.id, task: existing ?? live };
   }
@@ -1147,13 +1118,13 @@ export function requestUnits(
 
 /* ------------------------------------------------------------- requestMovie */
 
-/** Live movie task under the one liveness rule (a revivable row does not own). */
+/**
+ * Live movie task under the one liveness rule (a revivable row does not own).
+ * A movie is one resource and its tasks are anchored at `(1, 1)`, so the scope
+ * is the whole drama — `units.liveOwner` with no unit narrows it.
+ */
 function liveMovieTask(dramaId: number): TaskRow | undefined {
-  const rows = all<TaskRow>(
-    `SELECT * FROM download_tasks WHERE drama_id = ? ORDER BY id ASC LIMIT 20`,
-    dramaId,
-  );
-  return rows.find((row) => !isRevivableTask(row));
+  return liveOwner({ dramaId }).task ?? undefined;
 }
 
 /**
@@ -1181,7 +1152,9 @@ export function requestMovie(
   const entry = newEntry(unit);
   outcome.units.push(entry);
 
-  if (alreadyHave({ dramaId: drama.id, mediaType: 'movie' })) {
+  // ADR 0007, same gate as `requestUnitInto`: the availability answer is part of
+  // deciding to write, so a read-only request (`create:false`) does not ask it.
+  if (options.create && alreadyHave({ dramaId: drama.id, mediaType: 'movie' })) {
     block(outcome, entry, 'already_archived');
     return outcome;
   }
@@ -1243,6 +1216,14 @@ function createMovieTask(
   idempotencyKey: string,
   options: ResolvedOptions,
 ): QueueOutcome {
+  // `create:false` is the read half (`scanSubscriptionNow({queueMissing:false})`):
+  // nothing owns the movie and no media is archived, so it is a downloadable gap —
+  // reported as `skipped`, never written. This is what the scan's hand-written
+  // short-circuit used to decide for it.
+  if (!options.create) {
+    entry.status = 'skipped';
+    return outcome;
+  }
   const anchor = ensureEpisode(drama.id, 1, 1);
   const targetPath = candidateRelativeTargetPath(candidate, drama, 1, 1);
   const result = createTask({

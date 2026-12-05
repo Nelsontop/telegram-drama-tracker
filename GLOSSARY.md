@@ -22,7 +22,10 @@
 - **scan-plan**：订阅游标的唯一 owner：`planScan` / `recordScan` / `resetForSourceChange` / `cursorState`。
 - **pending-question codec**：`savePendingQuestion` / `loadPendingQuestion` / `pendingQuestionWire`，独占 pending 表结构知识。
 - **watch-plan**：`planWatch` 产出判别联合，`executeWatchPlan` 只负责写。
-- **alreadyHave**：`units` 里回答「这个 unit 是否已有可用媒体」的唯一入口（ADR-0007：`missing` 不算可用）。
+- **alreadyHave**：`units` 里回答「这个 unit 是否已有可用媒体」的唯一入口（ADR-0007：`missing` 不算可用）。批量负向短路在它内部，调用方不再自己扫 `archivedSegmentsByUnit` 判空。
+- **archivedSnapshot**：`units` 提供的「一部剧的可用媒体按 unit 分组」快照；一次读供整个循环使用，取代调用方手写的预筛。
+- **liveOwner**：`units` 里回答「这个 unit 现在被哪个 task 占着」的唯一入口。返回占用状态与那一行 task；分段维度在 module 内部处理，调用方不选 segment。取代已删除的 `queueing.findLiveTask` / `hasLiveTask`。
+- **usableMediaSql**：`units` 导出的可用性谓词片段（过渡态）。字面规则只在 `units` 里出现一次，但调用方仍在拼 SQL —— 后续切片应把它换成行级查询函数。
 - **final-reply**：QQ 指令「最终回复恰好一次」状态机的唯一 owner（ADR-0002）。
 - **active-message**：QQ 主动消息的配额、冷却与 `msg_seq` 分配，位于 transport seam 之上；告警只消费 `deferred`，不丢队列（ADR-0005）。
 

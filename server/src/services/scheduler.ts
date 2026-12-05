@@ -30,13 +30,15 @@ import { getSettings } from './settings.ts';
 import { isUsable, maxUsableEpisode } from './candidates.ts';
 import {
   alreadyHave,
-  archivedSegmentsByUnit,
+  archivedSnapshot,
   expectedSegments,
+  liveOwner,
   maxLiveEpisode,
-  unitKey,
+  usableMediaSql,
+  type ArchivedSnapshot,
 } from './units.ts';
 import { findDrama, findSource, type CandidateRow, type DramaRow } from './download.ts';
-import { hasLiveTask, requestMovie } from './queueing.ts';
+import { requestMovie } from './queueing.ts';
 import { cursorState, resetForSourceChange, seedBackfill } from './scan-plan.ts';
 import {
   runScan,
@@ -288,20 +290,19 @@ function fallbackTargetLabel(target: FallbackEpisodeTarget): string {
  * half-archived split 期 satisfied, disabled the fallback and left the remaining
  * segments without a retry.
  *
- * `archivedByUnit` is the caller's bulk negative pre-check: `alreadyHave()` costs
- * several reads when the answer is no, and a unit with no usable archive rows at
- * all cannot be had. One grouped read covers a whole drama, so a loop over
- * targets does not turn into a query per segment.
+ * `snapshot` is the bulk archived fact of this drama (`units.archivedSnapshot`):
+ * one grouped read covers every target of the loop, and the negative short-circuit
+ * ("a unit with no usable archive row at all cannot be had") is `alreadyHave()`'s
+ * own, not this caller's pre-check.
  */
 function fallbackTargetArchived(
   drama: DramaRow,
-  archivedByUnit: Map<string, Set<number>>,
+  snapshot: ArchivedSnapshot,
   target: FallbackEpisodeTarget,
 ): boolean {
-  if ((archivedByUnit.get(unitKey(target.season, target.episode))?.size ?? 0) === 0) return false;
   const mediaType = drama.media_type ?? 'tv';
   return expectedSegments({ dramaId: drama.id, ...target }).every((segment) =>
-    alreadyHave({ dramaId: drama.id, mediaType, ...target, segment }),
+    alreadyHave({ dramaId: drama.id, mediaType, ...target, segment, snapshot }),
   );
 }
 
@@ -393,8 +394,8 @@ function ensureFallbackSubscriptions(
   // this task was retrying: no fallback is needed then. A split 期 counts as
   // filled only when every one of its segments is archived, not just segment 1.
   if (
-    fallbackTargetArchived(drama, archivedSegmentsByUnit(drama.id), target) ||
-    hasLiveTask(drama.id, target.season, target.episode)
+    fallbackTargetArchived(drama, archivedSnapshot(drama.id), target) ||
+    liveOwner({ dramaId: drama.id, ...target }).owner === 'live'
   ) {
     return;
   }
@@ -506,11 +507,11 @@ function completeFallbackIfSatisfied(
   const targets = parseFallbackEpisodes(subscription.id);
   if (targets.length === 0) return;
   // One grouped archive read for every target of this drama.
-  const archivedByUnit = archivedSegmentsByUnit(drama.id);
+  const snapshot = archivedSnapshot(drama.id);
   const satisfied = targets.every(
     (target) =>
-      fallbackTargetArchived(drama, archivedByUnit, target) ||
-      hasLiveTask(drama.id, target.season, target.episode),
+      fallbackTargetArchived(drama, snapshot, target) ||
+      liveOwner({ dramaId: drama.id, ...target }).owner === 'live',
   );
   if (!satisfied) return;
   const result = run(
@@ -823,7 +824,7 @@ function maxUsableEpisodeOfSource(
 /**
  * Highest archived episode of a drama (any source).
  *
- * "Archived" follows the coverage/reconcile rule (`verify_state <> 'missing'`):
+ * "Archived" follows the one availability rule (`units.usableMediaSql`, ADR 0007):
  * a row whose file disappeared is not a usable episode, so it must not raise the
  * baseline and hide a genuine source lag.
  */
@@ -831,7 +832,7 @@ function maxArchivedEpisode(dramaId: number): number {
   const row = get<{ ep: number | null }>(
     `SELECT MAX(e.episode_number) AS ep
        FROM media_files m JOIN episodes e ON e.id = m.episode_id
-      WHERE m.drama_id = ? AND m.verify_state <> 'missing'`,
+      WHERE m.drama_id = ? AND ${usableMediaSql('m')}`,
     dramaId,
   );
   const value = row?.ep ?? null;
