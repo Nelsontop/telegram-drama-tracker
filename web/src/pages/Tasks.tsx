@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { api, dramaPosterSrc, openEventStream, toApiError, type ApiError } from '../api.ts';
 import {
   basename,
@@ -206,6 +206,16 @@ function taskArchiveText(task: TaskDTO): string | null {
   return `正在写入媒体库${suffix}`;
 }
 
+function taskSourceLabel(sourceId: number | undefined, candidateId: number | null, sources: ReadonlyMap<number, string>): string {
+  if (typeof sourceId === 'number') return sources.get(sourceId) || `来源 #${sourceId}`;
+  return typeof candidateId === 'number' ? 'Telegram' : '—';
+}
+
+function taskSizeLabel(...sizes: Array<number | null | undefined>): string {
+  const bytes = sizes.find((size) => typeof size === 'number' && Number.isFinite(size) && size > 0);
+  return typeof bytes === 'number' ? formatBytes(bytes) : '—';
+}
+
 export function TasksPage() {
   const [tasks, setTasks] = useState<TaskDTO[]>([]);
   const [total, setTotal] = useState(0);
@@ -285,6 +295,11 @@ export function TasksPage() {
     }
     return map;
   }, [dramas.data]);
+  const sources = useAsyncData(() => api.listSources(), []);
+  const sourceNames = useMemo(
+    () => new Map((sources.data ?? []).map((source) => [source.id, source.title || source.channelKey])),
+    [sources.data],
+  );
 
   // Live updates: SSE first, automatic 3s task polling when the stream drops (§9).
   useEffect(() => {
@@ -498,7 +513,7 @@ export function TasksPage() {
         <StatTile to="/tasks?state=completed" icon="checkCircle" tone="green" value={counts.completed} label="已完成" />
       </div>
 
-      <Toolbar>
+      <Toolbar className="task-filters">
         <SegmentedControl options={filterOptions} value={filter} onChange={setFilter} />
         <div className="search-field">
           <Icon name="search" size={17} />
@@ -554,6 +569,7 @@ export function TasksPage() {
               onToggle={() => toggleGroup(group.key)}
               actionId={actionId}
               expandedAttempts={expandedAttempts}
+              sourceNames={sourceNames}
               onToggleAttempts={toggleAttempts}
               onCancel={(task) => void runTaskAction(task, 'cancel')}
               onRetry={(task) => void runTaskAction(task, 'retry')}
@@ -614,6 +630,7 @@ function TaskGroupCard({
   onToggle,
   actionId,
   expandedAttempts,
+  sourceNames,
   onToggleAttempts,
   onCancel,
   onRetry,
@@ -625,12 +642,15 @@ function TaskGroupCard({
   onToggle: () => void;
   actionId: number | null;
   expandedAttempts: Set<number>;
+  sourceNames: ReadonlyMap<number, string>;
   onToggleAttempts: (taskId: number) => void;
   onCancel: (task: TaskDTO) => void;
   onRetry: (task: TaskDTO) => void;
   onDelete: (task: TaskDTO) => void;
 }) {
   const [posterFailed, setPosterFailed] = useState(false);
+  const headingId = useId();
+  const tableId = useId();
   useEffect(() => setPosterFailed(false), [posterUrl]);
   const progress =
     group.aggregateTotal !== null && group.aggregateTotal > 0
@@ -639,10 +659,12 @@ function TaskGroupCard({
 
   return (
     <section className="task-group" aria-label={`${group.title} 的任务`}>
-      <button
+      <h2 className="task-group-heading" id={headingId}>
+        <button
         type="button"
         className="task-group-row"
         aria-expanded={expanded}
+        aria-controls={expanded ? tableId : undefined}
         onClick={onToggle}
       >
         <span className="task-group-poster" aria-hidden="true">
@@ -686,16 +708,27 @@ function TaskGroupCard({
         <span className="task-group-chevron" aria-hidden="true">
           <Icon name={expanded ? 'chevronUp' : 'chevronDown'} size={18} />
         </span>
-      </button>
+        </button>
+      </h2>
 
       {expanded ? (
-        <div className="task-group-body">
+        <div className="task-group-body" id={tableId} role="table" aria-labelledby={headingId}>
+          <div className="task-table-header" role="row">
+            <span role="columnheader">任务</span>
+            <span className="task-cell-source" role="columnheader">来源</span>
+            <span role="columnheader">进度</span>
+            <span role="columnheader">状态</span>
+            <span className="task-cell-time" role="columnheader">更新时间</span>
+            <span className="task-cell-size" role="columnheader">体积</span>
+            <span role="columnheader">操作</span>
+          </div>
           {group.tasks.map((task) => (
             <TaskItem
               key={task.id}
               task={task}
               busy={actionId === task.id}
               attemptsOpen={expandedAttempts.has(task.id)}
+              sourceNames={sourceNames}
               onToggleAttempts={() => onToggleAttempts(task.id)}
               onCancel={() => onCancel(task)}
               onRetry={() => onRetry(task)}
@@ -712,6 +745,7 @@ function TaskItem({
   task,
   busy,
   attemptsOpen,
+  sourceNames,
   onToggleAttempts,
   onCancel,
   onRetry,
@@ -720,104 +754,116 @@ function TaskItem({
   task: TaskDTO;
   busy: boolean;
   attemptsOpen: boolean;
+  sourceNames: ReadonlyMap<number, string>;
   onToggleAttempts: () => void;
   onCancel: () => void;
   onRetry: () => void;
   onDelete: () => void;
 }) {
+  const detailId = useId();
   const state = taskStateMeta(task.state);
   const cancellable = isTaskCancellable(task.state);
   const retryable = isTaskRetryable(task.state);
   const deletable = isTaskDeletable(task.state);
   const episode = taskEpisodeLabel(task);
+  const fileName = basename(task.targetPath);
+  const name = episode ?? (fileName || `任务 #${task.id}`);
   const quality = task.targetQuality ? qualityLabel(task.targetQuality) : null;
   const progressText = taskProgressText(task);
-  const progressPercent =
-    typeof task.totalBytes === 'number' && task.totalBytes > 0
-      ? percent(task.progressBytes, task.totalBytes)
-      : null;
-  const active = isTaskActive(task.state);
   const archiving = task.state === 'archiving';
+  const total = archiving ? task.archiveTotalBytes : task.totalBytes;
+  const transferred = archiving ? task.archiveProgressBytes : task.progressBytes;
+  const progressPercent = typeof total === 'number' && total > 0 ? percent(transferred, total) : null;
   const archiveText = taskArchiveText(task);
+  const time = task.updatedAt || task.createdAt;
+  const relativeTime = formatRelative(time);
+  const updated = <time dateTime={time} title={formatDateTime(time)}>{relativeTime}</time>;
 
   return (
-    <article className="task-item">
-      <div className="task-item-head">
-        <span className="task-item-episode">{episode ?? `任务 #${task.id}`}</span>
-        {quality ? <span className="pill pill-gray">{quality}</span> : null}
-        <Pill meta={state} />
-        {task.automated ? <span className="pill pill-gray">订阅自动</span> : null}
-        {task.resultUnknown ? <span className="pill pill-orange">结果未知</span> : null}
+    <div className="task-item" role="rowgroup">
+      <div className="task-table-row" role="row">
+        <div className="task-cell-task" role="cell">
+          <h3 className="task-item-episode" title={name}>{name}</h3>
+          {episode && fileName ? <div className="task-item-title" title={fileName}>{fileName}</div> : null}
+          <div className="task-item-meta">
+            {episode || fileName ? <span>#{task.id}</span> : null}
+            {quality ? <span>{quality}</span> : null}
+            {task.automated ? <span>订阅自动</span> : null}
+            {typeof task.attempts === 'number' ? (
+              <span>尝试 {task.attempts}{typeof task.maxAttempts === 'number' ? `/${task.maxAttempts}` : ''}</span>
+            ) : null}
+            <span className="task-item-mobile-time">{updated}</span>
+          </div>
+        </div>
+
+        <div className="task-cell-source" role="cell">
+          {taskSourceLabel(task.candidate?.sourceId, task.candidateId, sourceNames)}
+        </div>
+
+        <div className="task-cell-progress" role="cell">
+          {isTaskActive(task.state) || progressText ? (
+            <div className="task-item-progress">
+              <div className="task-item-progress-text">
+                {archiveText ?? (progressPercent !== null ? `${progressPercent}%` : '处理中…')}
+                {!archiveText && progressText ? <span> · {progressText}</span> : null}
+              </div>
+              <ProgressBar value={transferred} max={total} tone={state.tone} label={`${name} 进度`} />
+            </div>
+          ) : <span className="task-unavailable" aria-label="无进度数据">—</span>}
+        </div>
+
+        <div className="task-cell-state" role="cell">
+          <Pill meta={state} />
+          {task.resultUnknown ? <span className="pill pill-orange">结果未知</span> : null}
+        </div>
+        <div className="task-cell-time" role="cell">{updated}</div>
+        <div className="task-cell-size" role="cell">{taskSizeLabel(task.totalBytes, task.candidate?.sizeBytes)}</div>
+
+        <div className="task-item-actions" role="cell">
+          {cancellable ? (
+            <Button size="sm" variant="plain" loading={busy} onClick={onCancel}>取消</Button>
+          ) : null}
+          {retryable ? (
+            <Button size="sm" variant="secondary" icon="refresh" loading={busy} onClick={onRetry}>重试</Button>
+          ) : null}
+          {deletable ? (
+            <Button size="sm" variant="plain" icon="trash" loading={busy} onClick={onDelete}>删除</Button>
+          ) : null}
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={attemptsOpen ? 'chevronUp' : 'chevronDown'}
+            onClick={onToggleAttempts}
+            aria-expanded={attemptsOpen}
+            aria-controls={attemptsOpen ? detailId : undefined}
+          >
+            尝试记录
+          </Button>
+        </div>
       </div>
 
-      <div className="task-item-title">{basename(task.targetPath) || `任务 #${task.id}`}</div>
-
-      <div className="task-item-meta">
-        {typeof task.attempts === 'number' ? (
-          <span>
-            尝试 {task.attempts}
-            {typeof task.maxAttempts === 'number' ? `/${task.maxAttempts}` : ''}
-          </span>
-        ) : null}
-        <span>{task.updatedAt ? `更新于 ${formatRelative(task.updatedAt)}` : `创建于 ${formatRelative(task.createdAt)}`}</span>
-      </div>
-
-      {active || progressText ? (
-        <div className="task-item-progress">
-          <ProgressBar
-            value={archiving ? task.archiveProgressBytes : task.progressBytes}
-            max={archiving ? task.archiveTotalBytes : task.totalBytes}
-            tone={state.tone}
-            label={`${episode ?? '任务'} 进度`}
-          />
-          <span className="task-item-progress-text">
-            {archiveText ?? (progressPercent !== null ? `${progressPercent}%` : '处理中…')}
-            {archiveText ? null : progressText ? ` · ${progressText}` : ''}
-          </span>
+      {task.errorMessage ? (
+        <div className="task-item-extra" role="row">
+          <p className="task-item-error" role="cell" aria-colspan={7}>
+            <Icon name="alert" size={14} />
+            <span>{task.errorMessage}</span>
+            {task.errorCode ? <span className="mono">({task.errorCode})</span> : null}
+          </p>
         </div>
       ) : null}
 
-      {task.errorMessage ? (
-        <p className="task-item-error">
-          <Icon name="alert" size={14} />
-          <span>{task.errorMessage}</span>
-          {task.errorCode ? <span className="mono">({task.errorCode})</span> : null}
-        </p>
+      {attemptsOpen ? (
+        <div className="task-item-extra" id={detailId} role="row">
+          <div role="cell" aria-colspan={7}>
+            <TaskDetailPanel taskId={task.id} sourceNames={sourceNames} />
+          </div>
+        </div>
       ) : null}
-
-      <div className="task-item-actions">
-        {cancellable ? (
-          <Button size="sm" variant="plain" loading={busy} onClick={onCancel}>
-            取消
-          </Button>
-        ) : null}
-        {retryable ? (
-          <Button size="sm" variant="secondary" icon="refresh" loading={busy} onClick={onRetry}>
-            重试
-          </Button>
-        ) : null}
-        {deletable ? (
-          <Button size="sm" variant="plain" icon="trash" loading={busy} onClick={onDelete}>
-            删除
-          </Button>
-        ) : null}
-        <Button
-          size="sm"
-          variant="plain"
-          icon={attemptsOpen ? 'chevronUp' : 'chevronDown'}
-          onClick={onToggleAttempts}
-          aria-expanded={attemptsOpen}
-        >
-          尝试记录
-        </Button>
-      </div>
-
-      {attemptsOpen ? <TaskDetailPanel taskId={task.id} /> : null}
-    </article>
+    </div>
   );
 }
 
-function TaskDetailPanel({ taskId }: { taskId: number }) {
+function TaskDetailPanel({ taskId, sourceNames }: { taskId: number; sourceNames: ReadonlyMap<number, string> }) {
   const detail = useAsyncData(() => api.getTask(taskId), [taskId]);
   return (
     <div className="task-detail">
@@ -835,7 +881,23 @@ function TaskDetailPanel({ taskId }: { taskId: number }) {
               </div>
               <div className="kv">
                 <span className="kv-label">更新时间</span>
-                <span className="kv-value">{formatRelative(detail.data.task.updatedAt)}</span>
+                <span className="kv-value">{formatDateTime(detail.data.task.updatedAt)}</span>
+              </div>
+              {detail.data.episode ? (
+                <div className="kv">
+                  <span className="kv-label">集数</span>
+                  <span className="kv-value">{taskEpisodeLabel({ ...detail.data.task, episode: detail.data.episode }) ?? '—'}</span>
+                </div>
+              ) : null}
+              <div className="kv">
+                <span className="kv-label">来源</span>
+                <span className="kv-value">{taskSourceLabel(detail.data.candidate?.sourceId, detail.data.task.candidateId, sourceNames)}</span>
+              </div>
+              <div className="kv">
+                <span className="kv-label">体积</span>
+                <span className="kv-value">
+                  {taskSizeLabel(detail.data.mediaFile?.sizeBytes, detail.data.task.totalBytes, detail.data.candidate?.sizeBytes)}
+                </span>
               </div>
               {detail.data.task.nextRetryAt ? (
                 <div className="kv">
