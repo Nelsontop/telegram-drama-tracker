@@ -26,7 +26,6 @@ import {
   listCandidates,
   listDramas,
   recomputeCoverage,
-  replaceSubscriptionFallbackEpisodes,
   replaceSubscriptionMissing,
   revisionKeywords,
   saveSubscription,
@@ -35,6 +34,7 @@ import {
   subscriptionMissing,
   updateDrama,
 } from '../src/services/catalog.ts';
+import { fallbackTargets } from '../src/services/subscriptions.ts';
 import { applyManualMetadata, metadataAuditRecord } from '../src/services/metadata/index.ts';
 import {
   defaultSettings,
@@ -279,7 +279,7 @@ test('phase2: 备用源目标集写入 subscription_fallback_episodes 并可清�
       enabled: true,
     });
 
-    replaceSubscriptionFallbackEpisodes(subscription.id, [
+    fallbackTargets(subscription.id, [
       { season: 1, episode: 2 },
       { season: 1, episode: 2 },
       { season: 1, episode: 1 },
@@ -292,7 +292,7 @@ test('phase2: 备用源目标集写入 subscription_fallback_episodes 并可清�
 
     // Retirement clears the rows so the episode can never be re-tracked by
     // this subscription.
-    replaceSubscriptionFallbackEpisodes(subscription.id, []);
+    fallbackTargets(subscription.id, []);
     assert.deepEqual(subscriptionFallbackEpisodes(subscription.id), []);
     assert.equal(
       (

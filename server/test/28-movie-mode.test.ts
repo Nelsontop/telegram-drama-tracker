@@ -219,6 +219,9 @@ test('电影命名：没有画质就不写画质段（null / 空串 / 全空白�
     created_at: '',
     updated_at: '',
     media_type: 'movie',
+    // 正典 `DramaRow` 的两列（`dramas` 真实列，这里的手写字面量需补齐）。
+    aired_episodes: null,
+    variety_format: null,
   };
   // 机器人来源的电影没有发布标签（`candidates.quality = NULL`）：旧实现把
   // `quality ?? 'unknown'` 写进文件名，产出 `不汗党 (2017) - unknown.mp4`。
@@ -261,6 +264,9 @@ test('电影命名：剧名 (年份)/剧名 (年份) - 2160p.ext，无 SxxEyy', 
     created_at: '',
     updated_at: '',
     media_type: 'movie',
+    // 正典 `DramaRow` 的两列（`dramas` 真实列，这里的手写字面量需补齐）。
+    aired_episodes: null,
+    variety_format: null,
   };
   assert.equal(
     movieRelativeTargetPath(drama, '2160p', 'shang.mp4'),

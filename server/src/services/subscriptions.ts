@@ -31,9 +31,10 @@
  *    names it stay atomic;
  *  - candidate/task rows hanging off a subscription (other modules own those).
  *
- * This module imports neither `queueing` nor `scheduler` (no cycle); the child
- * tables it writes are also written by `catalog.ts` for the readers/revisions
- * that live there.
+ * This module imports neither `queueing` nor `scheduler` (no cycle). It owns the
+ * row *and* its three child tables (`subscription_include`/`_exclude`/
+ * `_fallback_episodes`); `catalog.ts` keeps forwarders because `scheduler` and
+ * `queueing` still import the readers from there.
  */
 
 import { all, get, getDb, run, transaction } from '../db/index.ts';
@@ -81,7 +82,16 @@ export interface SubscriptionRules {
   startEpisode: number | null;
 }
 
+/** Which keyword list of a subscription (`subscription_include`/`_exclude`). */
+export type SubscriptionKeywordKind = 'include' | 'exclude';
+
 type KeywordTable = 'subscription_include' | 'subscription_exclude';
+
+/** The child table each keyword list lives in (one map, no per-site literals). */
+const KEYWORD_TABLES: Record<SubscriptionKeywordKind, KeywordTable> = {
+  include: 'subscription_include',
+  exclude: 'subscription_exclude',
+};
 
 const FACTS_COLUMNS = `id, drama_id, source_id, kind, start_episode, allow_small_files,
   quality_pref, schedule_interval_seconds, timezone, enabled, rule_version`;
@@ -172,6 +182,68 @@ function writeFallbackTargets(subscriptionId: number, targets: readonly EpisodeT
       );
     }
   });
+}
+
+/* ------------------------------------------- the child tables (read/write) */
+
+/**
+ * Include/exclude keywords of one subscription: read, or replace.
+ *
+ * The three child tables of a subscription (`subscription_include`,
+ * `subscription_exclude`, `subscription_fallback_episodes`) belong to this
+ * module for exactly the same reason the row does: `rule_version` is the
+ * identity of *this* rule set, so `storedRulesKey()` must read the same rows the
+ * save wrote, and nothing outside may re-spell the trim/dedupe/`sort_order`
+ * contract. `catalog.ts` keeps thin forwarders for its frozen callers
+ * (`scheduler`, `queueing`) and for the fixture API; the SQL lives here.
+ *
+ * Read order is the stored order (`sort_order`, then keyword) — not the caller's
+ * — so a rule round-trip is comparable with `rulesKey()`.
+ */
+export function subscriptionKeywords(
+  subscriptionId: number,
+  kind: SubscriptionKeywordKind,
+): string[];
+/** Replace both reasons' rows for one kind (trim, de-duplicate, `sort_order` = index). */
+export function subscriptionKeywords(
+  subscriptionId: number,
+  kind: SubscriptionKeywordKind,
+  keywords: readonly string[],
+): void;
+export function subscriptionKeywords(
+  subscriptionId: number,
+  kind: SubscriptionKeywordKind,
+  keywords?: readonly string[],
+): string[] | void {
+  if (keywords === undefined) return readKeywords(KEYWORD_TABLES[kind], subscriptionId);
+  writeKeywords(KEYWORD_TABLES[kind], subscriptionId, keywords);
+}
+
+/**
+ * Target episodes of a per-episode fallback subscription: read, or replace.
+ *
+ * Reading answers `[]` for a row that tracks no target (a primary row, or a
+ * retired fallback: retirement drops the targets, it does not delete the row).
+ */
+export function fallbackTargets(subscriptionId: number): EpisodeTarget[];
+/** Replace the whole target set (de-duplicated; the row's `kind` is not touched). */
+export function fallbackTargets(
+  subscriptionId: number,
+  targets: readonly EpisodeTarget[],
+): void;
+export function fallbackTargets(
+  subscriptionId: number,
+  targets?: readonly EpisodeTarget[],
+): EpisodeTarget[] | void {
+  if (targets !== undefined) {
+    writeFallbackTargets(subscriptionId, targets);
+    return;
+  }
+  return all<{ season: number; episode: number }>(
+    `SELECT season, episode FROM subscription_fallback_episodes
+      WHERE subscription_id = ? ORDER BY season ASC, episode ASC`,
+    subscriptionId,
+  ).map((row) => ({ season: Number(row.season), episode: Number(row.episode) }));
 }
 
 /**

@@ -23,6 +23,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { test } from 'node:test';
+import { get, run } from '../src/db/index.ts';
+import { nowIso } from '../src/lib/util.ts';
+import { createTestApp } from '../src/testing/harness.ts';
 import {
   QQ_COMMAND_FAILURE_STATES,
   QQ_COMMAND_IN_PROGRESS_STATES,
@@ -191,5 +194,50 @@ test('文案：每个值都有中文标签，未知值也有中文兜底（不�
     assert.equal(isQqCommandState(ghost), false, `${ghost} 后端从不写`);
     assert.equal(meta.label, '未识别状态', `${ghost} 必须走兜底文案`);
     assert.notEqual(meta.label, ghost);
+  }
+});
+
+test('wire 收窄：未识别的历史 state 兜底为合法值，原始 token 留在 rawState', async () => {
+  const app = await createTestApp({ initialized: true });
+  try {
+    assert.equal((await app.client.login('admin', 'test-password-123')).status, 200);
+    const stamp = nowIso();
+    run(
+      `INSERT INTO qq_groups (group_openid, title, allowed, default_source_id, first_seen_at, last_seen_at)
+       VALUES ('legacy-group', '历史群', 1, NULL, ?, ?)`,
+      stamp,
+      stamp,
+    );
+    // A token no build writes any more (`parsing` was one of the eight ghost
+    // values the old web table invented). The column is TEXT, so it can exist.
+    run(
+      `INSERT INTO qq_commands
+         (provider, group_openid, message_id, member_openid, member_role, raw_text, command,
+          args_json, state, drama_id, subscription_id, reply_count, created_at, updated_at)
+       VALUES ('official', 'legacy-group', 'legacy-msg-1', 'member-1', 'member', '旧指令', 'want',
+               '{}', 'parsing', NULL, NULL, 0, ?, ?)`,
+      stamp,
+      stamp,
+    );
+    const row = get<{ id: number }>(
+      "SELECT id FROM qq_commands WHERE message_id = 'legacy-msg-1'",
+    );
+    assert.ok(row, '插入的历史行必须存在');
+
+    const response = await app.client.get('/api/qq/messages?limit=5');
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    const body = response.body as {
+      commands: { state: string; rawState: string; messageId: string }[];
+    };
+    const command = body.commands.find((item) => item.messageId === 'legacy-msg-1');
+    assert.ok(command, '历史行必须出现在列表里');
+    // `state` is always a legal member of the vocabulary…
+    assert.equal(isQqCommandState(command.state), true, 'state 必须是合法值');
+    assert.equal(command.state, 'received', '未识别值兜底为 received');
+    // …and the stored token is not lost, so the log can still say 未识别状态.
+    assert.equal(command.rawState, 'parsing');
+    assert.notEqual(command.rawState, command.state);
+  } finally {
+    await app.close();
   }
 });

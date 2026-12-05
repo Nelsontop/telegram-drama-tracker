@@ -28,8 +28,7 @@ import {
 } from './scheduler.ts';
 import { matchContextFor } from './match-context.ts';
 import { requestMovie, requestUnits } from './queueing.ts';
-import { queryMultiSegmentUnits } from './coverage.ts';
-import { identify, unitKey, usableMediaSql } from './units.ts';
+import { identify, multiSegmentUnits, unitKey, usableMediaSql } from './units.ts';
 import { matchMessage } from './matcher.ts';
 
 /**
@@ -854,8 +853,8 @@ function reconcileSubscriptionWindow(
   // Split-期 variety units are completed by the scheduler tick, which knows how
   // to fan out one task per segment. The reconcile loop must not create a
   // legacy segment-free task for such a unit (plan §5.4).
-  const multiSegmentUnits =
-    drama.media_type === 'variety' ? queryMultiSegmentUnits(drama.id) : new Set<string>();
+  const splitUnits =
+    drama.media_type === 'variety' ? multiSegmentUnits(drama.id) : new Set<string>();
   const seen = new Set<string>();
   let movieHandled = false;
   // Gap accounting: a unit is a gap unless a task (or the archive) already owns
@@ -934,7 +933,7 @@ function reconcileSubscriptionWindow(
         episode = candidate?.episode_number ?? identity.episode;
       }
       const key = unitKey(season, episode);
-      if (multiSegmentUnits.has(key)) continue;
+      if (splitUnits.has(key)) continue;
       const segment = candidate?.segment_index ?? decision.segment ?? 1;
       const seenKey = `${key}:seg${segment}`;
       if (seen.has(seenKey)) continue;

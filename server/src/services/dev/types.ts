@@ -20,6 +20,7 @@ import type {
   WireDevJobStatus,
 } from '../../../../shared/wire.ts';
 import {
+  DEV_JOB_ABORT_STATES as TAXONOMY_ABORT_STATUSES,
   DEV_JOB_ACTIVE_STATES as TAXONOMY_ACTIVE_STATUSES,
   DEV_JOB_BLOCKING_STATES as TAXONOMY_BLOCKING_STATUSES,
   DEV_JOB_STATES as TAXONOMY_JOB_STATES,
@@ -64,15 +65,14 @@ export const DEV_BLOCKING_STATUSES: readonly DevJobStatus[] = TAXONOMY_BLOCKING_
 /** Active states block a second job in the same group (plan §4 G1). */
 export const DEV_ACTIVE_STATUSES: readonly DevJobStatus[] = TAXONOMY_ACTIVE_STATUSES;
 
-const ABORTS: readonly DevJobStatus[] = [
-  'blocked',
-  'superseded',
-  'cancelled',
-  'timed_out',
-  'failed',
-];
+/**
+ * Abort states reachable from every non-terminal state (plan: `any -> …`).
+ * Derived from `DEV_JOB_ABORT_STATES` — the group and this table used to state
+ * the same five statuses twice.
+ */
+const ABORTS: readonly DevJobStatus[] = TAXONOMY_ABORT_STATUSES;
 
-/** Abort states reachable from every non-terminal state (plan: `any -> …`). */
+/** Adds the shared abort edges to one state's own transitions. */
 function withAborts(next: readonly DevJobStatus[]): readonly DevJobStatus[] {
   return [...next, ...ABORTS];
 }
@@ -81,6 +81,15 @@ function withAborts(next: readonly DevJobStatus[]): readonly DevJobStatus[] {
  * The explicit state machine from plan §2. `any -> blocked | superseded |
  * cancelled | timed_out | failed` is encoded on every non-terminal state;
  * terminal rows are immutable.
+ *
+ * Why the table stays explicit instead of being derived from the taxonomy: a
+ * group answers "is this status a member?" but the plan's content is the *edges*
+ * per source state (`pushing -> succeeded | push_failed`, `paused -> clarifying |
+ * queued`, `rolling_back -> …` with no abort edge, empty rows for terminal
+ * states). Enumerating 25 edge lists in the taxonomy would move the state machine
+ * into the value vocabulary and gain nothing; only the shared abort set is a
+ * group, and it is derived above. `test/86` fails if `DEV_JOB_ABORT_STATES` is
+ * restated anywhere else.
  */
 export const DEV_JOB_TRANSITIONS: Record<DevJobStatus, readonly DevJobStatus[]> = {
   received: withAborts(['clarifying', 'queued', 'paused']),

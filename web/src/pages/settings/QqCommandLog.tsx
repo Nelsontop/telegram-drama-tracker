@@ -151,7 +151,12 @@ export function QqCommandLog() {
                     dot={false}
                   />
                 ) : null}
-                <QqCommandStatePill state={command.state} />
+                {/* The pill shows the *stored* token: `state` has already been
+                    narrowed to a legal value on the wire (unknown → `received`),
+                    so only `rawState` can still say 未识别状态. The `?? state`
+                    fallback keeps an older API payload (no `rawState` yet) showing
+                    its label during a rolling deploy. */}
+                <QqCommandStatePill state={command.rawState ?? command.state} />
               </span>
             </div>
             <p className="qq-command-text">{command.rawText || '（无指令文本）'}</p>

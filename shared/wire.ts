@@ -24,7 +24,7 @@
  * field added to either producer without the key list stops `tsc`.
  */
 
-import type { DevJobState, QqCommandState, TaskState } from './taxonomy.ts';
+import type { CandidateVerdict, DevJobState, QqCommandState, TaskState } from './taxonomy.ts';
 
 /** Task states as they appear on the wire (derived from `TASK_STATES`). */
 export type WireTaskState = TaskState;
@@ -322,8 +322,8 @@ export interface WireCandidate {
   attachmentName: string | null;
   quality: string | null;
   sizeBytes: number | null;
-  /** `matched | needs_review | excluded` (vocabulary owned by `catalog.ts`). */
-  verdict: string;
+  /** Matcher outcome; the value list is `CANDIDATE_VERDICTS` in `taxonomy.ts`. */
+  verdict: CandidateVerdict;
   reason: string;
   reviewState: string;
   season: number | null;
@@ -706,11 +706,12 @@ export interface WireQqFinalReply {
  * QQ command states as they appear on the wire (derived from
  * `QQ_COMMAND_STATES`).
  *
- * `WireQqCommand.state` stays a plain `string` on purpose: the column is TEXT,
- * `routes/qq.ts` passes the stored value straight through, and rows written by an
- * older build may carry a value this taxonomy no longer lists. Consumers render
- * unknown values through `qqCommandStateMeta` (Chinese fallback), never by
- * printing the token.
+ * The column is TEXT and rows written by an older build (or by a branch that
+ * never landed) may carry a value this taxonomy does not list. `routes/qq.ts`
+ * therefore narrows on serialize: `state` is always a legal
+ * `WireQqCommandState` (unknown values fall back to `received`), and the stored
+ * token is kept verbatim in `rawState` so nothing is lost and the log can still
+ * say 未识别状态.
  */
 export type WireQqCommandState = QqCommandState;
 
@@ -728,8 +729,10 @@ export interface WireQqCommand {
   rawText: string;
   command: string | null;
   args: Record<string, unknown>;
-  /** One of `WireQqCommandState`, permissive for legacy rows (see above). */
-  state: string;
+  /** Always a legal state (unknown stored values fall back to `received`). */
+  state: WireQqCommandState;
+  /** The stored token verbatim; differs from `state` only for unrecognised rows. */
+  rawState: string;
   result: string | null;
   dramaId: number | null;
   subscriptionId: number | null;
@@ -893,6 +896,7 @@ export const WIRE_QQ_COMMAND_KEYS = [
   'command',
   'args',
   'state',
+  'rawState',
   'result',
   'dramaId',
   'subscriptionId',

@@ -22,12 +22,18 @@ import { test } from 'node:test';
 import { all, get, run } from '../src/db/index.ts';
 import { nowIso, sha256File } from '../src/lib/util.ts';
 import { buildMediaRelativePath, resolveMediaAbsolutePath } from '../src/services/archive.ts';
-import { computeCoverage, dateEpisodeKey, queryArchivedEpisodeNumbers } from '../src/services/coverage.ts';
+import { computeCoverage, dateEpisodeKey, primarySeason } from '../src/services/coverage.ts';
+import { completeEpisodes } from '../src/services/units.ts';
 import { ensureEpisode, type DramaRow } from '../src/services/download.ts';
 import { runMergeTick } from '../src/services/media-merge.ts';
 import { missingUnits } from '../src/services/queueing.ts';
 import type { SubscriptionRow } from '../src/services/scheduler.ts';
 import { updateSettings } from '../src/services/settings.ts';
+
+/** `units.completeEpisodes` of the drama's primary season, sorted (old coverage helper). */
+function archivedEpisodes(dramaId: number): number[] {
+  return [...completeEpisodes(dramaId, primarySeason(dramaId))].sort((left, right) => left - right);
+}
 import { registeredWorkerNames } from '../src/workers/registry.ts';
 import {
   createTestApp,
@@ -412,7 +418,7 @@ test('三段合并：canonical 单文件、media 只剩合并行、coverage have
     });
     assert.equal(coverage.have, 1);
     assert.equal(coverage.missingTotal, 0);
-    assert.deepEqual(queryArchivedEpisodeNumbers(scene.dramaId), [EPISODE]);
+    assert.deepEqual(archivedEpisodes(scene.dramaId), [EPISODE]);
     assert.deepEqual(
       missingUnits(subscriptionRow(scene), dramaRow(scene) as unknown as DramaRow, 1),
       [],

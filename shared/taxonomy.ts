@@ -174,10 +174,19 @@ export const TASK_ARCHIVE_OUTCOMES = [
 ] as const;
 
 /**
+ * The states the QQ progress notifier reports as a milestone
+ * (`services/qq/progress.ts` `Milestone`, one message per 完成/失败/待核对 unit).
+ *
+ * A milestone is a *push* decision, not a task question: it names the three
+ * states a user is told about, so the notifier cannot invent a fourth wording.
+ */
+export const TASK_MILESTONE_STATES = ['completed', 'failed', 'needs_review'] as const;
+
+/**
  * Every task group under one name, so "what does the vocabulary group?" is one
  * table instead of a convention: `active`/`terminal` are membership questions,
- * `archiveOutcome` is the writer-side subset, the rest are the capability and
- * attention answers.
+ * `archiveOutcome`/`milestone` are the writer-side subsets, the rest are the
+ * capability and attention answers.
  */
 export const TASK_GROUPS = {
   active: TASK_ACTIVE_STATES,
@@ -187,6 +196,7 @@ export const TASK_GROUPS = {
   deletable: TASK_DELETABLE_STATES,
   attention: TASK_ATTENTION_STATES,
   archiveOutcome: TASK_ARCHIVE_OUTCOMES,
+  milestone: TASK_MILESTONE_STATES,
 } as const;
 
 export type TaskGroup = keyof typeof TASK_GROUPS;
@@ -447,6 +457,22 @@ export const DEV_JOB_NOTICE_STATES = [
   'timed_out',
 ] as const;
 
+/**
+ * States any non-terminal dev job may be moved into by an external stop signal
+ * (plan §2: `any -> blocked | superseded | cancelled | timed_out | failed`).
+ *
+ * `services/dev/types.ts` encodes the whole state machine as an edge table; only
+ * this shared "abort edge" set is a group, so the table and the vocabulary cannot
+ * disagree about which statuses may end a run early.
+ */
+export const DEV_JOB_ABORT_STATES = [
+  'blocked',
+  'superseded',
+  'cancelled',
+  'timed_out',
+  'failed',
+] as const;
+
 const DEV_TERMINAL_LOOKUP: ReadonlySet<string> = new Set(DEV_JOB_TERMINAL_STATES);
 const DEV_DELETE_BLOCKED_LOOKUP: ReadonlySet<string> = new Set(DEV_JOB_DELETE_BLOCKED_STATES);
 
@@ -482,6 +508,7 @@ export const DEV_JOB_GROUPS = {
   blocking: DEV_JOB_BLOCKING_STATES,
   deleteBlocked: DEV_JOB_DELETE_BLOCKED_STATES,
   notice: DEV_JOB_NOTICE_STATES,
+  abort: DEV_JOB_ABORT_STATES,
 } as const;
 
 export type DevJobGroup = keyof typeof DEV_JOB_GROUPS;
@@ -720,3 +747,32 @@ export function qqCommandStateMeta(state?: string | null): { label: string; tone
 export const QQ_PENDING_KINDS = ['drama', 'source', 'size_accept'] as const;
 
 export type QqPendingKind = (typeof QQ_PENDING_KINDS)[number];
+
+/* ==================================================================== */
+/* candidate verdicts (candidates.verdict)                              */
+/* ==================================================================== */
+
+/**
+ * The matcher's outcome for one candidate — the fourth state vocabulary, owned
+ * here so the matcher (`services/matcher.ts` `Verdict`), the wire contract
+ * (`WireCandidate.verdict`), the catalog filter and the web copy all read the
+ * same three values.
+ *
+ * `excluded` means "matched the text but is not usable" (size floor, wrong
+ * quality, …); `needs_review` means the matcher declined to decide.
+ *
+ * Note: `rejected` is **not** a verdict — it is a `candidates.review_state` value.
+ * `catalog.rejectCandidate` only moves the review state (the matcher's verdict
+ * stays as it was) and `task-queue` writes `excluded` when the size floor skips a
+ * file, so nothing ever stores `verdict = 'rejected'`. The `?verdict=` filter
+ * accepts exactly this list: `?verdict=rejected` is rejected by `oneOf` with the
+ * usual 400 `bad_request` instead of silently matching nothing.
+ */
+export const CANDIDATE_VERDICTS = ['matched', 'needs_review', 'excluded'] as const;
+
+/** Union derived from `CANDIDATE_VERDICTS`. */
+export type CandidateVerdict = (typeof CANDIDATE_VERDICTS)[number];
+
+export function isCandidateVerdict(value: unknown): value is CandidateVerdict {
+  return typeof value === 'string' && (CANDIDATE_VERDICTS as readonly string[]).includes(value);
+}

@@ -45,7 +45,6 @@ import {
 import {
   completeEpisodes,
   dateEpisodeKey,
-  multiSegmentUnits,
   segmentMaps,
   unitComplete,
   unitKey,
@@ -339,45 +338,14 @@ export function primarySeason(dramaId: number, fallback = 1): number {
   return typeof season === 'number' && Number.isFinite(season) ? season : fallback;
 }
 
-/* ------------------------------------------------ split-期 segment state */
 /*
- * A 期 may be uploaded as split videos (`seg1/seg2/seg3`). One episode row keeps
- * representing the whole 期; completeness is decided per observed segment:
- *
- *   expected(unit) = DISTINCT COALESCE(segment_index,1) of matched/confirmed
- *                    candidates (no candidate → {1});
- *   archived(unit) = DISTINCT COALESCE(segment_index,1) of usable media_files
- *                    (`units.usableMediaSql`) plus `1..merged_segment_count`
- *                    of a merge product;
- *   unit complete ⇔ expected ⊆ archived.
- *
- * The projection and its SQL live in `./units.ts`; the two names below stay
- * exported because `reconcile` (multi-segment units) and the QQ completion card
- * (archived episode numbers) still import them from this module. Moving those two
- * callers onto `units.ts` itself removes the aliases (S9b follow-up).
+ * Split-期 segment state (a 期 uploaded as `seg1/seg2/seg3`) is *not* modelled
+ * here: the projection, its SQL and the per-unit answers live in `./units.ts`
+ * (`segmentMaps` / `unitComplete` / `multiSegmentUnits` / `completeEpisodes`).
+ * S9d removed the last two forwarders this module kept for `reconcile` and the QQ
+ * completion card; both call `units.ts` directly now, so this file is back to
+ * its own semantics: aired boundary, completion sync, coverage DTO.
  */
-
-/** Unit keys (`${season}x${episode}`) with more than one expected segment. */
-export function queryMultiSegmentUnits(dramaId: number): Set<string> {
-  return multiSegmentUnits(dramaId);
-}
-
-/**
- * Sorted distinct episode numbers of `season` that already have a usable
- * archived file (same `units.usableMediaSql` rule as coverage).
- *
- * Used by the QQ completion card so it can name the episodes instead of only
- * counting them. Multi-season limitation: coverage is primary-season based, so
- * this returns one season only — callers must pass `coverage.season` and must
- * not sum numbers across seasons.
- */
-export function queryArchivedEpisodeNumbers(
-  dramaId: number,
-  season?: number | null,
-): number[] {
-  const target = season ?? primarySeason(dramaId);
-  return [...completeEpisodes(dramaId, target)].sort((left, right) => left - right);
-}
 
 interface DramaStateRow {
   id: number;

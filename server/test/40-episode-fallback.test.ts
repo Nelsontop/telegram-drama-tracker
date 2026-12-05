@@ -28,7 +28,6 @@ import { nowIso } from '../src/lib/util.ts';
 import {
   getSubscriptionForDrama,
   listDramas,
-  replaceSubscriptionFallbackEpisodes,
   replaceSubscriptionKeywords,
   replaceSubscriptionMissing,
   saveSubscription,
@@ -46,6 +45,7 @@ import {
 } from '../src/services/scheduler.ts';
 import { REBUILD_HARD_CAP } from '../src/services/task-queue.ts';
 import { updateSettings } from '../src/services/settings.ts';
+import { fallbackTargets } from '../src/services/subscriptions.ts';
 import { liveOwner } from '../src/services/units.ts';
 import {
   createTestApp,
@@ -167,7 +167,7 @@ async function createScene(messages: Record<string, MessageSpec[]>): Promise<Sce
       });
       replaceSubscriptionKeywords(subscriptionId, 'include', subOptions.include ?? []);
       replaceSubscriptionMissing(subscriptionId, subOptions.missing ?? []);
-      replaceSubscriptionFallbackEpisodes(subscriptionId, subOptions.fallback ?? []);
+      fallbackTargets(subscriptionId, subOptions.fallback ?? []);
       return subscriptionId;
     },
     setNextRun: (subscriptionId, at) => {

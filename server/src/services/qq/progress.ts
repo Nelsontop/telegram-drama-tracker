@@ -17,12 +17,14 @@
  *    download pipeline or the event bus.
  */
 
+import { TASK_MILESTONE_STATES } from '../../../../shared/taxonomy.ts';
 import { all, get } from '../../db/index.ts';
 import { subscribeEvents, type AppEvent } from '../../events.ts';
 import { formatAirDateUnitLabel } from '../../lib/dates.ts';
 import { formatEpisodeRanges } from '../../lib/episodes.ts';
 import { computeDramaCoverage } from '../catalog.ts';
-import { queryArchivedEpisodeNumbers, type CoverageDTO } from '../coverage.ts';
+import { type CoverageDTO } from '../coverage.ts';
+import { completeEpisodes } from '../units.ts';
 import { getSettings } from '../settings.ts';
 import { IN_FLIGHT_TASK_STATES } from '../task-queue.ts';
 import { recentGroupCommands } from './audience.ts';
@@ -35,7 +37,11 @@ import {
 /** Default "no throttle": consecutive episodes each get their own message. */
 const DEFAULT_THROTTLE_MS = 0;
 
-type Milestone = 'completed' | 'failed' | 'needs_review';
+/**
+ * Milestone pushed to QQ = the three task states a user is told about, declared
+ * once in `TASK_MILESTONE_STATES` (`shared/taxonomy.ts`).
+ */
+type Milestone = (typeof TASK_MILESTONE_STATES)[number];
 
 interface TaskInfo {
   id: number;
@@ -227,10 +233,13 @@ function completionCardEpisodes(dramaId: number, coverage: CoverageDTO): number[
   const start = Math.max(1, Math.trunc(subscription?.start_episode ?? 1));
   const aired = Math.max(0, Math.trunc(coverage.knownAiredEpisode));
   const end = coverage.totalKnown && coverage.total > 0 ? Math.min(coverage.total, aired) : aired;
-  // Primary season only (see buildCompletionCard's multi-season note).
-  return queryArchivedEpisodeNumbers(dramaId, coverage.season).filter(
-    (episode) => episode >= start && episode <= end,
-  );
+  // Primary season only (see buildCompletionCard's multi-season note); the
+  // ordering the card needs (`formatEpisodeRanges`) is decided here, not in the
+  // projection. `coverage.season` is always resolved by `coverageFor`, so no
+  // fallback is needed at this call site.
+  return [...completeEpisodes(dramaId, coverage.season)]
+    .sort((left, right) => left - right)
+    .filter((episode) => episode >= start && episode <= end);
 }
 
 function milestoneText(

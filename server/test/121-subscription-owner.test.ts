@@ -16,13 +16,13 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { get, run, transaction } from '../src/db/index.ts';
 import {
-  replaceSubscriptionFallbackEpisodes,
   replaceSubscriptionKeywords,
   subscriptionFallbackEpisodes,
   subscriptionKeywords,
 } from '../src/services/catalog.ts';
 import {
   applyFallbackSubscription,
+  fallbackTargets,
   savePrimarySubscription,
 } from '../src/services/subscriptions.ts';
 import { createTestApp, type TestApp } from '../src/testing/harness.ts';
@@ -130,7 +130,7 @@ test('S2: 主订阅 + fallback 在同一事务写入后与旧实现逐字段相�
       ).lastInsertRowid;
       replaceSubscriptionKeywords(fallbackId, 'include', INCLUDE);
       replaceSubscriptionKeywords(fallbackId, 'exclude', EXCLUDE);
-      replaceSubscriptionFallbackEpisodes(fallbackId, [TARGET]);
+      fallbackTargets(fallbackId, [TARGET]);
       return { primaryId, fallbackId };
     });
 

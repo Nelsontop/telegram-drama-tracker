@@ -183,6 +183,9 @@ test('90: isUsable — matched / needs_review+confirmed 可用，其余不可用
     ['needs_review', 'confirmed', true],
     ['needs_review', 'auto', false],
     ['excluded', 'auto', false],
+    // `isUsable` takes plain strings: a value outside `CANDIDATE_VERDICTS`
+    // (`rejected` is a review state, `unknown` a legacy placeholder) must still be
+    // judged by the same rule — only `matched` or a human confirmation is usable.
     ['rejected', 'rejected', false],
     // A human confirmation is what counts, whatever verdict the matcher left.
     ['unknown', 'confirmed', true],
@@ -209,7 +212,8 @@ test('90: usableCandidates — 闸门 + scope（订阅/单元/日期行/有集�
     });
     const auto = scene.addCandidate({ episode: 3, verdict: 'needs_review' });
     const excluded = scene.addCandidate({ episode: 4, verdict: 'excluded' });
-    const rejected = scene.addCandidate({ episode: 5, verdict: 'rejected', reviewState: 'rejected' });
+    // Matcher-excluded **and** human-rejected: both halves of the gate say no.
+    const rejected = scene.addCandidate({ episode: 5, verdict: 'excluded', reviewState: 'rejected' });
     // A second subscription's row: narrowed away by `subscriptionId`.
     const otherSource = scene.addSource('candidates-other-src');
     const otherSubscription = scene.addSubscription(otherSource);
@@ -375,7 +379,8 @@ test('90: coverage — 可补与观测最大集沿用同一闸门（改写前后
     scene.addCandidate({ episode: 2, verdict: 'unknown', reviewState: 'confirmed' });
     scene.addCandidate({ episode: 3, verdict: 'needs_review' }); // auto → not usable
     scene.addCandidate({ episode: 4, verdict: 'excluded' }); // size floor
-    scene.addCandidate({ episode: 5, verdict: 'rejected', reviewState: 'rejected' });
+    // Human-rejected row (verdict excluded, not a size-floor exclusion).
+    scene.addCandidate({ episode: 5, verdict: 'excluded', reviewState: 'rejected' });
 
     assert.deepEqual(downloadableEpisodeRefs(scene.dramaId), [
       { season: 1, episode: 1 },
@@ -419,7 +424,15 @@ test('90: size-blocked — 救护清单只收可用（或仅被体积挡下）�
     });
     // Not usable and not "only below the floor": never offered.
     scene.addCandidate({ episode: 7, verdict: 'needs_review', sizeBytes: SMALL_BYTES });
-    scene.addCandidate({ episode: 8, verdict: 'rejected', reviewState: 'rejected', sizeBytes: SMALL_BYTES });
+    // Human-rejected: excluded for a reason that is *not* the size floor, so it is
+    // not a rescue resource even though it is small.
+    scene.addCandidate({
+      episode: 8,
+      verdict: 'excluded',
+      reviewState: 'rejected',
+      sizeBytes: SMALL_BYTES,
+      reason: '人工排除，与体积无关',
+    });
     // Usable through the human confirmation half of the gate.
     const confirmedSmall = scene.addCandidate({
       episode: 9,
@@ -437,7 +450,7 @@ test('90: size-blocked — 救护清单只收可用（或仅被体积挡下）�
     assert.deepEqual(
       resources.map((resource) => resource.candidateId),
       [matchedSmall, excludedSmall, confirmedSmall],
-      'matched / confirmed / size-excluded only — needs_review(auto) and rejected are not offered',
+      'matched / confirmed / size-excluded only — needs_review(auto) and human-rejected are not offered',
     );
     assert.deepEqual(
       resources.map((resource) => resource.episode),

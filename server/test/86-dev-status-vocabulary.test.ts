@@ -31,13 +31,18 @@ import {
   canDeleteDevJob,
   isDevTerminal,
 } from '../../web/src/devStatus.ts';
-import { devJobStatusMeta, taskStateMeta } from '../../web/src/labels.ts';
+import { devJobStatusMeta, taskStateMeta, verdictMeta } from '../../web/src/labels.ts';
 import {
+  CANDIDATE_VERDICTS,
+  DEV_JOB_ABORT_STATES,
   DEV_JOB_GROUPS,
   DEV_JOB_STATES as TAXONOMY_DEV_JOB_STATES,
   DEV_JOB_TERMINAL_STATES as TAXONOMY_DEV_TERMINAL_STATES,
+  QQ_COMMAND_STATES,
   TASK_GROUPS,
+  TASK_MILESTONE_STATES,
   TASK_STATES,
+  isCandidateVerdict,
 } from '../../shared/taxonomy.ts';
 
 /**
@@ -126,6 +131,15 @@ test('分组合法性：DEV_JOB_GROUPS 的每个分组成员都是合法 dev 状
   }
 });
 
+test('中止分组：DEV_JOB_ABORT_STATES 与转移表原先的 ABORTS 逐项相同（含顺序）', () => {
+  // `dev/types.ts` 用 `withAborts()` 把这五个状态追加到每条非终态边后面；顺序变了
+  // 数组就变了（语义等价但不再是同一份表），所以这里连顺序一起钉住。
+  assert.deepEqual(
+    [...DEV_JOB_ABORT_STATES],
+    ['blocked', 'superseded', 'cancelled', 'timed_out', 'failed'],
+  );
+});
+
 test('活跃清单与终态互斥，且都是合法状态', () => {
   assert.deepEqual([...DEV_ACTIVE_STATUSES], [...SERVER_ACTIVE_STATUSES]);
   const all = new Set<string>(DEV_JOB_STATUSES);
@@ -195,6 +209,28 @@ test('删除闸门：web DELETE_BLOCKED_STATUSES 与 dev/jobs.ts 的实际拦截
   }
 });
 
+test('里程碑分组：TASK_MILESTONE_STATES 与 qq/progress 原先的 Milestone 逐项相同', () => {
+  // 顺序沿用原联合类型的书写顺序；值集合必须与 QQ 进度通知的三种推送一致。
+  assert.deepEqual([...TASK_MILESTONE_STATES], ['completed', 'failed', 'needs_review']);
+  for (const state of TASK_MILESTONE_STATES) {
+    assert.ok((TASK_STATES as readonly string[]).includes(state), `${state} 必须是 task 状态`);
+  }
+});
+
+test('候选 verdict 词表：三个值都有中文文案，未知值不发明文案', () => {
+  assert.equal(CANDIDATE_VERDICTS.length, 3);
+  for (const verdict of CANDIDATE_VERDICTS) {
+    assert.equal(isCandidateVerdict(verdict), true, verdict);
+    const meta = verdictMeta(verdict);
+    assert.ok(/[\u4e00-\u9fa5]/.test(meta.label), `${verdict} 必须有中文文案`);
+    assert.notEqual(meta.label, verdict, `${verdict} 不能显示裸 token`);
+  }
+  // Not a vocabulary value: `routes/dramas.ts` still accepts `?verdict=rejected`,
+  // but no producer writes it into `candidates.verdict` (see the S8c report).
+  assert.equal(isCandidateVerdict('rejected'), false);
+  assert.deepEqual(verdictMeta('rejected'), { label: 'rejected', tone: 'gray' });
+});
+
 /* ------------------------------------------------ 全仓词表副本守门（S8b） */
 /*
  * S8 只收口了**声明处**：值表进了 taxonomy，但五个读取方还各自留着一份同值
@@ -220,7 +256,8 @@ test('删除闸门：web DELETE_BLOCKED_STATUSES 与 dev/jobs.ts 的实际拦截
  *
  * 白名单按契约：taxonomy 自身（owner）、`web/src/**`（派生转发，由本文件与 `test/91`
  * 的值一致性用例兜住）、`scripts/*.mjs`（`TERMINAL_STATUSES` 由本文件的三方对拍
- * 用例兜住）。扫描范围因此是 `server/src`（跳过 `db/migrations`）。
+ * 用例兜住）。扫描范围因此是 `server/src`（跳过 `db/migrations`），且**没有例外清单**：
+ * 曾经唯一的例外（`matcher.ts` 的 `Verdict` 联合）已改为派生。
  */
 
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
@@ -269,9 +306,14 @@ const VOCABULARIES: { name: string; values: readonly string[] }[] = [
     name: `DEV_JOB_GROUPS.${name}`,
     values: values as readonly string[],
   })),
+  // The other two owners: candidate verdicts (4th vocabulary, S8c) and the QQ
+  // command states (their producer gate is `test/122`; a hand-written copy of the
+  // list is still a second declaration and must fail here too).
+  { name: 'CANDIDATE_VERDICTS', values: CANDIDATE_VERDICTS },
+  { name: 'QQ_COMMAND_STATES', values: QQ_COMMAND_STATES },
 ];
 
-test('全仓守门：server/src 不再有第二份 task/dev 状态清单', () => {
+test('全仓守门：server/src 不再有第二份 task/dev/verdict/qq 词表副本', () => {
   const duplicates: string[] = [];
   for (const file of listServerSources(path.join(REPO_ROOT, 'server/src'))) {
     const source = readFileSync(file, 'utf8');
@@ -294,6 +336,8 @@ test('全仓守门：server/src 不再有第二份 task/dev 状态清单', () =>
     scan(/\[([^[\]]*)\]/g, (match) => match[1] ?? null);
     scan(/'[a-z_]+'(?:\s*\|\s*'[a-z_]+')+/g, (match) => match[0]);
   }
+  // No allowlist inside the scanned tree: `matcher.ts` used to be the one
+  // exception and now derives `Verdict` from `CANDIDATE_VERDICTS`.
   assert.deepEqual(
     duplicates,
     [],

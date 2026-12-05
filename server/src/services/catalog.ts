@@ -36,10 +36,15 @@ import {
 import { cursorState, resetForSourceChange } from './scan-plan.ts';
 import type {
   CandidateRow,
-  DramaRow as CanonicalDramaRow,
+  DramaRow,
   EpisodeRow as CanonicalEpisodeRow,
 } from './download.ts';
-import { savePrimarySubscription } from './subscriptions.ts';
+import {
+  fallbackTargets,
+  savePrimarySubscription,
+  subscriptionKeywords as subscriptionKeywordsOf,
+  type SubscriptionKeywordKind,
+} from './subscriptions.ts';
 import { mediaMetaOf, type MediaMeta } from './resolution.ts';
 import { unitKey } from './units.ts';
 import type {
@@ -62,30 +67,24 @@ const DEFAULT_PAGE_LIMIT = 20;
 /* ------------------------------------------------------------------ rows */
 /*
  * Row shapes are owned by the reader that first learned about the columns
- * (`download.ts`). Two of them are used here as canonical type + the extra
- * columns this module's own `SELECT` list adds:
+ * (`download.ts`). Drama reads below are `SELECT *`, and the canonical `DramaRow`
+ * now declares `aired_episodes` (task-21) and `variety_format` (migration 025)
+ * itself, so this module no longer carries a delta type for them.
  *
- *  - `DramaRowWithAiring`: every drama read below is `SELECT *`, so `aired_episodes`
- *    (task-21) and `variety_format` (migration 025) are always present even
- *    though the canonical row does not declare them yet;
- *  - `EpisodeRowWithMedia`: both episode reads are `e.*` plus the correlated
- *    `media_file_id` sub-select that the DTO needs.
+ * The episode reads below are `e.*` **plus** a correlated `media_file_id`
+ * sub-select. That alias is a projection this module computes — no migration adds
+ * such a column to `episodes` — so it is named as a projection instead of being
+ * glued onto the canonical row (`SELECT *` readers must stay truthful).
  *
  * `SubscriptionRow` is still declared locally: its canonical shape lives in
  * `services/scheduler.ts` (orchestration) and must move to the subscription
  * owner before this copy can go (S9b follow-up).
  */
 
-/** Canonical `dramas` row + the two columns this module's `SELECT *` also reads. */
-type DramaRowWithAiring = CanonicalDramaRow & {
-  aired_episodes: number | null;
-  variety_format: string | null;
-};
-
-/** Canonical `episodes` row + the `media_file_id` the detail DTO needs. */
-type EpisodeRowWithMedia = CanonicalEpisodeRow & {
+/** `episodes` row + the `media_file_id` alias this module's SELECTs compute. */
+interface EpisodeWithMediaFile extends CanonicalEpisodeRow {
   media_file_id: number | null;
-};
+}
 
 interface SubscriptionRow {
   id: number;
@@ -262,13 +261,6 @@ export interface EpisodeRef {
   episode: number;
 }
 
-export type SubscriptionKeywordKind = 'include' | 'exclude';
-
-const SUBSCRIPTION_KEYWORD_TABLES: Record<SubscriptionKeywordKind, string> = {
-  include: 'subscription_include',
-  exclude: 'subscription_exclude',
-};
-
 /** Reuse the caller's transaction when there is one (node:sqlite has no nesting). */
 function atomically<T>(fn: () => T): T {
   return getDb().isTransaction ? fn() : transaction(fn);
@@ -345,37 +337,27 @@ export function replaceDramaAliases(dramaId: number, aliases: string[]): void {
   });
 }
 
-/** Include/exclude keywords of one subscription, in stored order. */
+/**
+ * Include/exclude keywords of one subscription, in stored order.
+ *
+ * Forwarder: `subscription_include`/`_exclude` belong to `./subscriptions.ts`
+ * (S2c — the same module that gates `rule_version` on them). It stays exported
+ * because `scheduler.ts` and the fixture API read it from here.
+ */
 export function subscriptionKeywords(
   subscriptionId: number,
   kind: SubscriptionKeywordKind,
 ): string[] {
-  const table = SUBSCRIPTION_KEYWORD_TABLES[kind];
-  return all<{ keyword: string }>(
-    `SELECT keyword FROM ${table} WHERE subscription_id = ? ORDER BY sort_order ASC, keyword ASC`,
-    subscriptionId,
-  ).map((row) => row.keyword);
+  return subscriptionKeywordsOf(subscriptionId, kind);
 }
 
-/** Replaces the subscription's include/exclude rows. */
+/** Replaces the subscription's include/exclude rows (forwarder, see above). */
 export function replaceSubscriptionKeywords(
   subscriptionId: number,
   kind: SubscriptionKeywordKind,
   keywords: string[],
 ): void {
-  const table = SUBSCRIPTION_KEYWORD_TABLES[kind];
-  const values = uniqueStrings(keywords);
-  atomically(() => {
-    run(`DELETE FROM ${table} WHERE subscription_id = ?`, subscriptionId);
-    values.forEach((keyword, index) => {
-      run(
-        `INSERT INTO ${table} (subscription_id, keyword, sort_order) VALUES (?, ?, ?)`,
-        subscriptionId,
-        keyword,
-        index,
-      );
-    });
-  });
+  subscriptionKeywordsOf(subscriptionId, kind, keywords);
 }
 
 /* Rule history snapshots (migration 018): scalars on the revision row, keywords
@@ -474,40 +456,16 @@ export function replaceSubscriptionMissing(
   });
 }
 
-/** Target episodes of a fallback subscription (`kind='fallback'`), ordered. */
+/**
+ * Target episodes of a fallback subscription (`kind='fallback'`), ordered.
+ *
+ * Forwarder to `subscriptions.fallbackTargets()` (S2c). The shape stays
+ * `{ season, episode }[]` because `scheduler`/`queueing` read it from here.
+ */
 export function subscriptionFallbackEpisodes(subscriptionId: number): EpisodeRef[] {
-  return all<EpisodeRef>(
-    `SELECT season, episode FROM subscription_fallback_episodes
-      WHERE subscription_id = ? ORDER BY season ASC, episode ASC`,
-    subscriptionId,
-  ).map((row) => ({ season: Number(row.season), episode: Number(row.episode) }));
+  return fallbackTargets(subscriptionId);
 }
 
-/**
- * Replaces fallback targets.
- *
- * Production has no caller (the writer path goes through `./subscriptions.ts`);
- * it survives only as the fixture API that 3 test files use to seed fallback
- * rows. Keeping it is cheaper than rewriting those fixtures, so the cleanup is
- * parked in S2b together with the remaining subscription fixtures.
- */
-export function replaceSubscriptionFallbackEpisodes(
-  subscriptionId: number,
-  episodes: readonly EpisodeRef[],
-): void {
-  const values = uniqueEpisodes(episodes);
-  atomically(() => {
-    run('DELETE FROM subscription_fallback_episodes WHERE subscription_id = ?', subscriptionId);
-    for (const item of values) {
-      run(
-        'INSERT INTO subscription_fallback_episodes (subscription_id, season, episode) VALUES (?, ?, ?)',
-        subscriptionId,
-        item.season,
-        item.episode,
-      );
-    }
-  });
-}
 
 /* --------------------------------------------------------------- mapping */
 
@@ -543,7 +501,7 @@ export function candidateParsed(row: CandidateParsedColumns): ParsedInfo {
 }
 
 function toDramaDto(
-  row: DramaRowWithAiring,
+  row: DramaRow,
   aliases: string[],
   progress: DramaProgressDTO | null = null,
 ): WireDrama {
@@ -642,7 +600,7 @@ export function candidateDto(row: CandidateRow): CandidateDTO {
   };
 }
 
-function toEpisodeDto(row: EpisodeRowWithMedia): EpisodeDTO {
+function toEpisodeDto(row: EpisodeWithMediaFile): EpisodeDTO {
   const mediaFileId = row.media_file_id ?? null;
   return {
     id: row.id,
@@ -659,8 +617,8 @@ function toEpisodeDto(row: EpisodeRowWithMedia): EpisodeDTO {
 
 /* --------------------------------------------------------------- dramas */
 
-function getDramaRow(id: number): DramaRowWithAiring | undefined {
-  return get<DramaRowWithAiring>('SELECT * FROM dramas WHERE id = ?', id);
+function getDramaRow(id: number): DramaRow | undefined {
+  return get<DramaRow>('SELECT * FROM dramas WHERE id = ?', id);
 }
 
 export function getDramaOrThrow(id: number): DramaDTO {
@@ -707,7 +665,7 @@ export interface DramaListFilter {
  * Total for the card progress bar: the configured episode count, or 1 for a
  * single-resource movie without one. NULL means "unknown" (no denominator).
  */
-function resolveProgressTotal(row: DramaRowWithAiring): number | null {
+function resolveProgressTotal(row: DramaRow): number | null {
   if (typeof row.total_episodes === 'number' && row.total_episodes > 0) return row.total_episodes;
   if (row.media_type === 'movie') return 1;
   return null;
@@ -765,7 +723,7 @@ export function listDramas(filter: DramaListFilter = {}): DramaDTO[] {
     params.push(`%${filter.q}%`, `%${filter.q}%`);
   }
   const where = clauses.length > 0 ? ` WHERE ${clauses.join(' AND ')}` : '';
-  const rows = all<DramaRowWithAiring>(
+  const rows = all<DramaRow>(
     `SELECT * FROM dramas${where} ORDER BY updated_at DESC, id DESC`,
     ...params,
   );
@@ -1410,8 +1368,8 @@ export function ensureEpisode(
   return Number(row.id);
 }
 
-function getEpisodeRow(id: number): EpisodeRowWithMedia {
-  const row = get<EpisodeRowWithMedia>(
+function getEpisodeRow(id: number): EpisodeWithMediaFile {
+  const row = get<EpisodeWithMediaFile>(
     `SELECT e.*, (
        SELECT m.id FROM media_files m WHERE m.episode_id = e.id ORDER BY m.id ASC LIMIT 1
      ) AS media_file_id
@@ -1549,7 +1507,7 @@ export function rejectCandidate(candidateId: number, reason: string | null): Can
 
 export function listEpisodes(dramaId: number): EpisodeDTO[] {
   getDramaOrThrow(dramaId);
-  const rows = all<EpisodeRowWithMedia>(
+  const rows = all<EpisodeWithMediaFile>(
     `SELECT e.*, (
        SELECT m.id FROM media_files m WHERE m.episode_id = e.id ORDER BY m.id ASC LIMIT 1
      ) AS media_file_id
@@ -1628,7 +1586,7 @@ function crossSourceHintSuffix(coverage: CoverageDTO): string {
   return `（其它来源已到第 ${coverage.crossObservedMaxEpisode} 集）`;
 }
 
-function buildCoverageHint(drama: DramaRowWithAiring, coverage: CoverageDTO): CoverageHint {
+function buildCoverageHint(drama: DramaRow, coverage: CoverageDTO): CoverageHint {
   const boundaryFields = {
     knownAiredEpisode: coverage.knownAiredEpisode,
     airedBoundarySource: coverage.airedBoundarySource,

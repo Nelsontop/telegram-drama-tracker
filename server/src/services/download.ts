@@ -173,6 +173,16 @@ export interface DramaRow {
   updated_at: string;
   /** task-35/36: 'unknown' behaves like tv. */
   media_type?: string | null;
+  /**
+   * 已播出集数（migration 003）。`dramas` 的真实列，所有读取都是 `SELECT *`，
+   * 拿到行就有这一列——不再由读方各自补 delta 类型。
+   */
+  aired_episodes: number | null;
+  /**
+   * 综艺命名方式（migration 025，`'date'` / `'episode'` / null）。同样是
+   * `dramas` 的真实列。
+   */
+  variety_format: string | null;
 }
 
 export interface EpisodeRow {

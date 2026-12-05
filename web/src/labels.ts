@@ -1,5 +1,6 @@
 /** Chinese labels + semantic tones for server state machine values. */
 
+import type { CandidateVerdict } from '../../shared/taxonomy.ts';
 import { DEV_JOB_STATUS_META } from './devStatus.ts';
 import { TASK_STATUS_META } from './taskStatus.ts';
 
@@ -56,7 +57,12 @@ export function sourceHealthMeta(value?: string | null): StatusMeta {
   return pick(SOURCE_HEALTH, value);
 }
 
-const VERDICTS: Record<string, StatusMeta> = {
+/**
+ * Copy per candidate verdict. The key set is `CANDIDATE_VERDICTS` in
+ * `shared/taxonomy.ts` (`Record<CandidateVerdict, …>`), so a verdict without copy
+ * stops `tsc` instead of rendering a bare token.
+ */
+const VERDICTS: Record<CandidateVerdict, StatusMeta> = {
   matched: { label: '已匹配', tone: 'green' },
   needs_review: { label: '待核对', tone: 'orange' },
   excluded: { label: '已排除', tone: 'gray' },

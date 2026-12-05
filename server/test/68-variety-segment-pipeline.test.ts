@@ -31,9 +31,15 @@ import {
   computeCoverage,
   dateEpisodeKey,
   formatAirDateLabel,
-  queryArchivedEpisodeNumbers,
+  primarySeason,
 } from '../src/services/coverage.ts';
+import { completeEpisodes } from '../src/services/units.ts';
 import { ensureEpisode } from '../src/services/download.ts';
+
+/** `units.completeEpisodes` of the drama's primary season, sorted (old coverage helper). */
+function archivedEpisodes(dramaId: number): number[] {
+  return [...completeEpisodes(dramaId, primarySeason(dramaId))].sort((left, right) => left - right);
+}
 import { missingUnits } from '../src/services/queueing.ts';
 import {
   scanSubscriptionNow,
@@ -348,7 +354,7 @@ test('覆盖：只归档 seg1 仍是缺期，seg2/seg3 补齐后 have=1', async 
     assert.equal(coverage.have, 0, '部分分段不得算已入库');
     assert.deepEqual(coverage.missingDates, [DOWN_LABEL]);
     assert.deepEqual(coverage.archivedDates, []);
-    assert.deepEqual(queryArchivedEpisodeNumbers(dramaId), []);
+    assert.deepEqual(archivedEpisodes(dramaId), []);
 
     archiveSegment(dramaId, episodeKey, 2, AIR_DATE, PART_DOWN);
     coverage = computeDramaCoverage(dramaId);
@@ -361,7 +367,7 @@ test('覆盖：只归档 seg1 仍是缺期，seg2/seg3 补齐后 have=1', async 
     assert.equal(coverage.missingTotal, 0);
     assert.deepEqual(coverage.missingDates, []);
     assert.deepEqual(coverage.archivedDates, [DOWN_LABEL]);
-    assert.deepEqual(queryArchivedEpisodeNumbers(dramaId), [episodeKey]);
+    assert.deepEqual(archivedEpisodes(dramaId), [episodeKey]);
   } finally {
     await scene.close();
   }

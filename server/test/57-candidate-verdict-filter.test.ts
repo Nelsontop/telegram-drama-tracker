@@ -42,7 +42,12 @@ interface CandidateSpec {
   reason: string;
 }
 
-/** One candidate per matcher outcome, plus a second excluded row to prove AND. */
+/**
+ * One candidate per matcher outcome, plus a second excluded row to prove AND and a
+ * matched-then-human-rejected row (`verdict` is what the matcher decided;
+ * `catalog.rejectCandidate` only moves `review_state`, so a rejected row keeps the
+ * matcher's verdict — a `?verdict=` filter therefore still lists it).
+ */
 const CANDIDATE_SPECS: CandidateSpec[] = [
   {
     messageKey: 'vm001',
@@ -70,11 +75,11 @@ const CANDIDATE_SPECS: CandidateSpec[] = [
   },
   {
     messageKey: 'vm004',
-    verdict: 'rejected',
+    verdict: 'matched',
     reviewState: 'rejected',
     episode: 4,
     sizeBytes: 2_700_000_000,
-    reason: '人工排除',
+    reason: '人工排除：与已有资源重复',
   },
   {
     messageKey: 'vm005',
@@ -273,6 +278,15 @@ test('unknown verdict is a 400 client error', async () => {
     assert.equal(body.error.code, 'bad_request');
     assert.match(body.error.message, /判定结果/);
     assert.match(body.error.message, /excluded/);
+
+    // `rejected` used to be accepted here although no writer stores it (the reject
+    // action moves `review_state`; `task-queue` writes `excluded`). The filter now
+    // accepts exactly `CANDIDATE_VERDICTS`, so the stale token is a client error
+    // rather than a filter that can only ever return an empty list.
+    const stale = await fetchCandidates(harness, '?verdict=rejected');
+    assert.equal(stale.status, 400, JSON.stringify(stale.body));
+    assert.equal((stale.body as ErrorBody).error.code, 'bad_request');
+    assert.match((stale.body as ErrorBody).error.message, /判定结果/);
   } finally {
     await harness.t.close();
   }

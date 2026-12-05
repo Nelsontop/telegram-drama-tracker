@@ -7,6 +7,7 @@
  */
 
 import type { FastifyInstance, FastifyRequest } from 'fastify';
+import { CANDIDATE_VERDICTS } from '../../../shared/taxonomy.ts';
 import {
   CANDIDATE_REVIEW_STATES,
   DRAMA_STATUSES,
@@ -94,9 +95,6 @@ const CONFIRM_REVIEW_STATES = ['confirmed'] as const;
 
 /** task-36 frontend contract: only these review-state filters are accepted. */
 const CANDIDATE_FILTER_STATES = ['needs_review', 'confirmed', 'rejected'] as const;
-
-/** Matcher outcomes accepted by `?verdict=` (excluded = hidden from the default tabs). */
-const CANDIDATE_VERDICTS = ['matched', 'needs_review', 'excluded', 'rejected'] as const;
 
 /** task-35: tv/variety/movie classification vocabulary (unknown = not classified yet). */
 const DRAMA_MEDIA_TYPES = ['unknown', 'tv', 'variety', 'movie'] as const;
@@ -603,6 +601,9 @@ export function register(app: FastifyInstance): void {
     const query = readQuery(request);
     // Optional `?verdict=` narrows to one matcher outcome (e.g. `excluded` shows
     // the size-blocked candidates the default tabs hide). Combines with reviewState.
+    // The accepted values are `CANDIDATE_VERDICTS` (`shared/taxonomy.ts`) — the
+    // matcher's outcomes, i.e. what the column can actually hold. `rejected` is a
+    // *review* state, never a stored verdict, so it answers 400 here.
     const verdict =
       oneOf({ verdict: query.verdict }, 'verdict', CANDIDATE_VERDICTS, '判定结果') ?? null;
     // task-36: server-side filter `?reviewState=needs_review|confirmed|rejected`

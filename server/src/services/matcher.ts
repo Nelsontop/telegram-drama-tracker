@@ -11,6 +11,7 @@
  * - `needs_review` means "a human must decide"; it never auto-downloads.
  */
 
+import type { CandidateVerdict } from '../../../shared/taxonomy.ts';
 import {
   bitrateBps,
   isBelowBitrateFloor,
@@ -191,7 +192,12 @@ export function normalizeQuality(raw: unknown): Quality | null {
   return QUALITY_INPUT_ALIASES[value] ?? null;
 }
 
-export type Verdict = 'matched' | 'needs_review' | 'excluded';
+/**
+ * The matcher's outcome for one candidate. The value list is `CANDIDATE_VERDICTS`
+ * in `shared/taxonomy.ts` (one owner for the wire, the web copy and the
+ * `?verdict=` filter); this alias keeps the historical name for call sites.
+ */
+export type Verdict = CandidateVerdict;
 
 /** Attachments at or above this size are almost certainly multi-episode packs. */
 export const COLLECTION_SIZE_BYTES = 4 * 1024 * 1024 * 1024;

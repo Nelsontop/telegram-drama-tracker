@@ -23,6 +23,7 @@ import type {
   WireQqReply,
   WireQqStatusPayload,
 } from '../../../shared/wire.ts';
+import { isQqCommandState } from '../../../shared/taxonomy.ts';
 import { all, get } from '../db/index.ts';
 import { recordEvent } from '../events.ts';
 import { errors } from '../lib/errors.ts';
@@ -201,6 +202,14 @@ function commandDto(
   const successful = replies.filter((reply) => reply.ok === true);
   const lastReply = successful.length > 0 ? successful[successful.length - 1] : undefined;
   const result = lastReply?.text ?? row.error ?? null;
+  // `qq_commands.state` is TEXT: a row written by an older build (or a branch
+  // that never landed) can carry a token the taxonomy does not list. `state` is
+  // narrowed to a legal value so consumers get the union they type against, and
+  // the stored token travels verbatim in `rawState` — the audit log renders that
+  // one, so an unknown value still reads 未识别状态 instead of turning into
+  // 已收到.
+  const rawState = row.state;
+  const state = isQqCommandState(rawState) ? rawState : 'received';
   return {
     id: row.id,
     commandId: row.id,
@@ -214,7 +223,8 @@ function commandDto(
     rawText: row.raw_text,
     command: row.command,
     args: commandArgsDto(row, pending),
-    state: row.state,
+    state,
+    rawState,
     result,
     dramaId: row.drama_id,
     subscriptionId: row.subscription_id,

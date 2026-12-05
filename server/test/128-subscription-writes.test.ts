@@ -24,20 +24,17 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { get, run } from '../src/db/index.ts';
+import { all, get, run } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
-import {
-  saveSubscription,
-  subscriptionFallbackEpisodes,
-  subscriptionKeywords,
-  replaceSubscriptionFallbackEpisodes,
-} from '../src/services/catalog.ts';
+import { saveSubscription, subscriptionFallbackEpisodes } from '../src/services/catalog.ts';
 import {
   applyFallbackSubscription,
   ensureBotSubscription,
+  fallbackTargets,
   recordAutoSwitchChange,
   recordScanResult,
   savePrimarySubscription,
+  subscriptionKeywords,
 } from '../src/services/subscriptions.ts';
 import { createTestApp, seedSubscription } from '../src/testing/harness.ts';
 
@@ -243,7 +240,7 @@ test('128: 主订阅与 fallback 互换 —— 旧主降级清目标，被提升
     // A row that was promoted out of a fallback before can still carry the
     // targets it had; demoting it must drop them (a fallback with stale targets
     // would scan an episode nobody asked for).
-    replaceSubscriptionFallbackEpisodes(primaryId, [{ season: 1, episode: 9 }]);
+    fallbackTargets(primaryId, [{ season: 1, episode: 9 }]);
     assert.deepEqual(subscriptionFallbackEpisodes(primaryId), [{ season: 1, episode: 9 }]);
 
     run(
@@ -565,11 +562,88 @@ test('128: applyFallbackSubscription retire —— 只有 fallback 行会被停�
     // A primary row is not a fallback: the UPDATE's `kind = 'fallback'` guard
     // refuses it, and nothing is cleared.
     const primaryId = seedSubscription({ dramaId, sourceId: scene.addSource('retire-primary'), at: STAMP });
-    replaceSubscriptionFallbackEpisodes(primaryId, [{ season: 2, episode: 1 }]);
+    fallbackTargets(primaryId, [{ season: 2, episode: 1 }]);
     const refused = applyFallbackSubscription({ action: 'retire', subscriptionId: primaryId, at: LATER });
     assert.equal(refused.retired, false);
     assert.equal(rowOf(primaryId).enabled, 1, '主订阅不会被 retire 停用');
     assert.deepEqual(subscriptionFallbackEpisodes(primaryId), [{ season: 2, episode: 1 }]);
+  } finally {
+    await scene.close();
+  }
+});
+
+/* ------------------------------------------------ the child tables (S2c) */
+
+/**
+ * The three child tables moved into `subscriptions.ts` (S2c). Their *contract*
+ * did not: keywords are trimmed, de-duplicated and stored with
+ * `sort_order = index` (migration 016's backfill semantics), and a fallback's
+ * target set is read back ordered by `(season, episode)` regardless of the
+ * insertion order. Both writers used to live in `catalog.ts`; these assertions
+ * are the reason the move is invisible to callers.
+ */
+test('128: 子表新入口 —— 关键词 trim/去重/sort_order 与 fallback 目标读写', async () => {
+  const scene = await createScene();
+  try {
+    const dramaId = scene.addDrama('子表剧');
+    const sourceId = scene.addSource('child-table-channel');
+    const subscriptionId = seedSubscription({ dramaId, sourceId, at: STAMP });
+
+    // trim + drop empties + de-duplicate, order kept, sort_order = index.
+    subscriptionKeywords(subscriptionId, 'include', [' 尚公主 ', '尚公主', '', '#尚公主']);
+    assert.deepEqual(subscriptionKeywords(subscriptionId, 'include'), ['尚公主', '#尚公主']);
+    assert.deepEqual(
+      all<{ keyword: string; sort_order: number }>(
+        'SELECT keyword, sort_order FROM subscription_include WHERE subscription_id = ? ORDER BY sort_order',
+        subscriptionId,
+      ).map((row) => [row.keyword, Number(row.sort_order)]),
+      [
+        ['尚公主', 0],
+        ['#尚公主', 1],
+      ],
+      'sort_order 就是写入顺序的下标（与 migration 016 的回填一致）',
+    );
+
+    // Replacing is a full replace, not a merge.
+    subscriptionKeywords(subscriptionId, 'include', ['预告']);
+    assert.deepEqual(subscriptionKeywords(subscriptionId, 'include'), ['预告']);
+    assert.equal(
+      count('SELECT COUNT(*) AS n FROM subscription_include WHERE subscription_id = ?', subscriptionId),
+      1,
+    );
+    // The other reason's list is untouched (each kind owns its own table).
+    subscriptionKeywords(subscriptionId, 'exclude', ['花絮']);
+    assert.deepEqual(subscriptionKeywords(subscriptionId, 'include'), ['预告']);
+
+    // Fallback targets: a primary row tracks none, the set is deduped, and the
+    // read order is the reader's `ORDER BY` — not the insertion order.
+    assert.deepEqual(fallbackTargets(subscriptionId), []);
+    const rowBefore = rowOf(subscriptionId);
+    fallbackTargets(subscriptionId, [
+      { season: 1, episode: 2 },
+      { season: 1, episode: 2 },
+      { season: 1, episode: 1 },
+    ]);
+    assert.deepEqual(fallbackTargets(subscriptionId), [
+      { season: 1, episode: 1 },
+      { season: 1, episode: 2 },
+    ]);
+    assert.equal(
+      count(
+        'SELECT COUNT(*) AS n FROM subscription_fallback_episodes WHERE subscription_id = ?',
+        subscriptionId,
+      ),
+      2,
+      '重复目标只落一行',
+    );
+    assert.deepEqual(
+      rowOf(subscriptionId),
+      rowBefore,
+      '写子表不碰 subscriptions 行（kind/enabled/rule_version 都不动）',
+    );
+
+    fallbackTargets(subscriptionId, []);
+    assert.deepEqual(fallbackTargets(subscriptionId), []);
   } finally {
     await scene.close();
   }
