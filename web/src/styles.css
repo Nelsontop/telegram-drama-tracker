@@ -204,8 +204,6 @@ button {
   display: flex;
   flex-direction: column;
   gap: 18px;
-  max-width: 1024px;
-  margin: 0 auto;
   min-width: 0;
 }
 
@@ -1266,6 +1264,7 @@ input[type='search']::-webkit-search-decoration {
 }
 
 .page-subtitle {
+  max-inline-size: 72ch;
   font-size: 14px;
   color: var(--text-2);
   margin-top: 5px;
@@ -2179,6 +2178,7 @@ a.stat:hover {
 }
 
 .synopsis-text {
+  max-inline-size: 72ch;
   font-size: 14px;
   line-height: 1.6;
   color: var(--text);
@@ -3322,6 +3322,7 @@ button.episode-cell:disabled {
   }
 
   .app-shell {
+    --desktop-gutter: clamp(16px, 2.4vw, 40px);
     display: grid;
     grid-template-columns: 236px minmax(0, 1fr);
     min-height: 100dvh;
@@ -3438,12 +3439,8 @@ button.episode-cell:disabled {
   }
 
   .app-main {
-    padding: 27px 34px 42px;
+    padding: 27px var(--desktop-gutter) 42px;
     min-width: 0;
-  }
-
-  .page {
-    gap: 18px;
   }
 
   .page-title {
@@ -3452,7 +3449,7 @@ button.episode-cell:disabled {
 
   .app-topbar {
     --topbar-height: 63px;
-    padding-inline: max(34px, calc((100% - 1024px) / 2));
+    padding-inline: var(--desktop-gutter);
   }
 
   .topbar-brand {
