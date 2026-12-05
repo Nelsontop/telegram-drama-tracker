@@ -828,3 +828,56 @@ Finalizer 加固（`scripts/dev-finalizer.mjs`）：
 - 面板：片名 → 结果表（序号/片名/集数/年份/地区，单选）→ 文件名/大小/mime → 「建剧并下载」/「仅建剧」；
   `not_connected` 提供「去连接」，`422` 走空状态，其余错误直接展示服务端文案。
 - 结果列表不渲染 `token`；长标题截断但保留 `title` 全文。
+
+---
+
+## 12. 自动值守（ops watchdog，2026-12-05）
+
+常驻 worker 周期扫描系统异常（网络/下载/重试/业务），按 `fingerprint` 去重落 `ops_incidents`；
+对代码可修异常自动创建 `dev_jobs(group_openid='watchdog')`，复用 dev 流水线修复，并用 settle
+观察窗口验收。默认关闭；检测与自动修复是两道独立开关，自动修复还要求 `qqDevEnabled=true`。
+完整契约见 `docs/implementation/ops-watchdog-plan.md`，决策见 `docs/adr/0009-ops-watchdog.md`。
+
+### 迁移 031
+
+- `ops_incidents`：`fingerprint` UNIQUE、`status`、`severity`、`occurrences`/`consecutive_seen`/
+  `absent_scans`、`dev_job_id`（FK `ON DELETE SET NULL`）、`fix_attempts`、`settle_until`、
+  `muted_until`、`resolution` 等；`evidence_json` 只存脱敏后的计数/枚举/样本 id。
+- `ops_incident_events`：append-only 审计轨迹（`ON DELETE CASCADE`）。
+
+状态：`open → fix_queued → fixing → observing → resolved`；`branch_ready`/`push_failed`/失败态 →
+`escalated`；`resolved` 可因复发重开；`escalated` 可人工重试。
+
+### 设置（PUT /api/settings 可写）
+
+`opsWatchdogEnabled`（默认 false）、`opsWatchdogAutoFixEnabled`（false）、
+`opsWatchdogIntervalSeconds`（120，60–3600）、`opsWatchdogSettleMinutes`（30，10–240）、
+`opsWatchdogDailyJobLimit`（2，1–5）、`opsWatchdogProbeUrl`（空=关闭；仅 http/https、无凭据）。
+
+### 路由（管理员会话 + `x-dsh-client`）
+
+- `GET /api/watchdog/summary` → `{enabled, autoFixEnabled, devEnabled, intervalSeconds,
+  settleMinutes, dailyJobLimit, lastScanAt, lastScanOk, lastError, counts:{open,fixQueued,
+  fixing,observing,escalated,resolvedToday}, autoFix:{usedToday,dailyLimit,cooldownUntil},
+  probe:{configured,lastOk}}`。
+- `GET /api/watchdog/incidents?status=&kind=&limit=&offset=` → `{items, total}`；`limit` 1–200，
+  `offset` 0–100000，非法 `status` 400。
+- `GET /api/watchdog/incidents/:id` → `{incident, events}`；不存在 404。
+- `POST /api/watchdog/scan` → `{result, summary}`；开关关闭/维护窗口时 `result.skipped` 为
+  `disabled`/`maintenance`。
+- `POST /api/watchdog/incidents/:id/mute` body `{minutes?}`（1–10080，默认 360）→ `{incident}`；
+  只写 `muted_until`，状态不变。
+- `POST /api/watchdog/incidents/:id/retry-fix` → `{jobId, incident}`；仅 `open`/`escalated` 可建，
+  有活跃/阻断 dev 任务时 409；`queueFixJob` 事务内重读，双击第二次 409 且不留下孤儿任务。
+
+### 健康检查
+
+`GET /api/health` 增加 `watchdog:{lastScanAt,lastScanOk,lastError,findings,enabled,open,fixQueued,
+fixing,observing,escalated}`，内存态 + 一次 GROUP BY，DB 异常不影响 health。
+
+### 前端
+
+- 菜单「管理 → 自动值守」，路由 `/watchdog`。
+- 页面：状态/最近扫描/立即扫描、五项计数、异常列表、详情（证据 JSON + 事件时间线）、
+  静音 60 分钟、重试修复、6 项值守设置。
+- 未启用时显示启用入口；`devEnabled=false` 或自动修复关闭时提示「自动修复不会执行」。

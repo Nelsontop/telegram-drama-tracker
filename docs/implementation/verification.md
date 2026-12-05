@@ -2351,3 +2351,73 @@ H1 的守卫事件每次落后都写一条，同频道 6 个订阅每小时各�
 
 已知缺口：页面**结构性**卡死也会先按网络重试（由重试上限兜底），这是本切片刻意接受的取舍；
 未跑全量测试与真实 Telegram 接入。
+
+## 2026-12-05 自动值守闭环（Watchdog）
+
+常驻 worker 周期扫描网络/下载/重试/业务异常，按 fingerprint 落 `ops_incidents`；对代码可修异常自动创建
+`dev_jobs(group_openid='watchdog')`，复用 dev 流水线修复，并用 settle 观察窗口验收。默认关闭；
+检测与自动修复是两道开关，自动修复还要求 `qqDevEnabled=true`。
+
+### 实现提交
+
+| 切片 | commit | 内容 |
+|---|---|---|
+| Slice 1 | `bd47824` | 迁移 031、`services/watchdog/{types,store}.ts`、6 项设置、测试 101 |
+| Slice 2 | `74b4334` | `probe.ts`、`rules.ts`（13 条规则）、测试 100 |
+| Slice 3 | `4eaf806` | `autofix.ts`、`tick.ts`、`watchdog-worker.ts`、保护路径/验证映射、`/api/health` 值守字段、测试 102 |
+| Slice 4 | `9965ead` | `routes/watchdog.ts`、shared wire、`web/src/pages/Watchdog.tsx`、public 构建产物、测试 103 |
+
+契约：`docs/implementation/ops-watchdog-plan.md`；决策：`docs/adr/0009-ops-watchdog.md`；
+API：`docs/implementation/api-contract.md` §12。
+
+### 最终验证（Lead 独立验收 agent 执行，2026-12-05）
+
+命令：
+
+```bash
+node --test --test-concurrency=1 \
+  server/test/100-watchdog-rules.test.ts server/test/101-watchdog-store.test.ts \
+  server/test/102-watchdog-tick.test.ts server/test/103-watchdog-route.test.ts \
+  server/test/00-smoke.test.ts server/test/01-access.test.ts server/test/47-json-tables-phase2.test.ts \
+  server/test/65-dev-intake.test.ts server/test/66-dev-jobs.test.ts server/test/69-dev-policy.test.ts \
+  server/test/70-incident-alerts.test.ts server/test/75-dev-automerge.test.ts \
+  server/test/76-dev-inflight.test.ts server/test/77-dev-jobs-web.test.ts server/test/93-wire-contract.test.ts
+npx tsc -p tsconfig.json --noEmit
+npm run build:web
+```
+
+结果：
+
+- **tests 201 / pass 201 / fail 0**（15 个文件，约 70s）；证据 `artifacts/lead-acceptance/final-20261205/tests.log`。
+- `9965ead` 之后补的 `e5deb92`（扫描连续失败 P1 告警）在隔离 worktree（`9965ead` + 该两文件）复跑
+  `102/69/75/76` = 74/74、`tsc` 0；证据 `artifacts/implementation/ops-watchdog/slice3/tsc-slice3-isolated.log`。
+- `tsc --noEmit` exit 0；证据 `.../tsc.log`。
+- `build:web` exit 0，15 个 chunk、30 个 gzip/br、0 stale；`public/index.html` 与 `Watchdog-*.js` 同源；证据 `.../build-web.log`。
+- 契约探针（真实 app.inject）：escalated 重试第一次 200、第二次 409 且 `dev_jobs` 仅 1 条；
+  `opsWatchdogEnabled=false` 时 scan 返回 `skipped='disabled'` 且 incident 数不变；summary 键集合与契约一致；
+  证据 `.../e2e-contract-probe.log`（`E2E_RESULT=PASS`）。
+
+### 分片独立验收
+
+- Slice 1：34/34 + tsc 0；旧库 001–030 → 031 升级模拟通过（仅新增 2 表，FK SET NULL/CASCADE 实测）。
+  证据 `artifacts/lead-acceptance/slice1-20261205/`。
+- Slice 2：23/23（修复后 27/27）+ tsc 0；13 条规则边界、只读采集、探针、脱敏、错误码归一化。
+  证据 `artifacts/lead-acceptance/slice2-20261205/`。
+- Slice 3：71/71（修复后 73/73）+ tsc 0；状态机、闸门顺序、自愈/取消、P0 升级、双击防孤儿、
+  worker 非阻塞、health 降级。证据 `artifacts/lead-acceptance/slice3-20261205/`。
+- Slice 4：39/39（补维护窗口后 40/40）+ tsc 0 + build 0；6 条路由、权限、参数边界、double retry、
+  active job 冲突、scan skipped、wire/页面接线。证据 `artifacts/lead-acceptance/slice4-20261205/`。
+
+### 已知边界
+
+- 默认 `opsWatchdogEnabled=false`、`opsWatchdogAutoFixEnabled=false`；需管理员在「自动值守」页开启，
+  自动修复还需 `qqDevEnabled=true`。
+- 默认 `qqDevAutoMergeEnabled=false` 时自动修复终态是 `branch_ready`，值守会 `escalated` 交人工，
+  不会宣称运行时已修复；要闭环上线需按既有 Phase B/C 门槛开启自动合并。
+- 网络/代理/出网/存储/授权类异常只告警 + 人工「重试修复」，不自动建任务。
+- 扫描自身连续失败 3 次会写 `watchdog.scan_failed` 事件并发一条 P1 告警（同一 streak 只告警一次，成功清零）；
+  告警走既有 P1 每日汇总通道。
+- 未跑浏览器级 e2e/截图：本切片用 103 的路由/DB/wire 断言 + `build:web` + 静态资产核对覆盖；
+  `scripts/e2e-controlled.mjs` 未加 watchdog 段（计划中为可选）。
+- 相邻异常可能产生多条 fingerprint，由单活跃任务、180 分钟全局冷却、每日 2 条上限兜底；
+  一期不做跨 fingerprint 合并。
