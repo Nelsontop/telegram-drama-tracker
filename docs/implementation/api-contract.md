@@ -71,6 +71,8 @@
 
 `services/telegram.ts` 需要：`refreshStatusFromAdapter()`（同步 `telegram_profile` 表）、`ensureReady()`、`markAuthRequired()`。授权状态写入 `telegram_profile`（单行）。
 
+错误码映射（`toTelegramAppError`）：`not_connected`/`reauth_required`/`message_deleted`/`attachment_unavailable` → 409、`rate_limited` → 429、`storage` → 507、`network`/`web_changed`/`unsupported`/`browser_launch_failed` 与兜底 `adapter_error` → 503；其中 `browser_launch_failed → 503` 专指 launch 阶段 Chromium 进程根本没起来（二进制不可运行/启动参数/profile 被占用），与网络无关，且启动恢复流程不对它重试。
+
 ### 测试（`02-telegram.test.ts`）
 
 未授权时状态 disconnected 且扫描 `409/401` 语义（此项目用 `409 conflict` + code `not_connected`）；connect → qr 存在 → mock 扫码 → ready；`requirePassword` 场景（用 env `MOCK_TELEGRAM_REQUIRE_PASSWORD=1` 构造独立 app）→ password_pending → 错误密码 401 → 正确密码 ready；添加可访问频道 201、重复 200 不重复、不可访问 422；删除来源；`/api/_test/mock/revoke` 后状态 disconnected 且来源 health=reauth_required；重建 app（同 dataDir）后 profile 状态保持 ready；日志/响应中不出现 profile 路径细节与密码。

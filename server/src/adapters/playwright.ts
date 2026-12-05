@@ -33,7 +33,9 @@ import {
   probeBrowser,
   releaseProfileLock,
   resolveProxySettings,
+  type BrowserProbeResult,
   type ProfileLock,
+  type ProxySettings,
 } from './playwright/browser.ts';
 import { resolveEffectiveProxy } from '../services/network.ts';
 import {
@@ -326,6 +328,81 @@ export function classifyAdapterFailure(error: unknown, phase: string): AdapterEr
   return new AdapterError('unknown', `Telegram Web 适配器操作失败（${phase}）：${truncate(message)}`);
 }
 
+/**
+ * 把失败文案里的绝对路径压成 basename。
+ *
+ * 错误原文（Playwright 的 call log）与 `probeBrowser` 的 reason 都可能带
+ * `CHROMIUM_EXECUTABLE` 的完整路径；响应/事件里只允许出现 `chrome` 这样的文件名
+ * （VS02：不泄露绝对路径）。URL 里的 `//host/path` 不是文件路径，先摘出来保护。
+ */
+function scrubAbsolutePaths(text: string): string {
+  const urls: string[] = [];
+  let sanitized = text.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s'"`]+/gi, (match) => {
+    urls.push(match);
+    return `\u0000url${urls.length - 1}\u0000`;
+  });
+  sanitized = sanitized.replace(
+    /[A-Za-z]:[\\/][^\s'"`,;:<>[\](){}|]+/g,
+    (match) => path.win32.basename(match) || match,
+  );
+  sanitized = sanitized.replace(/(?:\/[^\s'"`,;:<>[\](){}|]+)+/g, (match) => {
+    const base = path.posix.basename(match);
+    return base || match;
+  });
+  return sanitized.replace(
+    /\u0000url(\d+)\u0000/g,
+    (_match, index: string) => urls[Number(index)] ?? '',
+  );
+}
+
+/** 错误原文里的换行/多空格压成一行：这段文案会进 `lastError` 与 UI。 */
+function oneLine(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+/** `<process did exit: …>` 是「二进制崩了」的关键证据，不会被截断吃掉。 */
+function describeRawError(text: string, limit: number): string {
+  const compact = oneLine(text);
+  const evidence = /<process did exit:[^>]*>/.exec(compact);
+  if (!evidence) return truncate(compact, limit);
+  const body = truncate(compact.replace(evidence[0], '').trim(), limit);
+  return `${body} ${evidence[0]}`;
+}
+
+/**
+ * launch 阶段（`launchPersistentContext`）失败专用分类：Chromium 进程根本没起来。
+ *
+ * 2026-12-05 线上故障：`CHROMIUM_EXECUTABLE` 指向的 full Chrome for Testing 149
+ * 在本机启动即 SIGTRAP（exit 133、stderr 全空）。Playwright 只抛出
+ * `Target page, context or browser has been closed`，被运行期分支归成 `network`，
+ * 用户被文案引去查代理。因此 launch 阶段单独成码，并附带一次可执行文件自检结论。
+ *
+ * 路径先清洗再截断：否则 160 字窗口会切在 `/home/ji…` 中间，basename 证据
+ * （到底是哪个 `chrome`）反而被截没了。
+ *
+ * `probe === null`（自检本身异常）仍归 `browser_launch_failed`：原始错误已经证明
+ * 进程没起来，只是没有额外的自检证据可写。
+ */
+export function classifyLaunchFailure(
+  error: unknown,
+  probe: BrowserProbeResult | null,
+): AdapterError {
+  const raw = scrubAbsolutePaths(errorMessage(error));
+  if (probe === null || probe.ok) {
+    return new AdapterError(
+      'browser_launch_failed',
+      'Chromium 启动失败，但自检可通过（更可能是浏览器 profile 被占用或启动参数问题）：' +
+        describeRawError(raw, 160),
+    );
+  }
+  return new AdapterError(
+    'browser_launch_failed',
+    `Chromium 启动自检失败，可执行文件在本机无法运行：` +
+      `${oneLine(scrubAbsolutePaths(probe.reason ?? '自检未给出原因'))}` +
+      `（原始错误：${describeRawError(raw, 120)}）`,
+  );
+}
+
 export class PlaywrightTelegramAdapter implements WebAdapter {
   readonly mode: AdapterMode = 'playwright';
 
@@ -380,6 +457,39 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     }
   }
 
+  /**
+   * launch 阶段单独成段：Chromium 进程根本没起来（二进制/参数/profile 锁）与
+   * 运行期的页面或网络崩溃是两件事，不能共用一个错误码。
+   *
+   * 只有这里失败才跑一次可执行文件自检——成功路径不得多启动一次浏览器。
+   */
+  private async launchContext(
+    executable: string,
+    proxy: ProxySettings | null,
+  ): Promise<BrowserContext> {
+    try {
+      return await chromium.launchPersistentContext(this.profileDir, {
+        headless: true,
+        executablePath: executable,
+        // 代理下域名由代理解析，埋点黑洞规则既无效又会作为最后一个同名开关覆盖
+        // Playwright 自注入的 DNS 守卫（MAP * ~NOTFOUND, EXCLUDE 127.0.0.1），故让出。
+        args: proxy
+          ? defaultLaunchArgs({ ...process.env, CHROMIUM_ALLOW_TRACKERS: '1' })
+          : defaultLaunchArgs(),
+        acceptDownloads: true,
+        locale: 'zh-CN',
+        serviceWorkers: 'allow',
+        timeout: 60_000,
+        viewport: { width: 1280, height: 900 },
+        ...(proxy ? { proxy } : {}),
+      });
+    } catch (error) {
+      // 自检自身出错时 probe 记 null：自检错误不得覆盖真正导致失败的原因。
+      const probe = await probeBrowser(executable).catch(() => null);
+      throw classifyLaunchFailure(error, probe);
+    }
+  }
+
   private async doConnect(): Promise<TelegramStatus> {
     if (this.page && this.context && !this.page.isClosed()) {
       try {
@@ -410,21 +520,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
       this.lock = await acquireProfileLock(this.profileDir);
       this.suppressCloseHandling = false;
 
-      const context = await chromium.launchPersistentContext(this.profileDir, {
-        headless: true,
-        executablePath: executable,
-        // 代理下域名由代理解析，埋点黑洞规则既无效又会作为最后一个同名开关覆盖
-        // Playwright 自注入的 DNS 守卫（MAP * ~NOTFOUND, EXCLUDE 127.0.0.1），故让出。
-        args: proxy
-          ? defaultLaunchArgs({ ...process.env, CHROMIUM_ALLOW_TRACKERS: '1' })
-          : defaultLaunchArgs(),
-        acceptDownloads: true,
-        locale: 'zh-CN',
-        serviceWorkers: 'allow',
-        timeout: 60_000,
-        viewport: { width: 1280, height: 900 },
-        ...(proxy ? { proxy } : {}),
-      });
+      const context = await this.launchContext(executable, proxy);
       this.context = context;
       this.wireContextEvents(context);
 

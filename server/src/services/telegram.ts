@@ -259,6 +259,13 @@ export function toTelegramAppError(error: unknown): AppError {
         return statusError(503, 'unsupported', '当前适配器不支持该操作');
       case 'network':
         return statusError(503, 'network', '网络不可用，请检查网络或代理');
+      case 'browser_launch_failed':
+        // 进程根本没起来的确定性故障：文案必须指向可执行文件，不能引用户去查代理。
+        return statusError(
+          503,
+          'browser_launch_failed',
+          '浏览器（Chromium）启动失败，请检查 CHROMIUM_EXECUTABLE 指向的构建在本机是否可运行（不是网络问题）',
+        );
       case 'message_deleted':
         return statusError(409, 'message_deleted', '来源消息已被删除');
       case 'attachment_unavailable':

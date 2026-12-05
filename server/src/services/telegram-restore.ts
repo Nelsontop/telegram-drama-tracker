@@ -28,7 +28,12 @@ const DEFAULT_ATTEMPTS = 4;
 const DEFAULT_RETRY_DELAYS_MS = [30_000, 60_000, 120_000];
 
 /** Failures that waiting for the network/proxy cannot fix. */
-const NON_RETRYABLE_CODES: ReadonlySet<string> = new Set(['unsupported', 'unauthorized']);
+const NON_RETRYABLE_CODES: ReadonlySet<string> = new Set([
+  'unsupported',
+  'unauthorized',
+  // Chromium 二进制在本机跑不起来：等网络不会变好，重试只会在日志里刷假失败。
+  'browser_launch_failed',
+]);
 
 /** Page states that mean the persisted profile no longer holds a login. */
 const INVALID_SESSION_STATES: ReadonlySet<TelegramConnectionState> = new Set([

@@ -19,6 +19,11 @@ export type AdapterErrorCode =
   | 'attachment_unavailable'
   | 'web_changed'
   | 'unsupported'
+  /**
+   * launch 阶段失败：Chromium 进程根本没起来（二进制不可运行 / 启动参数 /
+   * profile 被占用），与网络无关。不要归 `network`，否则用户会被引去查代理。
+   */
+  | 'browser_launch_failed'
   | 'storage'
   /** 页面最新页与服务端头部不一致且本轮无法自愈：拒绝把旧页当成扫描成功。 */
   | 'stale_history'
