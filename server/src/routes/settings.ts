@@ -17,6 +17,13 @@ import {
   getSettings,
   probeStorage,
   updateSettings,
+  OPS_WATCHDOG_DAILY_LIMIT_MAX,
+  OPS_WATCHDOG_DAILY_LIMIT_MIN,
+  OPS_WATCHDOG_INTERVAL_MAX_SECONDS,
+  OPS_WATCHDOG_INTERVAL_MIN_SECONDS,
+  OPS_WATCHDOG_PROBE_URL_MAX_LENGTH,
+  OPS_WATCHDOG_SETTLE_MAX_MINUTES,
+  OPS_WATCHDOG_SETTLE_MIN_MINUTES,
   type AppSettings,
   type StorageDiagnosis,
   type StorageKind,
@@ -217,6 +224,58 @@ export function register(app: FastifyInstance): void {
       });
       if (value !== undefined && value !== null) patch[item.field] = value;
     }
+
+    // 常驻值守（Slice 1）：开关、节奏与探测地址。范围在服务层再校验一次，
+    // 这里先给出字段级错误，避免把明显越界的值带进 updateSettings。
+    for (const [field, label] of [
+      ['opsWatchdogEnabled', '自动值守开关'],
+      ['opsWatchdogAutoFixEnabled', '自动修复开关'],
+    ] as const) {
+      const value = optionalBool(body, field, label);
+      if (value !== undefined) patch[field] = value;
+    }
+    const watchdogInts: Array<{
+      field:
+        | 'opsWatchdogIntervalSeconds'
+        | 'opsWatchdogSettleMinutes'
+        | 'opsWatchdogDailyJobLimit';
+      min: number;
+      max: number;
+      label: string;
+    }> = [
+      {
+        field: 'opsWatchdogIntervalSeconds',
+        min: OPS_WATCHDOG_INTERVAL_MIN_SECONDS,
+        max: OPS_WATCHDOG_INTERVAL_MAX_SECONDS,
+        label: '值守间隔（秒）',
+      },
+      {
+        field: 'opsWatchdogSettleMinutes',
+        min: OPS_WATCHDOG_SETTLE_MIN_MINUTES,
+        max: OPS_WATCHDOG_SETTLE_MAX_MINUTES,
+        label: '值守观察窗口（分钟）',
+      },
+      {
+        field: 'opsWatchdogDailyJobLimit',
+        min: OPS_WATCHDOG_DAILY_LIMIT_MIN,
+        max: OPS_WATCHDOG_DAILY_LIMIT_MAX,
+        label: '值守每日修复任务上限',
+      },
+    ];
+    for (const item of watchdogInts) {
+      const value = optionalInt(body, item.field, {
+        min: item.min,
+        max: item.max,
+        label: item.label,
+      });
+      if (value !== undefined && value !== null) patch[item.field] = value;
+    }
+    // null（或空字符串）表示清除探测地址，退回只做本地检查。
+    const watchdogProbeUrl = optionalString(body, 'opsWatchdogProbeUrl', {
+      max: OPS_WATCHDOG_PROBE_URL_MAX_LENGTH,
+      label: '值守探测地址',
+    });
+    if (watchdogProbeUrl !== undefined) patch.opsWatchdogProbeUrl = watchdogProbeUrl ?? '';
 
     const merged = { ...current, ...patch };
     if (merged.networkProxyEnabled) {

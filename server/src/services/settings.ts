@@ -106,6 +106,17 @@ export interface AppSettings {
    * 设置页/API 写入（PUT 不暴露），但 `updateSettings` 必须接受并持久化。
    */
   qqBotFallbackQueueEnabled: boolean;
+  /**
+   * 常驻值守（ops watchdog）Slice 1：默认全部关闭，人工开启后才允许后台 tick
+   * 扫描；自动修复是第二道开关，只有两者同时为 true 才会创建修复任务。
+   * `opsWatchdogProbeUrl` 为空表示只做本地健康检查，不发外部探测请求。
+   */
+  opsWatchdogEnabled: boolean;
+  opsWatchdogAutoFixEnabled: boolean;
+  opsWatchdogIntervalSeconds: number;
+  opsWatchdogSettleMinutes: number;
+  opsWatchdogDailyJobLimit: number;
+  opsWatchdogProbeUrl: string;
 }
 
 type SettingKind = 'string' | 'boolean' | 'number';
@@ -159,6 +170,12 @@ const SETTING_KINDS: Record<keyof AppSettings, SettingKind> = {
   botQueryMaxPages: 'number',
   qqWatchBotFallbackEnabled: 'boolean',
   qqBotFallbackQueueEnabled: 'boolean',
+  opsWatchdogEnabled: 'boolean',
+  opsWatchdogAutoFixEnabled: 'boolean',
+  opsWatchdogIntervalSeconds: 'number',
+  opsWatchdogSettleMinutes: 'number',
+  opsWatchdogDailyJobLimit: 'number',
+  opsWatchdogProbeUrl: 'string',
 };
 
 /** Empty stored string means `null` for these keys. */
@@ -303,6 +320,96 @@ function applyWatchFallbackPatch(next: AppSettings, patch: Partial<AppSettings>)
   }
 }
 
+/* -------------------------------------------------------- ops watchdog */
+
+export const OPS_WATCHDOG_INTERVAL_MIN_SECONDS = 60;
+export const OPS_WATCHDOG_INTERVAL_MAX_SECONDS = 3600;
+export const OPS_WATCHDOG_SETTLE_MIN_MINUTES = 10;
+export const OPS_WATCHDOG_SETTLE_MAX_MINUTES = 240;
+export const OPS_WATCHDOG_DAILY_LIMIT_MIN = 1;
+export const OPS_WATCHDOG_DAILY_LIMIT_MAX = 5;
+export const OPS_WATCHDOG_PROBE_URL_MAX_LENGTH = 2048;
+
+function watchdogInt(value: unknown, label: string, min: number, max: number): number {
+  const parsed = typeof value === 'number' ? value : Number(value);
+  if (!Number.isInteger(parsed)) throw errors.badRequest(`${label}必须是整数`);
+  if (parsed < min || parsed > max) {
+    throw errors.badRequest(`${label}必须在 ${min}–${max} 之间`);
+  }
+  return parsed;
+}
+
+function normalizeWatchdogProbeUrl(value: unknown): string {
+  // `null` 与空字符串同义：清除探测地址。
+  if (value === null || value === undefined) return '';
+  if (typeof value !== 'string') throw errors.badRequest('值守探测地址必须是字符串');
+  const trimmed = value.trim();
+  if (trimmed === '') return '';
+  if (trimmed.length > OPS_WATCHDOG_PROBE_URL_MAX_LENGTH) {
+    throw errors.badRequest(`值守探测地址长度不能超过 ${OPS_WATCHDOG_PROBE_URL_MAX_LENGTH}`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw errors.badRequest('值守探测地址格式不正确');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw errors.badRequest('值守探测地址只支持 http/https');
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw errors.badRequest('值守探测地址不能包含用户名或密码');
+  }
+  return trimmed;
+}
+
+/**
+ * 常驻值守设置（Slice 1）。校验放在服务层而不是只放路由，任何写入方
+ * （初始化、测试、未来 worker）都不能绕过范围检查：错误的 interval 会让
+ * tick 失控，错误的 daily limit 会让守护进程反复创建修复任务。
+ */
+function applyWatchdogPatch(next: AppSettings, patch: Partial<AppSettings>): void {
+  if (patch.opsWatchdogEnabled !== undefined) {
+    if (typeof patch.opsWatchdogEnabled !== 'boolean') {
+      throw errors.badRequest('自动值守开关必须是布尔值');
+    }
+    next.opsWatchdogEnabled = patch.opsWatchdogEnabled;
+  }
+  if (patch.opsWatchdogAutoFixEnabled !== undefined) {
+    if (typeof patch.opsWatchdogAutoFixEnabled !== 'boolean') {
+      throw errors.badRequest('自动修复开关必须是布尔值');
+    }
+    next.opsWatchdogAutoFixEnabled = patch.opsWatchdogAutoFixEnabled;
+  }
+  if (patch.opsWatchdogIntervalSeconds !== undefined) {
+    next.opsWatchdogIntervalSeconds = watchdogInt(
+      patch.opsWatchdogIntervalSeconds,
+      '值守间隔（秒）',
+      OPS_WATCHDOG_INTERVAL_MIN_SECONDS,
+      OPS_WATCHDOG_INTERVAL_MAX_SECONDS,
+    );
+  }
+  if (patch.opsWatchdogSettleMinutes !== undefined) {
+    next.opsWatchdogSettleMinutes = watchdogInt(
+      patch.opsWatchdogSettleMinutes,
+      '值守观察窗口（分钟）',
+      OPS_WATCHDOG_SETTLE_MIN_MINUTES,
+      OPS_WATCHDOG_SETTLE_MAX_MINUTES,
+    );
+  }
+  if (patch.opsWatchdogDailyJobLimit !== undefined) {
+    next.opsWatchdogDailyJobLimit = watchdogInt(
+      patch.opsWatchdogDailyJobLimit,
+      '值守每日修复任务上限',
+      OPS_WATCHDOG_DAILY_LIMIT_MIN,
+      OPS_WATCHDOG_DAILY_LIMIT_MAX,
+    );
+  }
+  if (patch.opsWatchdogProbeUrl !== undefined) {
+    next.opsWatchdogProbeUrl = normalizeWatchdogProbeUrl(patch.opsWatchdogProbeUrl);
+  }
+}
+
 export function defaultSettings(): AppSettings {
   const config = getConfig();
   return {
@@ -350,6 +457,12 @@ export function defaultSettings(): AppSettings {
     botQueryMaxPages: BOT_QUERY_MAX_PAGES_DEFAULT,
     qqWatchBotFallbackEnabled: true,
     qqBotFallbackQueueEnabled: true,
+    opsWatchdogEnabled: false,
+    opsWatchdogAutoFixEnabled: false,
+    opsWatchdogIntervalSeconds: 120,
+    opsWatchdogSettleMinutes: 30,
+    opsWatchdogDailyJobLimit: 2,
+    opsWatchdogProbeUrl: '',
   };
 }
 
@@ -461,6 +574,7 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
   }
   applyBotQueryPatch(next, patch);
   applyWatchFallbackPatch(next, patch);
+  applyWatchdogPatch(next, patch);
   const db = getDb();
   const stamp = nowIso();
   const upsert = db.prepare(
