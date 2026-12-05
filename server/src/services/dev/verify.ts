@@ -183,11 +183,11 @@ const MODULE_RULES: readonly ModuleRule[] = [
   },
   {
     // 值守自带检测/规则/状态机/自动建单四层；豁免清单必须覆盖它们的全部用例，
-    // 否则「改坏检测」能被更小的测试集合放行。路由用例 103 由 Slice 4 落地后补回。
+    // 否则「改坏检测」能被更小的测试集合放行。路由用例 103 覆盖 API 与网页契约。
     id: 'watchdog',
     pattern: /^server\/src\/services\/watchdog\//,
     level: 'M',
-    tests: ['100', '101', '102'],
+    tests: ['100', '101', '102', '103'],
     reason: '自动值守（检测/规则/状态机/自动修复）',
   },
   {
@@ -201,7 +201,7 @@ const MODULE_RULES: readonly ModuleRule[] = [
     id: 'watchdog-route',
     pattern: /^server\/src\/routes\/watchdog\.ts$/,
     level: 'M',
-    tests: ['00', '01'],
+    tests: ['103', '00', '01'],
     reason: '自动值守路由',
   },
   {

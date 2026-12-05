@@ -75,6 +75,11 @@ import type {
   TelegramDiagnostics,
   TelegramQr,
   TelegramStatusResponse,
+  WatchdogIncidentDetailResponse,
+  WatchdogIncidentDTO,
+  WatchdogIncidentEventDTO,
+  WatchdogIncidentListResponse,
+  WatchdogSummaryDTO,
 } from './types.ts';
 import {
   QQ_LLM_DEFAULT_BASE_URL,
@@ -1209,6 +1214,83 @@ async function getDevJobLogs(id: number): Promise<DevJobLogsResponse> {
 }
 
 /* ------------------------------------------------------------------ */
+/* ops watchdog (docs/implementation/ops-watchdog-plan.md §7)         */
+/* ------------------------------------------------------------------ */
+
+interface ListWatchdogIncidentsQuery {
+  status?: string;
+  kind?: string;
+  limit?: number;
+  offset?: number;
+}
+
+async function getWatchdogSummary(): Promise<WatchdogSummaryDTO> {
+  return request<WatchdogSummaryDTO>('GET', '/api/watchdog/summary');
+}
+
+async function listWatchdogIncidents(
+  query: ListWatchdogIncidentsQuery = {},
+): Promise<WatchdogIncidentListResponse> {
+  const data = await request<unknown>(
+    'GET',
+    `/api/watchdog/incidents${buildQuery({
+      status: query.status,
+      kind: query.kind,
+      limit: query.limit,
+      offset: query.offset,
+    })}`,
+  );
+  const record = asRecord(data);
+  const items = asArray(record.items) as WatchdogIncidentDTO[];
+  return { items, total: asNumber(record.total) ?? items.length };
+}
+
+async function getWatchdogIncident(id: number): Promise<WatchdogIncidentDetailResponse> {
+  const data = await request<unknown>('GET', `/api/watchdog/incidents/${id}`);
+  const record = asRecord(data);
+  if (!record.incident || typeof record.incident !== 'object') {
+    throw new ApiError(0, 'bad_response', '值守异常响应格式异常');
+  }
+  return {
+    incident: record.incident as WatchdogIncidentDTO,
+    events: asArray(record.events) as WatchdogIncidentEventDTO[],
+  };
+}
+
+async function scanWatchdog(): Promise<{ result: unknown; summary: WatchdogSummaryDTO }> {
+  const data = await request<unknown>('POST', '/api/watchdog/scan');
+  const record = asRecord(data);
+  if (!record.summary || typeof record.summary !== 'object') {
+    throw new ApiError(0, 'bad_response', '值守扫描响应格式异常');
+  }
+  return { result: record.result ?? null, summary: record.summary as WatchdogSummaryDTO };
+}
+
+async function muteWatchdogIncident(
+  id: number,
+  minutes: number,
+): Promise<{ incident: WatchdogIncidentDTO }> {
+  const data = await request<unknown>('POST', `/api/watchdog/incidents/${id}/mute`, { minutes });
+  const record = asRecord(data);
+  if (!record.incident || typeof record.incident !== 'object') {
+    throw new ApiError(0, 'bad_response', '静音值守异常的响应格式异常');
+  }
+  return { incident: record.incident as WatchdogIncidentDTO };
+}
+
+async function retryWatchdogFix(
+  id: number,
+): Promise<{ jobId: number; incident: WatchdogIncidentDTO }> {
+  const data = await request<unknown>('POST', `/api/watchdog/incidents/${id}/retry-fix`);
+  const record = asRecord(data);
+  const jobId = asNumber(record.jobId);
+  if (jobId === undefined || !record.incident || typeof record.incident !== 'object') {
+    throw new ApiError(0, 'bad_response', '重试值守修复的响应格式异常');
+  }
+  return { jobId, incident: record.incident as WatchdogIncidentDTO };
+}
+
+/* ------------------------------------------------------------------ */
 /* SSE                                                                */
 /* ------------------------------------------------------------------ */
 
@@ -1332,6 +1414,13 @@ export const api = {
   pauseDevJob,
   retryDevJob,
   cancelDevJob,
+  // ops watchdog
+  getWatchdogSummary,
+  listWatchdogIncidents,
+  getWatchdogIncident,
+  scanWatchdog,
+  muteWatchdogIncident,
+  retryWatchdogFix,
 } as const;
 
 export type { MediaFileDTO };

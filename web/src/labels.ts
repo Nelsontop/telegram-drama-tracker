@@ -95,6 +95,29 @@ export function devJobStatusMeta(value?: string | null): StatusMeta {
   return { label: meta.label, tone: asTone(meta.tone) };
 }
 
+/** Ops watchdog incidents (`WATCHDOG_INCIDENT_STATUSES`). */
+const WATCHDOG_STATUSES: Record<string, StatusMeta> = {
+  open: { label: '待处理', tone: 'orange' },
+  fix_queued: { label: '已排队', tone: 'blue' },
+  fixing: { label: '修复中', tone: 'blue' },
+  observing: { label: '观察中', tone: 'teal' },
+  resolved: { label: '已解决', tone: 'green' },
+  escalated: { label: '需人工', tone: 'red' },
+};
+
+export function watchdogStatusMeta(value?: string | null): StatusMeta {
+  return pick(WATCHDOG_STATUSES, value);
+}
+
+const WATCHDOG_SEVERITIES: Record<string, StatusMeta> = {
+  P0: { label: 'P0', tone: 'red' },
+  P1: { label: 'P1', tone: 'orange' },
+};
+
+export function watchdogSeverityMeta(value?: string | null): StatusMeta {
+  return pick(WATCHDOG_SEVERITIES, value, 'P1');
+}
+
 const BACKUP_STATES: Record<string, StatusMeta> = {
   completed: { label: '已完成', tone: 'green' },
   verified: { label: '已校验', tone: 'green' },

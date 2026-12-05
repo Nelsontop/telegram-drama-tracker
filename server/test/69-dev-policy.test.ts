@@ -382,18 +382,15 @@ test('verify：selectVerification 按 AGENTS §7.2 映射 S/M/L', () => {
   assert.equal(empty.level, 'L');
 });
 
-test('verify：watchdog 模块/worker/路由映射（路由用例 103 待 Slice 4 补回）', () => {
+test('verify：watchdog 模块/worker/路由映射（含路由用例 103）', () => {
   const module = selectVerification(['server/src/services/watchdog/tick.ts']);
   assert.equal(module.level, 'M');
-  for (const testFile of [
+  assert.deepEqual(module.testFiles, [
     'server/test/100-watchdog-rules.test.ts',
     'server/test/101-watchdog-store.test.ts',
     'server/test/102-watchdog-tick.test.ts',
-  ]) {
-    assert.ok(module.testFiles.includes(testFile), `missing ${testFile}`);
-  }
-  // 103 尚未落地：映射里不能指向不存在的测试文件。
-  assert.equal(module.testFiles.includes('server/test/103-watchdog-route.test.ts'), false);
+    'server/test/103-watchdog-route.test.ts',
+  ]);
 
   const worker = selectVerification(['server/src/workers/watchdog-worker.ts']);
   assert.equal(worker.level, 'M');
@@ -401,9 +398,11 @@ test('verify：watchdog 模块/worker/路由映射（路由用例 103 待 Slice 
 
   const route = selectVerification(['server/src/routes/watchdog.ts']);
   assert.equal(route.level, 'M');
-  assert.ok(route.testFiles.includes('server/test/00-smoke.test.ts'));
-  assert.ok(route.testFiles.includes('server/test/01-access.test.ts'));
-  assert.equal(route.testFiles.includes('server/test/103-watchdog-route.test.ts'), false);
+  assert.deepEqual(route.testFiles, [
+    'server/test/103-watchdog-route.test.ts',
+    'server/test/00-smoke.test.ts',
+    'server/test/01-access.test.ts',
+  ]);
 });
 
 test('verify：仅构建产物（或含文档）按前端 S 验收，不判无法收窄', () => {

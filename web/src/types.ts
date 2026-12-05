@@ -22,6 +22,9 @@ import type {
   WireQqReply,
   WireTask,
   WireTaskAttempt,
+  WireWatchdogIncident,
+  WireWatchdogIncidentEvent,
+  WireWatchdogSummary,
 } from '../../shared/wire.ts';
 
 /* ------------------------------------------------------------------ */
@@ -129,6 +132,14 @@ export interface AppSettings {
   qqDevHourlyPerGroup?: number;
   qqDevClarifyTimeoutMinutes?: number;
   qqDevMaxClarifyRounds?: number;
+  /** Ops watchdog settings (additive; older backends omit them, UI defaults apply). */
+  opsWatchdogEnabled?: boolean;
+  opsWatchdogAutoFixEnabled?: boolean;
+  opsWatchdogIntervalSeconds?: number;
+  opsWatchdogSettleMinutes?: number;
+  opsWatchdogDailyJobLimit?: number;
+  /** Empty = egress probe off; only http/https, no credentials. */
+  opsWatchdogProbeUrl?: string;
   storage?: {
     downloads?: StorageDiagnosis;
     media?: StorageDiagnosis;
@@ -160,6 +171,13 @@ export interface SettingsPatch {
   qqDevHourlyPerGroup?: number;
   qqDevClarifyTimeoutMinutes?: number;
   qqDevMaxClarifyRounds?: number;
+  /** Ops watchdog settings; ignored by older backends without the watchdog. */
+  opsWatchdogEnabled?: boolean;
+  opsWatchdogAutoFixEnabled?: boolean;
+  opsWatchdogIntervalSeconds?: number;
+  opsWatchdogSettleMinutes?: number;
+  opsWatchdogDailyJobLimit?: number;
+  opsWatchdogProbeUrl?: string;
 }
 
 export interface SystemAlertDTO {
@@ -958,6 +976,31 @@ export interface DevJobUpdatePayload {
   requestText?: string;
   brief?: DevBriefDTO | null;
   risk?: string | null;
+}
+
+/* ------------------------------------------------------------------ */
+/* §12 自动值守（ops watchdog）                                        */
+/* ------------------------------------------------------------------ */
+
+/** One incident; declared once in `shared/wire.ts`. */
+export type WatchdogIncidentDTO = WireWatchdogIncident;
+
+/** Timeline entry of one incident; declared once in `shared/wire.ts`. */
+export type WatchdogIncidentEventDTO = WireWatchdogIncidentEvent;
+
+/** `GET /api/watchdog/summary` payload; declared once in `shared/wire.ts`. */
+export type WatchdogSummaryDTO = WireWatchdogSummary;
+
+/** `GET /api/watchdog/incidents` payload. */
+export interface WatchdogIncidentListResponse {
+  items: WatchdogIncidentDTO[];
+  total: number;
+}
+
+/** `GET /api/watchdog/incidents/:id` payload. */
+export interface WatchdogIncidentDetailResponse {
+  incident: WatchdogIncidentDTO;
+  events: WatchdogIncidentEventDTO[];
 }
 
 /* ------------------------------------------------------------------ */

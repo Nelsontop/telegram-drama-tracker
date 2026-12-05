@@ -451,6 +451,86 @@ export interface WireQqCommand {
   updatedAt: string;
 }
 
+/* ------------------------------------------------------------------ */
+/* ops watchdog (docs/implementation/ops-watchdog-plan.md §7)         */
+/* ------------------------------------------------------------------ */
+
+/** Incident states as they appear on the wire (mirrors `WATCHDOG_INCIDENT_STATUSES`). */
+export const WIRE_WATCHDOG_INCIDENT_STATUSES = [
+  'open',
+  'fix_queued',
+  'fixing',
+  'observing',
+  'resolved',
+  'escalated',
+] as const;
+
+export type WireWatchdogIncidentStatus = (typeof WIRE_WATCHDOG_INCIDENT_STATUSES)[number];
+
+/** One `ops_incidents` row as `routes/watchdog.ts` `wireIncident` exposes it. */
+export interface WireWatchdogIncident {
+  id: number;
+  fingerprint: string;
+  dedupeGroup: string;
+  kind: string;
+  severity: 'P0' | 'P1';
+  title: string;
+  detail: string;
+  /** Store-side evidence; already sanitised before it was persisted. */
+  evidence: unknown;
+  status: WireWatchdogIncidentStatus;
+  autoFixable: boolean;
+  occurrences: number;
+  consecutiveSeen: number;
+  absentScans: number;
+  reopenCount: number;
+  devJobId: number | null;
+  fixAttempts: number;
+  lastFixAt: string | null;
+  settleUntil: string | null;
+  mutedUntil: string | null;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  resolvedAt: string | null;
+  resolution: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** One `ops_incident_events` row as the watchdog API exposes it. */
+export interface WireWatchdogIncidentEvent {
+  id: number;
+  incidentId: number;
+  kind: string;
+  message: string;
+  data: unknown;
+  createdAt: string;
+}
+
+/** `GET /api/watchdog/summary` — page header, counters and auto-fix budget. */
+export interface WireWatchdogSummary {
+  enabled: boolean;
+  autoFixEnabled: boolean;
+  /** `qqDevEnabled`: the dev worker's own execution gate. */
+  devEnabled: boolean;
+  intervalSeconds: number;
+  settleMinutes: number;
+  dailyJobLimit: number;
+  lastScanAt: string | null;
+  lastScanOk: boolean;
+  lastError: string | null;
+  counts: {
+    open: number;
+    fixQueued: number;
+    fixing: number;
+    observing: number;
+    escalated: number;
+    resolvedToday: number;
+  };
+  autoFix: { usedToday: number; dailyLimit: number; cooldownUntil: string | null };
+  probe: { configured: boolean; lastOk: boolean | null };
+}
+
 /** JSON keys of `mapRow` (`dev/jobs.ts`), in declaration order. */
 export const WIRE_DEV_JOB_KEYS = [
   'id',
