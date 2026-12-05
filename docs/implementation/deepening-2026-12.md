@@ -124,3 +124,113 @@ node --test server/test/{54-auto-switch-source,44-search-seed,40-*,38-*,36-*,05-
    删除动作并入后续切片。
 4. `test/14:1082` 的失败为预存在（pristine HEAD 复现，`workflow.ts:1594` catch 内 `recordEvent`
    在 DB 关闭后抛错）。不计入本片回归；另开修复切片（S9c）。
+
+## 5. 契约订正与后续切片
+
+### 订正
+1. `public/**` 冻结仅针对**未改前端**的切片；S8 / S6 / S7 明确修改 `web/src/**` 时，
+   必须运行 `npm run build:web` 并把 `public/` 产物一并提交（AGENTS.md §3.1）。
+2. S1 白名单漏列 `server/src/services/scan-run.ts`：§2 的 I4 必然要改那里，已按契约订正接受。
+3. S9a 的 caveat c3 接受：flusher 武装抛错时 `modules.workflow` 由「谎报 true」变为 `false`，
+   属订正；该错误路径无用例，记入 S9c。
+
+### 后续切片（本轮目标内）
+- **S1b · S1 接缝的测试固化**（S，测试 only）：① 把验收期那份 28 探针快照等价矩阵固化成
+  `test/85` 的一条用例（含那条不可达的 `merged_at` 脏状态，断言行为并注明不可达）；
+  ② 补「seg1 无活任务 + seg2 有活任务」的 fallback 停用语义用例（`test/40`）；
+  ③ 把 `queueing.requestUnitInto` / `missingUnits` 的 snapshot 复用补齐（若牵动源码则升为 S2b）。
+- **S9c · test/14:1082 预存在红**（S）：`workflow.ts:1595` catch 里 `recordEvent` 在 DB 关闭后抛错
+  → 未处理 rejection。修法是 catch 内不再依赖已关闭的 DB（或 `recordEvent` 自带守卫），
+  并把用例名「容忍缺失模块」改为真实语义。需要 `workflow.ts`，排在 S4 之后或之前独立做。
+- **S2b · 剩余订阅 fixture 迁移**（S，测试 only）：S2 只迁移 §7.2 受影响集合，
+  剩余 30+ 个测试文件的 `INSERT INTO subscriptions` 在 S2 落地后统一换构造器。
+
+### S8（状态词表）实现期决策 — 接受
+
+1. `awaiting_manual` **不进** `attention`：保持 HEAD 语义（`/api/home/summary.needsAttention` 6 值不变），
+   taxonomy 用 `TASK_TAB_OFF_ATTENTION` 显式登记「在失败/待人工标签里但不算 attention」的两个值及理由。
+   若产品口径要变，只改 taxonomy 一处。
+2. 中文文案随值表移入 `shared/taxonomy.ts`：接受。理由是穷举类型保护（缺一条 tsc 报错）+
+   token 在 web 侧彻底消失（V1 只剩 `candidates.verdict` 这个值集合，属另一词表）。
+3. `candidates.verdict`（`matched | needs_review | excluded`）作为第四组词表进 taxonomy，
+   排入 S8b（与下述副本收口同片）。
+4. 写域外的 5 处同词表副本（`watchdog/rules.ts:154`、`dev/jobs.ts:424`（实际生效的 delete 闸门）、
+   `watchdog/tick.ts:134-139`、`dev/notify.ts:23`、`archive.ts:44-46`）收口排入 S8b，`dev/jobs.ts` 优先。
+5. `WireQqCommand.state` 收窄到 `QqCommandState` 排入 S6（需要 `routes/qq.ts` 进写域 + 历史值兜底）。
+6. `scripts/dev-finalizer.mjs` 的 `TERMINAL_STATUSES` 由 `test/86` 三方对拍兜住，暂不收口。
+
+### S9b（服务层 pass-through）实现期决策 — 接受
+
+1. `coverage.ts` 删掉 4 个纯转发（`queryUnitSegmentMaps` / `queryUnitSegmentState` /
+   `isUnitArchived` / `queryDownloadableEpisodes`）与私有转发 `queryArchivedEpisodes` / `isUnitComplete`；
+   保留 `queryMultiSegmentUnits`、`queryArchivedEpisodeNumbers`（各 1 个生产调用方，且后者有排序逻辑）。
+2. `catalog.ts` 的私有 row 形状改 import 正典；`SourceRow` 因正典必填列不匹配改名 `SourceLookupRow`；
+   `DramaRow` / `EpisodeRow` 用 `&` 补 delta（正典缺 `aired_episodes`/`variety_format`/`media_file_id`）。
+   `SubscriptionRow` 未动（正典在 `scheduler.ts`，归编排层）。
+3. `replaceSubscriptionFallbackEpisodes` 生产调用方为 0（3 个测试当 fixture），加注释标记待 S2b，不删。
+
+### S3（scan 次序）实现期决策 — 接受
+
+1. **契约订正**：`coverage` 与「可下 unit 列表」依赖本拍 ingest/cross/sync 落库，无法在写前读，
+   因此成为 writer 的 order 步骤（`coverage`、`missing-units`），facts 只保留写前输入。
+   三层结构实际是「写前事实 / 决定值 / 脚本化 writer」，接受；若要纯 observe/apply 两段，
+   另开切片，不在本轮。
+2. **失败路径行为变化**：游标写从「读一页写一次」改为「journal + writer 统一落库」；失败时本拍
+   已读页不再推进，重试重读同样页（≤5 页），最终状态不变。接受（换取「写只有一处」）。
+3. 运行期次序守卫（`scan 次序漂移`）保留：写错时 fail-loud + 120s 重试，不静默。
+   实现期它真抓到过一次 `clear-allow-small-files` 的条件步骤漂移。
+4. 事件 `data` 逐字段快照无用例 → 计入 S3b（与 S1b 合并为「接缝合约测试」片）。
+
+### S4（QQ plan/execute）实现期决策 — 接受
+
+1. `WatchExecuteDeps` 24 → 7（facts / bind / scan / writer / retryTask / botFallback / composeReply）；
+   只读事实收进 `WatchScanFacts` 一次快照；`ResolvedExecuteDeps` 删除。
+2. `decideWatchStep` 的 resume 八值梯子用「同一入口两次调用」表达（`retry:null` → `retry-task`，
+   `retry:{ok}` → `retried/retry_failed`）：接受，retry 的成功是写事实不是决定。
+3. `bot-fallback.ts` / `bot-fallback-queue.ts` 与 S5 的 error-mapping 改动混在同一文件：
+   提交时按「S5 先、S4 后」两片，并在 S5 commit 说明中标注同时带入 S4 的 `ambiguousHint` 文案 owner。
+4. subscribe 路径在 4K 判定前多一次 coverage 计算（纯读，单命令量级）：接受。
+
+### S5（adapter retry 维度）实现期决策 — 接受
+
+1. 新码：`bot_chat_busy`(after 15s) / `invalid_request`(never) / `invalid_cursor`(never)；
+   `unsupported` 收窄为「本环境不支持」；`stale_history` 的等待对齐头部守卫冷却（300s）。
+2. 唯一用户可见文案变化：来源扫描撞 bot 会话时 503 `unsupported` → `adapter_busy`（补丁 B 要求）。
+3. `download_tasks.error_code` 可能落 `bot_chat_busy`（web 原样渲染 token，无文案表；disposition 不变）：接受。
+4. 补丁 2（方言持久化）取代进程内 Map 作为唯一防线：新游标写 `mid:` / `off:` 前缀；
+   旧游标打「可疑态」，`非空游标 + 首页空且 end` → 判方言不符、清游标、从头部重扫。
+   进程内 `CursorDialectMismatchError` 降级为同进程换 adapter 的快路径。
+
+### S6（wire 契约）实现期决策 — 接受
+
+1. wire 扩到 15+ 形状与 11 条 key 列表（带 `XKeyGaps` 完整性守卫，漏字段 tsc 报错）；
+   `catalog.candidateDto` 成为唯一候选序列化函数；`routes/**` 的 `Record<string, unknown>` 归零。
+2. 详情响应去掉嵌套 `drama` 副本（契约未文档化该副本）；web `unwrapObject` 回退整包，无需改 api.ts。
+3. QQ status/config 的 web 类型**本轮不别名化**（api.ts 属 S7 写域，别名化会直接 tsc 红）；S7 落地后另开。
+4. `catalog.SubscriptionDTO` 保留唯一服务端收窄（`qualityPref: Quality|null`）：接受「key 单一、值域更窄」。
+5. `EpisodeDTO` 与 `WireTaskDetailEpisode` 的双形状统一会改 JSON 字段名 → 另开切片，需单独授权。
+6. 详情拍平导致 `test/20-aired-boundary` 3 条仍读 `body.drama` → 由 S6 补丁修断言（真回归，非跨片干扰）。
+
+### S7（HTTP transport seam）实现期决策 — 接受
+
+1. `shared/http-contract.ts` 是唯一事实源；三端 adapter（web fetch / inject / 进程外）共用 `callHttp`。
+2. `hasNoContent` 只认 204（205/304 回到 HEAD 语义）；读体失败不折成 `network_error`；
+   205/304 进 spec 表并有用例护网。
+3. `scripts/e2e-controlled.mjs` 可直接 `import` `.ts`（Node ≥24 strip-only），入口守卫用 `realpathSync`。
+4. `server/src/auth/http.ts` 的 `SESSION_COOKIE` 仍是第二处字面量，由 `test/127` 钉住相等；
+   若将来统一，另开切片。
+
+### S8b（词表副本）实现期决策 — 接受
+
+1. 5 处副本改派生；`archive` 的 outcome 语义在 taxonomy 显式命名 `TASK_ARCHIVE_OUTCOMES`（不硬套状态分组）。
+2. 守门用例的 `literalItems()` 原实现对 union 空转，补丁改为 `[,\s|]` 并两次负控制验证；
+   新增 `DEV_JOB_GROUPS` 成员合法性断言；删除死代码 `ESCALATE_DEV_STATUSES`。
+3. 已知边界写进用例注释：判据是「集合相等」→ 派生集与 spread 拼装不在扫描范围。
+4. 后续：`dev/types.ts` 的 `ABORTS` 作为第 6 份语义分组，排 S8c；`qq/progress.ts` 的 `Milestone` 随之。
+
+### S2b（订阅 fixture 迁移）实现期决策 — 接受
+
+1. 33 个文件 / 38 处 INSERT → `seedSubscription`；剩余 3 处为他人写域（113）与有意 oracle（121）。
+2. 新增 `test/128` 6 条值级断言（rule_version 门控 / 互换 / bot 行 / recordScanResult 边界 /
+   auto_switch 四态 / retire 清目标）。
+3. `ensureBotSubscription` 改写不重置 `rule_version` 的现状被钉住（产品口径如需「恒 1」另开）。
