@@ -327,7 +327,7 @@ export const OPS_WATCHDOG_INTERVAL_MAX_SECONDS = 3600;
 export const OPS_WATCHDOG_SETTLE_MIN_MINUTES = 10;
 export const OPS_WATCHDOG_SETTLE_MAX_MINUTES = 240;
 export const OPS_WATCHDOG_DAILY_LIMIT_MIN = 1;
-export const OPS_WATCHDOG_DAILY_LIMIT_MAX = 5;
+export const OPS_WATCHDOG_DAILY_LIMIT_MAX = Number.MAX_SAFE_INTEGER;
 export const OPS_WATCHDOG_PROBE_URL_MAX_LENGTH = 2048;
 
 function watchdogInt(value: unknown, label: string, min: number, max: number): number {
@@ -397,13 +397,17 @@ function applyWatchdogPatch(next: AppSettings, patch: Partial<AppSettings>): voi
       OPS_WATCHDOG_SETTLE_MAX_MINUTES,
     );
   }
+  // 每日修复任务上限不再封顶 5：只要求「≥1 的安全整数」。仍放在服务层校验，
+  // 任何写入方（初始化、测试、未来 worker）都不能绕过。
   if (patch.opsWatchdogDailyJobLimit !== undefined) {
-    next.opsWatchdogDailyJobLimit = watchdogInt(
-      patch.opsWatchdogDailyJobLimit,
-      '值守每日修复任务上限',
-      OPS_WATCHDOG_DAILY_LIMIT_MIN,
-      OPS_WATCHDOG_DAILY_LIMIT_MAX,
-    );
+    const value =
+      typeof patch.opsWatchdogDailyJobLimit === 'number'
+        ? patch.opsWatchdogDailyJobLimit
+        : Number(patch.opsWatchdogDailyJobLimit);
+    if (!Number.isSafeInteger(value) || value < 1) {
+      throw errors.badRequest('值守每日修复任务上限必须是 ≥1 的整数');
+    }
+    next.opsWatchdogDailyJobLimit = value;
   }
   if (patch.opsWatchdogProbeUrl !== undefined) {
     next.opsWatchdogProbeUrl = normalizeWatchdogProbeUrl(patch.opsWatchdogProbeUrl);

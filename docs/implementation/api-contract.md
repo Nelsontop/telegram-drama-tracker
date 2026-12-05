@@ -852,7 +852,7 @@ Finalizer 加固（`scripts/dev-finalizer.mjs`）：
 
 `opsWatchdogEnabled`（默认 false）、`opsWatchdogAutoFixEnabled`（false）、
 `opsWatchdogIntervalSeconds`（120，60–3600）、`opsWatchdogSettleMinutes`（30，10–240）、
-`opsWatchdogDailyJobLimit`（2，1–5）、`opsWatchdogProbeUrl`（空=关闭；仅 http/https、无凭据）。
+`opsWatchdogDailyJobLimit`（2，≥1；防御性上限 Number.MAX_SAFE_INTEGER）、`opsWatchdogProbeUrl`（空=关闭；仅 http/https、无凭据）。
 
 ### 路由（管理员会话 + `x-dsh-client`）
 

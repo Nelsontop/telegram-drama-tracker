@@ -5,6 +5,7 @@
  * Covers:
  *  - 未登录 401；无 `x-dsh-client` 的 POST 403；有标记但无会话 401；
  *  - `GET /api/watchdog/summary` 的开关/阈值/计数/冷却/探测形状；
+ *  - `PUT /api/settings`：`opsWatchdogDailyJobLimit` 不再封顶 5（50 可写、0/1.5/-1 400）；
  *  - 用 `upsertFinding` 造 3 条不同状态异常：分页、status/kind 过滤、total、404；
  *  - `POST .../mute`：写 `muted_until` 且不改状态；非法 minutes 400；默认 360 分钟；
  *  - `POST .../retry-fix`：escalated → 200 + 一条 `group_openid='watchdog'` 任务；
@@ -20,7 +21,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { get, run } from '../src/db/index.ts';
 import type { AlertInput } from '../src/services/alerts.ts';
-import { updateSettings } from '../src/services/settings.ts';
+import { getSettings, updateSettings } from '../src/services/settings.ts';
 import type { StorageDiagnosis, StorageKind } from '../src/services/settings.ts';
 import {
   getIncident,
@@ -259,6 +260,36 @@ test('103 summary 形状：开关、阈值、计数、冷却与探测状态', as
     // 从未扫描 → 「上次探测结果」未知，不能伪装成成功。
     assert.equal(after.probe.lastOk, null);
     assert.equal(after.lastScanAt, null);
+  });
+});
+
+test('103 设置：每日任务上限不再封顶 5（50 可写，0/1.5/-1 400）', async () => {
+  await withWatchdogApp(async (t) => {
+    // 默认 2；旧实现 max=5，写 50 会被路由层拒绝。
+    const raised = await t.client.put('/api/settings', { opsWatchdogDailyJobLimit: 50 });
+    assert.equal(raised.status, 200, JSON.stringify(raised.body));
+    assert.equal((raised.body as Record<string, unknown>).opsWatchdogDailyJobLimit, 50);
+    assert.equal(getSettings().opsWatchdogDailyJobLimit, 50);
+
+    // 回读：设置接口与值守摘要都必须是 50。
+    const settings = await t.client.get('/api/settings');
+    assert.equal((settings.body as Record<string, unknown>).opsWatchdogDailyJobLimit, 50);
+    const summary = await t.client.get('/api/watchdog/summary');
+    const summarized = summary.body as WireWatchdogSummary;
+    assert.equal(summarized.dailyJobLimit, 50);
+    assert.equal(summarized.autoFix.dailyLimit, 50);
+
+    for (const bad of [0, 1.5, -1]) {
+      const res = await t.client.put('/api/settings', { opsWatchdogDailyJobLimit: bad });
+      assert.equal(res.status, 400, `${bad}: ${JSON.stringify(res.body)}`);
+      assert.equal(getSettings().opsWatchdogDailyJobLimit, 50, `${bad} 不得写入`);
+    }
+
+    // 恢复默认，避免污染同文件后续用例。
+    const restored = await t.client.put('/api/settings', { opsWatchdogDailyJobLimit: 2 });
+    assert.equal(restored.status, 200, JSON.stringify(restored.body));
+    assert.equal((restored.body as Record<string, unknown>).opsWatchdogDailyJobLimit, 2);
+    assert.equal(getSettings().opsWatchdogDailyJobLimit, 2);
   });
 });
 

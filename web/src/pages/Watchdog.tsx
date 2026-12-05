@@ -267,8 +267,8 @@ function WatchdogSettingsCard({
       return;
     }
     const dailyJobLimit = parseNumber(form.dailyJobLimit);
-    if (!Number.isInteger(dailyJobLimit) || dailyJobLimit < 1 || dailyJobLimit > 5) {
-      setFormError('每日任务上限需为 1–5');
+    if (!Number.isInteger(dailyJobLimit) || dailyJobLimit < 1) {
+      setFormError('每日任务上限需为 ≥1 的整数');
       return;
     }
     const probeUrl = form.probeUrl.trim();
@@ -357,7 +357,7 @@ function WatchdogSettingsCard({
         </div>
 
         <div className="form-grid two">
-          <Field label="每日任务上限" hint="1–5">
+          <Field label="每日任务上限" hint="≥1">
             <TextInput
               inputMode="numeric"
               value={form.dailyJobLimit}

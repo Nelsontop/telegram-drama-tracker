@@ -69,7 +69,7 @@ CREATE INDEX IF NOT EXISTS idx_ops_incident_events ON ops_incident_events(incide
 | `opsWatchdogAutoFixEnabled` | false | boolean |
 | `opsWatchdogIntervalSeconds` | 120 | 60–3600 |
 | `opsWatchdogSettleMinutes` | 30 | 10–240 |
-| `opsWatchdogDailyJobLimit` | 2 | 1–5 |
+| `opsWatchdogDailyJobLimit` | 2 | ≥1（安全整数上限） |
 | `opsWatchdogProbeUrl` | '' | 空=关闭；仅 http/https；无凭据；≤2048 |
 
 其余阈值是 `services/watchdog/rules.ts` 导出常量，测试可覆盖。

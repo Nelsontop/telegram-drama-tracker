@@ -517,7 +517,7 @@ test('101 设置：非法 interval/URL/布尔被拒绝（服务层与 PUT 均为
     assertAppError(() => updateSettings({ opsWatchdogSettleMinutes: 9 }), 400, /观察窗口/);
     assertAppError(() => updateSettings({ opsWatchdogSettleMinutes: 241 }), 400, /观察窗口/);
     assertAppError(() => updateSettings({ opsWatchdogDailyJobLimit: 0 }), 400, /每日修复任务上限/);
-    assertAppError(() => updateSettings({ opsWatchdogDailyJobLimit: 6 }), 400, /每日修复任务上限/);
+    assertAppError(() => updateSettings({ opsWatchdogDailyJobLimit: 1.5 }), 400, /每日修复任务上限/);
     assertAppError(
       () => updateSettings({ opsWatchdogEnabled: 'yes' as unknown as boolean }),
       400,
