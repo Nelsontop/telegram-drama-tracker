@@ -1937,6 +1937,8 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
       } catch (error) {
         throw this.classify(error, 'download');
       }
+      // 页面重载补救最多发生一次；flag 只用于把终态 reason 标清楚。
+      let recycledForLookup = false;
       if (!start.ok && start.code === 'message_not_loaded' && request.peerKind !== 'bot') {
         // 目标 mid 不在已加载历史窗口：按消息链接强制加载一次再重试（等价于
         // 用户手动点开 `#@channel/mid`）。数字 peer / bot token 拼不出链接，
@@ -1986,6 +1988,35 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
               throw this.classify(error, 'download');
             }
           }
+          // 二级补救：大文件下载完成后 Web K 的消息解析器会失效（见
+          // recyclePageForMessageLookup 注释）。强制加载也拿不到消息体时把页面
+          // reload 一次，再重跑**一次**启动下载；绝不循环。数字 peer / bot
+          // token 拼不出链接，hash 为空时保持原有失败语义（不重载）。
+          if (!start.ok && start.code === 'message_not_loaded') {
+            await this.recyclePageForMessageLookup(page, '来源消息不可读');
+            recycledForLookup = true;
+            try {
+              recordEvent({
+                category: 'adapter',
+                refType: 'attachment',
+                refId: String(mid),
+                message: '目标消息在页面重载后重试解析',
+                data: { channelKey: request.channelKey, messageKey: request.messageKey },
+              });
+            } catch {
+              /* event audit is best effort */
+            }
+            try {
+              start = await this.withTimeout(
+                page.evaluate(startDownloadInPage, startArg),
+                30_000,
+                '启动浏览器下载超时',
+                'network',
+              );
+            } catch (error) {
+              throw this.classify(error, 'download');
+            }
+          }
         }
       }
       if (!start.ok) {
@@ -1994,7 +2025,12 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
         }
         if (start.code === 'message_not_loaded') {
           throw this.mapPageFailure(
-            { ...start, reason: `按消息链接强制加载后仍不可读：${start.reason}` },
+            {
+              ...start,
+              reason:
+                (recycledForLookup ? '页面重载后仍不可读：' : '') +
+                `按消息链接强制加载后仍不可读：${start.reason}`,
+            },
             { context: '启动附件下载' },
           );
         }
@@ -2150,6 +2186,50 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
         }
       }
     }
+  }
+
+  // ------------------------------------------------------- page recycle (lookup)
+
+  /**
+   * 大文件下载后 Web K 的消息解析会失效（getMessageByPeer 恒返回 undefined，
+   * getHistory 只回 mid；按 #@channel/mid 也拉不回），进程重启或页面重载后恢复。
+   * 这里把页面 reload 一次并等到 manager 就绪，让下一次解析重新从服务器拉数据。
+   */
+  private async recyclePageForMessageLookup(page: Page, context: string): Promise<void> {
+    if (page.isClosed()) {
+      throw new AdapterError('network', `${context}：页面已关闭，无法重载`);
+    }
+    try {
+      await page.reload({ waitUntil: 'domcontentloaded', timeout: 30_000 });
+    } catch (error) {
+      const message = String((error as Error)?.message ?? error);
+      throw new AdapterError('network', `${context}：页面重载失败（${truncate(message, 160)}）`);
+    }
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline) {
+      if (page.isClosed()) {
+        throw new AdapterError('network', `${context}：页面重载后已关闭`);
+      }
+      try {
+        const capabilities = await page.evaluate(readWebCapabilities);
+        if (capabilities.hasManagers) {
+          try {
+            recordEvent({
+              category: 'adapter',
+              severity: 'warning',
+              message: `${context}：页面已重载并恢复消息解析`,
+            });
+          } catch {
+            /* event audit is best effort */
+          }
+          return;
+        }
+      } catch {
+        /* 重载后导航期间的 evaluate 失败属正常，继续轮询 */
+      }
+      await sleep(500);
+    }
+    throw new AdapterError('network', `${context}：页面重载后管理器未就绪`);
   }
 
   // --------------------------------------------------------------------- probe
