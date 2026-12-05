@@ -159,9 +159,25 @@ export const TASK_UNSTARTED_STATES: readonly TaskState[] = TASK_IN_FLIGHT_STATES
 );
 
 /**
+ * The states one archive attempt may report back (`services/archive.ts`
+ * `ArchiveOutcome.kind`, consumed by `download.applyArchiveOutcome`). The verdict
+ * is written onto the task row, so every member is a task state; naming the
+ * subset here is what keeps the archiver from inventing a value the task machine
+ * would refuse. `cancelled` = the task was cancelled while archiving.
+ */
+export const TASK_ARCHIVE_OUTCOMES = [
+  'completed',
+  'waiting_storage',
+  'needs_review',
+  'retry_scheduled',
+  'cancelled',
+] as const;
+
+/**
  * Every task group under one name, so "what does the vocabulary group?" is one
  * table instead of a convention: `active`/`terminal` are membership questions,
- * the other four are the capability and attention answers.
+ * `archiveOutcome` is the writer-side subset, the rest are the capability and
+ * attention answers.
  */
 export const TASK_GROUPS = {
   active: TASK_ACTIVE_STATES,
@@ -170,6 +186,7 @@ export const TASK_GROUPS = {
   retryable: TASK_RETRYABLE_STATES,
   deletable: TASK_DELETABLE_STATES,
   attention: TASK_ATTENTION_STATES,
+  archiveOutcome: TASK_ARCHIVE_OUTCOMES,
 } as const;
 
 export type TaskGroup = keyof typeof TASK_GROUPS;
@@ -415,6 +432,21 @@ export const DEV_JOB_DELETE_BLOCKED_STATES = [
   'deploy_interrupted',
 ] as const;
 
+/**
+ * Terminal states that get their own owner notice (`dev/notify.ts`
+ * `DevTerminalNotice`, `devTerminalMessage`). Every other terminal state is
+ * reported as `failed` — that mapping stays in `dev/jobs.ts` (`NOTICE_BY_STATUS`);
+ * this group is only the set of notice kinds, so a new notice cannot appear
+ * without the copy living next to the vocabulary.
+ */
+export const DEV_JOB_NOTICE_STATES = [
+  'branch_ready',
+  'blocked',
+  'failed',
+  'paused',
+  'timed_out',
+] as const;
+
 const DEV_TERMINAL_LOOKUP: ReadonlySet<string> = new Set(DEV_JOB_TERMINAL_STATES);
 const DEV_DELETE_BLOCKED_LOOKUP: ReadonlySet<string> = new Set(DEV_JOB_DELETE_BLOCKED_STATES);
 
@@ -449,6 +481,7 @@ export const DEV_JOB_GROUPS = {
   active: DEV_JOB_ACTIVE_STATES,
   blocking: DEV_JOB_BLOCKING_STATES,
   deleteBlocked: DEV_JOB_DELETE_BLOCKED_STATES,
+  notice: DEV_JOB_NOTICE_STATES,
 } as const;
 
 export type DevJobGroup = keyof typeof DEV_JOB_GROUPS;

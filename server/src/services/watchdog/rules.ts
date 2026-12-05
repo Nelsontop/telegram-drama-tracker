@@ -14,6 +14,7 @@
  */
 
 import { all, get } from '../../db/index.ts';
+import { TASK_ACTIVE_STATES } from '../../../../shared/taxonomy.ts';
 import type { AppSettings, StorageDiagnosis } from '../settings.ts';
 import type { ProbeHealth } from './probe.ts';
 import type { WatchdogFinding, WatchdogSeverity } from './types.ts';
@@ -150,8 +151,12 @@ export const EXPECTED_BY_KIND: Record<string, string> = {
 /** 未登记 kind 的兜底期望。 */
 export const FALLBACK_EXPECTED = '异常消失，且连续多个扫描周期不再出现';
 
-/** 活跃（可能卡住）的任务状态；顺序即 finding 输出顺序。 */
-const ACTIVE_TASK_STATES: readonly string[] = ['archiving', 'downloading', 'verifying'];
+/**
+ * 活跃（可能卡住）的任务状态 = `TASK_ACTIVE_STATES`（`shared/taxonomy.ts` 的单一
+ * 声明，S8b 前这里是第二份）。finding 的输出顺序不依赖它：`download.stalled:<state>`
+ * 的桶按 `groups.keys()` 排序后再渲染。
+ */
+const ACTIVE_TASK_STATES: readonly string[] = TASK_ACTIVE_STATES;
 
 /** P1 告警逾期条数下限（阈值表里没有单独字段，按计划固定 3）。 */
 const P1_OVERDUE_MIN = 3;

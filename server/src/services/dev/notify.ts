@@ -11,20 +11,19 @@
  * strips URLs/paths anyway); identify the job by its number.
  */
 
+import { DEV_JOB_NOTICE_STATES } from '../../../../shared/taxonomy.ts';
 import { enqueueFinalReply } from '../qq/final-reply.ts';
 import { sanitizeReplyText } from '../qq/commands.ts';
 import type { DevJob } from './types.ts';
 
 /**
- * Notice kinds. `blocked` exists so "kept the branch, needs a human" is not
- * reported to the owner as a plain failure.
+ * Notice kinds — the value list is `DEV_JOB_NOTICE_STATES` in `shared/taxonomy.ts`
+ * (the names are dev job states, so the union must not be spelled twice).
+ * `blocked` exists so "kept the branch, needs a human" is not reported to the
+ * owner as a plain failure; every other terminal state maps onto one of these
+ * five (`dev/jobs.ts` `NOTICE_BY_STATUS`).
  */
-export type DevTerminalNotice =
-  | 'branch_ready'
-  | 'blocked'
-  | 'failed'
-  | 'paused'
-  | 'timed_out';
+export type DevTerminalNotice = (typeof DEV_JOB_NOTICE_STATES)[number];
 
 export interface DevNotifyTarget {
   id: number;

@@ -15,6 +15,7 @@
  */
 
 import { recordEvent } from '../../events.ts';
+import { DEV_JOB_ACTIVE_STATES } from '../../../../shared/taxonomy.ts';
 import {
   enqueueAlert,
   sanitizeAlertText,
@@ -117,37 +118,14 @@ const ESCALATED_SELF_CLEAR_QUIET_MS = 60 * 60_000;
 /** 单轮最多处理的异常单数（防止异常单表异常增长时拖垮 tick）。 */
 const INCIDENT_SCAN_LIMIT = 500;
 
-/** 关联 dev 任务仍在该异常单名下推进（计划 §6 状态机左侧）。 */
-const ACTIVE_DEV_STATUSES: readonly string[] = [
-  'received',
-  'clarifying',
-  'queued',
-  'provisioning',
-  'running',
-  'testing',
-  'merging',
-  'restarting',
-  'verifying',
-  'pushing',
-  'rolling_back',
-  'interrupted',
-  'deploy_interrupted',
-];
-
-/** 停在半路、必须交人工的任务状态（计划 §6：不进入 observing）。 */
-const ESCALATE_DEV_STATUSES: readonly string[] = [
-  'branch_ready',
-  'push_failed',
-  'failed',
-  'blocked',
-  'timed_out',
-  'cancelled',
-  'superseded',
-  'deploy_failed',
-  'rolled_back',
-  'rollback_failed',
-  'paused',
-];
+/*
+ * 活跃 dev 状态由 `shared/taxonomy.ts` 派生（S8b）：本文件只回答「这个状态归谁」，
+ * 不再自带值表。`DEV_JOB_ACTIVE_STATES` = 计划 §6 状态机左侧（任务仍在该异常单名下
+ * 推进）；「不在 ACTIVE 里就保守升级」的兜底分支覆盖了原先那份 `ESCALATE_DEV_STATUSES`
+ * 死名单（S8b 补丁已删：它在本文件 0 引用，`succeeded` 在更早的 `fix_deployed` 分支
+ * 就 `continue` 了）。升级口径若真要枚举化，请在 taxonomy 里加分组。
+ */
+const ACTIVE_DEV_STATUSES: readonly string[] = DEV_JOB_ACTIVE_STATES;
 
 /** 未结案的状态集合（`resolved` 之外的全部）。 */
 const NON_TERMINAL_STATUSES: readonly WatchdogIncidentStatus[] = [

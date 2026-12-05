@@ -14,6 +14,7 @@ import {
   type DevNotifier,
   type DevTerminalNotice,
 } from './notify.ts';
+import { DEV_JOB_DELETE_BLOCKED_STATES, canDevJob } from '../../../../shared/taxonomy.ts';
 import {
   canTransitionDevJob,
   isDevJobStatus,
@@ -420,36 +421,26 @@ export function retryJob(jobId: number): DevJob {
   return fresh;
 }
 
-/** Statuses a web delete must never touch: a worker or finalizer still owns them. */
-const DELETE_BLOCKED_STATUSES: readonly DevJobStatus[] = [
-  'provisioning',
-  'running',
-  'testing',
-  'merging',
-  'restarting',
-  'verifying',
-  'pushing',
-  'rolling_back',
-  'push_failed',
-  'rollback_failed',
-  'deploy_interrupted',
-];
-
 /**
  * Delete a job that no worker owns. Queued/clarifying rows are allowed because
  * nothing has started; executing and unreconciled deploy rows are refused.
+ *
+ * The blocked set is `DEV_JOB_DELETE_BLOCKED_STATES` (a worker or the finalizer
+ * still owns those rows) — declared in `shared/taxonomy.ts`, not here: this is
+ * the gate that actually decides, so a local copy would silently overrule the
+ * vocabulary the web side and `test/86` read.
  */
 export function deleteJob(jobId: number): DevJob {
   const job = getJob(jobId);
   if (!job) throw errors.notFound('开发任务不存在');
-  if (DELETE_BLOCKED_STATUSES.includes(job.status)) {
+  if (!canDevJob(job.status, 'delete')) {
     throw errors.conflict('开发任务仍在执行或等待人工处理，不能删除', { status: job.status });
   }
-  const placeholders = DELETE_BLOCKED_STATUSES.map(() => '?').join(', ');
+  const placeholders = DEV_JOB_DELETE_BLOCKED_STATES.map(() => '?').join(', ');
   const result = run(
     `DELETE FROM dev_jobs WHERE id = ? AND status NOT IN (${placeholders})`,
     jobId,
-    ...DELETE_BLOCKED_STATUSES,
+    ...DEV_JOB_DELETE_BLOCKED_STATES,
   );
   if (result.changes !== 1) {
     const latest = getJob(jobId);

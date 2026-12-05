@@ -2,6 +2,7 @@ import { constants, createReadStream, createWriteStream } from 'node:fs';
 import { copyFile, link, mkdir, rmdir, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
+import { TASK_ARCHIVE_OUTCOMES } from '../../../shared/taxonomy.ts';
 import { all, get, run } from '../db/index.ts';
 import { recordEvent } from '../events.ts';
 import { nowIso, newId, sha256File, safeUnlink } from '../lib/util.ts';
@@ -39,12 +40,13 @@ export interface ArchiveTaskInput {
   quality?: string | null;
 }
 
-export type ArchiveOutcomeKind =
-  | 'completed'
-  | 'waiting_storage'
-  | 'needs_review'
-  | 'retry_scheduled'
-  | 'cancelled';
+/**
+ * What one archive attempt reports back. These are the task states
+ * `download.applyArchiveOutcome` may write, so the list is
+ * `TASK_ARCHIVE_OUTCOMES` in `shared/taxonomy.ts` rather than a local union: the
+ * archiver must not be able to name a state the task machine refuses.
+ */
+export type ArchiveOutcomeKind = (typeof TASK_ARCHIVE_OUTCOMES)[number];
 
 export interface ArchiveOutcome {
   kind: ArchiveOutcomeKind;
