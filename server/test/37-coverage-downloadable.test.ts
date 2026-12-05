@@ -22,11 +22,8 @@ import {
   saveSubscription,
   type DramaDTO,
 } from '../src/services/catalog.ts';
-import {
-  computeCoverage,
-  queryDownloadableEpisodes,
-  type CoverageDTO,
-} from '../src/services/coverage.ts';
+import { usableEpisodeRefs } from '../src/services/candidates.ts';
+import { computeCoverage, type CoverageDTO } from '../src/services/coverage.ts';
 import { createTestApp, type TestApp } from '../src/testing/harness.ts';
 
 interface Scene {
@@ -120,6 +117,21 @@ async function createScene(): Promise<Scene> {
   };
 }
 
+/**
+ * Readable set of the drama's matched/confirmed candidates: exactly what
+ * `computeCoverage` takes as `downloadableEpisodes`. The candidate id and the
+ * date-unit part stay candidate-side facts, so only season/episode cross over.
+ */
+function downloadableEpisodeRefs(
+  dramaId: number,
+  season?: number | null,
+): { season: number; episode: number }[] {
+  return usableEpisodeRefs(dramaId, season === undefined ? {} : { season }).map((ref) => ({
+    season: ref.season,
+    episode: ref.episode,
+  }));
+}
+
 function episodeNumbers(items: CoverageDTO['downloadableMissing']): number[] {
   return items.map((item) => item.episode);
 }
@@ -131,7 +143,7 @@ test('coverage：8 集缺全部，仅 7/8 有候选 → 可补 2、未定位 6',
     scene.addCandidate({ subscriptionId, dramaId, episode: 7, verdict: 'matched', reviewState: 'auto' });
     scene.addCandidate({ subscriptionId, dramaId, episode: 8, verdict: 'matched', reviewState: 'auto' });
 
-    assert.deepEqual(queryDownloadableEpisodes(dramaId), [
+    assert.deepEqual(downloadableEpisodeRefs(dramaId), [
       { season: 1, episode: 7 },
       { season: 1, episode: 8 },
     ]);
@@ -173,7 +185,7 @@ test('coverage：needs_review 不算可补，review_state=confirmed 算', async 
     // Observed max = 8 keeps the aired boundary at the known total.
     scene.addCandidate({ subscriptionId, dramaId, episode: 8, verdict: 'matched', reviewState: 'auto' });
 
-    assert.deepEqual(episodeNumbers(queryDownloadableEpisodes(dramaId)), [6, 7, 8]);
+    assert.deepEqual(episodeNumbers(downloadableEpisodeRefs(dramaId)), [6, 7, 8]);
 
     const coverage = computeDramaCoverage(dramaId);
     assert.equal(coverage.missingTotal, 8);

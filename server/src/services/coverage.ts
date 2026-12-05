@@ -45,14 +45,11 @@ import {
 import {
   completeEpisodes,
   dateEpisodeKey,
-  isUnitCovered,
   multiSegmentUnits,
   segmentMaps,
   unitComplete,
   unitKey,
-  unitState,
   usableMediaSql,
-  type SegmentMaps,
 } from './units.ts';
 import type { WireCoverage } from '../../../shared/wire.ts';
 
@@ -183,9 +180,10 @@ export interface CoverageInput {
    */
   archivedEpisodes?: readonly number[];
   /**
-   * Season-scoped episodes that already have a matched/confirmed candidate (see
-   * `queryDownloadableEpisodes`). Intersected with `missing` to distinguish
-   * "可补" from "未定位"; omitted/empty means nothing is downloadable.
+   * Season-scoped episodes that already have a matched/confirmed candidate
+   * (`candidates.usableEpisodeRefs` is the owner of that readable set).
+   * Intersected with `missing` to distinguish "可补" from "未定位";
+   * omitted/empty means nothing is downloadable.
    */
   downloadableEpisodes?: readonly CoverageEpisodeRef[];
   /** Inputs for the aired-boundary rules (see `computeAiredBoundary`). */
@@ -331,21 +329,6 @@ export function queryCrossSourceMaxEpisode(dramaId: number): number {
   return queryCrossSourceEpisodeEvidence(dramaId).crossSourceMaxEpisode;
 }
 
-/**
- * Unique season/episode pairs of a drama that already have a usable candidate
- * (i.e. a download task could be built). Used to split `missing` into "可补"
- * (downloadable) and "未定位" (no candidate yet).
- */
-export function queryDownloadableEpisodes(
-  dramaId: number,
-  season?: number | null,
-): CoverageEpisodeRef[] {
-  return usableEpisodeRefs(dramaId, season === undefined ? {} : { season }).map((ref) => ({
-    season: ref.season,
-    episode: ref.episode,
-  }));
-}
-
 /** Lowest season number that already has episodes; 1 when the drama is empty. */
 export function primarySeason(dramaId: number, fallback = 1): number {
   const row = all<{ season: number | null }>(
@@ -368,59 +351,15 @@ export function primarySeason(dramaId: number, fallback = 1): number {
  *                    of a merge product;
  *   unit complete ⇔ expected ⊆ archived.
  *
- * The projection and its SQL live in `./units.ts`; the names below stay exported
- * because media-merge, reconcile, QQ and the tests read them from this module.
+ * The projection and its SQL live in `./units.ts`; the two names below stay
+ * exported because `reconcile` (multi-segment units) and the QQ completion card
+ * (archived episode numbers) still import them from this module. Moving those two
+ * callers onto `units.ts` itself removes the aliases (S9b follow-up).
  */
-
-/**
- * Bulk segment state for one drama (see `units.segmentMaps`). `expected` comes
- * from matched/confirmed candidates (all subscriptions of the drama);
- * `archived` from usable media rows; `merged` from merge products. Optional
- * `season`/`episode` narrow all three; `dateOnly` restricts them to date-named
- * variety units.
- */
-export function queryUnitSegmentMaps(input: {
-  dramaId: number;
-  season?: number | null;
-  episode?: number | null;
-  dateOnly?: boolean;
-}): SegmentMaps {
-  return segmentMaps(input);
-}
-
-/** `true` when every expected segment of the unit is covered by media/merge. */
-function isUnitComplete(maps: SegmentMaps, key: string): boolean {
-  return unitComplete(maps, key);
-}
-
-/** Aired/archived state of one episode/date unit (manual download support). */
-export interface UnitSegmentState {
-  expected: number[];
-  archived: number[];
-}
-
-export function queryUnitSegmentState(
-  dramaId: number,
-  season: number,
-  episode: number,
-): UnitSegmentState {
-  const state = unitState({ dramaId, season, episode });
-  return { expected: state.expected, archived: state.archived };
-}
-
-/** `true` when the unit is a complete 期 (every expected segment archived). */
-export function isUnitArchived(dramaId: number, season: number, episode: number): boolean {
-  return isUnitCovered({ dramaId, season, episode });
-}
 
 /** Unit keys (`${season}x${episode}`) with more than one expected segment. */
 export function queryMultiSegmentUnits(dramaId: number): Set<string> {
   return multiSegmentUnits(dramaId);
-}
-
-/** Episodes of `season` that are complete units (all expected segments usable). */
-function queryArchivedEpisodes(dramaId: number, season: number): Set<number> {
-  return completeEpisodes(dramaId, season);
 }
 
 /**
@@ -437,7 +376,7 @@ export function queryArchivedEpisodeNumbers(
   season?: number | null,
 ): number[] {
   const target = season ?? primarySeason(dramaId);
-  return [...queryArchivedEpisodes(dramaId, target)].sort((left, right) => left - right);
+  return [...completeEpisodes(dramaId, target)].sort((left, right) => left - right);
 }
 
 interface DramaStateRow {
@@ -766,8 +705,8 @@ function computeDateCoverage(dramaId: number): WireCoverage {
   ]);
   // Only a date unit whose every observed segment is archived counts as 已入库;
   // a partial 期 stays in `missing` (plan §5.1).
-  const segmentMaps = queryUnitSegmentMaps({ dramaId, dateOnly: true });
-  const archived = observed.filter((unit) => isUnitComplete(segmentMaps, unitKey(1, unit.episode)));
+  const maps = segmentMaps({ dramaId, dateOnly: true });
+  const archived = observed.filter((unit) => unitComplete(maps, unitKey(1, unit.episode)));
   const downloadableKeys = new Set(collectDateUnits(candidateDates).map((unit) => unit.episode));
   const archivedKeys = new Set(archived.map((unit) => unit.episode));
   const missing = observed.filter((unit) => !archivedKeys.has(unit.episode));
@@ -808,7 +747,7 @@ export function computeCoverage(input: CoverageInput): WireCoverage {
   const season = input.season ?? primarySeason(input.dramaId);
   const archived = input.archivedEpisodes
     ? new Set(input.archivedEpisodes.map((episode) => Math.trunc(episode)))
-    : queryArchivedEpisodes(input.dramaId, season);
+    : completeEpisodes(input.dramaId, season);
   const startEpisode = Math.max(1, Math.trunc(input.startEpisode ?? 1));
   const mediaType = input.mediaType ?? resolveDramaMediaType(input.dramaId);
 
@@ -989,7 +928,13 @@ export function coverageFor(dramaId: number, season?: number | null): CoverageDT
     startEpisode: subscription?.start_episode ?? null,
     season: season ?? null,
     mediaType,
-    downloadableEpisodes: queryDownloadableEpisodes(dramaId, season ?? null),
+    // Readable set = matched/confirmed candidates, drama-wide by default
+    // (`season: null` = every season). Only season/episode reach the coverage
+    // accounting; the candidate id and the date-unit part stay candidate-side.
+    downloadableEpisodes: usableEpisodeRefs(dramaId, { season: season ?? null }).map((ref) => ({
+      season: ref.season,
+      episode: ref.episode,
+    })),
     airedBoundary: boundary.boundary.boundary,
     airedBoundarySource: boundary.boundary.source,
     observedMaxEpisode: boundary.observedMaxEpisode,

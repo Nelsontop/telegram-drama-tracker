@@ -31,16 +31,27 @@ import {
   usableCandidates,
   usableEpisodeRefs,
 } from '../src/services/candidates.ts';
-import {
-  computeCoverage,
-  queryDownloadableEpisodes,
-  queryObservedMaxEpisode,
-} from '../src/services/coverage.ts';
+import { computeCoverage, queryObservedMaxEpisode } from '../src/services/coverage.ts';
 import { listSizeBlockedResources } from '../src/services/size-blocked.ts';
 import { updateSettings } from '../src/services/settings.ts';
 import { createTestApp } from '../src/testing/harness.ts';
 
 /* ---------------------------------------------------------------- fixtures */
+
+/**
+ * Readable set of the drama's matched/confirmed candidates: exactly what
+ * `computeCoverage` takes as `downloadableEpisodes`. The candidate id and the
+ * date-unit part stay candidate-side facts, so only season/episode cross over.
+ */
+function downloadableEpisodeRefs(
+  dramaId: number,
+  season?: number | null,
+): { season: number; episode: number }[] {
+  return usableEpisodeRefs(dramaId, season === undefined ? {} : { season }).map((ref) => ({
+    season: ref.season,
+    episode: ref.episode,
+  }));
+}
 
 const DAY = '2026-11-05';
 /** `2026-11-05 上` — the synthetic date key of the unit (`units.dateEpisodeKey`). */
@@ -375,7 +386,7 @@ test('90: coverage — 可补与观测最大集沿用同一闸门（改写前后
     scene.addCandidate({ episode: 4, verdict: 'excluded' }); // size floor
     scene.addCandidate({ episode: 5, verdict: 'rejected', reviewState: 'rejected' });
 
-    assert.deepEqual(queryDownloadableEpisodes(scene.dramaId), [
+    assert.deepEqual(downloadableEpisodeRefs(scene.dramaId), [
       { season: 1, episode: 1 },
       { season: 1, episode: 2 },
     ]);
@@ -388,7 +399,7 @@ test('90: coverage — 可补与观测最大集沿用同一闸门（改写前后
       // The caller derives the boundary (manual `aired_episodes` = 8 here).
       airedBoundary: 8,
       airedBoundarySource: 'manual',
-      downloadableEpisodes: queryDownloadableEpisodes(scene.dramaId),
+      downloadableEpisodes: downloadableEpisodeRefs(scene.dramaId),
     });
     assert.equal(coverage.missingTotal, 8);
     assert.equal(coverage.downloadableMissingCount, 2);

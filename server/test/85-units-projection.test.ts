@@ -19,12 +19,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { getDb } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
-import {
-  computeCoverage,
-  isUnitArchived,
-  queryArchivedEpisodeNumbers,
-  queryUnitSegmentState,
-} from '../src/services/coverage.ts';
+import { computeCoverage } from '../src/services/coverage.ts';
 import { ensureEpisode, type CandidateRow, type DramaRow } from '../src/services/download.ts';
 import type { MatchDecision } from '../src/services/matcher.ts';
 import { missingUnits } from '../src/services/queueing.ts';
@@ -734,41 +729,13 @@ test('85: expected 的订阅维度——订阅只看自己的候选，coverage �
 
     scene.addMedia({ episode: 1, segment: 1 });
     scene.addMedia({ episode: 1, segment: 2 });
-    assert.equal(isUnitArchived(scene.dramaId, 1, 1), false, 'seg3 (fallback) still missing');
-    scene.addMedia({ episode: 1, segment: 3 });
-    assert.equal(isUnitArchived(scene.dramaId, 1, 1), true);
-  } finally {
-    await scene.close();
-  }
-});
-
-/* ------------------------------------------------------------- delegations */
-
-test('85: 委派壳与投影同源（queryUnitSegmentState / isUnitArchived / unitState）', async () => {
-  const scene = await createScene({ mediaType: 'variety', totalEpisodes: 2, airedEpisodes: 2 });
-  try {
-    for (const segment of [1, 2]) {
-      scene.addCandidate({ episode: 1, segment });
-    }
-    scene.addCandidate({ episode: 2, segment: 1 });
-    scene.addMedia({ episode: 1, segment: 1 });
-    scene.addMedia({ episode: 2, segment: 1 });
-
-    const state = unitState({ dramaId: scene.dramaId, season: 1, episode: 1 });
-    assert.deepEqual(queryUnitSegmentState(scene.dramaId, 1, 1), {
-      expected: state.expected,
-      archived: state.archived,
-    });
-    assert.deepEqual(
-      unitState({ subscriptionId: scene.subscriptionId, dramaId: scene.dramaId, season: 1, episode: 1 }),
-      state,
-    );
     assert.equal(
-      isUnitArchived(scene.dramaId, 1, 1),
       isUnitCovered({ dramaId: scene.dramaId, season: 1, episode: 1 }),
+      false,
+      'seg3 (fallback) still missing',
     );
-    assert.deepEqual(queryArchivedEpisodeNumbers(scene.dramaId), [2]);
-    assert.deepEqual([...completeEpisodes(scene.dramaId, 1)].sort((left, right) => left - right), [2]);
+    scene.addMedia({ episode: 1, segment: 3 });
+    assert.equal(isUnitCovered({ dramaId: scene.dramaId, season: 1, episode: 1 }), true);
   } finally {
     await scene.close();
   }

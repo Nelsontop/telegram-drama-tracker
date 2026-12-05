@@ -34,6 +34,11 @@ import {
   type CoverageDTO,
 } from './coverage.ts';
 import { cursorState, resetForSourceChange } from './scan-plan.ts';
+import type {
+  CandidateRow,
+  DramaRow as CanonicalDramaRow,
+  EpisodeRow as CanonicalEpisodeRow,
+} from './download.ts';
 import { savePrimarySubscription } from './subscriptions.ts';
 import { mediaMetaOf, type MediaMeta } from './resolution.ts';
 import { unitKey } from './units.ts';
@@ -50,24 +55,32 @@ const MAX_PREVIEW_PAGES = 50;
 const DEFAULT_PAGE_LIMIT = 20;
 
 /* ------------------------------------------------------------------ rows */
+/*
+ * Row shapes are owned by the reader that first learned about the columns
+ * (`download.ts`). Two of them are used here as canonical type + the extra
+ * columns this module's own `SELECT` list adds:
+ *
+ *  - `DramaRowWithAiring`: every drama read below is `SELECT *`, so `aired_episodes`
+ *    (task-21) and `variety_format` (migration 025) are always present even
+ *    though the canonical row does not declare them yet;
+ *  - `EpisodeRowWithMedia`: both episode reads are `e.*` plus the correlated
+ *    `media_file_id` sub-select that the DTO needs.
+ *
+ * `SubscriptionRow` is still declared locally: its canonical shape lives in
+ * `services/scheduler.ts` (orchestration) and must move to the subscription
+ * owner before this copy can go (S9b follow-up).
+ */
 
-interface DramaRow {
-  id: number;
-  title: string;
-  year: number | null;
-  total_episodes: number | null;
-  /** Manually known aired episodes (task-21); NULL = derive from observations. */
+/** Canonical `dramas` row + the two columns this module's `SELECT *` also reads. */
+type DramaRowWithAiring = CanonicalDramaRow & {
   aired_episodes: number | null;
-  status: string;
-  poster_url: string | null;
-  notes: string | null;
-  /** tv | movie | unknown (schema 007); read-only here, used for progress totals. */
-  media_type?: string | null;
-  /** 'episode' | 'date' | NULL (migration 025); decides 集 vs 期 wording. */
-  variety_format?: string | null;
-  created_at: string;
-  updated_at: string;
-}
+  variety_format: string | null;
+};
+
+/** Canonical `episodes` row + the `media_file_id` the detail DTO needs. */
+type EpisodeRowWithMedia = CanonicalEpisodeRow & {
+  media_file_id: number | null;
+};
 
 interface SubscriptionRow {
   id: number;
@@ -96,59 +109,15 @@ interface SubscriptionRow {
   updated_at: string;
 }
 
-interface SourceRow {
+/**
+ * The three `sources` columns the two lookups in this module select (id /
+ * channel key / title). `download.SourceRow` is the full row; these queries do
+ * not read it, so naming the narrow shape here keeps the type honest.
+ */
+interface SourceLookupRow {
   id: number;
   channel_key: string;
   title: string;
-}
-
-interface CandidateRow {
-  id: number;
-  subscription_id: number;
-  source_id: number;
-  drama_id: number;
-  message_key: string;
-  message_link: string | null;
-  raw_text: string;
-  /** `parsed_json` snapshot, now one column per field (migration 018). */
-  parsed_season: number | null;
-  parsed_episode: number | null;
-  parsed_range_from: number | null;
-  parsed_range_to: number | null;
-  parsed_quality: string | null;
-  parsed_collection: number;
-  quality: string | null;
-  size_bytes: number | null;
-  attachment_key: string;
-  attachment_name: string | null;
-  verdict: string;
-  reason: string;
-  review_state: string;
-  season_number: number | null;
-  episode_number: number | null;
-  /** `YYYY-MM-DD` for date-named variety units (migration 025). */
-  air_date: string | null;
-  /** 上/下 part of a date unit (`1`/`2`); `null` = whole 期. */
-  part: number | null;
-  /** 1..N split-期 segment (migration 027); `null` = not a segment / non-variety. */
-  segment_index?: number | null;
-  /** Segment group key shared by seg1/seg2/seg3 of the same 期 upload. */
-  segment_base?: string | null;
-  first_seen_at: string;
-  updated_at: string;
-}
-
-interface EpisodeRow {
-  id: number;
-  drama_id: number;
-  season_number: number;
-  episode_number: number;
-  title: string | null;
-  /** `YYYY-MM-DD` for date-named variety units (migration 025). */
-  air_date: string | null;
-  /** 上/下 part of a date unit (`1`/`2`); `null` = whole 期. */
-  part: number | null;
-  media_file_id?: number | null;
 }
 
 /* ------------------------------------------------------------------ DTOs */
@@ -543,7 +512,14 @@ export function subscriptionFallbackEpisodes(subscriptionId: number): EpisodeRef
   ).map((row) => ({ season: Number(row.season), episode: Number(row.episode) }));
 }
 
-/** Replaces fallback targets. */
+/**
+ * Replaces fallback targets.
+ *
+ * Production has no caller (the writer path goes through `./subscriptions.ts`);
+ * it survives only as the fixture API that 3 test files use to seed fallback
+ * rows. Keeping it is cheaper than rewriting those fixtures, so the cleanup is
+ * parked in S2b together with the remaining subscription fixtures.
+ */
 export function replaceSubscriptionFallbackEpisodes(
   subscriptionId: number,
   episodes: readonly EpisodeRef[],
@@ -596,7 +572,7 @@ export function candidateParsed(row: CandidateParsedColumns): ParsedInfo {
 }
 
 function toDramaDto(
-  row: DramaRow,
+  row: DramaRowWithAiring,
   aliases: string[],
   progress: DramaProgressDTO | null = null,
 ): WireDrama {
@@ -691,7 +667,7 @@ function toCandidateDto(row: CandidateRow): CandidateDTO {
   };
 }
 
-function toEpisodeDto(row: EpisodeRow): EpisodeDTO {
+function toEpisodeDto(row: EpisodeRowWithMedia): EpisodeDTO {
   const mediaFileId = row.media_file_id ?? null;
   return {
     id: row.id,
@@ -708,8 +684,8 @@ function toEpisodeDto(row: EpisodeRow): EpisodeDTO {
 
 /* --------------------------------------------------------------- dramas */
 
-function getDramaRow(id: number): DramaRow | undefined {
-  return get<DramaRow>('SELECT * FROM dramas WHERE id = ?', id);
+function getDramaRow(id: number): DramaRowWithAiring | undefined {
+  return get<DramaRowWithAiring>('SELECT * FROM dramas WHERE id = ?', id);
 }
 
 export function getDramaOrThrow(id: number): DramaDTO {
@@ -756,7 +732,7 @@ export interface DramaListFilter {
  * Total for the card progress bar: the configured episode count, or 1 for a
  * single-resource movie without one. NULL means "unknown" (no denominator).
  */
-function resolveProgressTotal(row: DramaRow): number | null {
+function resolveProgressTotal(row: DramaRowWithAiring): number | null {
   if (typeof row.total_episodes === 'number' && row.total_episodes > 0) return row.total_episodes;
   if (row.media_type === 'movie') return 1;
   return null;
@@ -814,7 +790,7 @@ export function listDramas(filter: DramaListFilter = {}): DramaDTO[] {
     params.push(`%${filter.q}%`, `%${filter.q}%`);
   }
   const where = clauses.length > 0 ? ` WHERE ${clauses.join(' AND ')}` : '';
-  const rows = all<DramaRow>(
+  const rows = all<DramaRowWithAiring>(
     `SELECT * FROM dramas${where} ORDER BY updated_at DESC, id DESC`,
     ...params,
   );
@@ -1105,7 +1081,7 @@ export function getSubscriptionForDrama(dramaId: number): SubscriptionDTO | null
 export function saveSubscription(dramaId: number, input: SubscriptionInput): SubscriptionDTO {
   const drama = getDramaRow(dramaId);
   if (!drama) throw errors.notFound('剧集不存在');
-  const source = get<SourceRow>('SELECT id, channel_key, title FROM sources WHERE id = ?', input.sourceId);
+  const source = get<SourceLookupRow>('SELECT id, channel_key, title FROM sources WHERE id = ?', input.sourceId);
   if (!source) throw errors.unprocessable('来源不存在，请先在来源页面添加并授权该频道');
 
   const existing = getSubscriptionRowByDrama(dramaId);
@@ -1297,7 +1273,7 @@ export async function previewCandidates(
   if (!drama) throw errors.notFound('剧集不存在');
   const subscription = getSubscriptionRowByDrama(dramaId);
   if (!subscription) throw errors.conflict('该剧尚未保存订阅规则，请先保存规则再预览');
-  const source = get<SourceRow>(
+  const source = get<SourceLookupRow>(
     'SELECT id, channel_key, title FROM sources WHERE id = ?',
     subscription.source_id,
   );
@@ -1459,8 +1435,8 @@ export function ensureEpisode(
   return Number(row.id);
 }
 
-function getEpisodeRow(id: number): EpisodeRow {
-  const row = get<EpisodeRow>(
+function getEpisodeRow(id: number): EpisodeRowWithMedia {
+  const row = get<EpisodeRowWithMedia>(
     `SELECT e.*, (
        SELECT m.id FROM media_files m WHERE m.episode_id = e.id ORDER BY m.id ASC LIMIT 1
      ) AS media_file_id
@@ -1598,7 +1574,7 @@ export function rejectCandidate(candidateId: number, reason: string | null): Can
 
 export function listEpisodes(dramaId: number): EpisodeDTO[] {
   getDramaOrThrow(dramaId);
-  const rows = all<EpisodeRow>(
+  const rows = all<EpisodeRowWithMedia>(
     `SELECT e.*, (
        SELECT m.id FROM media_files m WHERE m.episode_id = e.id ORDER BY m.id ASC LIMIT 1
      ) AS media_file_id
@@ -1677,7 +1653,7 @@ function crossSourceHintSuffix(coverage: CoverageDTO): string {
   return `（其它来源已到第 ${coverage.crossObservedMaxEpisode} 集）`;
 }
 
-function buildCoverageHint(drama: DramaRow, coverage: CoverageDTO): CoverageHint {
+function buildCoverageHint(drama: DramaRowWithAiring, coverage: CoverageDTO): CoverageHint {
   const boundaryFields = {
     knownAiredEpisode: coverage.knownAiredEpisode,
     airedBoundarySource: coverage.airedBoundarySource,

@@ -6,7 +6,7 @@
  * assembly paths. These tests pin the new contract:
  *
  *  - `coverageFor` returns a DTO field-by-field identical to the old assembly
- *    (`computeCoverage` fed by `deriveAiredBoundary` + `queryDownloadableEpisodes`)
+ *    (`computeCoverage` fed by `deriveAiredBoundary` + `usableEpisodeRefs`)
  *    for tv / variety-date / movie;
  *  - the aired boundary keeps all sources (manual / observed / cross_observed /
  *    auto_completed / completed);
@@ -23,6 +23,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { get, run } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
+import { usableEpisodeRefs } from '../src/services/candidates.ts';
 import { createDrama, saveSubscription } from '../src/services/catalog.ts';
 import {
   computeCoverage,
@@ -30,7 +31,6 @@ import {
   dateEpisodeKey,
   deriveAiredBoundary,
   formatAirDateLabel,
-  queryDownloadableEpisodes,
   queryObservedMaxEpisode,
   resolveDramaVarietyFormat,
   type CoverageDTO,
@@ -210,6 +210,21 @@ function addOtherSourceSubscription(dramaId: number, label: string): { sourceId:
 }
 
 /**
+ * Readable set of the drama's matched/confirmed candidates: exactly what
+ * `computeCoverage` takes as `downloadableEpisodes`. The candidate id and the
+ * date-unit part stay candidate-side facts, so only season/episode cross over.
+ */
+function downloadableEpisodeRefs(
+  dramaId: number,
+  season?: number | null,
+): { season: number; episode: number }[] {
+  return usableEpisodeRefs(dramaId, season === undefined ? {} : { season }).map((ref) => ({
+    season: ref.season,
+    episode: ref.episode,
+  }));
+}
+
+/**
  * The pre-S6 assembly, verbatim: what `catalog.computeDramaCoverage`,
  * `catalog.getDramaDetail` and `catalog.recomputeCoverage` used to pass.
  */
@@ -229,7 +244,7 @@ function legacyCoverage(dramaId: number, season?: number | null): CoverageDTO {
     totalEpisodes: drama?.total_episodes ?? null,
     startEpisode: subscription?.start_episode ?? null,
     season: season ?? null,
-    downloadableEpisodes: queryDownloadableEpisodes(dramaId, season ?? null),
+    downloadableEpisodes: downloadableEpisodeRefs(dramaId, season ?? null),
     airedBoundary: boundary.boundary.boundary,
     airedBoundarySource: boundary.boundary.source,
     observedMaxEpisode: boundary.observedMaxEpisode,

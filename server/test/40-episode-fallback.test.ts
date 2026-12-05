@@ -36,7 +36,7 @@ import {
   subscriptionKeywords,
   subscriptionMissing,
 } from '../src/services/catalog.ts';
-import { queryDownloadableEpisodes } from '../src/services/coverage.ts';
+import { usableEpisodeRefs } from '../src/services/candidates.ts';
 import { ensureEpisode, type DramaRow } from '../src/services/download.ts';
 import { missingUnits } from '../src/services/queueing.ts';
 import {
@@ -388,6 +388,21 @@ function insertTask(input: {
 }
 
 /* ------------------------------------------------ creation / download */
+
+/**
+ * Readable set of the drama's matched/confirmed candidates: exactly what
+ * `computeCoverage` takes as `downloadableEpisodes`. The candidate id and the
+ * date-unit part stay candidate-side facts, so only season/episode cross over.
+ */
+function downloadableEpisodeRefs(
+  dramaId: number,
+  season?: number | null,
+): { season: number; episode: number }[] {
+  return usableEpisodeRefs(dramaId, season === undefined ? {} : { season }).map((ref) => ({
+    season: ref.season,
+    episode: ref.episode,
+  }));
+}
 
 test('补源: 主任务退休 → 为其他源创建 fallback 订阅，主订阅不变', async () => {
   const scene = await createScene({
@@ -891,7 +906,7 @@ test('补源: 主订阅查找仍返回 primary；备用候选计入可补；只�
         messageKey: `f-${episode}`,
       });
     }
-    const downloadable = queryDownloadableEpisodes(dramaId).map((item) => item.episode);
+    const downloadable = downloadableEpisodeRefs(dramaId).map((item) => item.episode);
     assert.deepEqual(downloadable, [1, 2, 3], 'fallback candidates count as downloadable');
 
     const subscription = row<SubscriptionRow>(
