@@ -228,3 +228,31 @@ v2rayA 启动时会装 `ip rule add fwmark 0x40/0xc0 table 100`（从它的二�
 
 实测：打标后 `xray -test` 通过、服务重启后 `127.0.0.1:20970 → 302 / 3.36s`；
 当前 `ip rule` 里没有 v2rayA 的规则（它没在跑），标记对无规则环境无副作用。
+
+## 12. 备用出口：v2rayA（保留，不自动切换）
+
+主出口是 `tg-proxy`（`20970` socks / `20971` http，节点由每日同步自动挑）。
+v2rayA 保留为**人工备用出口**，不参与自动切换：
+
+| 出口 | 端口 | 进程 | 节点来源 |
+| --- | --- | --- | --- |
+| 主 | `20970` / `20971` | `tg-proxy.service`（`~/.local/bin/xray`） | 订阅每日同步 + sticky |
+| 备 | `20170` / `20171` / `20172` | 容器 `v2raya`（面板 `http://<NAS>:2017`） | 面板里手工选 |
+
+2026-12-05 实测两条都通（各 `204`，约 2.5s），且当天两者连的是同一节点
+`jp11.dnscloudcloud.top:56702`——因为订阅里的 vless 全挂，v2rayA 也停在旧节点上。
+
+**把应用切到备用出口**（三行，可回滚）：
+
+```sh
+sed -i 's|^Environment=TELEGRAM_PROXY_SERVER=.*|Environment=TELEGRAM_PROXY_SERVER=socks5://127.0.0.1:20170|' \
+  ~/.config/systemd/user/drama-tracker.service
+systemctl --user daemon-reload && systemctl --user restart drama-tracker
+```
+
+切回主出口把 `20170` 换成 `20970` 即可。
+
+注意事项：
+- 两套各开连接，若共用同一套机场凭据，机场侧会算两份并发/流量；
+- v2rayA 的节点要在它自己的面板里选，`tg-proxy` 的节点由 `--once` 自动挑，两边互不影响；
+- v2rayA 若打开透明代理会插 `ip rule fwmark 0x40/0xc0 table 100`，主出口已带同样标记（见第 11 节），不会被打环。
