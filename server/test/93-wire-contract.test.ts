@@ -9,7 +9,10 @@ import {
   taskToDto,
 } from '../src/services/task-queue.ts';
 import { createTestApp } from '../src/testing/harness.ts';
-import { createDrama, type DramaDTO } from '../src/services/catalog.ts';
+import { createDrama, saveSubscription, type DramaDTO } from '../src/services/catalog.ts';
+import { ensureEpisode } from '../src/services/download.ts';
+import { listSizeBlockedResources, type SizeBlockedResource } from '../src/services/size-blocked.ts';
+import { updateSettings } from '../src/services/settings.ts';
 import { computeCoverage, type CoverageDTO } from '../src/services/coverage.ts';
 import { get, run } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
@@ -27,34 +30,70 @@ import {
   QQ_LLM_DEFAULT_TIMEOUT_MS,
 } from '../../shared/defaults.ts';
 import {
+  WIRE_CANDIDATE_KEYS,
   WIRE_COVERAGE_KEYS,
   WIRE_DEV_JOB_EVENT_KEYS,
   WIRE_DEV_JOB_KEYS,
   WIRE_DEV_JOB_QUESTION_KEYS,
   WIRE_DRAMA_KEYS,
+  WIRE_HOME_SUMMARY_KEYS,
+  WIRE_LIBRARY_EPISODE_KEYS,
+  WIRE_LIBRARY_GROUP_KEYS,
+  WIRE_MEDIA_FILE_KEYS,
   WIRE_QQ_COMMAND_KEYS,
-  WIRE_TASK_KEYS,
+  WIRE_QQ_CONFIG_KEYS,
+  WIRE_QQ_GROUP_KEYS,
+  WIRE_QQ_STATUS_KEYS,
+  WIRE_QQ_STATUS_PAYLOAD_KEYS,
+  WIRE_SIZE_BLOCKED_KEYS,
+  WIRE_SOURCE_KEYS,
+  WIRE_SUBSCRIPTION_KEYS,
   WIRE_TASK_ATTEMPT_KEYS,
+  WIRE_TASK_DETAIL_KEYS,
+  WIRE_TASK_ITEM_KEYS,
+  WIRE_TASK_KEYS,
+  WIRE_TASK_PAGE_KEYS,
 } from '../../shared/wire.ts';
 import type {
+  WireCandidate,
   WireCoverage,
   WireDevJob,
   WireDevJobEvent,
   WireDevJobQuestion,
   WireDrama,
+  WireHomeSummary,
+  WireLibraryEpisode,
+  WireLibraryGroup,
+  WireMediaFile,
   WireQqCommand,
+  WireSizeBlockedResource,
+  WireSource,
+  WireSubscription,
   WireTask,
   WireTaskAttempt,
+  WireTaskDetail,
+  WireTaskListItem,
+  WireTaskPage,
 } from '../../shared/wire.ts';
 import type {
+  CandidateDTO as WebCandidateDTO,
   CoverageDTO as WebCoverageDTO,
   DevJobDTO as WebDevJobDTO,
   DevJobEventDTO as WebDevJobEventDTO,
   DevJobQuestionDTO as WebDevJobQuestionDTO,
   DramaDTO as WebDramaDTO,
+  HomeSummary as WebHomeSummary,
+  LibraryEpisodeDTO as WebLibraryEpisodeDTO,
+  LibraryGroupDTO as WebLibraryGroupDTO,
+  MediaFileDTO as WebMediaFileDTO,
   QqCommandDTO as WebQqCommandDTO,
+  SizeBlockedResource as WebSizeBlockedResource,
+  SourceDTO as WebSourceDTO,
+  SubscriptionDTO as WebSubscriptionDTO,
   TaskAttemptDTO as WebTaskAttemptDTO,
   TaskDTO as WebTaskDTO,
+  TaskDetailDTO as WebTaskDetailDTO,
+  TaskPageDTO as WebTaskPageDTO,
 } from '../../web/src/types.ts';
 
 /**
@@ -355,5 +394,339 @@ test('wire contract: QQ LLM defaults are one shared binding', async () => {
       /\bconst\s+DEFAULT_(BASE_URL|MODEL|TIMEOUT_MS)\s*=/,
       `${file} must not re-declare an unnamed local copy of the QQ LLM defaults`,
     );
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* §4–§5 shapes: the same declaration on both sides                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Type-level equality: a field added/renamed on one side (or a key the other
+ * side does not declare) fails `tsc`, not just the runtime assertion below.
+ */
+type Equal<A, B> =
+  (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+type Assert<T extends true> = T;
+type Extends<A, B> = [A] extends [B] ? true : false;
+
+type _candidateKeys = Assert<Equal<keyof WebCandidateDTO, keyof WireCandidate>>;
+type _candidateAssigned = Assert<Extends<WireCandidate, WebCandidateDTO>>;
+type _subscriptionKeys = Assert<Equal<keyof WebSubscriptionDTO, keyof WireSubscription>>;
+type _subscriptionAssigned = Assert<Extends<WireSubscription, WebSubscriptionDTO>>;
+type _mediaFileKeys = Assert<Equal<keyof WebMediaFileDTO, keyof WireMediaFile>>;
+type _mediaFileAssigned = Assert<Extends<WireMediaFile, WebMediaFileDTO>>;
+type _libraryEpisodeKeys = Assert<Equal<keyof WebLibraryEpisodeDTO, keyof WireLibraryEpisode>>;
+type _libraryEpisodeAssigned = Assert<Extends<WireLibraryEpisode, WebLibraryEpisodeDTO>>;
+type _libraryGroupKeys = Assert<Equal<keyof WebLibraryGroupDTO, keyof WireLibraryGroup>>;
+type _libraryGroupAssigned = Assert<Extends<WireLibraryGroup, WebLibraryGroupDTO>>;
+type _taskPageKeys = Assert<Equal<keyof WebTaskPageDTO, keyof WireTaskPage>>;
+type _sourceKeys = Assert<Equal<keyof WebSourceDTO, keyof WireSource>>;
+type _sourceAssigned = Assert<Extends<WireSource, WebSourceDTO>>;
+type _homeSummaryKeys = Assert<Equal<keyof WebHomeSummary, keyof WireHomeSummary>>;
+type _homeSummaryAssigned = Assert<Extends<WireHomeSummary, WebHomeSummary>>;
+type _sizeBlockedKeys = Assert<Equal<keyof WebSizeBlockedResource, keyof WireSizeBlockedResource>>;
+type _taskDetailKeys = Assert<Equal<keyof WebTaskDetailDTO, keyof WireTaskDetail>>;
+/** The size-blocked producer and the wire declaration are the same shape. */
+type _sizeBlockedProducer = Assert<Extends<SizeBlockedResource, WireSizeBlockedResource>>;
+type _sizeBlockedProducerBack = Assert<Extends<WireSizeBlockedResource, SizeBlockedResource>>;
+
+interface WireFixture {
+  dramaId: number;
+  sourceId: number;
+  subscriptionId: number;
+  episodeId: number;
+  candidateId: number;
+  taskId: number;
+  mediaFileId: number;
+}
+
+/**
+ * One drama with everything the §4–§5 payloads need: a channel source, a
+ * subscription, one matched-but-below-floor candidate, an episode, a task and
+ * one archived media file. The size floor is set so the candidate also shows up
+ * as a `sizeBlocked` resource.
+ */
+function seedWireFixture(): WireFixture {
+  const stamp = nowIso();
+  const sourceId = run(
+    `INSERT INTO sources (channel_key, title, username, health, last_scan_at, created_at, updated_at)
+     VALUES ('wire-contract-src', '线格式频道', NULL, 'healthy', NULL, ?, ?)`,
+    stamp,
+    stamp,
+  ).lastInsertRowid;
+  const dramaId = createDrama({
+    title: 'Wire Shapes Drama',
+    aliases: ['线格式剧'],
+    year: 2026,
+    totalEpisodes: 12,
+    status: 'watching',
+    posterUrl: null,
+    notes: null,
+  }).id;
+  const subscription = saveSubscription(dramaId, {
+    sourceId,
+    include: ['线格式剧'],
+    exclude: [],
+    qualityPref: '1080p',
+    startEpisode: null,
+    scheduleIntervalSeconds: 3600,
+    timezone: 'Asia/Shanghai',
+    enabled: true,
+  });
+  const episodeId = ensureEpisode(dramaId, 1, 1, null).id;
+  const candidateId = run(
+    `INSERT INTO candidates
+       (subscription_id, source_id, drama_id, message_key, message_link, raw_text,
+        parsed_season, parsed_episode, parsed_range_from, parsed_range_to, parsed_quality,
+        parsed_collection, quality, size_bytes, attachment_key, attachment_name, verdict,
+        reason, review_state, season_number, episode_number, air_date, part, segment_index,
+        first_seen_at, updated_at)
+     VALUES (?, ?, ?, 'wire-candidate-1', NULL, '线格式剧 第1集', 1, 1, NULL, NULL, '1080p', 0,
+             '1080p', 1024, 'wire-att-1', 'wire.mp4', 'matched', '测试候选', 'auto',
+             1, 1, NULL, NULL, NULL, ?, ?)`,
+    subscription.id,
+    sourceId,
+    dramaId,
+    stamp,
+    stamp,
+  ).lastInsertRowid;
+  const taskId = createTask({
+    idempotencyKey: 'wire-contract-shapes-task',
+    kind: 'download',
+    candidateId,
+    episodeId,
+    dramaId,
+    targetPath: `wire-shapes/S01E01.mp4`,
+    targetQuality: '1080p',
+  }).task.id;
+  const mediaFileId = run(
+    `INSERT INTO media_files
+       (drama_id, episode_id, task_id, quality, path, size_bytes, sha256, verify_state,
+        segment_index, merged_at, merged_segment_count, archived_at, created_at)
+     VALUES (?, ?, ?, '1080p', 'wire-shapes/S01E01.mp4', 1024, 'wire-sha', 'verified',
+             NULL, NULL, NULL, ?, ?)`,
+    dramaId,
+    episodeId,
+    taskId,
+    stamp,
+    stamp,
+  ).lastInsertRowid;
+  return { dramaId, sourceId, subscriptionId: subscription.id, episodeId, candidateId, taskId, mediaFileId };
+}
+
+function sortedKeys(value: unknown): string[] {
+  return Object.keys(value as Record<string, unknown>).sort();
+}
+
+test('wire contract: drama detail is one copy, candidate/subscription use the wire shapes', async () => {
+  const app = await createTestApp({ initialized: true });
+  try {
+    const fix = seedWireFixture();
+    assert.equal((await app.client.login('admin', 'test-password-123')).status, 200);
+
+    const detail = await app.client.get(`/api/dramas/${fix.dramaId}`);
+    assert.equal(detail.status, 200, JSON.stringify(detail.body));
+    const body = detail.body as Record<string, unknown> & {
+      candidates: WireCandidate[];
+      subscription: WireSubscription;
+    };
+    // The detail used to repeat the whole drama under a nested `drama` key.
+    assert.equal('drama' in body, false, 'GET /api/dramas/:id must send one copy');
+    for (const key of WIRE_DRAMA_KEYS) {
+      assert.ok(key in body, `detail must keep the drama key ${key}`);
+    }
+    assert.deepEqual(sortedKeys(body.candidates[0]), [...WIRE_CANDIDATE_KEYS].sort());
+    assert.deepEqual(sortedKeys(body.subscription), [...WIRE_SUBSCRIPTION_KEYS].sort());
+
+    const wireCandidate: WireCandidate = body.candidates[0] as WireCandidate;
+    const webCandidate: WebCandidateDTO = wireCandidate;
+    assert.equal(webCandidate.seasonNumber, 1);
+    assert.equal(webCandidate.episodeNumber, 1);
+    const wireSubscription: WireSubscription = body.subscription;
+    const webSubscription: WebSubscriptionDTO = wireSubscription;
+    assert.equal(webSubscription.sourceId, fix.sourceId);
+    assert.equal(webSubscription.allowSmallFiles, false);
+  } finally {
+    await app.close();
+  }
+});
+
+test('wire contract: the candidate has one shape on every endpoint', async () => {
+  const app = await createTestApp({ initialized: true });
+  try {
+    const fix = seedWireFixture();
+    assert.equal((await app.client.login('admin', 'test-password-123')).status, 200);
+
+    const detail = await app.client.get(`/api/dramas/${fix.dramaId}`);
+    const detailBody = detail.body as { candidates: Record<string, unknown>[] };
+    const listed = await app.client.get(`/api/dramas/${fix.dramaId}/candidates`);
+    assert.equal(listed.status, 200, JSON.stringify(listed.body));
+    const listBody = listed.body as { candidates: Record<string, unknown>[] };
+    const taskDetail = await app.client.get(`/api/tasks/${fix.taskId}`);
+    assert.equal(taskDetail.status, 200, JSON.stringify(taskDetail.body));
+    const taskBody = taskDetail.body as { candidate: Record<string, unknown> | null };
+    assert.ok(taskBody.candidate, 'task detail must carry its candidate');
+
+    const shapes = {
+      'GET /api/dramas/:id': sortedKeys(detailBody.candidates[0]),
+      'GET /api/dramas/:id/candidates': sortedKeys(listBody.candidates[0]),
+      'GET /api/tasks/:id': sortedKeys(taskBody.candidate),
+    };
+    for (const [endpoint, keys] of Object.entries(shapes)) {
+      assert.deepEqual(
+        keys,
+        [...WIRE_CANDIDATE_KEYS].sort(),
+        `${endpoint} serialises a different candidate shape`,
+      );
+    }
+    // The task routes used to send a 19-field row without season/episode/airDate/part.
+    for (const key of ['season', 'episode', 'seasonNumber', 'episodeNumber', 'airDate', 'part']) {
+      assert.ok(key in (taskBody.candidate as Record<string, unknown>), `task candidate must keep ${key}`);
+    }
+  } finally {
+    await app.close();
+  }
+});
+
+test('wire contract: task page / task detail / library / home / source keys', async () => {
+  const app = await createTestApp({ initialized: true });
+  try {
+    const fix = seedWireFixture();
+    assert.equal((await app.client.login('admin', 'test-password-123')).status, 200);
+
+    const page = await app.client.get('/api/tasks?limit=10');
+    assert.equal(page.status, 200, JSON.stringify(page.body));
+    const pageBody = page.body as Record<string, unknown> & { tasks: Record<string, unknown>[] };
+    assert.deepEqual(sortedKeys(pageBody), [...WIRE_TASK_PAGE_KEYS].sort());
+    const item = pageBody.tasks.find((task) => task.id === fix.taskId);
+    assert.ok(item, 'seeded task must be listed');
+    assert.deepEqual(sortedKeys(item), [...WIRE_TASK_ITEM_KEYS].sort());
+    const wirePage: WireTaskPage = { tasks: [item as unknown as WireTaskListItem], total: 1, counts: {} };
+    const webPage: WebTaskPageDTO = wirePage;
+    assert.equal(webPage.tasks[0]?.id, fix.taskId);
+
+    const detail = await app.client.get(`/api/tasks/${fix.taskId}`);
+    const detailBody = detail.body as Record<string, unknown> & {
+      attempts: Record<string, unknown>[];
+      mediaFile: Record<string, unknown> | null;
+    };
+    assert.deepEqual(sortedKeys(detailBody), [...WIRE_TASK_DETAIL_KEYS].sort());
+    assert.ok(detailBody.mediaFile, 'task detail must carry the archived file');
+    assert.deepEqual(sortedKeys(detailBody.mediaFile), [...WIRE_MEDIA_FILE_KEYS].sort());
+    const wireDetail: WireTaskDetail = detail.body as unknown as WireTaskDetail;
+    const webDetail: WebTaskDetailDTO = wireDetail;
+    assert.equal(webDetail.task.id, fix.taskId);
+
+    const library = await app.client.get('/api/library');
+    assert.equal(library.status, 200, JSON.stringify(library.body));
+    const groups = (library.body as { groups: Record<string, unknown>[] }).groups;
+    const group = groups.find((item) => item.dramaId === fix.dramaId);
+    assert.ok(group, 'library must list the seeded drama');
+    assert.deepEqual(sortedKeys(group), [...WIRE_LIBRARY_GROUP_KEYS].sort());
+    const season = (group.seasons as Record<string, unknown>[])[0];
+    const episode = (season?.episodes as Record<string, unknown>[])[0];
+    assert.ok(episode, 'library must list the archived episode');
+    assert.deepEqual(sortedKeys(episode), [...WIRE_LIBRARY_EPISODE_KEYS].sort());
+    // `title` is a wire key the web never declared (it showed the drama title only).
+    assert.ok('title' in episode, 'library episodes keep the episode title');
+    assert.deepEqual(sortedKeys((episode.mediaFiles as unknown[])[0]), [...WIRE_MEDIA_FILE_KEYS].sort());
+    const wireGroup: WireLibraryGroup = group as unknown as WireLibraryGroup;
+    const webGroup: WebLibraryGroupDTO = wireGroup;
+    assert.equal(webGroup.seasons[0]?.episodes[0]?.episodeNumber, 1);
+
+    const libraryDrama = await app.client.get(`/api/library/dramas/${fix.dramaId}`);
+    assert.deepEqual(sortedKeys(libraryDrama.body), [...WIRE_LIBRARY_GROUP_KEYS].sort());
+
+    const home = await app.client.get('/api/home/summary');
+    assert.equal(home.status, 200, JSON.stringify(home.body));
+    assert.deepEqual(sortedKeys(home.body), [...WIRE_HOME_SUMMARY_KEYS].sort());
+    const wireHome: WireHomeSummary = home.body as WireHomeSummary;
+    const webHome: WebHomeSummary = wireHome;
+    assert.equal(webHome.tracking, 1);
+
+    const sources = await app.client.get('/api/sources');
+    assert.equal(sources.status, 200, JSON.stringify(sources.body));
+    const source = (sources.body as { sources: Record<string, unknown>[] }).sources[0];
+    assert.ok(source, 'seeded source must be listed');
+    assert.deepEqual(sortedKeys(source), [...WIRE_SOURCE_KEYS].sort());
+    const wireSource: WireSource = source as unknown as WireSource;
+    const webSource: WebSourceDTO = wireSource;
+    assert.equal(webSource.channelKey, 'wire-contract-src');
+  } finally {
+    await app.close();
+  }
+});
+
+/** A matched candidate that only the size floor holds back (no media, no task). */
+function seedBelowFloorCandidate(fix: WireFixture, episode: number): number {
+  const stamp = nowIso();
+  return run(
+    `INSERT INTO candidates
+       (subscription_id, source_id, drama_id, message_key, message_link, raw_text,
+        parsed_season, parsed_episode, parsed_range_from, parsed_range_to, parsed_quality,
+        parsed_collection, quality, size_bytes, attachment_key, attachment_name, verdict,
+        reason, review_state, season_number, episode_number, air_date, part, segment_index,
+        first_seen_at, updated_at)
+     VALUES (?, ?, ?, ?, NULL, ?, 1, ?, NULL, NULL, '1080p', 0, '1080p', 1024, ?, ?,
+             'matched', '低于最小体积', 'auto', 1, ?, NULL, NULL, NULL, ?, ?)`,
+    fix.subscriptionId,
+    fix.sourceId,
+    fix.dramaId,
+    `wire-candidate-${episode}`,
+    `线格式剧 第${episode}集`,
+    episode,
+    `wire-att-${episode}`,
+    `wire-${episode}.mp4`,
+    episode,
+    stamp,
+    stamp,
+  ).lastInsertRowid;
+}
+
+test('wire contract: size-blocked resource uses the wire shape', async () => {
+  const app = await createTestApp({ initialized: true });
+  try {
+    const fix = seedWireFixture();
+    // Episode 1 already has media and a live task, so only episode 2 (below the
+    // floor, nothing archived) may surface as a rescue resource.
+    const blockedCandidateId = seedBelowFloorCandidate(fix, 2);
+    updateSettings({ minDownloadSizeMb: 1 });
+    const blocked = listSizeBlockedResources({
+      dramaId: fix.dramaId,
+      subscriptionId: fix.subscriptionId,
+      airedBoundary: 2,
+      boundarySource: 'manual',
+    });
+    assert.equal(blocked.length, 1, JSON.stringify(blocked));
+    assert.deepEqual(sortedKeys(blocked[0]), [...WIRE_SIZE_BLOCKED_KEYS].sort());
+    const wireResource: WireSizeBlockedResource = blocked[0] as WireSizeBlockedResource;
+    const webResource: WebSizeBlockedResource = wireResource;
+    assert.equal(webResource.candidateId, blockedCandidateId);
+    assert.equal(webResource.episode, 2);
+  } finally {
+    await app.close();
+  }
+});
+
+test('wire contract: QQ status payload keys match the wire declarations', async () => {
+  const app = await createTestApp({ initialized: true });
+  try {
+    assert.equal((await app.client.login('admin', 'test-password-123')).status, 200);
+    const status = await app.client.get('/api/qq/status');
+    assert.equal(status.status, 200, JSON.stringify(status.body));
+    const body = status.body as {
+      status: Record<string, unknown>;
+      config: Record<string, unknown>;
+      groups: Record<string, unknown>[];
+    };
+    assert.deepEqual(sortedKeys(body), [...WIRE_QQ_STATUS_PAYLOAD_KEYS].sort());
+    assert.deepEqual(sortedKeys(body.status), [...WIRE_QQ_STATUS_KEYS].sort());
+    assert.deepEqual(sortedKeys(body.config), [...WIRE_QQ_CONFIG_KEYS].sort());
+    for (const group of body.groups) {
+      assert.deepEqual(sortedKeys(group), [...WIRE_QQ_GROUP_KEYS].sort());
+    }
+  } finally {
+    await app.close();
   }
 });

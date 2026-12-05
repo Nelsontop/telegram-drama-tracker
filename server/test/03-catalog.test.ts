@@ -262,7 +262,6 @@ interface DetailResponse {
   subscription: SubscriptionDTO | null;
   candidates: CandidateDTO[];
   coverage: CoverageDTO;
-  drama: DetailResponse;
 }
 
 async function getDetail(harness: CatalogHarness): Promise<DetailResponse> {
@@ -1211,7 +1210,8 @@ test('详情聚合季节/集数/订阅/候选/覆盖率，删除有媒体的剧�
     const detail = await getDetail(harness);
     assert.equal(detail.id, dramaId);
     assert.equal(detail.title, DRAMA_TITLE);
-    assert.equal(detail.drama.title, DRAMA_TITLE, '同时提供嵌套 drama 形态');
+    // S6: the detail used to repeat the whole drama under a nested `drama` key.
+    assert.equal('drama' in detail, false, '详情只发一份，不再嵌套 drama 副本');
     assert.deepEqual(detail.seasons, [{ number: 2, episodeCount: 1 }]);
     assert.equal(detail.episodes.length, 1);
     assert.equal(detail.episodes[0]?.hasMedia, true);

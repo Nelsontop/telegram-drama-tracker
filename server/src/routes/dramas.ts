@@ -24,6 +24,8 @@ import {
   updateDrama,
   type DramaInput,
   type DramaPatch,
+  type EpisodeDTO,
+  type SeasonSummary,
   type SubscriptionInput,
 } from '../services/catalog.ts';
 import { QUALITY_INPUT_HINT, formatBytes, normalizeQuality, type Quality } from '../services/matcher.ts';
@@ -65,7 +67,15 @@ import {
   metadataAuditRecord,
   refreshDramaMetadata,
   type ManualMetadataInput,
+  type MetadataAuditRecord,
 } from '../services/metadata/index.ts';
+import type {
+  WireCandidate,
+  WireCoverage,
+  WireDrama,
+  WireSizeBlockedResource,
+  WireSubscription,
+} from '../../../shared/wire.ts';
 import { enqueueDramaMetadata, runMetadataSerial } from '../services/metadata/queue.ts';
 import { AppError, errors } from '../lib/errors.ts';
 import { readFile } from 'node:fs/promises';
@@ -119,6 +129,36 @@ function writeDramaMediaTypeManual(dramaId: number, value: DramaMediaType): void
     dramaId,
   );
 }
+
+/**
+ * `POST /api/dramas/:id/scan` — the scan outcome plus the detail-page rescue
+ * list. `sizeBlocked` is the one wire declaration of that resource
+ * (`services/size-blocked.ts` produces it).
+ */
+type DramaScanPayload = {
+  scan: ManualScanResult;
+  subscription: { id: number; enabled: boolean };
+  sizeBlocked: WireSizeBlockedResource[];
+  sizeFloorBytes: number;
+  hint?: ScanHint | null;
+};
+
+/**
+ * `GET /api/dramas/:id` — one copy of the drama (no nested `drama` duplicate:
+ * the flat object *is* the drama), the flat metadata audit and the aggregates.
+ * Composed from the owners' declarations instead of restating any of them.
+ */
+type DramaDetailPayload = WireDrama &
+  MetadataAuditRecord & {
+    seasons: SeasonSummary[];
+    episodes: EpisodeDTO[];
+    subscription: WireSubscription | null;
+    candidates: WireCandidate[];
+    coverage: WireCoverage;
+  };
+
+/** `GET /api/dramas` — a list row is the drama plus two metadata columns. */
+type DramaListPayload = { dramas: (WireDrama & Pick<MetadataAuditRecord, 'mediaType' | 'synopsis'>)[] };
 
 function attachListMetadata<T extends { id: number }>(
   dramas: T[],
@@ -364,7 +404,7 @@ function readQuery(request: FastifyRequest): Record<string, string | undefined> 
 export function register(app: FastifyInstance): void {
   /* ------------------------------------------------------------- dramas */
 
-  app.get('/api/dramas', async (request) => {
+  app.get('/api/dramas', async (request): Promise<DramaListPayload> => {
     const query = readQuery(request);
     const status = oneOf({ status: query.status }, 'status', DRAMA_STATUSES, '状态') ?? null;
     const q = optionalString({ q: query.q }, 'q', { max: 200, label: '搜索词' }) ?? null;
@@ -386,15 +426,15 @@ export function register(app: FastifyInstance): void {
     return { drama: { ...drama, mediaType: mediaType ?? 'unknown' } };
   });
 
-  app.get('/api/dramas/:id', async (request) => {
+  app.get('/api/dramas/:id', async (request): Promise<DramaDetailPayload> => {
     const dramaId = pathId(request.params);
     const detail = getDramaDetail(dramaId);
     const metadata = metadataAuditRecord(dramaId);
     // task-36: movie details are single-resource — no seasons/episodes are exposed.
     const isMovie = metadata.mediaType === 'movie';
-    // Detail aggregates are returned flat (the web client's `getDrama` unwraps a
-    // full DramaDTO) and additionally nested under `drama` for API consumers.
-    const merged = {
+    // One copy of the drama: the flat object *is* the drama (the detail used to
+    // repeat everything under a nested `drama` key as well).
+    return {
       ...detail.drama,
       ...metadata,
       seasons: isMovie ? [] : detail.seasons,
@@ -403,7 +443,6 @@ export function register(app: FastifyInstance): void {
       candidates: detail.candidates,
       coverage: detail.coverage,
     };
-    return { ...merged, drama: merged };
   });
 
   /* -------------------------------------------------------- metadata (task-24) */
@@ -538,11 +577,14 @@ export function register(app: FastifyInstance): void {
 
   /* -------------------------------------------------------- subscription */
 
-  app.put('/api/dramas/:id/subscription', async (request) => {
-    const id = pathId(request.params);
-    const input = parseSubscriptionInput(bodyObject(request.body));
-    return { subscription: saveSubscription(id, input) };
-  });
+  app.put(
+    '/api/dramas/:id/subscription',
+    async (request): Promise<{ subscription: WireSubscription }> => {
+      const id = pathId(request.params);
+      const input = parseSubscriptionInput(bodyObject(request.body));
+      return { subscription: saveSubscription(id, input) };
+    },
+  );
 
   /* ------------------------------------------------------------- preview */
 
@@ -556,7 +598,7 @@ export function register(app: FastifyInstance): void {
 
   /* ---------------------------------------------------------- candidates */
 
-  app.get('/api/dramas/:id/candidates', async (request) => {
+  app.get('/api/dramas/:id/candidates', async (request): Promise<{ candidates: WireCandidate[] }> => {
     const id = pathId(request.params);
     const query = readQuery(request);
     // Optional `?verdict=` narrows to one matcher outcome (e.g. `excluded` shows
@@ -608,7 +650,7 @@ export function register(app: FastifyInstance): void {
 
   /* ------------------------------------------------------------ episodes */
 
-  app.get('/api/dramas/:id/episodes', async (request) => {
+  app.get('/api/dramas/:id/episodes', async (request): Promise<{ episodes: EpisodeDTO[] }> => {
     const id = pathId(request.params);
     // task-36: movie mode has no episode list (single-resource semantics).
     if (readDramaMediaType(id) === 'movie') return { episodes: [] };
@@ -622,7 +664,7 @@ export function register(app: FastifyInstance): void {
    * waiting for the scheduler. `queueMissing=true` also creates manual tasks for
    * episodes that have a downloadable candidate.
    */
-  app.post('/api/dramas/:id/scan', async (request) => {
+  app.post('/api/dramas/:id/scan', async (request): Promise<DramaScanPayload> => {
     const dramaId = pathId(request.params);
     const body = optionalBody(request.body);
     const queueMissing = optionalBool(body, 'queueMissing', '自动补缺集') ?? true;

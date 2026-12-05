@@ -293,14 +293,16 @@ test('GET /api/dramas/:id：电影有媒体时展示 completed（不落库、不
 
     const response = await t.client.get(`/api/dramas/${dramaId}`);
     assert.equal(response.status, 200, JSON.stringify(response.body));
+    // `GET /api/dramas/:id` sends one flat copy of the drama (no nested `drama`).
     const body = response.body as {
-      drama: { status: string; mediaType: string };
       status: string;
+      mediaType: string;
       coverage: { mediaType: string; completedAutoDetected: boolean; airedBoundarySource: string; have: number };
     };
-    assert.equal(body.drama.status, 'completed');
+    // The nested copy and the flat field used to assert the same value twice;
+    // one flat assertion now covers the same field and expectation.
     assert.equal(body.status, 'completed');
-    assert.equal(body.drama.mediaType, 'movie');
+    assert.equal(body.mediaType, 'movie');
     assert.equal(body.coverage.mediaType, 'movie');
     assert.equal(body.coverage.completedAutoDetected, true);
     assert.equal(body.coverage.airedBoundarySource, 'auto_completed');

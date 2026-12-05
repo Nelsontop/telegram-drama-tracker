@@ -2,6 +2,12 @@
  * Helpers that paper over DTO variants allowed by the contract (e.g. a season may
  * be called `season` or `number`). Only structural normalisation happens here —
  * no default business data is invented.
+ *
+ * The shapes themselves are declared once in `shared/wire.ts`; the fallbacks
+ * here no longer paper over *ghost* fields (a key the server never sent, such as
+ * `subscription.missingJson` or `mediaFile.createdAt`). What remains is the
+ * deliberate tolerance for two real variants: `season`/`seasonNumber` aliases and
+ * the legacy `number | ref` coverage lists.
  */
 import type {
   BotResultEntry,
@@ -154,9 +160,9 @@ export interface LibraryFileRef {
 export function libraryFileRefs(group: LibraryGroupDTO | null): LibraryFileRef[] {
   if (!group) return [];
   const result: LibraryFileRef[] = [];
-  for (const season of group.seasons ?? []) {
-    for (const episode of season.episodes ?? []) {
-      for (const file of episode.mediaFiles ?? []) {
+  for (const season of group.seasons) {
+    for (const episode of season.episodes) {
+      for (const file of episode.mediaFiles) {
         result.push({ season: season.season, episode: episode.episodeNumber, file });
       }
     }

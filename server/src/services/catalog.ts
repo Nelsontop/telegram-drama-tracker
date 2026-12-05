@@ -42,7 +42,12 @@ import type {
 import { savePrimarySubscription } from './subscriptions.ts';
 import { mediaMetaOf, type MediaMeta } from './resolution.ts';
 import { unitKey } from './units.ts';
-import type { WireDrama, WireDramaProgress } from '../../../shared/wire.ts';
+import type {
+  WireCandidate,
+  WireDrama,
+  WireDramaProgress,
+  WireSubscription,
+} from '../../../shared/wire.ts';
 
 export const DRAMA_STATUSES = ['watching', 'completed', 'paused', 'dropped', 'planned'] as const;
 export type DramaStatus = (typeof DRAMA_STATUSES)[number];
@@ -139,61 +144,27 @@ export type DramaProgressDTO = WireDramaProgress;
  */
 export type DramaDTO = WireDrama;
 
-export interface SubscriptionDTO {
-  id: number;
-  dramaId: number;
-  sourceId: number;
-  include: string[];
-  exclude: string[];
+/**
+ * Wire shape of a subscription. Declared once in `shared/wire.ts` so the web
+ * client and `toSubscriptionDto` cannot drift; kept under the historical name
+ * for existing importers.
+ */
+export type SubscriptionDTO = WireSubscription & {
+  /**
+   * The server side narrows one field: the row's `quality_pref` is parsed into
+   * the quality vocabulary (`parseQualityValue`), so consumers here see
+   * `Quality | null`. The web cannot know that union, so `shared/wire.ts` keeps
+   * the wider `string | null`; the key set is identical either way.
+   */
   qualityPref: Quality | null;
-  startEpisode: number | null;
-  scheduleIntervalSeconds: number;
-  timezone: string;
-  enabled: boolean;
-  ruleVersion: number;
-  lastScanAt: string | null;
-  nextRunAt: string | null;
-  missing: { season: number; episode: number }[];
-  /** Older-history sweep already reached the start of the channel. */
-  backfillDone: boolean;
-  /** Pages the hourly backfill has already read. */
-  backfillPages: number;
-  /** Pages the first-creation catch-up still has to read (`0` = none pending). */
-  initialCatchupRemaining: number;
-  /** Temporary per-subscription bypass of the global minimum download size floor. */
-  allowSmallFiles: boolean;
-  createdAt: string;
-  updatedAt: string;
-}
+};
 
-export interface CandidateDTO {
-  id: number;
-  dramaId: number;
-  subscriptionId: number;
-  sourceId: number;
-  messageKey: string;
-  messageLink: string | null;
-  rawText: string;
-  attachmentKey: string;
-  attachmentName: string | null;
-  quality: Quality | null;
-  sizeBytes: number | null;
-  verdict: Verdict;
-  reason: string;
-  reviewState: string;
-  season: number | null;
-  episode: number | null;
-  /** Same values as `season`/`episode`, for DTO consumers using the long names. */
-  seasonNumber: number | null;
-  episodeNumber: number | null;
-  /** `YYYY-MM-DD` for date-named variety units (additive). */
-  airDate: string | null;
-  /** 上/下 part of a date unit (`1`/`2`); `null` = whole 期. */
-  part: number | null;
-  parsed: ParsedInfo | null;
-  firstSeenAt: string;
-  updatedAt: string;
-}
+/**
+ * Wire shape of a candidate. Declared once in `shared/wire.ts`: every endpoint
+ * that returns a candidate (drama detail/list/preview, task detail) serialises
+ * it through `candidateDto`, so no caller can send a narrower row.
+ */
+export type CandidateDTO = WireCandidate;
 
 export interface EpisodeDTO {
   id: number;
@@ -639,7 +610,11 @@ function toSubscriptionDto(row: SubscriptionRow): SubscriptionDTO {
   };
 }
 
-function toCandidateDto(row: CandidateRow): CandidateDTO {
+/**
+ * The single candidate serialiser. All endpoints that expose a candidate go
+ * through this function (the task routes used to build a narrower copy).
+ */
+export function candidateDto(row: CandidateRow): CandidateDTO {
   return {
     id: row.id,
     dramaId: row.drama_id,
@@ -1258,7 +1233,7 @@ function listCandidatesBySubscription(subscriptionId: number): CandidateDTO[] {
   return all<CandidateRow>(
     'SELECT * FROM candidates WHERE subscription_id = ? ORDER BY id ASC',
     subscriptionId,
-  ).map(toCandidateDto);
+  ).map(candidateDto);
 }
 
 /**
@@ -1390,7 +1365,7 @@ export function listCandidates(
     `SELECT * FROM candidates WHERE drama_id = ?${where} ORDER BY id ASC`,
     ...params,
   );
-  return rows.map(toCandidateDto);
+  return rows.map(candidateDto);
 }
 
 function getCandidateRow(id: number): CandidateRow {
@@ -1545,7 +1520,7 @@ export function confirmCandidate(candidateId: number, input: ConfirmInput): Conf
         : `候选已确认：第 ${season} 季第 ${episode} 集`,
   });
   return {
-    candidate: toCandidateDto(getCandidateRow(candidate.id)),
+    candidate: candidateDto(getCandidateRow(candidate.id)),
     episode: toEpisodeDto(getEpisodeRow(episodeId)),
   };
 }
@@ -1567,7 +1542,7 @@ export function rejectCandidate(candidateId: number, reason: string | null): Can
     refId: candidate.id,
     message: `候选已排除：${trimmed === '' ? '未填写原因' : trimmed}`,
   });
-  return toCandidateDto(getCandidateRow(candidate.id));
+  return candidateDto(getCandidateRow(candidate.id));
 }
 
 /* ------------------------------------------------------------- episodes */

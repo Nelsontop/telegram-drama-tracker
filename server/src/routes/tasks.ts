@@ -10,7 +10,6 @@ import {
   findCandidate,
   findDrama,
   findEpisode,
-  type CandidateRow,
 } from '../services/download.ts';
 import { queueUnit } from '../services/queueing.ts';
 import * as queue from '../services/task-queue.ts';
@@ -18,40 +17,20 @@ import type { TaskRow } from '../services/task-queue.ts';
 import { getSettings } from '../services/settings.ts';
 import { formatBytes } from '../services/matcher.ts';
 import { sizeFloorBytesForSubscription } from '../services/size-blocked.ts';
-import { candidateParsed, type CandidateParsedColumns } from '../services/catalog.ts';
+import { candidateDto } from '../services/catalog.ts';
 import { subscriptionForQueue } from '../services/subscriptions.ts';
 import { mediaFileDto, type MediaFileRow } from './library.ts';
+import type {
+  WireTaskDetail,
+  WireTaskListItem,
+  WireTaskPage,
+} from '../../../shared/wire.ts';
 
 /**
  * VS04–VS07 task routes (contract §5 "路由").
  * Mutation and state semantics live in services/task-queue.ts; the routes only
  * validate input and translate queue results into HTTP status codes.
  */
-
-/** `SELECT *` row: the download row plus the typed parser columns (migration 018). */
-function candidateDto(candidate: CandidateRow & CandidateParsedColumns): Record<string, unknown> {
-  return {
-    id: candidate.id,
-    subscriptionId: candidate.subscription_id,
-    sourceId: candidate.source_id,
-    dramaId: candidate.drama_id,
-    messageKey: candidate.message_key,
-    messageLink: candidate.message_link,
-    rawText: candidate.raw_text,
-    parsed: candidateParsed(candidate),
-    quality: candidate.quality,
-    sizeBytes: candidate.size_bytes,
-    attachmentKey: candidate.attachment_key,
-    attachmentName: candidate.attachment_name,
-    verdict: candidate.verdict,
-    reason: candidate.reason,
-    reviewState: candidate.review_state,
-    seasonNumber: candidate.season_number,
-    episodeNumber: candidate.episode_number,
-    firstSeenAt: candidate.first_seen_at,
-    updatedAt: candidate.updated_at,
-  };
-}
 
 interface TaskMetadataRow {
   taskId: number;
@@ -78,14 +57,17 @@ function taskMetadataById(taskIds: readonly number[]): Map<number, TaskMetadataR
   return new Map(metadata.map((entry) => [entry.taskId, entry]));
 }
 
-function taskWithMetadata(row: TaskRow, metadata: TaskMetadataRow | undefined): Record<string, unknown> {
+function taskWithMetadata(
+  row: TaskRow,
+  metadata: TaskMetadataRow | undefined,
+): WireTaskListItem {
   const source = metadata?.sourceKind
     ? { kind: metadata.sourceKind, title: metadata.sourceTitle, username: metadata.sourceUsername }
     : null;
   return { ...queue.taskToDto(row), dramaTitle: metadata?.dramaTitle ?? null, source };
 }
 
-function taskDetail(task: TaskRow): Record<string, unknown> {
+function taskDetail(task: TaskRow): WireTaskDetail {
   const episode = task.episode_id ? findEpisode(task.episode_id) : null;
   const candidate = task.candidate_id ? findCandidate(task.candidate_id) : null;
   const mediaFile = get<MediaFileRow>('SELECT * FROM media_files WHERE task_id = ?', task.id);
@@ -204,7 +186,7 @@ export function register(app: FastifyInstance): void {
     throw errors.conflict('候选资源暂时无法下载');
   });
 
-  app.get('/api/tasks', async (request) => {
+  app.get('/api/tasks', async (request): Promise<WireTaskPage> => {
     const query = request.query as {
       state?: unknown;
       kind?: unknown;
@@ -228,7 +210,7 @@ export function register(app: FastifyInstance): void {
     };
   });
 
-  app.get('/api/tasks/:id', async (request) => {
+  app.get('/api/tasks/:id', async (request): Promise<WireTaskDetail> => {
     const taskId = idParam((request.params as { id?: string }).id);
     const row = queue.getTaskRow(taskId);
     if (!row) throw errors.notFound('任务不存在');

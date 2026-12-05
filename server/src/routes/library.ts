@@ -3,6 +3,14 @@ import { all, get } from '../db/index.ts';
 import { errors } from '../lib/errors.ts';
 import { idParam } from '../lib/validate.ts';
 import { resolveMediaAbsolutePath, type MediaFileRow } from '../services/archive.ts';
+import type {
+  WireLibraryDrama,
+  WireLibraryEpisode,
+  WireLibraryGroup,
+  WireLibraryResponse,
+  WireLibrarySeason,
+  WireMediaFile,
+} from '../../../shared/wire.ts';
 
 /**
  * Library / media inventory routes (contract §5). A "group" is one drama with
@@ -22,41 +30,17 @@ interface LibraryRow extends MediaFileRow {
   drama_title: string;
 }
 
-export interface MediaFileDTO {
-  id: number;
-  dramaId: number;
-  episodeId: number;
-  taskId: number | null;
-  quality: string | null;
-  path: string;
-  absolutePath: string | null;
-  sizeBytes: number;
-  sha256: string;
-  verifyState: string;
-  /** Merge product marker / highest merged segment (migration 028, additive). */
-  mergedAt?: string | null;
-  mergedSegmentCount?: number | null;
-  archivedAt: string;
-}
+/**
+ * The library shapes are declared once in `shared/wire.ts` (`mediaFileDto` /
+ * `buildLibraryGroups` name them as return types, the web client re-uses them);
+ * the historical names stay for existing importers.
+ */
+export type MediaFileDTO = WireMediaFile;
+export type LibraryEpisodeDTO = WireLibraryEpisode;
+export type LibrarySeasonDTO = WireLibrarySeason;
+export type LibraryGroupDTO = WireLibraryGroup;
 
-export interface LibraryEpisodeDTO {
-  episodeNumber: number;
-  title: string | null;
-  mediaFiles: MediaFileDTO[];
-}
-
-export interface LibrarySeasonDTO {
-  season: number;
-  episodes: LibraryEpisodeDTO[];
-}
-
-export interface LibraryGroupDTO {
-  dramaId: number;
-  title: string;
-  seasons: LibrarySeasonDTO[];
-}
-
-export function mediaFileDto(row: MediaFileRow): MediaFileDTO {
+export function mediaFileDto(row: MediaFileRow): WireMediaFile {
   let absolutePath: string | null = null;
   try {
     absolutePath = resolveMediaAbsolutePath(row.path);
@@ -80,7 +64,7 @@ export function mediaFileDto(row: MediaFileRow): MediaFileDTO {
   };
 }
 
-export function buildLibraryGroups(dramaId?: number): LibraryGroupDTO[] {
+export function buildLibraryGroups(dramaId?: number): WireLibraryGroup[] {
   const rows =
     dramaId === undefined
       ? all<LibraryRow>(
@@ -102,7 +86,7 @@ export function buildLibraryGroups(dramaId?: number): LibraryGroupDTO[] {
           dramaId,
         );
 
-  const groups = new Map<number, LibraryGroupDTO>();
+  const groups = new Map<number, WireLibraryGroup>();
   for (const row of rows) {
     let group = groups.get(row.drama_id);
     if (!group) {
@@ -135,11 +119,11 @@ export function buildLibraryGroups(dramaId?: number): LibraryGroupDTO[] {
 }
 
 export function register(app: FastifyInstance): void {
-  app.get('/api/library', async () => {
+  app.get('/api/library', async (): Promise<WireLibraryResponse> => {
     return { groups: buildLibraryGroups() };
   });
 
-  app.get('/api/library/dramas/:id', async (request) => {
+  app.get('/api/library/dramas/:id', async (request): Promise<WireLibraryDrama> => {
     const dramaId = idParam((request.params as { id?: string }).id);
     const drama = get<{ id: number; title: string }>('SELECT id, title FROM dramas WHERE id = ?', dramaId);
     if (!drama) throw errors.notFound('剧集不存在');

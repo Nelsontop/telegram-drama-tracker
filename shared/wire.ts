@@ -285,6 +285,317 @@ export const WIRE_COVERAGE_KEYS = [
   'archivedDates',
 ] as const satisfies readonly (keyof WireCoverage)[];
 
+/* ------------------------------------------------------------------ */
+/* catalog / library / tasks (§4–§5)                                  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * `candidates[].parsed`: the public snapshot rebuilt from the typed `parsed_*`
+ * columns (migration 018). The old `parsed_json` produced exactly these keys.
+ */
+export interface WireCandidateParsed {
+  season: number | null;
+  episode: number | null;
+  /** `from`/`to` of a `第N-M集` range; null when the message names one episode. */
+  episodeRange: { from: number; to: number } | null;
+  quality: string | null;
+  /** The message is a collection pack (合集), not a single episode. */
+  collection: boolean;
+}
+
+/**
+ * One candidate (`candidates` row) as `catalog.ts` `candidateDto` exposes it.
+ *
+ * There is exactly one serialisation for every endpoint that returns a
+ * candidate (drama detail, candidate list/preview, task detail), so the task
+ * routes cannot send a narrower row than the drama routes.
+ */
+export interface WireCandidate {
+  id: number;
+  dramaId: number;
+  subscriptionId: number;
+  sourceId: number;
+  messageKey: string;
+  messageLink: string | null;
+  rawText: string;
+  attachmentKey: string;
+  attachmentName: string | null;
+  quality: string | null;
+  sizeBytes: number | null;
+  /** `matched | needs_review | excluded` (vocabulary owned by `catalog.ts`). */
+  verdict: string;
+  reason: string;
+  reviewState: string;
+  season: number | null;
+  episode: number | null;
+  /** Same values as `season`/`episode`, for consumers using the long names. */
+  seasonNumber: number | null;
+  episodeNumber: number | null;
+  /** `YYYY-MM-DD` for date-named variety units. */
+  airDate: string | null;
+  /** 上/下 part of a date unit (`1`/`2`); null = whole 期. */
+  part: number | null;
+  parsed: WireCandidateParsed | null;
+  firstSeenAt: string;
+  updatedAt: string;
+}
+
+/**
+ * One subscription rule draft as `catalog.ts` `toSubscriptionDto` exposes it.
+ * `backfill*` / `initialCatchupRemaining` are cursor facts (`scan-plan.ts`), the
+ * rest is the row itself (`services/subscriptions.ts`).
+ */
+export interface WireSubscription {
+  id: number;
+  dramaId: number;
+  sourceId: number;
+  include: string[];
+  exclude: string[];
+  qualityPref: string | null;
+  startEpisode: number | null;
+  scheduleIntervalSeconds: number;
+  timezone: string;
+  enabled: boolean;
+  ruleVersion: number;
+  lastScanAt: string | null;
+  nextRunAt: string | null;
+  missing: { season: number; episode: number }[];
+  /** Older-history sweep already reached the start of the channel. */
+  backfillDone: boolean;
+  /** Pages the hourly backfill has already read. */
+  backfillPages: number;
+  /** Pages the first-creation catch-up still has to read (`0` = none pending). */
+  initialCatchupRemaining: number;
+  /** Temporary per-subscription bypass of the global minimum download size floor. */
+  allowSmallFiles: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** One archived media file as `routes/library.ts` `mediaFileDto` exposes it. */
+export interface WireMediaFile {
+  id: number;
+  dramaId: number;
+  episodeId: number;
+  taskId: number | null;
+  quality: string | null;
+  /** Media-root-relative path (the only path the API publishes). */
+  path: string;
+  /** Absolute path for copy/paste; null when it resolves outside the media root. */
+  absolutePath: string | null;
+  sizeBytes: number;
+  sha256: string;
+  verifyState: string;
+  /** Merge product marker (migration 028); null for a plain archive row. */
+  mergedAt: string | null;
+  /** Highest merged segment of a merge product; null for a plain archive row. */
+  mergedSegmentCount: number | null;
+  archivedAt: string;
+}
+
+/** One episode bucket of `GET /api/library`. */
+export interface WireLibraryEpisode {
+  episodeNumber: number;
+  title: string | null;
+  mediaFiles: WireMediaFile[];
+}
+
+/** One season bucket of `GET /api/library`. */
+export interface WireLibrarySeason {
+  season: number;
+  episodes: WireLibraryEpisode[];
+}
+
+/** One drama bucket of `GET /api/library` (also the `GET /api/library/dramas/:id` body). */
+export interface WireLibraryGroup {
+  dramaId: number;
+  title: string;
+  seasons: WireLibrarySeason[];
+}
+
+/** `GET /api/library/dramas/:id` returns exactly one group. */
+export type WireLibraryDrama = WireLibraryGroup;
+
+/** `GET /api/library`. */
+export interface WireLibraryResponse {
+  groups: WireLibraryGroup[];
+}
+
+/**
+ * One configured source as `sources.ts` `toDto` exposes it.
+ *
+ * `cursor` stays in the payload for old clients and is always `null`: the scan
+ * position lives in `subscription_cursors` (ADR-0001).
+ */
+export interface WireSource {
+  id: number;
+  channelKey: string;
+  title: string;
+  username: string | null;
+  health: string;
+  lastScanAt: string | null;
+  lastError: string | null;
+  cursor: string | null;
+  createdAt: string;
+}
+
+/** `GET /api/sources`. */
+export interface WireSourcesResponse {
+  sources: WireSource[];
+}
+
+/** The `source` join of a task row (null when the candidate has no source). */
+export interface WireTaskSource {
+  kind: string;
+  title: string | null;
+  username: string | null;
+}
+
+/**
+ * A task as the list/detail routes expose it: `taskToDto` plus the two joins the
+ * UI needs. The queue module still owns the row half (`WireTask`).
+ */
+export interface WireTaskListItem extends WireTask {
+  dramaTitle: string | null;
+  source: WireTaskSource | null;
+}
+
+/** `GET /api/tasks` — one filtered page plus the unfiltered-by-state counts. */
+export interface WireTaskPage {
+  tasks: WireTaskListItem[];
+  total: number;
+  counts: Record<string, number>;
+}
+
+/** Episode projection of `GET /api/tasks/:id` (task-shaped, not catalog-shaped). */
+export interface WireTaskDetailEpisode {
+  id: number;
+  dramaId: number;
+  seasonNumber: number;
+  episodeNumber: number;
+  title: string | null;
+}
+
+/** `GET /api/tasks/:id`. */
+export interface WireTaskDetail {
+  task: WireTaskListItem;
+  attempts: WireTaskAttempt[];
+  candidate: WireCandidate | null;
+  episode: WireTaskDetailEpisode | null;
+  mediaFile: WireMediaFile | null;
+}
+
+/** `GET /api/home/summary`. */
+export interface WireHomeSummary {
+  tracking: number;
+  completedToday: number;
+  downloading: number;
+  needsAttention: number;
+  storage: { mediaOk: boolean; reason: string | null };
+  telegram: { state: string };
+  sources: { count: number; healthy: number };
+  missingTotal: number;
+}
+
+/**
+ * A resource rejected only by the minimum-size floor.
+ * `services/size-blocked.ts` produces it; this is its one wire declaration.
+ */
+export interface WireSizeBlockedResource {
+  candidateId: number;
+  mediaType: 'tv' | 'variety' | 'movie';
+  season: number | null;
+  episode: number | null;
+  /** `YYYY-MM-DD` for date-named variety resources. */
+  airDate: string | null;
+  /** 上/下 part of a date unit (`1`/`2`); null = whole 期. */
+  part: number | null;
+  sizeBytes: number;
+  minSizeBytes: number;
+  quality: string | null;
+  fileName: string | null;
+  messageLink: string | null;
+}
+
+/* ---------------- QQ status payloads ---------------- */
+
+/** Arming state of the QQ modules (`services/qq/runtime.ts` `QqRuntimeModules`). */
+export interface WireQqModules {
+  workflow: boolean;
+  progress: boolean;
+}
+
+/** Final-reply delivery backlog (counts only, never message text). */
+export interface WireQqDelivery {
+  pending: number;
+  sending: number;
+  failed: number;
+  sent: number;
+  skipped: number;
+  oldestPendingAt: string | null;
+}
+
+/**
+ * `status` half of `GET /api/qq/status`: the runtime flags plus the transport's
+ * connection facts. `realNetworkVerified` is a literal `false` — real platform
+ * access is verified on the NAS, never claimed by the API.
+ */
+export interface WireQqStatus {
+  enabled: boolean;
+  provider: string;
+  state: string;
+  running: boolean;
+  startedAt: string | null;
+  connectedAt: string | null;
+  lastEventAt: string | null;
+  lastError: string | null;
+  appIdMasked: string | null;
+  realNetworkVerified: false;
+  note: string;
+}
+
+/** `config` half of `GET /api/qq/status` (no plaintext secret, ever). */
+export interface WireQqConfig {
+  appIdMasked: string | null;
+  appSecretMasked: string | null;
+  appSecretConfigured: boolean;
+  allowlist: string[];
+  defaultSourceId: number | null;
+  defaultQuality: string;
+  notifyEnabled: boolean;
+  rateLimitPerUserPerMinute: number;
+  rateLimitPerGroupPerMinute: number;
+  provider: string;
+  credentialsUpdatedAt: string | null;
+  llmEnabled: boolean;
+  llmBaseUrl: string;
+  llmModel: string;
+  llmTimeoutMs: number;
+  llmApiKeyConfigured: boolean;
+  llmApiKeyMasked: string | null;
+}
+
+/** One QQ group row (`GET /api/qq/status`, `GET /api/qq/groups`). */
+export interface WireQqGroup {
+  groupOpenId: string;
+  title: string | null;
+  allowed: boolean;
+  defaultSourceId: number | null;
+  firstSeenAt: string;
+  lastSeenAt: string;
+}
+
+/** `GET /api/qq/status`. */
+export interface WireQqStatusPayload {
+  status: WireQqStatus;
+  config: WireQqConfig;
+  groups: WireQqGroup[];
+  modules: WireQqModules;
+  groupCount: number;
+  delivery: WireQqDelivery;
+  checkedAt: string;
+}
+
 /** Dev job states as they appear on the wire (derived from `DEV_JOB_STATES`). */
 export type WireDevJobStatus = DevJobState;
 
@@ -596,6 +907,212 @@ export const WIRE_QQ_COMMAND_KEYS = [
   'updatedAt',
 ] as const satisfies readonly (keyof WireQqCommand)[];
 
+/* ---------------- QQ status payload key lists ---------------- */
+
+/** JSON keys of `routes/qq.ts` `statusPayload().status`. */
+export const WIRE_QQ_STATUS_KEYS = [
+  'enabled',
+  'provider',
+  'state',
+  'running',
+  'startedAt',
+  'connectedAt',
+  'lastEventAt',
+  'lastError',
+  'appIdMasked',
+  'realNetworkVerified',
+  'note',
+] as const satisfies readonly (keyof WireQqStatus)[];
+
+/** JSON keys of `routes/qq.ts` `configDto`. */
+export const WIRE_QQ_CONFIG_KEYS = [
+  'appIdMasked',
+  'appSecretMasked',
+  'appSecretConfigured',
+  'allowlist',
+  'defaultSourceId',
+  'defaultQuality',
+  'notifyEnabled',
+  'rateLimitPerUserPerMinute',
+  'rateLimitPerGroupPerMinute',
+  'provider',
+  'credentialsUpdatedAt',
+  'llmEnabled',
+  'llmBaseUrl',
+  'llmModel',
+  'llmTimeoutMs',
+  'llmApiKeyConfigured',
+  'llmApiKeyMasked',
+] as const satisfies readonly (keyof WireQqConfig)[];
+
+/** JSON keys of `routes/qq.ts` `groupDto`. */
+export const WIRE_QQ_GROUP_KEYS = [
+  'groupOpenId',
+  'title',
+  'allowed',
+  'defaultSourceId',
+  'firstSeenAt',
+  'lastSeenAt',
+] as const satisfies readonly (keyof WireQqGroup)[];
+
+/** JSON keys of `GET /api/qq/status`. */
+export const WIRE_QQ_STATUS_PAYLOAD_KEYS = [
+  'status',
+  'config',
+  'groups',
+  'modules',
+  'groupCount',
+  'delivery',
+  'checkedAt',
+] as const satisfies readonly (keyof WireQqStatusPayload)[];
+
+/* ---------------- catalog / library / tasks key lists ---------------- */
+
+/** JSON keys of `catalog.ts` `candidateDto` (every endpoint returning one). */
+export const WIRE_CANDIDATE_KEYS = [
+  'id',
+  'dramaId',
+  'subscriptionId',
+  'sourceId',
+  'messageKey',
+  'messageLink',
+  'rawText',
+  'attachmentKey',
+  'attachmentName',
+  'quality',
+  'sizeBytes',
+  'verdict',
+  'reason',
+  'reviewState',
+  'season',
+  'episode',
+  'seasonNumber',
+  'episodeNumber',
+  'airDate',
+  'part',
+  'parsed',
+  'firstSeenAt',
+  'updatedAt',
+] as const satisfies readonly (keyof WireCandidate)[];
+
+/** JSON keys of `catalog.ts` `toSubscriptionDto`, in declaration order. */
+export const WIRE_SUBSCRIPTION_KEYS = [
+  'id',
+  'dramaId',
+  'sourceId',
+  'include',
+  'exclude',
+  'qualityPref',
+  'startEpisode',
+  'scheduleIntervalSeconds',
+  'timezone',
+  'enabled',
+  'ruleVersion',
+  'lastScanAt',
+  'nextRunAt',
+  'missing',
+  'backfillDone',
+  'backfillPages',
+  'initialCatchupRemaining',
+  'allowSmallFiles',
+  'createdAt',
+  'updatedAt',
+] as const satisfies readonly (keyof WireSubscription)[];
+
+/** JSON keys of `routes/library.ts` `mediaFileDto`, in declaration order. */
+export const WIRE_MEDIA_FILE_KEYS = [
+  'id',
+  'dramaId',
+  'episodeId',
+  'taskId',
+  'quality',
+  'path',
+  'absolutePath',
+  'sizeBytes',
+  'sha256',
+  'verifyState',
+  'mergedAt',
+  'mergedSegmentCount',
+  'archivedAt',
+] as const satisfies readonly (keyof WireMediaFile)[];
+
+/** JSON keys of a library episode bucket. */
+export const WIRE_LIBRARY_EPISODE_KEYS = [
+  'episodeNumber',
+  'title',
+  'mediaFiles',
+] as const satisfies readonly (keyof WireLibraryEpisode)[];
+
+/** JSON keys of a library group (`GET /api/library`, `.../dramas/:id`). */
+export const WIRE_LIBRARY_GROUP_KEYS = [
+  'dramaId',
+  'title',
+  'seasons',
+] as const satisfies readonly (keyof WireLibraryGroup)[];
+
+/** JSON keys of `sources.ts` `toDto`. */
+export const WIRE_SOURCE_KEYS = [
+  'id',
+  'channelKey',
+  'title',
+  'username',
+  'health',
+  'lastScanAt',
+  'lastError',
+  'cursor',
+  'createdAt',
+] as const satisfies readonly (keyof WireSource)[];
+
+/** JSON keys of a task list/detail row (`taskToDto` + joins). */
+export const WIRE_TASK_ITEM_KEYS = [
+  ...WIRE_TASK_KEYS,
+  'dramaTitle',
+  'source',
+] as const satisfies readonly (keyof WireTaskListItem)[];
+
+/** JSON keys of `GET /api/tasks`. */
+export const WIRE_TASK_PAGE_KEYS = [
+  'tasks',
+  'total',
+  'counts',
+] as const satisfies readonly (keyof WireTaskPage)[];
+
+/** JSON keys of `GET /api/tasks/:id`. */
+export const WIRE_TASK_DETAIL_KEYS = [
+  'task',
+  'attempts',
+  'candidate',
+  'episode',
+  'mediaFile',
+] as const satisfies readonly (keyof WireTaskDetail)[];
+
+/** JSON keys of `GET /api/home/summary`. */
+export const WIRE_HOME_SUMMARY_KEYS = [
+  'tracking',
+  'completedToday',
+  'downloading',
+  'needsAttention',
+  'storage',
+  'telegram',
+  'sources',
+  'missingTotal',
+] as const satisfies readonly (keyof WireHomeSummary)[];
+
+/** JSON keys of one size-blocked resource. */
+export const WIRE_SIZE_BLOCKED_KEYS = [
+  'candidateId',
+  'mediaType',
+  'season',
+  'episode',
+  'airDate',
+  'part',
+  'sizeBytes',
+  'minSizeBytes',
+  'quality',
+  'fileName',
+  'messageLink',
+] as const satisfies readonly (keyof WireSizeBlockedResource)[];
+
 /*
  * Compile-time completeness guards: a field added to the interface without the
  * key list (or a key that is not a field) stops `tsc`.
@@ -614,6 +1131,33 @@ type DevJobEventKeyGaps = Exclude<
   (typeof WIRE_DEV_JOB_EVENT_KEYS)[number]
 >;
 type QqCommandKeyGaps = Exclude<keyof WireQqCommand, (typeof WIRE_QQ_COMMAND_KEYS)[number]>;
+type CandidateKeyGaps = Exclude<keyof WireCandidate, (typeof WIRE_CANDIDATE_KEYS)[number]>;
+type QqStatusKeyGaps = Exclude<keyof WireQqStatus, (typeof WIRE_QQ_STATUS_KEYS)[number]>;
+type QqConfigKeyGaps = Exclude<keyof WireQqConfig, (typeof WIRE_QQ_CONFIG_KEYS)[number]>;
+type QqGroupKeyGaps = Exclude<keyof WireQqGroup, (typeof WIRE_QQ_GROUP_KEYS)[number]>;
+type QqStatusPayloadKeyGaps = Exclude<
+  keyof WireQqStatusPayload,
+  (typeof WIRE_QQ_STATUS_PAYLOAD_KEYS)[number]
+>;
+type SubscriptionKeyGaps = Exclude<
+  keyof WireSubscription,
+  (typeof WIRE_SUBSCRIPTION_KEYS)[number]
+>;
+type MediaFileKeyGaps = Exclude<keyof WireMediaFile, (typeof WIRE_MEDIA_FILE_KEYS)[number]>;
+type LibraryEpisodeKeyGaps = Exclude<
+  keyof WireLibraryEpisode,
+  (typeof WIRE_LIBRARY_EPISODE_KEYS)[number]
+>;
+type LibraryGroupKeyGaps = Exclude<keyof WireLibraryGroup, (typeof WIRE_LIBRARY_GROUP_KEYS)[number]>;
+type SourceKeyGaps = Exclude<keyof WireSource, (typeof WIRE_SOURCE_KEYS)[number]>;
+type TaskItemKeyGaps = Exclude<keyof WireTaskListItem, (typeof WIRE_TASK_ITEM_KEYS)[number]>;
+type TaskPageKeyGaps = Exclude<keyof WireTaskPage, (typeof WIRE_TASK_PAGE_KEYS)[number]>;
+type TaskDetailKeyGaps = Exclude<keyof WireTaskDetail, (typeof WIRE_TASK_DETAIL_KEYS)[number]>;
+type HomeSummaryKeyGaps = Exclude<keyof WireHomeSummary, (typeof WIRE_HOME_SUMMARY_KEYS)[number]>;
+type SizeBlockedKeyGaps = Exclude<
+  keyof WireSizeBlockedResource,
+  (typeof WIRE_SIZE_BLOCKED_KEYS)[number]
+>;
 const _taskKeyGaps: TaskKeyGaps[] = [];
 const _taskAttemptKeyGaps: TaskAttemptKeyGaps[] = [];
 const _dramaKeyGaps: DramaKeyGaps[] = [];
@@ -630,3 +1174,33 @@ void _devJobKeyGaps;
 void _devJobQuestionKeyGaps;
 void _devJobEventKeyGaps;
 void _qqCommandKeyGaps;
+const _qqStatusKeyGaps: QqStatusKeyGaps[] = [];
+const _qqConfigKeyGaps: QqConfigKeyGaps[] = [];
+const _qqGroupKeyGaps: QqGroupKeyGaps[] = [];
+const _qqStatusPayloadKeyGaps: QqStatusPayloadKeyGaps[] = [];
+const _candidateKeyGaps: CandidateKeyGaps[] = [];
+const _subscriptionKeyGaps: SubscriptionKeyGaps[] = [];
+const _mediaFileKeyGaps: MediaFileKeyGaps[] = [];
+const _libraryEpisodeKeyGaps: LibraryEpisodeKeyGaps[] = [];
+const _libraryGroupKeyGaps: LibraryGroupKeyGaps[] = [];
+const _sourceKeyGaps: SourceKeyGaps[] = [];
+const _taskItemKeyGaps: TaskItemKeyGaps[] = [];
+const _taskPageKeyGaps: TaskPageKeyGaps[] = [];
+const _taskDetailKeyGaps: TaskDetailKeyGaps[] = [];
+const _homeSummaryKeyGaps: HomeSummaryKeyGaps[] = [];
+const _sizeBlockedKeyGaps: SizeBlockedKeyGaps[] = [];
+void _qqStatusKeyGaps;
+void _qqConfigKeyGaps;
+void _qqGroupKeyGaps;
+void _qqStatusPayloadKeyGaps;
+void _candidateKeyGaps;
+void _subscriptionKeyGaps;
+void _mediaFileKeyGaps;
+void _libraryEpisodeKeyGaps;
+void _libraryGroupKeyGaps;
+void _sourceKeyGaps;
+void _taskItemKeyGaps;
+void _taskPageKeyGaps;
+void _taskDetailKeyGaps;
+void _homeSummaryKeyGaps;
+void _sizeBlockedKeyGaps;

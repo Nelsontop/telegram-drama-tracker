@@ -5,6 +5,7 @@ import { bodyObject, optionalString } from '../lib/validate.ts';
 import { errors } from '../lib/errors.ts';
 import { getSettings, probeStorage, type StorageDiagnosis } from '../services/settings.ts';
 import { ACTIVE_TASK_STATES, ATTENTION_TASK_STATES } from '../services/task-queue.ts';
+import type { WireHomeSummary } from '../../../shared/wire.ts';
 
 /**
  * Home dashboard summary + storage diagnostics (contract §5 路由).
@@ -26,7 +27,7 @@ function count(sql: string, ...params: (string | number | null)[]): number {
 }
 
 export function register(app: FastifyInstance): void {
-  app.get('/api/home/summary', async () => {
+  app.get('/api/home/summary', async (): Promise<WireHomeSummary> => {
     const settings = getSettings();
     const now = new Date();
     const dayStart = new Date(

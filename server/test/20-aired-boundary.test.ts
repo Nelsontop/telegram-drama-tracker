@@ -18,6 +18,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   createTestApp,
+  seedSubscription,
   seedTelegramFixtures,
   type MockMessageSpec,
   type TelemetryFixtureSpec,
@@ -64,8 +65,13 @@ interface RecomputeBody {
   hint: HintLike;
 }
 
+/**
+ * `GET /api/dramas/:id` sends one flat copy of the drama (the nested `drama`
+ * duplicate is gone), so the fields are read straight off the body.
+ */
 interface DetailBody {
-  drama: DramaDTO;
+  status: string;
+  airedEpisodes: number | null;
   coverage: CoverageDTO;
 }
 
@@ -166,14 +172,9 @@ function insertCrossSourceCandidate(
     now,
     now,
   ).lastInsertRowid;
-  const subscriptionId = run(
-    `INSERT INTO subscriptions (drama_id, source_id, kind, created_at, updated_at)
-     VALUES (?, ?, 'primary', ?, ?)`,
-    dramaId,
-    sourceId,
-    now,
-    now,
-  ).lastInsertRowid;
+  // The statement named only `kind='primary'`, so the schema default
+  // (`enabled = 0`) was the row's state: the builder must be told explicitly.
+  const subscriptionId = seedSubscription({ dramaId, sourceId, enabled: false, at: now });
   run(
     `INSERT INTO candidates (
        subscription_id, source_id, drama_id, message_key, message_link, raw_text,
@@ -434,7 +435,7 @@ test('total=12 观察到 12 → 自动完结（事件一次）；total 改 13 �
     assert.equal(autoCompleteEventCount(harness.dramaId), 1);
 
     const detailAfter = await detail(harness);
-    assert.equal(detailAfter.drama.status, 'completed');
+    assert.equal(detailAfter.status, 'completed');
     assert.equal(detailAfter.coverage.completedAutoDetected, true);
     assert.equal(detailAfter.coverage.knownAiredEpisode, 12);
     assert.equal(detailAfter.coverage.upcomingCount, 0);
@@ -481,7 +482,7 @@ test('total=12 只观察到 11 → 仍连载中、upcoming=[12]、无自动完�
     assert.equal(autoCompleteEventCount(harness.dramaId), 0);
 
     const detailBody = await detail(harness);
-    assert.equal(detailBody.drama.status, 'watching');
+    assert.equal(detailBody.status, 'watching');
     assert.equal(detailBody.coverage.completedAutoDetected, false);
     assert.deepEqual(detailBody.coverage.upcoming, [{ season: 1, episode: 12 }]);
 
@@ -645,9 +646,9 @@ test('GET 详情派生「已完结」状态但不写库、不写事件；recompu
 
     // Read path: derived status is completed, but nothing is persisted.
     const detailBody = await detail(harness);
-    assert.equal(detailBody.drama.status, 'completed', 'GET 详情应展示派生后的已完结状态');
+    assert.equal(detailBody.status, 'completed', 'GET 详情应展示派生后的已完结状态');
     assert.equal(detailBody.coverage.completedAutoDetected, true);
-    assert.equal(detailBody.drama.airedEpisodes, null);
+    assert.equal(detailBody.airedEpisodes, null);
     assert.equal(
       (get<{ status: string }>('SELECT status FROM dramas WHERE id = ?', harness.dramaId))?.status,
       'watching',

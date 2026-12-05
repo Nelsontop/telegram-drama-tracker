@@ -16,7 +16,13 @@
  */
 
 import type { FastifyInstance } from 'fastify';
-import type { WireQqCommand, WireQqReply } from '../../../shared/wire.ts';
+import type {
+  WireQqCommand,
+  WireQqConfig,
+  WireQqGroup,
+  WireQqReply,
+  WireQqStatusPayload,
+} from '../../../shared/wire.ts';
 import { all, get } from '../db/index.ts';
 import { recordEvent } from '../events.ts';
 import { errors } from '../lib/errors.ts';
@@ -153,7 +159,7 @@ interface ReplyRow {
   sent_at: string;
 }
 
-function groupDto(row: GroupRow): Record<string, unknown> {
+function groupDto(row: GroupRow): WireQqGroup {
   return {
     groupOpenId: row.group_openid,
     title: row.title,
@@ -249,7 +255,7 @@ function configDto(
   settings: AppSettings,
   credentials: QqCredentialsSummary,
   llm: QqLlmStatus,
-): Record<string, unknown> {
+): WireQqConfig {
   return {
     appIdMasked: credentials.appIdMasked,
     appSecretMasked: credentials.appSecretMasked,
@@ -272,7 +278,7 @@ function configDto(
   };
 }
 
-function statusPayload(): Record<string, unknown> {
+function statusPayload(): WireQqStatusPayload {
   const runtime: QqRuntimeStatus = qqRuntimeStatus();
   const credentials: QqCredentialsSummary = credentialsSummary();
   const llm = qqLlmStatus();

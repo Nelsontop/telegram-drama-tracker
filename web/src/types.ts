@@ -10,6 +10,8 @@
 import type { DevJobStatus } from './devStatus.ts';
 import type { TaskState } from './taskStatus.ts';
 import type {
+  WireCandidate,
+  WireCandidateParsed,
   WireCoverage,
   WireDevBrief,
   WireDevJob,
@@ -18,10 +20,22 @@ import type {
   WireDevJobStatus,
   WireDrama,
   WireDramaProgress,
+  WireHomeSummary,
+  WireLibraryEpisode,
+  WireLibraryGroup,
+  WireLibrarySeason,
+  WireMediaFile,
   WireQqCommand,
   WireQqReply,
+  WireSizeBlockedResource,
+  WireSource,
+  WireSubscription,
   WireTask,
   WireTaskAttempt,
+  WireTaskDetail,
+  WireTaskListItem,
+  WireTaskPage,
+  WireTaskSource,
   WireWatchdogIncident,
   WireWatchdogIncidentEvent,
   WireWatchdogSummary,
@@ -279,18 +293,8 @@ export interface TelegramDiagnostics {
   probe?: unknown;
 }
 
-export interface SourceDTO {
-  id: number;
-  channelKey: string;
-  title: string;
-  username?: string | null;
-  health?: string | null;
-  lastScanAt?: string | null;
-  lastError?: string | null;
-  cursor?: unknown;
-  createdAt?: string;
-  updatedAt?: string;
-}
+/** Source row — one declaration in `shared/wire.ts` (`sources.ts` `toDto`). */
+export type SourceDTO = WireSource;
 
 export interface SourcesResponse {
   sources: SourceDTO[];
@@ -310,19 +314,12 @@ export interface SourceScanResult {
 
 export type DramaStatus = 'watching' | 'completed' | 'paused' | string;
 
-export interface MediaFileDTO {
-  id?: number;
-  dramaId?: number;
-  episodeId?: number;
-  taskId?: number | null;
-  quality?: string | null;
-  path: string;
-  sizeBytes?: number;
-  sha256?: string;
-  verifyState?: string | null;
-  archivedAt?: string | null;
-  createdAt?: string;
-}
+/**
+ * Archived media file — one declaration in `shared/wire.ts` (`mediaFileDto`).
+ * The web used to declare three fields the server never sent (`createdAt`) and
+ * to miss three it does (`absolutePath` / `mergedAt` / `mergedSegmentCount`).
+ */
+export type MediaFileDTO = WireMediaFile;
 
 export interface EpisodeDTO {
   id?: number;
@@ -395,63 +392,22 @@ export interface CoverageRecomputeResponse {
   hint?: CoverageHint | null;
 }
 
-export interface SubscriptionDTO {
-  id?: number;
-  dramaId?: number;
-  sourceId?: number | null;
-  include?: string[];
-  exclude?: string[];
-  qualityPref?: string | null;
-  startEpisode?: number | null;
-  scheduleIntervalSeconds?: number;
-  timezone?: string;
-  enabled?: boolean;
-  ruleVersion?: number;
-  lastScanAt?: string | null;
-  nextRunAt?: string | null;
-  missing?: Array<number | CoverageMissing>;
-  missingJson?: Array<number | CoverageMissing>;
-  /** Older-history sweep already reached the start of the channel. */
-  backfillDone?: boolean;
-  /** Pages the hourly backfill has already read. */
-  backfillPages?: number;
-  /** Pages the first-creation catch-up still has to read (`0` = none pending). */
-  initialCatchupRemaining?: number;
-}
+/**
+ * Subscription rule draft — one declaration in `shared/wire.ts`
+ * (`toSubscriptionDto`). The web used to guess `sourceId: number | null`, miss
+ * `allowSmallFiles` / `createdAt` / `updatedAt` and invent `missingJson`.
+ */
+export type SubscriptionDTO = WireSubscription;
 
-export interface CandidateParsed {
-  season?: number | null;
-  episode?: number | null;
-  episodeRange?: [number, number] | null;
-  quality?: string | null;
-  [key: string]: unknown;
-}
+/**
+ * `candidates[].parsed` — one declaration in `shared/wire.ts`. The web guessed
+ * `episodeRange` as a tuple although the API has always sent `{from,to}`, and
+ * carried an index signature that hid missing fields.
+ */
+export type CandidateParsed = WireCandidateParsed;
 
-export interface CandidateDTO {
-  id: number;
-  dramaId?: number;
-  sourceId?: number;
-  subscriptionId?: number;
-  messageKey?: string;
-  messageLink?: string | null;
-  rawText?: string;
-  parsed?: CandidateParsed | null;
-  quality?: string | null;
-  sizeBytes?: number | null;
-  attachmentKey?: string;
-  attachmentName?: string | null;
-  verdict?: 'matched' | 'needs_review' | 'excluded' | string;
-  reason?: string | null;
-  reviewState?: 'auto' | 'confirmed' | 'rejected' | string | null;
-  seasonNumber?: number | null;
-  episodeNumber?: number | null;
-  /** `YYYY-MM-DD` when the resource is named by air date (additive). */
-  airDate?: string | null;
-  /** 1 = 上, 2 = 下, null = whole episode. */
-  part?: number | null;
-  firstSeenAt?: string;
-  updatedAt?: string;
-}
+/** Candidate row — one declaration in `shared/wire.ts` (`candidateDto`). */
+export type CandidateDTO = WireCandidate;
 
 export type MetadataProvider = 'baike' | 'douban' | 'manual' | string;
 
@@ -585,11 +541,8 @@ export interface DownloadCandidatePayload {
 /** Derived from `taskStatus.ts`, which owns the single list of states. */
 export type { TaskState };
 
-export interface TaskSourceDTO {
-  kind: string;
-  title: string | null;
-  username: string | null;
-}
+/** `source` join of a task row — `shared/wire.ts` (`WireTaskSource`). */
+export type TaskSourceDTO = WireTaskSource;
 
 /**
  * Task row: the wire fields come from `shared/wire.ts` (single declaration
@@ -605,11 +558,12 @@ export interface TaskDTO extends WireTask {
 }
 
 /** Paginated task list: `total`/`counts` describe the server-side filtered set. */
-export interface TaskPageDTO {
-  tasks: TaskDTO[];
-  total: number;
-  counts: Record<string, number>;
-}
+/**
+ * `GET /api/tasks` — one declaration in `shared/wire.ts` (`WireTaskPage`). The
+ * server literal, this type and the test template used to be three hand-written
+ * copies of the same three keys.
+ */
+export type TaskPageDTO = Omit<WireTaskPage, 'tasks'> & { tasks: TaskDTO[] };
 
 /** Result of a user-triggered scan (no need to wait for the scheduler). */
 export interface ManualScanResult {
@@ -623,21 +577,11 @@ export interface ManualScanResult {
 }
 
 /** Resource rejected by the minimum-size floor; downloading it needs an explicit override. */
-export interface SizeBlockedResource {
-  candidateId: number;
-  mediaType: 'tv' | 'variety' | 'movie';
-  season: number | null;
-  episode: number | null;
-  /** `YYYY-MM-DD` for date-named variety resources (additive). */
-  airDate?: string | null;
-  /** 1 = 上, 2 = 下, null = whole episode. */
-  part?: number | null;
-  sizeBytes: number;
-  minSizeBytes: number;
-  quality?: string | null;
-  fileName?: string | null;
-  messageLink?: string | null;
-}
+/**
+ * Resource rejected by the minimum-size floor — one declaration in
+ * `shared/wire.ts` (`services/size-blocked.ts` produces it).
+ */
+export type SizeBlockedResource = WireSizeBlockedResource;
 
 export interface ManualScanResponse {
   scan: ManualScanResult;
@@ -665,13 +609,19 @@ export interface ManualTaskResponse {
 /** One attempt of a task, shared with the server via `shared/wire.ts`. */
 export type TaskAttemptDTO = WireTaskAttempt;
 
-export interface TaskDetailDTO {
+/** `GET /api/tasks/:id` — one declaration in `shared/wire.ts`. */
+export type TaskDetailDTO = Omit<
+  WireTaskDetail,
+  'task' | 'attempts' | 'candidate' | 'episode' | 'mediaFile'
+> & {
   task: TaskDTO;
+  /** Absent when the client only knows the task row (`api.getTask` fallback). */
   attempts?: TaskAttemptDTO[];
   candidate?: CandidateDTO | null;
+  /** The detail route sends the task-shaped episode (`seasonNumber`/`episodeNumber`). */
   episode?: EpisodeDTO | null;
   mediaFile?: MediaFileDTO | null;
-}
+};
 
 /** Result of DELETE /api/tasks/:id — the task row is gone, downloaded files are kept. */
 export interface TaskDeleteResult {
@@ -679,36 +629,25 @@ export interface TaskDeleteResult {
   id: number;
 }
 
-export interface LibraryEpisodeDTO {
-  episodeNumber: number;
-  mediaFiles?: MediaFileDTO[];
-}
-
-export interface LibrarySeasonDTO {
-  season: number;
-  episodes?: LibraryEpisodeDTO[];
-}
-
-export interface LibraryGroupDTO {
-  dramaId: number;
-  title: string;
-  seasons?: LibrarySeasonDTO[];
-}
+/**
+ * Library buckets — one declaration in `shared/wire.ts`. The web was missing
+ * `LibraryEpisodeDTO.title` (the episode's own title, a different field from the
+ * drama title), so the library table could never show it.
+ */
+export type LibraryEpisodeDTO = Omit<WireLibraryEpisode, 'title'> & { title?: string | null };
+export type LibrarySeasonDTO = Omit<WireLibrarySeason, 'episodes'> & {
+  episodes: LibraryEpisodeDTO[];
+};
+export type LibraryGroupDTO = Omit<WireLibraryGroup, 'seasons'> & {
+  seasons: LibrarySeasonDTO[];
+};
 
 export interface LibraryResponse {
   groups: LibraryGroupDTO[];
 }
 
-export interface HomeSummary {
-  tracking?: number;
-  completedToday?: number;
-  downloading?: number;
-  needsAttention?: number;
-  storage?: { mediaOk?: boolean; reason?: string | null } | null;
-  telegram?: { state?: string } | null;
-  sources?: { count?: number; healthy?: number } | null;
-  missingTotal?: number;
-}
+/** `GET /api/home/summary` — one declaration in `shared/wire.ts`. */
+export type HomeSummary = WireHomeSummary;
 
 /* ------------------------------------------------------------------ */
 /* §7 backup                                                          */
@@ -733,6 +672,14 @@ export interface BackupsResponse {
 /* §8 QQ bot                                                          */
 /* ------------------------------------------------------------------ */
 
+/**
+ * QQ status/config/group payloads stay web-side tolerant declarations for now:
+ * `web/src/api.ts` (`normaliseQq*`) is the producer of these objects, fills only
+ * a subset of the wire keys, and is frozen for S7. The server side already
+ * serialises them through the `WireQq*` declarations in `shared/wire.ts`
+ * (`server/test/93-wire-contract.test.ts` pins those key sets), so collapsing
+ * these into aliases is a mechanical follow-up once the transport seam lands.
+ */
 export type QqBotState = 'disabled' | 'connecting' | 'connected' | 'error';
 
 export interface QqStatusDTO {
