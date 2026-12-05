@@ -56,6 +56,8 @@ const DEFAULTS = {
   // LAN devices (phones/laptops) may use the proxy too — always behind basic
   // auth, because an xray socks/http inbound without accounts is an open proxy.
   lanListen: { hosts: [], username: '', password: '' },
+  // v2rayA 透明代理的标记位（`fwmark 0x40/0xc0`）；打上后本机出站不会被它劫持。
+  outboundMark: 64,
 };
 
 /** Neither links nor uuid/password may reach the log; track them for scrub(). */
@@ -151,6 +153,8 @@ function loadConfig() {
     warn('lanListen ignored: username/password missing (refusing to expose an unauthenticated proxy)');
   }
   if (cfg.lanListen.password) secrets.add(cfg.lanListen.password);
+  const mark = Number(cfg.outboundMark);
+  cfg.outboundMark = Number.isInteger(mark) && mark > 0 && mark <= 0xffffff ? mark : DEFAULTS.outboundMark;
   return cfg;
 }
 
@@ -338,8 +342,14 @@ function parseCandidates(links) {
 // xray config generation
 // ---------------------------------------------------------------------------
 
-function buildStreamSettings(node) {
+function buildStreamSettings(node, outboundMark) {
   const stream = { network: node.net, security: 'none' };
+  // Mark our own egress so a co-hosted transparent proxy (v2rayA uses
+  // `ip rule add fwmark 0x40/0xc0 table 100`) routes it back out instead of
+  // redirecting it into itself — that would loop our tunnel.
+  if (Number.isInteger(outboundMark) && outboundMark > 0) {
+    stream.sockopt = { mark: outboundMark };
+  }
   if (node.security === 'reality') {
     stream.security = 'reality';
     stream.realitySettings = {
@@ -365,7 +375,7 @@ function buildStreamSettings(node) {
   return stream;
 }
 
-function buildProxyOutbound(node) {
+function buildProxyOutbound(node, outboundMark) {
   if (node.protocol === 'vless') {
     return {
       tag: 'proxy',
@@ -385,14 +395,14 @@ function buildProxyOutbound(node) {
           },
         ],
       },
-      streamSettings: buildStreamSettings(node),
+      streamSettings: buildStreamSettings(node, outboundMark),
     };
   }
   return {
     tag: 'proxy',
     protocol: 'trojan',
     settings: { servers: [{ address: node.host, port: node.port, password: node.password }] },
-    streamSettings: buildStreamSettings(node),
+    streamSettings: buildStreamSettings(node, outboundMark),
   };
 }
 
@@ -402,6 +412,7 @@ function buildXrayConfig(node, {
   withHttp = true,
   listenHosts = ['127.0.0.1'],
   lanListen = { hosts: [], username: '', password: '' },
+  outboundMark = null,
 }) {
   // One inbound per listen host: containers reach the host through a docker
   // bridge gateway (e.g. 172.24.0.1), while host-local tools use 127.0.0.1.
@@ -446,7 +457,7 @@ function buildXrayConfig(node, {
   return {
     log: { loglevel: 'warning' },
     inbounds,
-    outbounds: [buildProxyOutbound(node), { tag: 'direct', protocol: 'freedom' }],
+    outbounds: [buildProxyOutbound(node, outboundMark), { tag: 'direct', protocol: 'freedom' }],
     routing: {
       rules: [{ type: 'field', inboundTag: inbounds.map((i) => i.tag), outboundTag: 'proxy' }],
     },
@@ -806,6 +817,7 @@ async function runSync(cfg, { reason, triggerEndpointOk }) {
     httpPort: cfg.httpPort,
     listenHosts: cfg.listenHosts,
     lanListen: cfg.lanListen,
+    outboundMark: cfg.outboundMark,
   });
   writeFileAtomic(XRAY_CONFIG_PATH, `${JSON.stringify(config, null, 2)}\n`);
 
@@ -867,9 +879,26 @@ async function ensurePreserved(cfg, reason, beforeOk) {
   }
   const live = await verifyLive(cfg);
   if (live.ok) info(`sticky: preserved proxy still works (http ${live.status} in ${live.ms}ms)`);
-  else error(`sticky: preserved proxy does NOT work (${live.error ?? `http ${live.status}`})`);
+  else {
+    error(`sticky: preserved proxy does NOT work (${live.error ?? `http ${live.status}`})`);
+    const hint = transparentProxyHint();
+    if (hint) warn(`sticky: host has a transparent-proxy rule (${hint}); our outbound mark is 0x${(cfg.outboundMark ?? 0).toString(16)}, check for a routing loop`);
+  }
   await maybeRestartApp(beforeOk, live.ok);
   return live.ok;
+}
+
+/**
+ * A co-hosted transparent proxy (v2rayA) inserts `ip rule ... fwmark 0x40/0xc0
+ * table 100`. Our outbound carries that mark, so it should bypass the redirect;
+ * if the tunnel still fails while the rule is present, say so instead of
+ * blaming the airport again.
+ */
+function transparentProxyHint() {
+  const r = spawnSync('ip', ['rule', 'show'], { encoding: 'utf8', timeout: 3000 });
+  if (r.status !== 0) return null;
+  const hit = (r.stdout ?? '').split('\n').find((line) => /fwmark\s+0x40\/0xc0|lookup 100\b/.test(line));
+  return hit ? hit.trim() : null;
 }
 
 async function maybeRestartApp(wasOk, isOk) {

@@ -213,3 +213,18 @@ updatedAt, lastError, tried:[{host,port,protocol,ok,ms,status|error}] }`。
 
 > 换密码：改 config 的 `password` 后跑一次 `node tools/tg-proxy/sync.mjs --once`，
 > 或直接重建 `xray.json` 并 `systemctl --user restart tg-proxy`。
+
+## 11. 共存：v2rayA 透明代理不会劫走本链路
+
+v2rayA 启动时会装 `ip rule add fwmark 0x40/0xc0 table 100`（从它的二进制里读出来的），
+把未标记的出站流量重定向进自己的 tproxy。本链路与它共存的做法：
+
+- 生成的 proxy outbound 带 `streamSettings.sockopt.mark = 64`（即 `0x40`），
+  配置项 `outboundMark`，默认 64；v2rayA 的规则会放行已标记的流量，因此我们的
+  `xray → 节点` 不会被二次劫持成环。
+- `--check` 失败时会读 `ip rule show`，若命中 `fwmark 0x40/0xc0` 或 `lookup 100`，
+  日志会额外提示「本机存在透明代理规则，检查是否成环」，避免又把锅算在机场头上。
+- 端口不冲突：tg-proxy 用 `20970/20971`，v2rayA 用 `20170/20171`。
+
+实测：打标后 `xray -test` 通过、服务重启后 `127.0.0.1:20970 → 302 / 3.36s`；
+当前 `ip rule` 里没有 v2rayA 的规则（它没在跑），标记对无规则环境无副作用。
