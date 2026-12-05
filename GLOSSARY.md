@@ -33,3 +33,9 @@
 
 - 不用 component / service / API / boundary 指代上述边界，用 module / interface / seam。
 - 不说「任务」指开发任务（那是 job），也不说「资源」指 candidate。
+- **subscriptions**：`subscriptions` 行与其三张子表（include/exclude/fallback_episodes）的唯一 owner。
+  写入口是意图（主订阅/fallback/bot/扫描结果/换源账本），读入口是投影；调用方不再拼列名。
+- **candidate verdict**：`CANDIDATE_VERDICTS = matched | needs_review | excluded`，与 `review_state`
+  是两个词表；`rejected` 属 `review_state`，不是 verdict（`?verdict=rejected` 返回 400）。
+- **rawState**：QQ 指令 wire 上的历史状态原文。`state` 只发词表内合法值（未知兜底 `received`），
+  原文留给日志显示「未识别状态」。

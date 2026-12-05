@@ -234,3 +234,23 @@ node --test server/test/{54-auto-switch-source,44-search-seed,40-*,38-*,36-*,05-
 2. 新增 `test/128` 6 条值级断言（rule_version 门控 / 互换 / bot 行 / recordScanResult 边界 /
    auto_switch 四态 / retire 清目标）。
 3. `ensureBotSubscription` 改写不重置 `rule_version` 的现状被钉住（产品口径如需「恒 1」另开）。
+
+## 6. 收尾片（第二轮）判定
+
+| 片 | 内容 | 判定与备注 |
+| --- | --- | --- |
+| S1b3 | queueing 一批一次 `archivedSnapshot`；`missingUnits` 从同一快照读；`units.archivedSegmentsOf` | **接受**。查询实测 3×N → 恒 2；`create:false` 零读不变量由 test/129 钉住 |
+| S2c | 三张订阅子表读写收进 `subscriptions.ts`（导出 +2）；catalog 三函数转发、`replaceSubscriptionFallbackEpisodes` 删除 | **接受**。`archive.ts` 并不读子表（原判断为误判）；重载式读/写入口（读/写同名）作为取舍接受 |
+| S8c | `DEV_JOB_ABORT_STATES` / `TASK_MILESTONE_STATES` / `CANDIDATE_VERDICTS` 进 taxonomy；`matcher.Verdict` 派生；`?verdict=rejected` → 400；`WireQqCommand.state` 收窄 + `rawState` | **接受**。生产库只读核对 `candidates.verdict` 无越界值，无需历史清偿；未知 QQ state 兜底 `received` + 原文进 `rawState` 是口径选择（审计仍可区分） |
+| S9d | `download.DramaRow` 补 `aired_episodes`/`variety_format`；`media_file_id` 用命名投影（非列）；reconcile / progress 直连 units；coverage 最后两个重导出删除 | **接受**。`media_file_id` 不进正典是事实（迁移里无此列），投影类型命名 `EpisodeWithMediaFile` |
+| S5-wrap2 | unsupported 剩余 5 处三义拆完；删除零读者 `AdapterCapabilities`（`/api/telegram/status` 少一个字段）；token 规则两份实现 20 条对拍；`test/115` 退避上界 10.5s → 11s | **接受**。capabilities 删除是唯一 DTO 减少（无读者，web 类型本就 optional）；对外收紧项记录在案 |
+
+**最终全量**：1547 tests / 1544 pass / 3 fail（`test/10` ×2 Chromium 环境、`test/69` adapter 码值，
+均在 pristine HEAD 复现）；`tsc` 0；`build:web` 通过；`e2e` 9/9（与同机 pristine HEAD 基线一致）。
+
+**距目标的剩余项（均已单独决定，不属本轮范围）**：
+- S8.6 `scripts/dev-finalizer.mjs` 的 `TERMINAL_STATUSES` 暂不收口（test/86 三方对拍兜住）。
+- S6.3 QQ status/config 的 web 类型别名化（S7 已落地，可另开）。
+- S6.5 `EpisodeDTO` 与 `WireTaskDetailEpisode` 双形状统一（会改 JSON 字段名，需单独授权）。
+- `catalog.ts` 本地 `SubscriptionRow` 行形状迁出编排层（S9b.2 后续）。
+- `web/src/api.ts` 的 `verdict?: string` 收窄到 `CandidateVerdict`（仓内无调用点）。
