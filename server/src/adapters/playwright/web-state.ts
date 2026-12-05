@@ -73,6 +73,7 @@ export type PageFailureCode =
   | 'flood_wait'
   | 'network'
   | 'message_deleted'
+  | 'message_not_loaded'
   | 'attachment_unavailable'
   | 'unsupported'
   | 'cancelled'
@@ -1299,6 +1300,21 @@ export async function searchMessagesInPage(arg: SearchArg): Promise<ScanResult> 
   };
 }
 
+/**
+ * 频道 key + 消息 id → Telegram 消息链接 hash（`#@channel/mid`）。
+ *
+ * **纯函数，不在页面里执行**（Node 侧调用）：只有 Telegram 用户名形态的 key
+ * 才能拼出可用的消息链接。数字 peer（`-100…`）、bot token（含 `:`）以及非法
+ * mid 一律返回 `null`，调用方据此跳过「按链接强制加载」。
+ */
+export function messageHashForChannel(channelKey: string, mid: number): string | null {
+  if (typeof channelKey !== 'string') return null;
+  // Telegram 用户名：字母开头，4–32 位，只允许字母/数字/下划线。
+  if (!/^[A-Za-z][A-Za-z0-9_]{3,}$/.test(channelKey)) return null;
+  if (!Number.isFinite(mid) || mid <= 0) return null;
+  return `#@${channelKey}/${mid}`;
+}
+
 /** Start the Service-Worker backed download and open the response stream. */
 export async function startDownloadInPage(arg: StartDownloadArg): Promise<StartDownloadResult> {
   const isObj = (value: unknown): value is Record<string, unknown> =>
@@ -1466,8 +1482,11 @@ export async function startDownloadInPage(arg: StartDownloadArg): Promise<StartD
         };
       }
       const tried = attempts.length > 0 ? attempts.join('；') : '未执行';
+      // `message_not_loaded` = 「目标消息不在已加载的页面窗口里」。适配器可以按
+      // 消息链接（`#@channel/mid`）强制加载后重试；`attachment_unavailable`
+      // 只留给「消息读到了但没有可下载文档」这类真正的终态。
       return fail(
-        'attachment_unavailable',
+        'message_not_loaded',
         `来源消息 mid=${arg.mid} 不可读：页面缓存与 getMessageByPeer 均未返回该消息，` +
           `历史窗口加载（${tried}）也未找到目标 mid` +
           (missingCount > 0
@@ -1572,6 +1591,123 @@ export async function startDownloadInPage(arg: StartDownloadArg): Promise<StartD
   } catch (error) {
     return fail('network', `启动浏览器下载失败：${String((error as Error)?.message ?? error)}`);
   }
+}
+
+export interface ForceLoadMessageArg {
+  peerId: number;
+  mid: number;
+  hash: string;
+  cachePrefix: string;
+  timeoutMs: number;
+}
+
+/**
+ * 强制把目标消息加载进页面（等价于用户手动点开
+ * `https://web.telegram.org/k/#@<频道>/<mid>`）。
+ *
+ * 只在 `startDownloadInPage` 已经返回 `message_not_loaded` 之后调用：排队久了
+ * 或页面重启后，目标 mid 不在已加载的历史窗口里，`getMessageByPeer` 只会对
+ * 已加载消息返回对象，回退 `getHistory` 也只拿得到 mid。改 hash 会触发 Web K
+ * 打开对应会话并把锚点消息拉进窗口。
+ *
+ * 判定顺序：先看缓存/manager（`via:'cache'`），否则跳链接并每 250ms 轮询
+ * 缓存、`getMessageByPeer` 与 `[data-mid]` DOM 节点，直到 `timeoutMs`。
+ * 本函数**不得抛异常**：所有页面 manager 访问都包 try/catch，超时返回
+ * `{ok:false}` 由适配器回退到原有失败映射。
+ */
+export async function forceLoadMessageByLinkInPage(arg: ForceLoadMessageArg): Promise<{
+  ok: boolean;
+  via: 'cache' | 'hash' | null;
+  reason: string | null;
+}> {
+  const isObj = (value: unknown): value is Record<string, unknown> =>
+    typeof value === 'object' && value !== null;
+  const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+  const isThenable = (value: unknown): value is Promise<unknown> =>
+    isObj(value) && typeof (value as { then?: unknown }).then === 'function';
+
+  const w = window as unknown as {
+    appImManager?: { managers?: Record<string, unknown> };
+    __dramaAdapterMessages?: Map<string, unknown>;
+  };
+  const cacheKey = `${String(arg.cachePrefix)}:${String(arg.mid)}`;
+
+  /** Worker 代理的 manager 可能返回 thenable；只把 settle 成对象的当「已加载」。 */
+  const settle = async (value: unknown, waitMs: number): Promise<unknown> => {
+    if (!isThenable(value)) return value;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        value,
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), waitMs);
+        }),
+      ]);
+    } catch {
+      return null;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  };
+
+  const readable = async (): Promise<boolean> => {
+    try {
+      const cache = w.__dramaAdapterMessages;
+      const cached = cache ? cache.get(cacheKey) : undefined;
+      if (isObj(cached) && !isThenable(cached)) return true;
+    } catch {
+      /* 页面缓存读不到时继续走 manager 与 DOM 判据 */
+    }
+    try {
+      const managers = w.appImManager ? w.appImManager.managers : undefined;
+      const messagesManager =
+        isObj(managers) && isObj(managers.appMessagesManager)
+          ? managers.appMessagesManager
+          : undefined;
+      const getMessageByPeer =
+        messagesManager && typeof messagesManager.getMessageByPeer === 'function'
+          ? (messagesManager.getMessageByPeer as unknown as (
+              peerIdValue: number,
+              midValue: number,
+            ) => unknown)
+          : undefined;
+      if (getMessageByPeer) {
+        const found = await settle(
+          getMessageByPeer.call(messagesManager, arg.peerId, arg.mid),
+          400,
+        );
+        if (isObj(found)) return true;
+      }
+    } catch {
+      /* manager 抛错 = 尚未加载 */
+    }
+    try {
+      return document.querySelector(`[data-mid="${String(arg.mid)}"]`) !== null;
+    } catch {
+      return false;
+    }
+  };
+
+  if (await readable()) return { ok: true, via: 'cache', reason: null };
+
+  try {
+    // 相同 hash 再赋值不会触发路由：跳过即可，后面靠轮询兜底。
+    if (window.location.hash !== arg.hash) window.location.hash = arg.hash;
+  } catch {
+    /* 受限页面忽略链接跳转失败 */
+  }
+
+  const timeoutMs = Number.isFinite(arg.timeoutMs) && arg.timeoutMs > 0 ? arg.timeoutMs : 0;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await sleep(250);
+    if (await readable()) return { ok: true, via: 'hash', reason: null };
+  }
+  return {
+    ok: false,
+    via: null,
+    reason: `按消息链接加载后仍不在页面缓存（timeout ${timeoutMs}ms）`,
+  };
 }
 
 /** Read up to ~1 MiB of the active download stream; caller writes it to disk. */

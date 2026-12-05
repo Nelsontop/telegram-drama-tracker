@@ -47,7 +47,9 @@ import {
   awaitPeerNewMessageInPage,
   awaitPeerOwnMessageInPage,
   extractQrDataUrl,
+  forceLoadMessageByLinkInPage,
   listChannelsInPage,
+  messageHashForChannel,
   preparePeerChatInPage,
   readAuthErrorInPage,
   readBuildAssets,
@@ -1918,14 +1920,15 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
       const peerId = await this.resolvePeerForDownload(request.channelKey, request.peerKind);
 
       let start: StartDownloadResult;
+      const startArg = {
+        peerId,
+        mid,
+        cachePrefix: request.channelKey,
+        preferredFileName: meta?.fileName ?? null,
+      };
       try {
         start = await this.withTimeout(
-          page.evaluate(startDownloadInPage, {
-            peerId,
-            mid,
-            cachePrefix: request.channelKey,
-            preferredFileName: meta?.fileName ?? null,
-          }),
+          page.evaluate(startDownloadInPage, startArg),
           30_000,
           '启动浏览器下载超时',
           // 下载期超时是可重试的网络/IO 抖动，不按页面结构变更处理。
@@ -1934,9 +1937,66 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
       } catch (error) {
         throw this.classify(error, 'download');
       }
+      if (!start.ok && start.code === 'message_not_loaded' && request.peerKind !== 'bot') {
+        // 目标 mid 不在已加载历史窗口：按消息链接强制加载一次再重试（等价于
+        // 用户手动点开 `#@channel/mid`）。数字 peer / bot token 拼不出链接，
+        // `messageHashForChannel` 返回 null 时保持原有失败语义。
+        const hash = messageHashForChannel(request.channelKey, mid);
+        if (hash) {
+          let loaded: Awaited<ReturnType<typeof forceLoadMessageByLinkInPage>>;
+          try {
+            loaded = await this.withTimeout(
+              page.evaluate(forceLoadMessageByLinkInPage, {
+                peerId: Number(peerId),
+                mid,
+                hash,
+                cachePrefix: request.channelKey,
+                timeoutMs: 15_000,
+              }),
+              // 页面函数自带 15s 轮询预算，外层再留一跳给 evaluate 往返。
+              20_000,
+              '按消息链接加载目标消息超时',
+              'network',
+            );
+          } catch (error) {
+            const message = String((error as Error)?.message ?? error);
+            throw new AdapterError('network', `按消息链接加载目标消息失败：${message}`);
+          }
+          try {
+            recordEvent({
+              category: 'adapter',
+              refType: 'attachment',
+              refId: String(mid),
+              message: loaded.ok
+                ? `目标消息不在页面缓存，已按链接加载（${loaded.via}）`
+                : `目标消息不在页面缓存，按链接加载失败：${loaded.reason}`,
+            });
+          } catch {
+            /* event audit is best effort */
+          }
+          if (loaded.ok) {
+            try {
+              start = await this.withTimeout(
+                page.evaluate(startDownloadInPage, startArg),
+                30_000,
+                '启动浏览器下载超时',
+                'network',
+              );
+            } catch (error) {
+              throw this.classify(error, 'download');
+            }
+          }
+        }
+      }
       if (!start.ok) {
         if (stopRequested || request.signal?.aborted) {
           throw new AdapterError('network', '下载已取消');
+        }
+        if (start.code === 'message_not_loaded') {
+          throw this.mapPageFailure(
+            { ...start, reason: `按消息链接强制加载后仍不可读：${start.reason}` },
+            { context: '启动附件下载' },
+          );
         }
         throw this.mapPageFailure(start, { context: '启动附件下载' });
       }
@@ -2447,6 +2507,11 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
       case 'message_deleted':
         return new AdapterError('message_deleted', `${context}失败：${failure.reason}`);
       case 'attachment_unavailable':
+        return new AdapterError('attachment_unavailable', `${context}失败：${failure.reason}`);
+      case 'message_not_loaded':
+        // 防御映射：正常路径由 download() 先按消息链接强制加载再重试，走到这里
+        // 说明强制加载没成功或调用方漏了处理——仍按「附件拿不到」终态收口，
+        // 不能落到 default 变成 unknown（那会让任务失去既有失败语义）。
         return new AdapterError('attachment_unavailable', `${context}失败：${failure.reason}`);
       case 'unsupported':
         return new AdapterError('unsupported', `${context}失败：${failure.reason}`);
