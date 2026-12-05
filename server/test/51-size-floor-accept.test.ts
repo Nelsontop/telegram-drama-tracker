@@ -41,7 +41,13 @@ import { buildMatchContext, type SubscriptionRow } from '../src/services/schedul
 import { pickBestCandidate, pickMovieCandidate } from '../src/services/queueing.ts';
 import type { DramaRow } from '../src/services/download.ts';
 import { updateSettings } from '../src/services/settings.ts';
-import { createTestApp, makeMp4, seedTelegramFixtures, type TestApp } from '../src/testing/harness.ts';
+import {
+  createTestApp,
+  makeMp4,
+  seedSubscription,
+  seedTelegramFixtures,
+  type TestApp,
+} from '../src/testing/harness.ts';
 
 const TITLE = '破冰行动';
 const CHANNEL_KEY = 'ice-channel';
@@ -736,16 +742,13 @@ test('buildMatchContext / pickBestCandidate / pickMovieCandidate honor allow_sma
         )
         .run(now, now).lastInsertRowid,
     );
-    const subscriptionId = Number(
-      getDb()
-        .prepare(
-          `INSERT INTO subscriptions
-             (drama_id, source_id, quality_pref, start_episode, schedule_interval_seconds,
-              timezone, enabled, rule_version, allow_small_files, created_at, updated_at)
-           VALUES (?, ?, NULL, 1, 3600, 'Asia/Shanghai', 1, 1, 1, ?, ?)`,
-        )
-        .run(dramaId, sourceId, now, now).lastInsertRowid,
-    );
+    const subscriptionId = seedSubscription({
+      dramaId,
+      sourceId,
+      startEpisode: 1,
+      allowSmallFiles: true,
+      at: now,
+    });
     getDb()
       .prepare(
         `INSERT INTO candidates
@@ -768,16 +771,13 @@ test('buildMatchContext / pickBestCandidate / pickMovieCandidate honor allow_sma
         )
         .run(now, now).lastInsertRowid,
     );
-    const movieSubscriptionId = Number(
-      getDb()
-        .prepare(
-          `INSERT INTO subscriptions
-             (drama_id, source_id, quality_pref, start_episode, schedule_interval_seconds,
-              timezone, enabled, rule_version, allow_small_files, created_at, updated_at)
-           VALUES (?, ?, NULL, 1, 3600, 'Asia/Shanghai', 1, 1, 1, ?, ?)`,
-        )
-        .run(dramaId, movieSourceId, now, now).lastInsertRowid,
-    );
+    const movieSubscriptionId = seedSubscription({
+      dramaId,
+      sourceId: movieSourceId,
+      startEpisode: 1,
+      allowSmallFiles: true,
+      at: now,
+    });
     getDb()
       .prepare(
         `INSERT INTO candidates

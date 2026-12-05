@@ -55,6 +55,7 @@ import { updateSettings } from '../src/services/settings.ts';
 import {
   createTestApp,
   makeMp4,
+  seedSubscription,
   seedTelegramFixtures,
   type MockMessageSpec,
 } from '../src/testing/harness.ts';
@@ -432,16 +433,7 @@ async function createWriterScene(): Promise<WriterScene> {
       )
       .run(stamp, stamp).lastInsertRowid,
   );
-  const subscriptionId = Number(
-    db
-      .prepare(
-        `INSERT INTO subscriptions
-           (drama_id, source_id, quality_pref, start_episode, schedule_interval_seconds,
-            timezone, enabled, rule_version, last_scan_at, next_run_at, created_at, updated_at)
-         VALUES (?, ?, NULL, NULL, 3600, 'Asia/Shanghai', 1, 1, NULL, NULL, ?, ?)`,
-      )
-      .run(dramaId, sourceId, stamp, stamp).lastInsertRowid,
-  );
+  const subscriptionId = seedSubscription({ dramaId, sourceId, at: stamp });
   const subscription = db
     .prepare('SELECT * FROM subscriptions WHERE id = ?')
     .get(subscriptionId) as unknown as SubscriptionRow;
@@ -564,16 +556,7 @@ async function createReadFailureScene(messageCount: number): Promise<ReadFailure
       )
       .run(stamp, stamp).lastInsertRowid,
   );
-  const subscriptionId = Number(
-    db
-      .prepare(
-        `INSERT INTO subscriptions
-           (drama_id, source_id, quality_pref, start_episode, schedule_interval_seconds,
-            timezone, enabled, rule_version, last_scan_at, next_run_at, created_at, updated_at)
-         VALUES (?, ?, NULL, NULL, 3600, 'Asia/Shanghai', 1, 1, NULL, NULL, ?, ?)`,
-      )
-      .run(dramaId, sourceId, stamp, stamp).lastInsertRowid,
-  );
+  const subscriptionId = seedSubscription({ dramaId, sourceId, at: stamp });
   return { dramaId, subscriptionId, close: () => t.close() };
 }
 

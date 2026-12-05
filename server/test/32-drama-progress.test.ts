@@ -15,7 +15,7 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createTestApp, type TestApp } from '../src/testing/harness.ts';
+import { seedSubscription, createTestApp, type TestApp } from '../src/testing/harness.ts';
 import { run } from '../src/db/index.ts';
 import { replaceSubscriptionMissing } from '../src/services/catalog.ts';
 import { nowIso } from '../src/lib/util.ts';
@@ -95,19 +95,13 @@ function insertSubscription(
   options: { enabled?: boolean; kind?: string } = {},
 ): number {
   const now = nowIso();
-  const subscriptionId = run(
-    `INSERT INTO subscriptions (
-       drama_id, source_id, quality_pref, start_episode,
-       schedule_interval_seconds, timezone, enabled, rule_version, kind,
-       created_at, updated_at
-     ) VALUES (?, ?, NULL, NULL, 3600, 'Asia/Shanghai', ?, 1, ?, ?, ?)`,
+  const subscriptionId = seedSubscription({
     dramaId,
-    insertSource(),
-    options.enabled === false ? 0 : 1,
-    options.kind ?? 'primary',
-    now,
-    now,
-  ).lastInsertRowid;
+    sourceId: insertSource(),
+    enabled: options.enabled !== false,
+    kind: (options.kind ?? 'primary') as 'primary' | 'fallback' | 'bot',
+    at: now,
+  });
   // `subscription_missing` is authoritative.
   replaceSubscriptionMissing(subscriptionId, missing ?? []);
   return subscriptionId;

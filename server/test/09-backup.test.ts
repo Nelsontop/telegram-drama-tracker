@@ -19,6 +19,7 @@ import {
 } from '../src/auth/store.ts';
 import { resetSettingsCache } from '../src/services/settings.ts';
 import { nowIso, sha256File } from '../src/lib/util.ts';
+import { seedSubscription } from '../src/testing/harness.ts';
 
 /**
  * VS09: backup / verify / restore (contract §7, plan §10).
@@ -152,13 +153,13 @@ function seedInventory(mediaDir: string): SeededInventory {
     `INSERT INTO media_files (drama_id, episode_id, task_id, quality, path, size_bytes, sha256, verify_state, archived_at, created_at)
      VALUES (?, ?, NULL, '2160p', ?, ?, ?, 'verified', ?, ?)`,
   ).run(dramaId, Number(episodeOne.lastInsertRowid), absolute, content.length, sha, now, now);
-  const subscription = db.prepare(
-    `INSERT INTO subscriptions
-       (drama_id, source_id, quality_pref, start_episode, schedule_interval_seconds,
-        timezone, enabled, rule_version, last_scan_at, next_run_at, created_at, updated_at)
-     VALUES (?, ?, '2160p', 1, 3600, 'Asia/Shanghai', 1, 1, NULL, NULL, ?, ?)`,
-  ).run(dramaId, sourceId, now, now);
-  const subscriptionId = Number(subscription.lastInsertRowid);
+  const subscriptionId = seedSubscription({
+    dramaId,
+    sourceId,
+    qualityPref: '2160p',
+    startEpisode: 1,
+    at: now,
+  });
   db.prepare(
     'INSERT INTO subscription_include (subscription_id, keyword, sort_order) VALUES (?, ?, 0)',
   ).run(subscriptionId, '#尚公主');

@@ -32,6 +32,7 @@ import { registeredWorkerNames } from '../src/workers/registry.ts';
 import {
   createTestApp,
   listFileFacts,
+  seedSubscription,
   type TestApp,
 } from '../src/testing/harness.ts';
 
@@ -114,18 +115,7 @@ async function createScene(options: SceneOptions = {}): Promise<MediaMergeScene>
       stamp,
     ).lastInsertRowid,
   );
-  const subscriptionId = Number(
-    getDbRun(
-      `INSERT INTO subscriptions
-         (drama_id, source_id, quality_pref, start_episode, schedule_interval_seconds,
-          timezone, enabled, rule_version, created_at, updated_at)
-       VALUES (?, ?, NULL, NULL, 3600, 'Asia/Shanghai', 1, 1, ?, ?)`,
-      dramaId,
-      sourceId,
-      stamp,
-      stamp,
-    ).lastInsertRowid,
-  );
+  const subscriptionId = seedSubscription({ dramaId, sourceId, at: stamp });
   const episode = ensureEpisode(dramaId, SEASON, episodeNumber, airDate, part);
   return {
     t,

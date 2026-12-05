@@ -17,7 +17,7 @@ import { test } from 'node:test';
 import { all, get, run } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
 import { recordEvent, type AppEvent } from '../src/events.ts';
-import { createTestApp } from '../src/testing/harness.ts';
+import { seedSubscription, createTestApp } from '../src/testing/harness.ts';
 import { updateSettings } from '../src/services/settings.ts';
 import {
   resetQqTransportForTests,
@@ -261,15 +261,7 @@ test('progress 主动消息 40034105：同群 30 分钟退避、只审计一次�
       "SELECT id FROM dramas WHERE title = '权限测试剧'",
     )?.id;
     assert.ok(dramaId);
-    run(
-      `INSERT INTO subscriptions
-         (drama_id, source_id, schedule_interval_seconds, timezone, enabled, created_at, updated_at)
-       VALUES (?, ?, 3600, 'Asia/Shanghai', 1, ?, ?)`,
-      dramaId,
-      sourceId,
-      stamp,
-      stamp,
-    );
+    seedSubscription({ dramaId, sourceId, at: stamp });
     run(
       `INSERT INTO qq_commands
          (provider, group_openid, message_id, member_openid, member_role, raw_text, command,

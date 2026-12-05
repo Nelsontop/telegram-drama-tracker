@@ -23,6 +23,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { closeDb, getDb, initDb } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
+import { seedSubscription } from '../src/testing/harness.ts';
 import {
   cursorState,
   planScan,
@@ -78,16 +79,12 @@ function insertSubscription(options: { kind?: string } = {}): number {
       )
       .run(stamp, stamp).lastInsertRowid,
   );
-  return Number(
-    db
-      .prepare(
-        `INSERT INTO subscriptions
-           (drama_id, source_id, quality_pref, start_episode, schedule_interval_seconds,
-            timezone, enabled, rule_version, last_scan_at, next_run_at, kind, created_at, updated_at)
-         VALUES (?, ?, NULL, NULL, 3600, 'Asia/Shanghai', 1, 1, NULL, NULL, ?, ?, ?)`,
-      )
-      .run(dramaId, sourceId, options.kind ?? 'primary', stamp, stamp).lastInsertRowid,
-  );
+  return seedSubscription({
+    dramaId,
+    sourceId,
+    kind: (options.kind ?? 'primary') as 'primary' | 'fallback' | 'bot',
+    at: stamp,
+  });
 }
 
 function subscriptionProbeFields(subscriptionId: number): {

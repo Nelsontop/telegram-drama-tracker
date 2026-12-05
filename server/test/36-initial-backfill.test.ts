@@ -5,7 +5,13 @@ import { nowIso } from '../src/lib/util.ts';
 import { replaceSubscriptionKeywords } from '../src/services/catalog.ts';
 import { requestImmediateScan, scanSubscriptionNow } from '../src/services/scheduler.ts';
 import { updateSettings } from '../src/services/settings.ts';
-import { createTestApp, makeMp4, seedTelegramFixtures, type TestApp } from '../src/testing/harness.ts';
+import {
+  createTestApp,
+  makeMp4,
+  seedSubscription,
+  seedTelegramFixtures,
+  type TestApp,
+} from '../src/testing/harness.ts';
 
 /**
  * Initial-backfill cursor contract (QQ backfill fix, Task A).
@@ -82,16 +88,7 @@ async function createScene(messages: MessageSpec[]): Promise<Scene> {
         )
         .run(spec.title, spec.totalEpisodes ?? null, now, now);
       const dramaId = Number(dramaResult.lastInsertRowid);
-      const subscriptionResult = getDb()
-        .prepare(
-          `INSERT INTO subscriptions
-             (drama_id, source_id, quality_pref, start_episode,
-              schedule_interval_seconds, timezone, enabled, rule_version, last_scan_at, next_run_at,
-              created_at, updated_at)
-           VALUES (?, ?, NULL, NULL, 3600, 'Asia/Shanghai', 1, 1, NULL, NULL, ?, ?)`,
-        )
-        .run(dramaId, sourceId, now, now);
-      const subscriptionId = Number(subscriptionResult.lastInsertRowid);
+      const subscriptionId = seedSubscription({ dramaId, sourceId, at: now });
       replaceSubscriptionKeywords(subscriptionId, 'include', [spec.title]);
       return { dramaId, subscriptionId };
     },
@@ -206,8 +203,9 @@ test('回归 ep6 盲区：首次回补从最新页末尾连续向老翻，忽略
     );
 
     const cursor = cursorRow(subscriptionId);
-    assert.equal(cursor.latest_cursor, '50', 'latest page ends at index 50');
-    assert.equal(cursor.backfill_cursor, '50', 'backfill started at the latest page end, not at 60');
+    // 游标值带方言前缀（mock 适配器 = `off:`，见 scan-plan.CURSOR_DIALECT_NAMESPACE）。
+    assert.equal(cursor.latest_cursor, 'off:50', 'latest page ends at index 50');
+    assert.equal(cursor.backfill_cursor, 'off:50', 'backfill started at the latest page end, not at 60');
     assert.equal(cursor.backfill_pages, 1);
     assert.equal(cursor.backfill_done, 1);
     assert.ok(cursor.backfill_scanned_at, 'backfill position must be persisted');

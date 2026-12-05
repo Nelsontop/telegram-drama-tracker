@@ -26,6 +26,7 @@ import { getSettings, updateSettings } from '../src/services/settings.ts';
 import {
   createTestApp,
   makeMp4,
+  seedSubscription,
   seedTelegramFixtures,
   type MockMessageSpec,
   type TestApp,
@@ -86,16 +87,7 @@ async function createScene(messages: MockMessageSpec[]): Promise<Scene> {
       )
       .run(now, now).lastInsertRowid,
   );
-  const subscriptionId = Number(
-    getDb()
-      .prepare(
-        `INSERT INTO subscriptions
-           (drama_id, source_id, quality_pref, start_episode, schedule_interval_seconds,
-            timezone, enabled, rule_version, created_at, updated_at)
-         VALUES (?, ?, NULL, 1, 3600, 'Asia/Shanghai', 1, 1, ?, ?)`,
-      )
-      .run(dramaId, sourceId, now, now).lastInsertRowid,
-  );
+  const subscriptionId = seedSubscription({ dramaId, sourceId, startEpisode: 1, at: now });
   replaceSubscriptionKeywords(subscriptionId, 'include', []);
   replaceSubscriptionKeywords(subscriptionId, 'exclude', []);
   return {
@@ -384,16 +376,7 @@ test('119: pickBestCandidate 同档位取小；关掉开关回到取最大', asy
         )
         .run(now, now).lastInsertRowid,
     );
-    const subscriptionId = Number(
-      getDb()
-        .prepare(
-          `INSERT INTO subscriptions
-             (drama_id, source_id, quality_pref, start_episode, schedule_interval_seconds,
-              timezone, enabled, rule_version, created_at, updated_at)
-           VALUES (?, ?, NULL, 1, 3600, 'Asia/Shanghai', 1, 1, ?, ?)`,
-        )
-        .run(dramaId, sourceId, now, now).lastInsertRowid,
-    );
+    const subscriptionId = seedSubscription({ dramaId, sourceId, startEpisode: 1, at: now });
     const insert = getDb().prepare(
       `INSERT INTO candidates
          (subscription_id, source_id, drama_id, message_key, message_link, raw_text,
@@ -448,16 +431,7 @@ test('119: 码率下限在选源路径上生效 —— 压得过狠的小文件�
         )
         .run(now, now).lastInsertRowid,
     );
-    const subscriptionId = Number(
-      getDb()
-        .prepare(
-          `INSERT INTO subscriptions
-             (drama_id, source_id, quality_pref, start_episode, schedule_interval_seconds,
-              timezone, enabled, rule_version, created_at, updated_at)
-           VALUES (?, ?, NULL, 1, 3600, 'Asia/Shanghai', 1, 1, ?, ?)`,
-        )
-        .run(dramaId, sourceId, now, now).lastInsertRowid,
-    );
+    const subscriptionId = seedSubscription({ dramaId, sourceId, startEpisode: 1, at: now });
     const insert = getDb().prepare(
       `INSERT INTO candidates
          (subscription_id, source_id, drama_id, message_key, message_link, raw_text,

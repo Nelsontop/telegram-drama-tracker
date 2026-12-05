@@ -13,7 +13,11 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createTestApp, type TestApp } from '../src/testing/harness.ts';
+import {
+  createTestApp,
+  seedSubscription,
+  type TestApp,
+} from '../src/testing/harness.ts';
 import { getDb, run } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
 import { listCandidates, type CandidateDTO } from '../src/services/catalog.ts';
@@ -97,17 +101,7 @@ function insertSource(channelKey: string): number {
 }
 
 function insertSubscription(dramaId: number, sourceId: number): number {
-  const now = nowIso();
-  return Number(
-    getDb()
-      .prepare(
-        `INSERT INTO subscriptions
-           (drama_id, source_id, schedule_interval_seconds, timezone, enabled,
-            rule_version, created_at, updated_at)
-         VALUES (?, ?, 3600, 'Asia/Shanghai', 0, 1, ?, ?)`,
-      )
-      .run(dramaId, sourceId, now, now).lastInsertRowid,
-  );
+  return seedSubscription({ dramaId, sourceId, enabled: false, at: nowIso() });
 }
 
 function insertCandidate(

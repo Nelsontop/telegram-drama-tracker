@@ -14,6 +14,7 @@ import {
   createTestApp,
   listFileFacts,
   makeMp4,
+  seedSubscription,
   seedTelegramFixtures,
   type TestApp,
 } from '../src/testing/harness.ts';
@@ -178,17 +179,7 @@ async function createScene(content: Buffer = makeMp4({ episode: 1, paddingBytes:
       .run(now, now).lastInsertRowid,
   );
   const episode = ensureEpisode(dramaId, 1, 1);
-  const subscriptionId = Number(
-    getDb()
-      .prepare(
-        `INSERT INTO subscriptions
-           (drama_id, source_id, quality_pref, start_episode,
-            schedule_interval_seconds, timezone, enabled, rule_version, last_scan_at, next_run_at,
-            created_at, updated_at)
-         VALUES (?, ?, NULL, NULL, 3600, 'Asia/Shanghai', 0, 1, NULL, NULL, ?, ?)`,
-      )
-      .run(dramaId, sourceId, now, now).lastInsertRowid,
-  );
+  const subscriptionId = seedSubscription({ dramaId, sourceId, enabled: false, at: now });
   const candidateId = Number(
     getDb()
       .prepare(

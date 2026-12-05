@@ -5,7 +5,12 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { get, run } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
-import { createTestApp, writeMediaFile, type TestApp } from '../src/testing/harness.ts';
+import {
+  createTestApp,
+  seedSubscription,
+  writeMediaFile,
+  type TestApp,
+} from '../src/testing/harness.ts';
 
 /**
  * DELETE /api/dramas/:id deletes the record regardless of what is on disk: a
@@ -69,7 +74,7 @@ function seedMediaRow(dramaId: number, episodeId: number, mediaPath: string): nu
 }
 
 /** A subscription proves the drama-level CASCADE also clears child tables. */
-function seedSubscription(dramaId: number): number {
+function seedSubscriptionWithSource(dramaId: number): number {
   const now = nowIso();
   const sourceId = Number(
     run(
@@ -81,15 +86,9 @@ function seedSubscription(dramaId: number): number {
       now,
     ).lastInsertRowid,
   );
-  return Number(
-    run(
-      'INSERT INTO subscriptions (drama_id, source_id, created_at, updated_at) VALUES (?, ?, ?, ?)',
-      dramaId,
-      sourceId,
-      now,
-      now,
-    ).lastInsertRowid,
-  );
+  // The row named only the keys, so `enabled` was the schema default (0): the
+  // harness builder has to be told instead of relying on that default.
+  return seedSubscription({ dramaId, sourceId, enabled: false, at: now });
 }
 
 function seedTask(dramaId: number, state = 'queued'): number {
@@ -126,7 +125,7 @@ test('A 残留 media_files（磁盘文件已删）→ 204，剧集/集数/媒体
   const dramaId = await createDrama(t, '老江湖');
   try {
     const episodeId = seedEpisode(dramaId);
-    seedSubscription(dramaId);
+    seedSubscriptionWithSource(dramaId);
     const stalePath = '老江湖/老江湖 - 2160p.mp4';
     seedMediaRow(dramaId, episodeId, stalePath);
     assert.equal(existsSync(path.join(t.mediaDir, stalePath)), false);

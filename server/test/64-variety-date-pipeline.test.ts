@@ -56,7 +56,13 @@ import {
   type QqTransport,
   type QqTransportStatus,
 } from '../src/services/qq/transport.ts';
-import { createTestApp, makeMp4, seedTelegramFixtures, type TestApp } from '../src/testing/harness.ts';
+import {
+  createTestApp,
+  makeMp4,
+  seedSubscription,
+  seedTelegramFixtures,
+  type TestApp,
+} from '../src/testing/harness.ts';
 
 const TITLE = '后会友期';
 const PASSWORD = 'test-password-123';
@@ -154,17 +160,7 @@ async function createSchedulerScene(
           )
           .run(title, year, mediaType, now, now).lastInsertRowid,
       );
-      const subscriptionId = Number(
-        getDb()
-          .prepare(
-            `INSERT INTO subscriptions
-               (drama_id, source_id, quality_pref, start_episode,
-                schedule_interval_seconds, timezone, enabled, rule_version, last_scan_at, next_run_at,
-                created_at, updated_at)
-             VALUES (?, ?, NULL, NULL, 3600, 'Asia/Shanghai', 1, 1, NULL, NULL, ?, ?)`,
-          )
-          .run(dramaId, sourceId, now, now).lastInsertRowid,
-      );
+      const subscriptionId = seedSubscription({ dramaId, sourceId, at: now });
       replaceSubscriptionKeywords(subscriptionId, 'include', [title]);
       return { dramaId, subscriptionId };
     },

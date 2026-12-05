@@ -25,7 +25,7 @@ import type { MatchDecision } from '../src/services/matcher.ts';
 import { missingUnits } from '../src/services/queueing.ts';
 import type { SubscriptionRow } from '../src/services/scheduler.ts';
 import { updateSettings } from '../src/services/settings.ts';
-import { createTestApp } from '../src/testing/harness.ts';
+import { createTestApp, seedSubscription } from '../src/testing/harness.ts';
 import {
   alreadyHave,
   archivedSegments,
@@ -144,16 +144,7 @@ async function createScene(options: SceneOptions = {}): Promise<Scene> {
               )
               .run(`${tag}-src-${sequence}`, '单元投影测试备用频道', stamp, stamp).lastInsertRowid,
           );
-    return Number(
-      db
-        .prepare(
-          `INSERT INTO subscriptions
-             (drama_id, source_id, quality_pref, start_episode, schedule_interval_seconds,
-              timezone, enabled, rule_version, last_scan_at, next_run_at, kind, created_at, updated_at)
-           VALUES (?, ?, NULL, NULL, 3600, 'Asia/Shanghai', 1, 1, NULL, NULL, ?, ?, ?)`,
-        )
-        .run(dramaId, subscriptionSourceId, kind, stamp, stamp).lastInsertRowid,
-    );
+    return seedSubscription({ dramaId, sourceId: subscriptionSourceId, kind, at: stamp });
   };
 
   const primarySubscriptionId = addSubscription('primary');

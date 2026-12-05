@@ -28,6 +28,7 @@ import { updateSettings } from '../src/services/settings.ts';
 import {
   createTestApp,
   makeMp4,
+  seedSubscription,
   seedTelegramFixtures,
   type MockMessageSpec,
   type TestApp,
@@ -151,24 +152,13 @@ async function createScene(): Promise<Scene> {
     },
     subscribe(dramaId, sourceId, rules = {}) {
       const stamp = nowIso();
-      const subscriptionId = Number(
-        getDb()
-          .prepare(
-            `INSERT INTO subscriptions
-               (drama_id, source_id, quality_pref, start_episode,
-                schedule_interval_seconds, timezone, enabled, rule_version,
-                last_scan_at, next_run_at, created_at, updated_at)
-             VALUES (?, ?, ?, ?, 3600, 'Asia/Shanghai', 1, 1, NULL, NULL, ?, ?)`,
-          )
-          .run(
-            dramaId,
-            sourceId,
-            rules.qualityPref === undefined ? '2160p' : rules.qualityPref,
-            rules.startEpisode === undefined ? 1 : rules.startEpisode,
-            stamp,
-            stamp,
-          ).lastInsertRowid,
-      );
+      const subscriptionId = seedSubscription({
+        dramaId,
+        sourceId,
+        qualityPref: rules.qualityPref === undefined ? '2160p' : rules.qualityPref,
+        startEpisode: rules.startEpisode === undefined ? 1 : rules.startEpisode,
+        at: stamp,
+      });
       replaceSubscriptionKeywords(subscriptionId, 'include', rules.include ?? []);
       replaceSubscriptionKeywords(subscriptionId, 'exclude', rules.exclude ?? []);
       return subscriptionId;

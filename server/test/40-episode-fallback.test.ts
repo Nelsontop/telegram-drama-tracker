@@ -50,6 +50,7 @@ import { liveOwner } from '../src/services/units.ts';
 import {
   createTestApp,
   makeMp4,
+  seedSubscription,
   seedTelegramFixtures,
   type TestApp,
 } from '../src/testing/harness.ts';
@@ -157,24 +158,13 @@ async function createScene(messages: Record<string, MessageSpec[]>): Promise<Sce
     },
     addSubscription: (dramaId, sourceId, subOptions = {}) => {
       const now = nowIso();
-      const subscriptionId = Number(
-        getDb()
-          .prepare(
-            `INSERT INTO subscriptions
-               (drama_id, source_id, quality_pref, start_episode,
-                schedule_interval_seconds, timezone, enabled, rule_version, last_scan_at, next_run_at,
-                kind, created_at, updated_at)
-             VALUES (?, ?, NULL, NULL, 3600, 'Asia/Shanghai', ?, 1, NULL, NULL, ?, ?, ?)`,
-          )
-          .run(
-            dramaId,
-            sourceId,
-            subOptions.enabled === false ? 0 : 1,
-            subOptions.kind ?? 'primary',
-            now,
-            now,
-          ).lastInsertRowid,
-      );
+      const subscriptionId = seedSubscription({
+        dramaId,
+        sourceId,
+        enabled: subOptions.enabled !== false,
+        kind: subOptions.kind ?? 'primary',
+        at: now,
+      });
       replaceSubscriptionKeywords(subscriptionId, 'include', subOptions.include ?? []);
       replaceSubscriptionMissing(subscriptionId, subOptions.missing ?? []);
       replaceSubscriptionFallbackEpisodes(subscriptionId, subOptions.fallback ?? []);

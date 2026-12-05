@@ -42,7 +42,11 @@ import {
   resetSettingsCache,
   updateSettings,
 } from '../src/services/settings.ts';
-import { createTestApp, type TestApp } from '../src/testing/harness.ts';
+import {
+  createTestApp,
+  seedSubscription,
+  type TestApp,
+} from '../src/testing/harness.ts';
 
 function insertSource(channelKey: string): number {
   const now = nowIso();
@@ -482,15 +486,7 @@ test('候选 DTO：listCandidates 从 parsed_* 列返回同一 parsed 对象', a
       now,
       now,
     ).lastInsertRowid;
-    const subscriptionId = run(
-      `INSERT INTO subscriptions
-         (drama_id, source_id, schedule_interval_seconds, timezone, enabled, created_at, updated_at)
-       VALUES (?, ?, 3600, 'Asia/Shanghai', 1, ?, ?)`,
-      drama.id,
-      sourceId,
-      now,
-      now,
-    ).lastInsertRowid;
+    const subscriptionId = seedSubscription({ dramaId: drama.id, sourceId, at: now });
     run(
       `INSERT INTO candidates
          (subscription_id, source_id, drama_id, message_key, message_link, raw_text,

@@ -57,6 +57,7 @@ import {
 import {
   createTestApp,
   makeMp4,
+  seedSubscription,
   seedTelegramFixtures,
   type TestApp,
 } from '../src/testing/harness.ts';
@@ -166,18 +167,7 @@ async function createScene(taskCount: number): Promise<Scene> {
       stamp,
     ).lastInsertRowid,
   );
-  const subscriptionId = Number(
-    run(
-      `INSERT INTO subscriptions
-         (drama_id, source_id, quality_pref, start_episode, schedule_interval_seconds,
-          timezone, enabled, rule_version, created_at, updated_at)
-       VALUES (?, ?, NULL, NULL, 3600, 'Asia/Shanghai', 0, 1, ?, ?)`,
-      dramaId,
-      sourceId,
-      stamp,
-      stamp,
-    ).lastInsertRowid,
-  );
+  const subscriptionId = seedSubscription({ dramaId, sourceId, enabled: false, at: stamp });
 
   const admin = createAdmin('admin', PASSWORD);
   const session = createSession(admin.id);

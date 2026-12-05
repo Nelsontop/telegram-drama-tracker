@@ -35,7 +35,11 @@ import {
   tryAcquireMediaLane,
 } from '../src/services/media-lane.ts';
 import { runMergeTick } from '../src/services/media-merge.ts';
-import { createTestApp, type TestApp } from '../src/testing/harness.ts';
+import {
+  createTestApp,
+  seedSubscription,
+  type TestApp,
+} from '../src/testing/harness.ts';
 
 const TITLE = '后会友期';
 const YEAR = 2026;
@@ -89,18 +93,7 @@ async function createScene(options: { episodeNumber?: number } = {}): Promise<Sc
       stamp,
     ).lastInsertRowid,
   );
-  const subscriptionId = Number(
-    run(
-      `INSERT INTO subscriptions
-         (drama_id, source_id, quality_pref, start_episode, schedule_interval_seconds,
-          timezone, enabled, rule_version, created_at, updated_at)
-       VALUES (?, ?, NULL, NULL, 3600, 'Asia/Shanghai', 1, 1, ?, ?)`,
-      dramaId,
-      sourceId,
-      stamp,
-      stamp,
-    ).lastInsertRowid,
-  );
+  const subscriptionId = seedSubscription({ dramaId, sourceId, at: stamp });
   const episode = ensureEpisode(dramaId, SEASON, episodeNumber);
   return {
     t,

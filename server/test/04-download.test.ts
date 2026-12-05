@@ -24,6 +24,7 @@ import {
   createTestApp,
   listFileFacts,
   makeMp4,
+  seedSubscription,
   seedTelegramFixtures,
   waitFor,
   type TestApp,
@@ -111,17 +112,8 @@ function insertDrama(options: { totalEpisodes?: number | null } = {}): number {
 }
 
 function insertSubscription(dramaId: number, sourceId: number, enabled = 0): number {
-  const now = nowIso();
-  const result = getDb()
-    .prepare(
-      `INSERT INTO subscriptions
-         (drama_id, source_id, quality_pref, start_episode,
-          schedule_interval_seconds, timezone, enabled, rule_version, last_scan_at, next_run_at,
-          created_at, updated_at)
-       VALUES (?, ?, NULL, NULL, 3600, 'Asia/Shanghai', ?, 1, NULL, NULL, ?, ?)`,
-    )
-    .run(dramaId, sourceId, enabled, now, now);
-  return Number(result.lastInsertRowid);
+  // `enabled` is the historical 0/1 column value; the builder takes the flag.
+  return seedSubscription({ dramaId, sourceId, enabled: enabled === 1, at: nowIso() });
 }
 
 function insertCandidate(input: {

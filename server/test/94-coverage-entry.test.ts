@@ -35,7 +35,11 @@ import {
   resolveDramaVarietyFormat,
   type CoverageDTO,
 } from '../src/services/coverage.ts';
-import { createTestApp, type TestApp } from '../src/testing/harness.ts';
+import {
+  createTestApp,
+  seedSubscription,
+  type TestApp,
+} from '../src/testing/harness.ts';
 
 /* ------------------------------------------------------------------ */
 /* fixtures                                                           */
@@ -196,16 +200,13 @@ function addCandidate(
 function addOtherSourceSubscription(dramaId: number, label: string): { sourceId: number; subscriptionId: number } {
   const sourceId = insertSource(`s6-other-${label}`, `外来源 ${label}`);
   const now = nowIso();
-  const subscriptionId = run(
-    `INSERT INTO subscriptions
-       (drama_id, source_id, kind, start_episode, schedule_interval_seconds, timezone,
-        enabled, rule_version, created_at, updated_at)
-     VALUES (?, ?, 'primary', 1, 3600, 'Asia/Shanghai', 0, 1, ?, ?)`,
+  const subscriptionId = seedSubscription({
     dramaId,
     sourceId,
-    now,
-    now,
-  ).lastInsertRowid;
+    startEpisode: 1,
+    enabled: false,
+    at: now,
+  });
   return { sourceId, subscriptionId };
 }
 

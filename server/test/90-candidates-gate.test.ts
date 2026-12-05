@@ -34,7 +34,7 @@ import {
 import { computeCoverage, queryObservedMaxEpisode } from '../src/services/coverage.ts';
 import { listSizeBlockedResources } from '../src/services/size-blocked.ts';
 import { updateSettings } from '../src/services/settings.ts';
-import { createTestApp } from '../src/testing/harness.ts';
+import { createTestApp, seedSubscription } from '../src/testing/harness.ts';
 
 /* ---------------------------------------------------------------- fixtures */
 
@@ -133,16 +133,7 @@ async function createScene(options: {
   );
 
   const addSubscription = (subSourceId = sourceId): number =>
-    Number(
-      db
-        .prepare(
-          `INSERT INTO subscriptions
-             (drama_id, source_id, quality_pref, start_episode, schedule_interval_seconds,
-              timezone, enabled, rule_version, last_scan_at, next_run_at, kind, created_at, updated_at)
-           VALUES (?, ?, NULL, 1, 3600, 'Asia/Shanghai', 1, 1, NULL, NULL, 'primary', ?, ?)`,
-        )
-        .run(dramaId, subSourceId, stamp, stamp).lastInsertRowid,
-    );
+    seedSubscription({ dramaId, sourceId: subSourceId, startEpisode: 1, at: stamp });
 
   const subscriptionId = addSubscription();
 

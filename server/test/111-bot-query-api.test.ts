@@ -29,6 +29,7 @@ import {
   createTestApp,
   listFileFacts,
   makeMp4,
+  seedSubscription,
   seedTelegramFixtures,
   waitFor,
   type TestApp,
@@ -602,16 +603,7 @@ test('频道来源仍传 peerKind=channel（下载链路回归）', async () => 
         )
         .run('频道测试剧', 2026, now, now).lastInsertRowid,
     );
-    const subscriptionId = Number(
-      getDb()
-        .prepare(
-          `INSERT INTO subscriptions
-             (drama_id, source_id, schedule_interval_seconds, timezone, enabled, rule_version,
-              created_at, updated_at)
-           VALUES (?, ?, 3600, 'Asia/Shanghai', 0, 1, ?, ?)`,
-        )
-        .run(dramaId, sourceId, now, now).lastInsertRowid,
-    );
+    const subscriptionId = seedSubscription({ dramaId, sourceId, enabled: false, at: now });
     const candidateId = Number(
       getDb()
         .prepare(
