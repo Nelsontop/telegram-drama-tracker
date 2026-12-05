@@ -6,7 +6,8 @@
  * Preview never creates download tasks — it only upserts `candidates`.
  */
 
-import { stat } from 'node:fs/promises';
+import { realpath, rmdir, rm, unlink } from 'node:fs/promises';
+import path from 'node:path';
 import { all, get, getDb, run, transaction } from '../db/index.ts';
 import { getAdapter } from '../runtime.ts';
 import { isAdapterError, type ScanPage } from '../adapters/types.ts';
@@ -15,6 +16,7 @@ import { resolvePathUnder } from '../lib/media.ts';
 import { nowIso } from '../lib/util.ts';
 import { recordEvent } from '../events.ts';
 import { getSettings } from './settings.ts';
+import { cancelTask, isTaskCancellable } from './task-queue.ts';
 import { matchContextFor } from './match-context.ts';
 import {
   QUALITIES,
@@ -870,58 +872,203 @@ function countRows(sql: string, ...params: (string | number | null)[]): number {
   return row ? Number(row.total) : 0;
 }
 
+/** How many unremovable paths the delete summary keeps (event payload). */
+const MAX_LEFTOVER_PATHS = 5;
+
+export interface DeleteDramaOptions {
+  /** Also unlink the archived bytes registered in `media_files` (default false). */
+  deleteFiles?: boolean;
+}
+
+/** What one delete actually did; mirrored into the `已删除剧集` event. */
+export interface DeleteDramaSummary {
+  /** Registered `media_files` rows at delete time. */
+  mediaFiles: number;
+  /** `download_tasks` rows removed together with the drama. */
+  deletedTasks: number;
+  deleteFiles: boolean;
+  /** First few registered paths that could not be removed (escape / I/O error). */
+  leftovers: string[];
+}
+
 /**
- * Whether a `media_files` row still points at a real file. A stale row (file
- * already deleted from disk) must not block drama deletion, while an
- * unresolvable path or a permission error is treated as "still present" so we
- * never delete a drama whose files we cannot positively prove are gone.
+ * Unlink one drama's archived files and prune the folders they emptied.
+ *
+ * Only paths registered in `media_files` are touched, each one must resolve
+ * inside the media root, and a folder is pruned only by `rmdir` — a directory
+ * that still holds anything simply fails and stays. The media root itself is
+ * never removed: files living directly in it are unlinked in place. Skipped or
+ * failed paths come back as `leftovers` instead of being guessed at.
+ *
+ * `resolvePathUnder` is a lexical guard, and media volumes routinely contain
+ * symlinks to other disks, so both the file and every folder to prune are
+ * resolved again with `realpath` and must still live under the real media root;
+ * a link that leaves it is reported as a leftover and never followed.
  */
-async function mediaFileStillOnDisk(mediaDir: string, mediaPath: string): Promise<boolean> {
-  let absolute: string;
-  try {
-    absolute = resolvePathUnder(mediaDir, mediaPath);
-  } catch {
-    return true;
+async function removeDramaMediaFiles(mediaPaths: string[]): Promise<string[]> {
+  const mediaDir = path.resolve(getSettings().mediaDir);
+  const realRoot = await realPathOr(mediaDir);
+  const leftovers: string[] = [];
+  const emptied = new Set<string>();
+  for (const mediaPath of mediaPaths) {
+    let absolute: string;
+    try {
+      absolute = resolvePathUnder(mediaDir, mediaPath);
+    } catch {
+      // Escape attempt: never delete outside the media volume.
+      leftovers.push(mediaPath);
+      continue;
+    }
+    const resolved = path.resolve(absolute);
+    if (resolved === mediaDir) {
+      leftovers.push(mediaPath);
+      continue;
+    }
+    let real: string;
+    try {
+      real = await realpath(resolved);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      // Already gone is not a failure, but its folders may still be prunable.
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        collectParentDirs(resolved, mediaDir, emptied);
+        continue;
+      }
+      leftovers.push(mediaPath);
+      continue;
+    }
+    if (!isStrictlyInside(realRoot, real)) {
+      // A symlink below the media root can still point outside of it.
+      leftovers.push(mediaPath);
+      continue;
+    }
+    try {
+      await unlink(resolved);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      // Already gone (or replaced by a file: not our concern) is not a failure.
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        leftovers.push(mediaPath);
+        continue;
+      }
+    }
+    collectParentDirs(resolved, mediaDir, emptied);
   }
+  const prunable = new Set<string>();
+  for (const dir of emptied) {
+    let real: string;
+    try {
+      real = await realpath(dir);
+    } catch {
+      continue;
+    }
+    if (isStrictlyInside(realRoot, real)) prunable.add(real);
+  }
+  const deepestFirst = [...prunable].sort(
+    (left, right) => right.split(path.sep).length - left.split(path.sep).length,
+  );
+  for (const dir of deepestFirst) {
+    // `rmdir` succeeds only on an empty directory; a failure means the folder
+    // still holds something this deletion must not touch.
+    await rmdir(dir).catch(() => undefined);
+  }
+  return leftovers.slice(0, MAX_LEFTOVER_PATHS);
+}
+
+/** `realpath` with a lexical fallback; the media volume may not exist yet. */
+async function realPathOr(target: string): Promise<string> {
   try {
-    await stat(absolute);
-    return true;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    return code !== 'ENOENT' && code !== 'ENOTDIR';
+    return await realpath(target);
+  } catch {
+    return path.resolve(target);
   }
 }
 
-export async function deleteDrama(id: number): Promise<void> {
+/** Strict containment: the root itself never counts as inside. */
+function isStrictlyInside(root: string, candidate: string): boolean {
+  if (candidate === root) return false;
+  const prefix = root.endsWith(path.sep) ? root : root + path.sep;
+  return candidate.startsWith(prefix);
+}
+
+/** Lexical parent folders of `file`, up to (excluding) the media root. */
+function collectParentDirs(file: string, mediaDir: string, into: Set<string>): void {
+  for (let dir = path.dirname(file); path.resolve(dir) !== mediaDir; ) {
+    into.add(dir);
+    const parent = path.dirname(dir);
+    // Stop at the filesystem root if a path ever resolves unexpectedly.
+    if (parent === dir) break;
+    dir = parent;
+  }
+}
+
+/**
+ * Delete a drama record together with its download records.
+ *
+ * Deleting never blocks: the old 「仍有媒体文件 / 下载任务」 409 guards are gone.
+ *  - every `download_tasks` row of the drama is cancelled through the shared
+ *    `cancelTask` contract first (queued / downloading / verifying), then all
+ *    task rows are deleted; `task_attempts` / `archive_operations` cascade via
+ *    FK and the `<downloadsDir>/task-<id>` staging dirs are cleaned best-effort;
+ *  - archived media bytes stay untouched unless `deleteFiles` is true, so the
+ *    default is a pure database delete;
+ *  - all database changes commit first and the filesystem work runs after, so a
+ *    rolled-back transaction can never leave bytes deleted for a live drama.
+ */
+export async function deleteDrama(
+  id: number,
+  options: DeleteDramaOptions = {},
+): Promise<DeleteDramaSummary> {
+  const deleteFiles = options.deleteFiles === true;
   getDramaOrThrow(id);
   const mediaPaths = all<{ path: string }>(
     'SELECT path FROM media_files WHERE drama_id = ?',
     id,
   ).map((row) => row.path);
-  if (mediaPaths.length > 0) {
-    const mediaDir = getSettings().mediaDir;
-    const present = await Promise.all(
-      mediaPaths.map((mediaPath) => mediaFileStillOnDisk(mediaDir, mediaPath)),
+
+  const taskIds = transaction(() => {
+    const tasks = all<{ id: number; state: string }>(
+      'SELECT id, state FROM download_tasks WHERE drama_id = ? ORDER BY id ASC',
+      id,
     );
-    const onDisk = present.filter(Boolean).length;
-    if (onDisk > 0) {
-      throw errors.conflict(
-        `该剧还有 ${onDisk} 个媒体文件仍在磁盘上，不能删除；请先从媒体目录删除对应文件后重试`,
-      );
+    for (const task of tasks) {
+      // Same cancellable set as `DELETE /api/tasks/:id`; cancelTask clears the
+      // worker lease so nothing writes the row we are about to remove.
+      if (isTaskCancellable(task.state)) cancelTask(task.id);
     }
-  }
-  const taskCount = countRows('SELECT COUNT(*) AS total FROM download_tasks WHERE drama_id = ?', id);
-  if (taskCount > 0) {
-    throw errors.conflict('该剧仍有下载任务，不能删除；请先取消或清理任务');
-  }
-  run('DELETE FROM dramas WHERE id = ?', id);
+    if (tasks.length > 0) run('DELETE FROM download_tasks WHERE drama_id = ?', id);
+    run('DELETE FROM dramas WHERE id = ?', id);
+    return tasks.map((task) => task.id);
+  });
+
+  const downloadsDir = getSettings().downloadsDir;
+  await Promise.all(
+    taskIds.map((taskId) =>
+      rm(path.join(downloadsDir, `task-${taskId}`), { recursive: true, force: true }).catch(
+        () => undefined,
+      ),
+    ),
+  );
+
+  const leftovers = deleteFiles ? await removeDramaMediaFiles(mediaPaths) : [];
   recordEvent({
     category: 'catalog',
     refType: 'drama',
     refId: id,
     message: '已删除剧集',
-    data: { staleMediaFiles: mediaPaths.length },
+    data: {
+      mediaFiles: mediaPaths.length,
+      deletedTasks: taskIds.length,
+      deleteFiles,
+      leftovers,
+    },
   });
+  return {
+    mediaFiles: mediaPaths.length,
+    deletedTasks: taskIds.length,
+    deleteFiles,
+    leftovers,
+  };
 }
 
 /* -------------------------------------------------------- subscriptions */

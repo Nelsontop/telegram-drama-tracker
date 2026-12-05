@@ -520,8 +520,13 @@ export function register(app: FastifyInstance): void {
     return { drama: { ...drama, mediaType: mediaType ?? readDramaMediaType(id) } };
   });
 
+  /**
+   * DELETE /api/dramas/:id[?deleteFiles=1] — delete the record and its download
+   * records. Archived bytes are kept unless `?deleteFiles=1` opts in.
+   */
   app.delete('/api/dramas/:id', async (request, reply) => {
-    await deleteDrama(pathId(request.params));
+    const query = readQuery(request);
+    await deleteDrama(pathId(request.params), { deleteFiles: query.deleteFiles === '1' });
     return reply.code(204).send();
   });
 

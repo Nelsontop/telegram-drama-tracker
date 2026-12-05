@@ -1182,7 +1182,7 @@ test('集数列表通过 media_files 关联 hasMedia', async () => {
   }
 });
 
-test('详情聚合季节/集数/订阅/候选/覆盖率且删除有媒体的剧返回 409', async () => {
+test('详情聚合季节/集数/订阅/候选/覆盖率，删除有媒体的剧默认保留磁盘文件', async () => {
   const harness = await setupCatalog();
   const { t, dramaId } = harness;
   try {
@@ -1229,15 +1229,17 @@ test('详情聚合季节/集数/订阅/候选/覆盖率且删除有媒体的剧�
     assert.deepEqual(detail.coverage.upcoming, [{ season: 2, episode: 25 }]);
     assert.equal(detail.coverage.season, 2);
 
+    // 删除不再被入库文件挡住：行级联清理，磁盘文件默认保留（路径在媒体目录外）。
     const deleteResponse = await t.client.del(`/api/dramas/${dramaId}`);
-    assert.equal(deleteResponse.status, 409);
-    assert.ok(dbCount('SELECT COUNT(*) AS total FROM dramas WHERE id = ?', dramaId) === 1);
+    assert.equal(deleteResponse.status, 204, JSON.stringify(deleteResponse.body));
+    assert.equal(dbCount('SELECT COUNT(*) AS total FROM dramas WHERE id = ?', dramaId), 0);
+    assert.equal(dbCount('SELECT COUNT(*) AS total FROM media_files WHERE drama_id = ?', dramaId), 0);
   } finally {
     await t.close();
   }
 });
 
-test('删除剧集：有下载任务 409，干净剧 204 并级联清理候选', async () => {
+test('删除剧集：下载记录随剧删除，干净剧 204 并级联清理候选', async () => {
   const harness = await setupCatalog();
   const { t } = harness;
   try {
@@ -1259,7 +1261,13 @@ test('删除剧集：有下载任务 409，干净剧 204 并级联清理候选',
       now,
     );
     const taskDelete = await t.client.del(`/api/dramas/${taskDramaId}`);
-    assert.equal(taskDelete.status, 409);
+    assert.equal(taskDelete.status, 204, JSON.stringify(taskDelete.body));
+    assert.equal(dbCount('SELECT COUNT(*) AS total FROM dramas WHERE id = ?', taskDramaId), 0);
+    assert.equal(
+      dbCount('SELECT COUNT(*) AS total FROM download_tasks WHERE drama_id = ?', taskDramaId),
+      0,
+      '下载记录随剧集自动删除',
+    );
 
     // 干净剧（有候选、无媒体/任务）→ 204 且候选级联删除。
     const cleanDrama = await t.client.post('/api/dramas', { title: '可删除剧' });

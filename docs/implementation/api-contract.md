@@ -101,7 +101,7 @@
 ### 路由补充
 
 - `GET /api/dramas?status=&q=` → `{dramas:[...]}`；列表项额外带 `progress:{have,total,latestArchivedAt,missing}`（`have` 为有媒体文件的不同集数，`total` 为 `totalEpisodes` 或电影的 `1`，`missing` 为启用主订阅 `subscription_missing` 的条目数之和，无媒体为 `{have:0,total,latestArchivedAt:null,missing:0}`）；`GET /api/dramas/:id` → 详情含 `seasons/episodes/subscription/candidates/coverage:{have,missing,total}`；`subscription` 另带 `backfillDone:boolean`、`backfillPages:number`、`initialCatchupRemaining:number`（读 `subscription_cursors`；旧客户端可忽略）；
-- `PATCH /api/dramas/:id`、`DELETE /api/dramas/:id`（仍有媒体文件真实存在于磁盘上、或仍有下载任务时 `409`；磁盘上已不存在的残留 `media_files` 行不阻止删除，随剧集删除级联清理）；
+- `PATCH /api/dramas/:id`、`DELETE /api/dramas/:id[?deleteFiles=1]` → `204`；剧集不存在 `404`。删除不再因媒体文件或下载任务冲突（旧的 `409` 已退场）：该剧所有 `download_tasks` 先按 `cancelTask` 契约取消可取消状态（`queued`/`downloading`/`verifying`），随后随剧集一起删除（`task_attempts`/`archive_operations` 外键级联，`<downloadsDir>/task-<id>` 暂存目录 best-effort 清理）；`media_files`/`episodes`/`candidates` 等按剧集级联清理。磁盘文件默认保留，`?deleteFiles=1` 时才删除 `media_files` 登记的文件（`resolvePathUnder` 限制在媒体目录内，ENOENT 不算失败），随后自底向上 `rmdir` 已空目录（非空目录失败即保留，媒体目录根永不删除，越界路径跳过）。事件仍为「已删除剧集」，`data:{mediaFiles,deletedTasks,deleteFiles,leftovers}`（`leftovers` 为前 5 条未能删除/越界的路径）。DB 变更先提交，文件操作在事务之后。
 - `GET /api/dramas/:id/episodes` → `{episodes:[{season,episode,title,hasMedia,mediaFileId}]}`（`hasMedia` 用 `media_files` 关联）
 - `GET /api/dramas/:id/candidates?reviewState=` → `{candidates}`。
 - `POST /api/dramas/:id/coverage/recompute` → 写 `subscription_missing`（已入库集之外、`startEpisode` 之内、≤ totalEpisodes 的缺集）。响应 `{coverage, hint, crossIngested}`；`crossIngested` 为本次重算前从其它剧已入库消息复用为本订阅候选的条数（加法字段，旧客户端可忽略），重算发生在复用之后，因此新候选会立即抬高已播边界/可下载缺集。
@@ -171,7 +171,7 @@
 
 ### 测试（`03-catalog.test.ts`）
 
-中文/SxxEyy 解析表驱动；建剧+规则+预览（fixtures 两页、20+ 消息）候选数正确、跨页游标推进；重复预览不重复候选（UNIQUE 幂等，`updated_at` 更新）；排除词生效；同名不同剧/跨季集/集合包 → needs_review；confirm 建 episode 且幂等；reject 后列表过滤；删除有文件的剧 409；预览后 `download_tasks` 仍为 0 行。
+中文/SxxEyy 解析表驱动；建剧+规则+预览（fixtures 两页、20+ 消息）候选数正确、跨页游标推进；重复预览不重复候选（UNIQUE 幂等，`updated_at` 更新）；排除词生效；同名不同剧/跨季集/集合包 → needs_review；confirm 建 episode 且幂等；reject 后列表过滤；删除有文件的剧 204 且默认保留磁盘文件（`?deleteFiles=1` 才删除）；预览后 `download_tasks` 仍为 0 行。
 
 ---
 
