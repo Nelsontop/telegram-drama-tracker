@@ -173,12 +173,14 @@ updatedAt, lastError, tried:[{host,port,protocol,ok,ms,status|error}] }`。
 （本机 `klein-local-runtime-net` → `172.24.0.1`），所以配置里加了：
 
 ```json
-{ "listenHosts": ["127.0.0.1", "172.24.0.1"] }
+{ "listenHosts": ["127.0.0.1", "172.17.0.1", "172.18.0.1", "…", "172.31.0.1"] }
 ```
 
 生成器按 `listenHosts × {socks,http}` 展开 inbounds，每个地址一组 `socks-in@<host>`
-与 `http-in@<host>`；`127.0.0.1` 永远会被补上。实测：主机 `http://172.24.0.1:20971`
-→ `204 / 1.17s`，`klein-api-local`、`klein-worker-local` 容器内经该代理 wget 通。
+与 `http-in@<host>`；`127.0.0.1` 永远会被补上。现网把**全部 16 个地址**都挂上（`127.0.0.1` + docker0 与 15 个 `br-*` 网关
+`172.17.0.1`–`172.31.0.1`），共 32 个 inbounds。实测：`172.17.0.1` / `172.19.0.1` /
+`172.24.0.1` / `172.31.0.1` 的 `:20971` 走 `generate_204` 均 `204`（1.15–2.43s）；
+`klein-api-local` 容器内经 `http://172.24.0.1:20971` 取 `204 / 1.16s`。
 
 注意：这只对那一个 docker 网桥开放（`172.24.0.0/16`），局域网其它设备仍连不上；
 要对外提供再加对应网卡地址，**不要**直接写 `0.0.0.0`（xray 的 socks/http 入站是
