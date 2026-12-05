@@ -487,3 +487,183 @@ test('93: tick 与手动扫描消费同一个 ScanOutcome（计数不再各自�
     await scene.close();
   }
 });
+
+/* ------------------------------------------------ event data snapshots (S3b) */
+
+/**
+ * The last scan event of one subscription. `test/38` pins the `message` text;
+ * until S3b nothing pinned `data`, so a key could be renamed or dropped silently
+ * even though the web activity log and the QQ replies read it by name.
+ */
+function lastScanEvent(subscriptionId: number): {
+  message: string;
+  data: Record<string, unknown>;
+} {
+  const row = getDb()
+    .prepare(
+      `SELECT message, data_json FROM events
+        WHERE category = 'scheduler' AND ref_id = ?
+        ORDER BY id DESC LIMIT 1`,
+    )
+    .get(String(subscriptionId)) as { message: string; data_json: string } | undefined;
+  assert.ok(row, '一次扫描必须写一条扫描事件');
+  return { message: row.message, data: JSON.parse(row.data_json) as Record<string, unknown> };
+}
+
+/**
+ * Episode/variety scan event: the field-by-field snapshot of `data`.
+ *
+ * The key list is asserted **in order** (insertion order is part of the payload a
+ * reader sees) and the values are taken from the DB/outcome facts, not from the
+ * renderer: `missing`/`upcoming` are the persisted coverage view, `ingested` is
+ * the ingest receipt, `airedBoundary` is the boundary the queue step used.
+ */
+test('93: 扫描事件的 data 逐字段快照（episode）', async () => {
+  const scene = await createScene({
+    channels: [{ key: CHANNEL_KEY, title: '扫描频道', messages: episodeMessages(2) }],
+  });
+  try {
+    const { subscriptionId } = scene.addDrama({ title: '扫描剧', totalEpisodes: 2 });
+    const outcome = scanned(await runScan({ subscriptionId, manual: true, hooks: {} }));
+    const { data } = lastScanEvent(subscriptionId);
+
+    assert.deepEqual(
+      Object.keys(data),
+      [
+        'ingested',
+        'crossIngested',
+        'missing',
+        'downloadable',
+        'pages',
+        'backfillPagesScanned',
+        'manual',
+        'airedBoundary',
+        'airedBoundarySource',
+        'upcoming',
+        'cancelledUpcoming',
+        'matchedCandidates',
+        'tasksRetried',
+        'retriedTaskIds',
+        'fromLatest',
+        'initialCatchupRemaining',
+        'initialCatchupFinished',
+        'initialCatchupPages',
+      ],
+      'data 的键集合与键序就是事件契约（不能靠改 message 文案兜住）',
+    );
+
+    assert.equal(data.ingested, outcome.ingested);
+    assert.equal(data.ingested, 2);
+    assert.equal(data.crossIngested, 0);
+    assert.deepEqual(data.missing, outcome.coverage.missing, 'missing 就是这一拍的覆盖视图');
+    assert.deepEqual(
+      (data.downloadable as { season: number; episode: number }[]).map((unit) => [
+        unit.season,
+        unit.episode,
+      ]),
+      [
+        [1, 1],
+        [1, 2],
+      ],
+      'downloadable 是这一拍交给队列的缺集',
+    );
+    assert.equal(data.pages, 1);
+    assert.equal(data.backfillPagesScanned, 0);
+    assert.equal(data.manual, true);
+    assert.equal(data.airedBoundary, 2);
+    assert.equal(data.airedBoundarySource, 'auto_completed');
+    assert.deepEqual(data.upcoming, outcome.coverage.upcoming);
+    assert.equal(data.cancelledUpcoming, 0);
+    assert.equal(data.matchedCandidates, 2);
+    assert.equal(data.tasksRetried, 0);
+    assert.deepEqual(data.retriedTaskIds, []);
+    assert.equal(data.fromLatest, false);
+    assert.equal(data.initialCatchupRemaining, 0);
+    assert.equal(data.initialCatchupFinished, true);
+    assert.equal(
+      data.initialCatchupPages,
+      0,
+      '累计只算回补页（头页不算）：头页已经到了频道末尾，回补读 0 页',
+    );
+  } finally {
+    await scene.close();
+  }
+});
+
+/**
+ * Movie scan event: a *different* key set on purpose — a movie is one resource,
+ * so it reports `taskIds`/the coverage view and never an aired boundary, upcoming
+ * episodes or catch-up bookkeeping. Renaming one of these into the episode shape
+ * (or the reverse) is the bug this pins.
+ */
+test('93: 扫描事件的 data 逐字段快照（movie）', async () => {
+  const scene = await createScene({
+    channels: [
+      {
+        key: CHANNEL_KEY,
+        title: '扫描频道',
+        messages: [
+          {
+            messageKey: '920001',
+            text: '电影剧 国语音轨 4K',
+            attachments: [
+              {
+                attachmentKey: 'att-movie-1',
+                fileName: '电影剧.国语音轨.4K.mp4',
+                content: makeMp4({ episode: 1, paddingBytes: 2048 }),
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  });
+  try {
+    const { dramaId, subscriptionId } = scene.addDrama({ title: '电影剧' });
+    getDb().prepare("UPDATE dramas SET media_type = 'movie' WHERE id = ?").run(dramaId);
+
+    const outcome = scanned(await runScan({ subscriptionId, manual: true, hooks: {} }));
+    const { data } = lastScanEvent(subscriptionId);
+
+    assert.deepEqual(
+      Object.keys(data),
+      [
+        'ingested',
+        'crossIngested',
+        'mediaType',
+        'pages',
+        'backfillPagesScanned',
+        'manual',
+        'taskIds',
+        'coverage',
+        'matchedCandidates',
+        'fromLatest',
+      ],
+      'movie 分支的 data 键集合（没有已播边界/未播出/catch-up 计数）',
+    );
+
+    assert.equal(data.mediaType, 'movie');
+    assert.equal(data.ingested, 1);
+    assert.equal(data.crossIngested, 0);
+    assert.equal(data.pages, 1);
+    assert.equal(data.backfillPagesScanned, 0);
+    assert.equal(data.manual, true);
+    assert.deepEqual(data.taskIds, outcome.taskIds, 'movie 报告任务 id 而不是计数');
+    assert.equal((data.taskIds as number[]).length, 1, '电影是单资源：一个任务');
+    assert.equal(data.matchedCandidates, 1);
+    assert.equal(data.fromLatest, false);
+
+    const coverage = data.coverage as {
+      mediaType: string;
+      special: string | null;
+      missing: unknown[];
+      missingTotal: number;
+    };
+    assert.equal(coverage.mediaType, 'movie');
+    assert.equal(coverage.special, 'movie');
+    assert.deepEqual(coverage.missing, [], '电影没有「缺集」概念');
+    assert.equal(coverage.missingTotal, 0);
+  } finally {
+    await scene.close();
+  }
+});

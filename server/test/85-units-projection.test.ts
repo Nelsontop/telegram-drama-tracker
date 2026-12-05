@@ -30,6 +30,7 @@ import {
   alreadyHave,
   archivedSegments,
   archivedSegmentsByUnit,
+  archivedSnapshot,
   completeEpisodes,
   dateEpisodeKey,
   expectedSegments,
@@ -736,6 +737,249 @@ test('85: expected 的订阅维度——订阅只看自己的候选，coverage �
     );
     scene.addMedia({ episode: 1, segment: 3 });
     assert.equal(isUnitCovered({ dramaId: scene.dramaId, season: 1, episode: 1 }), true);
+  } finally {
+    await scene.close();
+  }
+});
+
+/* -------------------------------------------------- S1b: snapshot equivalence */
+
+/**
+ * `archivedSnapshot(dramaId)` is the bulk archived fact of one drama (one
+ * grouped query pair). It exists so a caller looping over a drama's units answers
+ * every one of them from a single read, and `alreadyHave({snapshot})` must answer
+ * exactly what the direct read answers.
+ *
+ * This is the matrix the S1 acceptance run had to prove with a throwaway 28-probe
+ * script (`artifacts/lead-acceptance/20261205T174500Z/snapshot-equivalence.ts`):
+ * 26 probes agreed, 2 disagreed — and that pair is the hand-edited state pinned
+ * in the next test. Every probe here carries its own hand-written expectation, so
+ * a snapshot that degrades to a constant fails, and so does one that answers for
+ * the wrong unit.
+ */
+interface SnapshotProbe {
+  label: string;
+  episode: number;
+  segment?: number;
+  /** The answer both halves must give (written down, not copied from the code). */
+  expected: boolean;
+}
+
+function assertSnapshotEquivalence(
+  dramaId: number,
+  mediaType: 'tv' | 'variety' | 'movie',
+  probes: readonly SnapshotProbe[],
+): void {
+  const snapshot = archivedSnapshot(dramaId);
+  for (const probe of probes) {
+    const input = {
+      dramaId,
+      mediaType,
+      season: 1,
+      episode: probe.episode,
+      ...(probe.segment === undefined ? {} : { segment: probe.segment }),
+    };
+    const direct = alreadyHave(input);
+    const fromSnapshot = alreadyHave({ ...input, snapshot });
+    assert.equal(direct, probe.expected, `${probe.label}：逐单元直读的答案`);
+    assert.equal(fromSnapshot, probe.expected, `${probe.label}：快照的答案`);
+    assert.equal(fromSnapshot, direct, `${probe.label}：快照必须与直读同答`);
+  }
+}
+
+test('85: 快照等价 —— archivedSnapshot 与逐单元直读对每种 unit 形状给同一答案', async () => {
+  /* ------------------------------------------------ episodic shapes (variety) */
+  const variety = await createScene({ mediaType: 'variety', totalEpisodes: 20, airedEpisodes: 20 });
+  try {
+    // E2 single-file unit with usable seg1 media.
+    variety.addCandidate({ episode: 2, segment: 1 });
+    variety.addMedia({ episode: 2, segment: 1 });
+    // E3 a `missing` row only: audit evidence, never availability (ADR 0006).
+    variety.addCandidate({ episode: 3, segment: 1 });
+    variety.addMedia({ episode: 3, segment: 1, verifyState: 'missing' });
+    // E4 split 期 expected [1,2], only seg1 archived.
+    for (const segment of [1, 2]) variety.addCandidate({ episode: 4, segment });
+    variety.addMedia({ episode: 4, segment: 1 });
+    // E5 split 期 expected [1,2,3], one merge product covering 1..3 (no segment rows).
+    for (const segment of [1, 2, 3]) variety.addCandidate({ episode: 5, segment });
+    variety.addMedia({ episode: 5, mergedCount: 3 });
+    // E6 the merge reaches segment 2 of 3 (the unit stays incomplete).
+    for (const segment of [1, 2, 3]) variety.addCandidate({ episode: 6, segment });
+    variety.addMedia({ episode: 6, mergedCount: 2 });
+    // E7 a merge product flagged `missing` covers nothing.
+    for (const segment of [1, 2]) variety.addCandidate({ episode: 7, segment });
+    variety.addMedia({ episode: 7, mergedCount: 2, verifyState: 'missing' });
+    // E8 single-file unit (expected [1]) whose only media row is segment 2.
+    variety.addCandidate({ episode: 8, segment: 1 });
+    variety.addMedia({ episode: 8, segment: 2 });
+    // E9/E10 date units: 上 and 下 are two independent 期 (synthetic keys).
+    const dateKey = dateEpisodeKey('2026-11-05', 2);
+    variety.addCandidate({ episode: dateKey, airDate: '2026-11-05', part: 2, segment: 1 });
+    variety.addMedia({ episode: dateKey, segment: 1, airDate: '2026-11-05', part: 2 });
+    const missingDateKey = dateEpisodeKey('2026-11-06', 1);
+    variety.addCandidate({ episode: missingDateKey, airDate: '2026-11-06', part: 1, segment: 1 });
+    variety.addMedia({
+      episode: missingDateKey,
+      segment: 1,
+      airDate: '2026-11-06',
+      part: 1,
+      verifyState: 'missing',
+    });
+
+    assertSnapshotEquivalence(variety.dramaId, 'variety', [
+      { label: 'E1 单文件 unit 什么都没归档', episode: 1, expected: false },
+      { label: 'E2 seg1 可用 / 默认段', episode: 2, expected: true },
+      { label: 'E2 seg1 可用 / 明确 seg1', episode: 2, segment: 1, expected: true },
+      {
+        label: 'E2 seg1 可用 / 问 seg2（整期已覆盖，任何段都答「有」）',
+        episode: 2,
+        segment: 2,
+        expected: true,
+      },
+      { label: 'E3 只有 missing 行 / 默认段', episode: 3, expected: false },
+      { label: 'E3 只有 missing 行 / 明确 seg1', episode: 3, segment: 1, expected: false },
+      { label: 'E4 分段期只归档 seg1 / 默认段', episode: 4, expected: true },
+      { label: 'E4 分段期只归档 seg1 / seg1', episode: 4, segment: 1, expected: true },
+      { label: 'E4 分段期只归档 seg1 / seg2', episode: 4, segment: 2, expected: false },
+      { label: 'E5 合并覆盖 1..3 / 默认段', episode: 5, expected: true },
+      { label: 'E5 合并覆盖 1..3 / seg1', episode: 5, segment: 1, expected: true },
+      { label: 'E5 合并覆盖 1..3 / seg2', episode: 5, segment: 2, expected: true },
+      { label: 'E5 合并覆盖 1..3 / seg3', episode: 5, segment: 3, expected: true },
+      { label: 'E6 合并覆盖 1..2 / 默认段', episode: 6, expected: true },
+      { label: 'E6 合并覆盖 1..2 / seg1', episode: 6, segment: 1, expected: true },
+      { label: 'E6 合并覆盖 1..2 / seg2', episode: 6, segment: 2, expected: false },
+      { label: 'E6 合并覆盖 1..2 / seg3', episode: 6, segment: 3, expected: false },
+      { label: 'E7 合并产物被标 missing / 默认段', episode: 7, expected: false },
+      { label: 'E7 合并产物被标 missing / seg1', episode: 7, segment: 1, expected: false },
+      { label: 'E8 单文件期只有 seg2 媒体 / 默认段', episode: 8, expected: false },
+      { label: 'E8 单文件期只有 seg2 媒体 / seg2', episode: 8, segment: 2, expected: true },
+      { label: 'E9 日期单元（下）已归档', episode: dateKey, expected: true },
+      { label: 'E10 日期单元（上）只有 missing 行', episode: missingDateKey, expected: false },
+    ]);
+  } finally {
+    await variety.close();
+  }
+
+  /* ------------------------------------------------------ episodic shapes (tv) */
+  const tv = await createScene({ totalEpisodes: 3, airedEpisodes: 3 });
+  try {
+    tv.addCandidate({ episode: 1, segment: 1 });
+    tv.addMedia({ episode: 1, segment: 1 });
+    tv.addCandidate({ episode: 2, segment: 1 });
+    tv.addMedia({ episode: 2, segment: 1, verifyState: 'missing' });
+    assertSnapshotEquivalence(tv.dramaId, 'tv', [
+      { label: 'T1 普通剧集 seg1 可用 / 默认段', episode: 1, expected: true },
+      { label: 'T1 普通剧集 seg1 可用 / seg1', episode: 1, segment: 1, expected: true },
+      { label: 'T2 普通剧集只有 missing 行 / 默认段', episode: 2, expected: false },
+      { label: 'T2 普通剧集只有 missing 行 / seg1', episode: 2, segment: 1, expected: false },
+      { label: 'T3 普通剧集空 unit', episode: 3, expected: false },
+    ]);
+
+    // Cross-drama isolation: another drama's snapshot may not answer this one.
+    // It carries the *same* unit key (1x1), so a missing drama guard would leak.
+    const stamp = nowIso();
+    const foreignDramaId = Number(
+      getDb()
+        .prepare(
+          `INSERT INTO dramas
+             (title, year, total_episodes, status, media_type, created_at, updated_at)
+           VALUES ('快照隔离剧', 2026, 3, 'watching', 'tv', ?, ?)`,
+        )
+        .run(stamp, stamp).lastInsertRowid,
+    );
+    const foreignInput = {
+      dramaId: foreignDramaId,
+      mediaType: 'tv',
+      season: 1,
+      episode: 1,
+    };
+    const foreignDirect = alreadyHave(foreignInput);
+    const leaked = alreadyHave({ ...foreignInput, snapshot: archivedSnapshot(tv.dramaId) });
+    assert.equal(foreignDirect, false, '另一个 drama 自己没有可用媒体');
+    assert.equal(leaked, false, '跨剧隔离：A 的快照不得为 B 的同一 unit 作答');
+    assert.equal(leaked, foreignDirect, '跨剧隔离：快照与直读同答');
+  } finally {
+    await tv.close();
+  }
+
+  /* ---------------------------------------------------------------- movie */
+  const movie = await createScene({ mediaType: 'movie' });
+  try {
+    assertSnapshotEquivalence(movie.dramaId, 'movie', [
+      { label: 'J1 电影无媒体', episode: 1, expected: false },
+    ]);
+    movie.addMedia({ episode: 1, segment: 1, verifyState: 'missing' });
+    assertSnapshotEquivalence(movie.dramaId, 'movie', [
+      { label: 'J2 电影只有 missing 行', episode: 1, expected: false },
+    ]);
+    movie.addMedia({ episode: 1, segment: 1 });
+    assertSnapshotEquivalence(movie.dramaId, 'movie', [
+      { label: 'J3 电影有可用媒体', episode: 1, expected: true },
+    ]);
+  } finally {
+    await movie.close();
+  }
+});
+
+/**
+ * The two probes the acceptance matrix answered *differently*: `merged_at`
+ * written while `merged_segment_count` is still NULL. `media-merge` always writes
+ * the two columns together, so only a hand-edited row can be in this state.
+ *
+ * Behaviour is pinned to the snapshot's answer (a merge product without a reach
+ * is not coverage), and the direct read's disagreement is documented rather than
+ * silently "fixed" by the test.
+ */
+test('85: 不可达状态 —— merged_at 已写而 merged_segment_count 为 NULL 时以快照为准', async () => {
+  const scene = await createScene({ mediaType: 'variety', totalEpisodes: 5, airedEpisodes: 5 });
+  try {
+    for (const segment of [1, 2]) scene.addCandidate({ episode: 5, segment });
+    const mediaId = scene.addMedia({ episode: 5, mergedCount: null });
+    // The hand edit: `merged_at` without a `merged_segment_count`.
+    getDb()
+      .prepare('UPDATE media_files SET merged_at = ? WHERE id = ?')
+      .run(nowIso(), mediaId);
+    ensureEpisode(scene.dramaId, 1, 5);
+
+    // Direct read: `hasSegmentMedia` treats "a row with merged_at" as segment 1's
+    // existence proof, so it reports the unit as already had.
+    assert.equal(
+      hasSegmentMedia(scene.dramaId, 1, 5, 1),
+      true,
+      '直读：merged_at 已写 → 段 1 上「有一条 merged 行」（应用内写不出这个组合）',
+    );
+
+    const snapshot = archivedSnapshot(scene.dramaId);
+    assert.equal(
+      snapshot.rows.has(unitKey(1, 5)),
+      false,
+      '合并产物不属于 segment 行集合',
+    );
+    assert.equal(
+      snapshot.merged.has(unitKey(1, 5)),
+      false,
+      'merged_segment_count 为 NULL 的合并产物没有覆盖范围',
+    );
+    assert.equal(
+      alreadyHave({
+        dramaId: scene.dramaId,
+        mediaType: 'variety',
+        season: 1,
+        episode: 5,
+        snapshot,
+      }),
+      false,
+      '这是 hand-edited 才可能出现的状态，行为以快照为准：快照说没有',
+    );
+    assert.equal(
+      alreadyHave({ dramaId: scene.dramaId, mediaType: 'variety', season: 1, episode: 5 }),
+      true,
+      '直读说有一条 merged 行 —— 两侧唯一已知的分歧，钉在这里而不是「修掉」',
+    );
+
+    // The unit-level completion answer agrees with the snapshot: a merge product
+    // without a count covers nothing.
+    assert.equal(isUnitCovered({ dramaId: scene.dramaId, season: 1, episode: 5 }), false);
   } finally {
     await scene.close();
   }

@@ -46,6 +46,7 @@ import {
 } from '../src/services/scheduler.ts';
 import { REBUILD_HARD_CAP } from '../src/services/task-queue.ts';
 import { updateSettings } from '../src/services/settings.ts';
+import { liveOwner } from '../src/services/units.ts';
 import {
   createTestApp,
   makeMp4,
@@ -1056,6 +1057,164 @@ test('补源: 主订阅切换到已有 fallback 源 → 事务内换位不 500�
     assert.deepEqual(demotedB?.fallback, []);
     assert.equal(count('SELECT COUNT(*) AS n FROM candidates WHERE drama_id = ?', dramaId), 2);
     assert.equal(count('SELECT COUNT(*) AS n FROM download_tasks WHERE id = ?', taskId), 1);
+  } finally {
+    await scene.close();
+  }
+});
+
+/* --------------------------------------- S1b: unit-level hand-off (S1 I3) */
+
+/**
+ * The fallback hand-off is asked at **unit** level (`units.liveOwner`), not at
+ * segment 1. Since S1 the question is "does anything still work on this 期",
+ * which is what `unitState().owner` answers for coverage; the old
+ * `hasLiveTask(segment = 1)` check answered a different question, so a split 期
+ * whose seg1 had been retired while seg2 was still downloading kept the fallback
+ * scanning forever.
+ *
+ * This combination — seg1 with no live task, seg2 with one — is the behaviour
+ * change listed as uncovered risk in `docs/implementation/deepening-2026-12.md`
+ * §4 (S1 decision 4).
+ */
+test('补源: seg1 无活任务、seg2 有活任务 → 备用订阅仍按 unit 级交接停用', async () => {
+  const scene = await createScene({});
+  try {
+    const dramaId = scene.addDrama('分段交接剧', 1, 'variety');
+    const sourceB = scene.sources[ALT_B]!;
+    const fallbackId = scene.addSubscription(dramaId, sourceB, {
+      kind: 'fallback',
+      fallback: [{ season: 1, episode: 1 }],
+    });
+    // Only seg2 was observed, and its task is the only live work of the unit.
+    insertCandidate({
+      subscriptionId: fallbackId,
+      sourceId: sourceB,
+      dramaId,
+      episode: 1,
+      messageKey: 'handoff-b-2',
+      segment: 2,
+    });
+    insertLiveTask({ dramaId, season: 1, episode: 1, segment: 2 });
+
+    // The two answers the rule changed between, asserted side by side:
+    // segment 1 alone has nothing (what the old check asked), the unit has a task.
+    assert.equal(
+      liveOwner({ dramaId, season: 1, episode: 1, segment: 1 }).owner,
+      'none',
+      'seg1 上没有活任务 —— 旧规则（只看 seg1）的输入',
+    );
+    assert.equal(
+      liveOwner({ dramaId, season: 1, episode: 1 }).owner,
+      'live',
+      'unit 级：seg2 的任务占着整个期（S1 I3 的答案）',
+    );
+
+    await scene.tick(new Date('2026-10-29T01:00:00.000Z'));
+
+    const fallback = fallbackRows(dramaId).find((item) => item.id === fallbackId);
+    assert.ok(fallback);
+    assert.equal(fallback.enabled, 0, 'unit 级已交接：备用订阅必须停用，而不是继续扫');
+    assert.deepEqual(subscriptionFallbackEpisodes(fallbackId), [], '交接同时清空目标集');
+    assert.equal(taskRows(dramaId).length, 1, 'seg1 没有被新建任务（只有手工插的 seg2 任务）');
+    const disabled = fallbackEvents().filter((event) => /已自动停用/.test(event.message));
+    assert.equal(disabled.length, 1);
+    assert.match(disabled[0]!.message, /目标集已全部有任务\/媒体/);
+  } finally {
+    await scene.close();
+  }
+});
+
+/** A task of a candidate that already spent its automatic rebuild budget. */
+function insertExhaustedTask(input: {
+  dramaId: number;
+  season: number;
+  episode: number;
+  candidateId: number;
+  idempotencyKey: string;
+}): number {
+  const episodeRow = ensureEpisode(input.dramaId, input.season, input.episode);
+  const stamp = nowIso();
+  const taskId = Number(
+    getDb()
+      .prepare(
+        `INSERT INTO download_tasks
+           (idempotency_key, candidate_id, drama_id, episode_id, segment_index,
+            target_path, state, created_at, updated_at)
+         VALUES (?, ?, ?, ?, NULL, 'switch/exhausted.mp4', 'failed', ?, ?)`,
+      )
+      .run(
+        input.idempotencyKey,
+        input.candidateId,
+        input.dramaId,
+        episodeRow.id,
+        stamp,
+        stamp,
+      ).lastInsertRowid,
+  );
+  failTask(taskId, REBUILD_HARD_CAP);
+  return taskId;
+}
+
+/**
+ * The `failed` half of `ensureFallbackSubscriptions`: a fallback whose own task
+ * exhausted its budget is retired — disabled **and** stripped of its targets, so
+ * the next retirement can never re-enable the source that already failed.
+ *
+ * The existing chain test only asserts `enabled = 0` for this branch; target
+ * clearing was reachable only by reading `subscriptions.applyFallbackSubscription`.
+ */
+test('补源: 失败的备用源在退休分支被停用并清空目标集', async () => {
+  const scene = await createScene({});
+  try {
+    const dramaId = scene.addDrama('退休清空剧', 1);
+    // The chain anchors on the drama's primary row; it need not scan here.
+    scene.addSubscription(dramaId, scene.sources[PRIMARY]!, {
+      include: ['退休清空剧'],
+      enabled: false,
+    });
+    const sourceB = scene.sources[ALT_B]!;
+    const fallbackId = scene.addSubscription(dramaId, sourceB, {
+      kind: 'fallback',
+      fallback: [{ season: 1, episode: 1 }],
+    });
+    const candidateId = insertCandidate({
+      subscriptionId: fallbackId,
+      sourceId: sourceB,
+      dramaId,
+      episode: 1,
+      messageKey: 'retire-b-1',
+    });
+    // The fallback was still enabled when its own task failed for good, so the
+    // next scan retires the task and then retires the failing fallback.
+    insertExhaustedTask({
+      dramaId,
+      season: 1,
+      episode: 1,
+      candidateId,
+      idempotencyKey: `subscription:${fallbackId}:episode:1x1`,
+    });
+
+    await scene.tick(new Date('2026-10-29T01:00:00.000Z'));
+
+    const failedFallback = fallbackRows(dramaId).find((item) => item.id === fallbackId);
+    assert.ok(failedFallback);
+    assert.equal(failedFallback.enabled, 0, '失败的备用源必须停用');
+    assert.deepEqual(
+      subscriptionFallbackEpisodes(fallbackId),
+      [],
+      'failed 路径的 retire 分支必须清空目标集（否则下一次退休会把它重新武装）',
+    );
+    assert.equal(taskRows(dramaId).length, 0, '重试用尽的任务被删除');
+    assert.ok(
+      fallbackEvents().some((event) => /补集失败，已停用/.test(event.message)),
+      '退休分支记录了自己的事件',
+    );
+    // The chain moved on to the one source that has not failed for this episode.
+    const next = fallbackRows(dramaId).filter((item) => item.id !== fallbackId);
+    assert.equal(next.length, 1);
+    assert.equal(next[0]!.source_id, scene.sources[ALT_C]);
+    assert.equal(next[0]!.enabled, 1);
+    assert.deepEqual(next[0]!.fallback, [{ season: 1, episode: 1 }]);
   } finally {
     await scene.close();
   }

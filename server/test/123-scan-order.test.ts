@@ -7,8 +7,8 @@
  * `applyScanDecisions` (the only writer), and the order itself is
  * `decisions.order`.
  *
- * These tests need **no app**: they build a `ScanFacts` value and assert what
- * `decideScan` decides. Three ordering facts are pinned:
+ * Most of these tests need **no app**: they build a `ScanFacts` value and assert
+ * what `decideScan` decides. Three ordering facts are pinned:
  *
  *  1. the completion sync lands *before* coverage and the missing set (a reused
  *     episode has to raise the aired boundary before gaps are computed);
@@ -21,19 +21,43 @@
  * The source-level assertions keep the structure honest: neither facts nor
  * decisions may write (O1), and no hand-written `queueMissing === false` early
  * return may come back (O3).
+ *
+ * Two S3b additions are negative cases and therefore *do* need a database:
+ * the runtime order guard (`decisions.order` vs what the writer runs) and the
+ * read-phase failure (a scan that throws before the writer may neither land nor
+ * advance the cursor). Both are why the guard and the journal exist; without them
+ * `test/93` stays green when the order or the cursor rule breaks (S3 acceptance
+ * MUT4).
  */
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import type { ScanPlan, ScanSettlement } from '../src/services/scan-plan.ts';
+import type { ScanRequest, WebAdapter } from '../src/adapters/types.ts';
+import { getDb } from '../src/db/index.ts';
+import { nowIso } from '../src/lib/util.ts';
+import { getAdapter, setAdapterForTests } from '../src/runtime.ts';
+import { subscriptionMissing } from '../src/services/catalog.ts';
+import type { DramaRow, SourceRow } from '../src/services/download.ts';
+import { cursorState, type ScanPlan, type ScanSettlement } from '../src/services/scan-plan.ts';
 import {
   SCAN_STEPS,
+  applyScanDecisions,
   decideScan,
+  runScan,
+  type ScanApplied,
   type ScanDecisions,
   type ScanFacts,
   type ScanStep,
 } from '../src/services/scan-run.ts';
+import type { SubscriptionRow } from '../src/services/scheduler.ts';
+import { updateSettings } from '../src/services/settings.ts';
+import {
+  createTestApp,
+  makeMp4,
+  seedTelegramFixtures,
+  type MockMessageSpec,
+} from '../src/testing/harness.ts';
 
 /* ------------------------------------------------------------------ fixtures */
 
@@ -371,4 +395,289 @@ test('123: O3 —— scan-run 不再手写 queueMissing === false 早退', () =>
     SOURCE.includes('create: !facts.settlement.catchUpContinues && facts.intent.queueMissing'),
     '建任务策略只由 catchUpContinues 与 queueMissing 决定',
   );
+});
+
+/* -------------------------------------- writer guard (negative, with a DB) */
+
+interface WriterScene {
+  subscription: SubscriptionRow;
+  source: SourceRow;
+  drama: DramaRow;
+  close(): Promise<void>;
+}
+
+/**
+ * `applyScanDecisions` takes owner-module rows (`subscription`/`source`/`drama`),
+ * so the writer's negative case is the one place in this file that builds an app.
+ * Nothing is scanned: the facts are the same pure fixture as the positive cases,
+ * so the only difference between acceptance and drift is `decisions.order`.
+ */
+async function createWriterScene(): Promise<WriterScene> {
+  const t = await createTestApp();
+  const db = getDb();
+  const stamp = nowIso();
+  const sourceId = Number(
+    db
+      .prepare(
+        `INSERT INTO sources (channel_key, title, username, health, last_scan_at, created_at, updated_at)
+         VALUES ('order-guard', '次序守卫频道', NULL, 'healthy', NULL, ?, ?)`,
+      )
+      .run(stamp, stamp).lastInsertRowid,
+  );
+  const dramaId = Number(
+    db
+      .prepare(
+        `INSERT INTO dramas (title, year, total_episodes, status, created_at, updated_at)
+         VALUES ('次序守卫剧', 2026, 1, 'watching', ?, ?)`,
+      )
+      .run(stamp, stamp).lastInsertRowid,
+  );
+  const subscriptionId = Number(
+    db
+      .prepare(
+        `INSERT INTO subscriptions
+           (drama_id, source_id, quality_pref, start_episode, schedule_interval_seconds,
+            timezone, enabled, rule_version, last_scan_at, next_run_at, created_at, updated_at)
+         VALUES (?, ?, NULL, NULL, 3600, 'Asia/Shanghai', 1, 1, NULL, NULL, ?, ?)`,
+      )
+      .run(dramaId, sourceId, stamp, stamp).lastInsertRowid,
+  );
+  const subscription = db
+    .prepare('SELECT * FROM subscriptions WHERE id = ?')
+    .get(subscriptionId) as unknown as SubscriptionRow;
+  const source = db
+    .prepare('SELECT * FROM sources WHERE id = ?')
+    .get(sourceId) as unknown as SourceRow;
+  const drama = db.prepare('SELECT * FROM dramas WHERE id = ?').get(dramaId) as unknown as DramaRow;
+  return { subscription, source, drama, close: () => t.close() };
+}
+
+/**
+ * S3 acceptance proved with MUT4 that the guard is the only thing binding the
+ * value to the writer: with `at()`/`finish()` disabled and two steps swapped,
+ * `test/93` stayed **green** (it only notices while the guard is alive). This is
+ * the missing negative: hand the writer an order it cannot follow and require the
+ * loud failure instead of a silently different write sequence.
+ */
+test('123: 守卫负向 —— order 与写手实际执行的步骤不一致时抛「scan 次序漂移」', async () => {
+  const scene = await createWriterScene();
+  try {
+    const factValue = facts({ messageCount: 0 });
+    const decisions = decideScan(factValue);
+    const write = (order: ScanStep[]): ScanApplied =>
+      applyScanDecisions({
+        subscription: scene.subscription,
+        source: scene.source,
+        drama: scene.drama,
+        now: NOW,
+        facts: factValue,
+        decisions: { ...decisions, order },
+      });
+
+    // 1. The decision's own order is what the writer runs: accepted, and the read
+    //    step really happened (`coverage` is not null only after `at('coverage')`).
+    const applied = write(decisions.order);
+    assert.notEqual(applied.coverage, null, '按 order 执行时 coverage 步骤真的跑过');
+
+    // 2. Swap the two read steps (the same pair MUT4 swapped): the writer reaches
+    //    `coverage` while the value says `missing-units` comes next.
+    const swapped = [...decisions.order];
+    const coverageAt = swapped.indexOf('coverage');
+    const unitsAt = swapped.indexOf('missing-units');
+    assert.notEqual(coverageAt, -1, 'order 必须含 coverage');
+    assert.notEqual(unitsAt, -1, 'order 必须含 missing-units');
+    [swapped[coverageAt], swapped[unitsAt]] = [swapped[unitsAt]!, swapped[coverageAt]!];
+    assert.throws(
+      () => write(swapped),
+      /scan 次序漂移：期望执行 missing-units，实际执行 coverage/,
+      '换序必须 fail-loud，而不是静默按写手的顺序写',
+    );
+
+    // 3. A step the writer never executes is drift too — `finish()` is not
+    //    decoration: an order that is longer than the writer's step sequence is
+    //    exactly the "declared a step, forgot to implement it" bug.
+    assert.throws(
+      () => write([...decisions.order, 'event']),
+      /scan 次序漂移：未执行的步骤 event/,
+    );
+  } finally {
+    await scene.close();
+  }
+});
+
+/* ------------------------------------------------- read-phase failure (S3) */
+
+const READ_FAILURE_CHANNEL = 'read-failure-channel';
+
+interface ReadFailureScene {
+  dramaId: number;
+  subscriptionId: number;
+  close(): Promise<void>;
+}
+
+function count(sql: string, ...params: (string | number | null)[]): number {
+  const row = getDb().prepare(sql).get(...params) as { n: number } | undefined;
+  return Number(row?.n ?? 0);
+}
+
+/**
+ * One channel with `messageCount` messages bound to a fresh subscription — the
+ * smallest fixture in which a read failure lands *after* a page was already read
+ * (101 messages: head page 50, backfill page 50, backfill page 1).
+ */
+async function createReadFailureScene(messageCount: number): Promise<ReadFailureScene> {
+  const t = await createTestApp({ telegramReady: true });
+  updateSettings({ minDownloadSizeMb: 0 });
+  const messages: MockMessageSpec[] = Array.from({ length: messageCount }, (_unused, index) => {
+    const episode = index + 1;
+    return {
+      messageKey: `${800000 + episode}`,
+      text: `读失败剧 第${episode}集 1080p`,
+      attachments: [
+        {
+          attachmentKey: `rf-att-${episode}`,
+          fileName: `rf-ep${String(episode).padStart(3, '0')}.mp4`,
+          content: makeMp4({ episode, paddingBytes: 2048 }),
+        },
+      ],
+    };
+  });
+  await seedTelegramFixtures(t.dataDir, {
+    channels: [{ channelKey: READ_FAILURE_CHANNEL, title: '读失败频道', accessible: true }],
+    messages: { [READ_FAILURE_CHANNEL]: messages },
+  });
+  const db = getDb();
+  const stamp = nowIso();
+  const sourceId = Number(
+    db
+      .prepare(
+        `INSERT INTO sources (channel_key, title, username, health, last_scan_at, created_at, updated_at)
+         VALUES (?, '读失败频道', NULL, 'healthy', NULL, ?, ?)`,
+      )
+      .run(READ_FAILURE_CHANNEL, stamp, stamp).lastInsertRowid,
+  );
+  const dramaId = Number(
+    db
+      .prepare(
+        `INSERT INTO dramas (title, year, total_episodes, status, created_at, updated_at)
+         VALUES ('读失败剧', 2026, NULL, 'watching', ?, ?)`,
+      )
+      .run(stamp, stamp).lastInsertRowid,
+  );
+  const subscriptionId = Number(
+    db
+      .prepare(
+        `INSERT INTO subscriptions
+           (drama_id, source_id, quality_pref, start_episode, schedule_interval_seconds,
+            timezone, enabled, rule_version, last_scan_at, next_run_at, created_at, updated_at)
+         VALUES (?, ?, NULL, NULL, 3600, 'Asia/Shanghai', 1, 1, NULL, NULL, ?, ?)`,
+      )
+      .run(dramaId, sourceId, stamp, stamp).lastInsertRowid,
+  );
+  return { dramaId, subscriptionId, close: () => t.close() };
+}
+
+/**
+ * S3's cursor change is only visible on a **read-phase** failure: page advances
+ * are journaled into `facts.cursorWrites` and the writer applies them, so a scan
+ * that throws while reading writes nothing at all. HEAD wrote every backfill page
+ * position as soon as it was read and ingested only after the loop, so a failure
+ * on page 3 lost the 50 messages of page 2 permanently (S3 acceptance §6.2:
+ * HEAD re-ingests 1 of 101, S3 re-ingests 101).
+ *
+ * The regression is pinned on both halves: nothing lands in the failed round
+ * (no cursor row, no candidate, no task, no scan event, schedule untouched) and
+ * the retry after the adapter recovers ingests **every** message.
+ */
+test('123: 读阶段抛错 → 本拍不落库、游标不推进、重试 ingest 全部消息', async () => {
+  const scene = await createReadFailureScene(101);
+  const original = getAdapter();
+  try {
+    let calls = 0;
+    const failing = new Proxy(original, {
+      get(target, property, receiver) {
+        if (property === 'scan') {
+          return async (request: ScanRequest) => {
+            calls += 1;
+            // Call 3 = the second backfill page: two pages were read successfully,
+            // which is exactly where HEAD advanced the cursor and lost page 2.
+            if (calls === 3) throw new Error('读阶段失败（测试注入）');
+            return target.scan(request);
+          };
+        }
+        const value = Reflect.get(target, property, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    }) as WebAdapter;
+    setAdapterForTests(failing);
+
+    const failed = await runScan({ subscriptionId: scene.subscriptionId, manual: true, hooks: {} });
+    assert.equal(failed.status, 'failed');
+    assert.equal(failed.status === 'failed' ? failed.reason : null, 'scan_error');
+    assert.match(failed.status === 'failed' ? (failed.error ?? '') : '', /读阶段失败/);
+    assert.equal(calls, 3, '头页 + 第 1 个回补页读成功，第 3 次调用抛错');
+
+    // Nothing of this scan landed.
+    assert.equal(
+      cursorState(scene.subscriptionId).exists,
+      false,
+      '游标一行都没写：推进只是 journal，读阶段失败就整拍丢弃',
+    );
+    assert.equal(
+      count('SELECT COUNT(*) AS n FROM candidates WHERE subscription_id = ?', scene.subscriptionId),
+      0,
+      '已读页的候选未落库',
+    );
+    assert.equal(
+      count('SELECT COUNT(*) AS n FROM download_tasks WHERE drama_id = ?', scene.dramaId),
+      0,
+      '没有任务',
+    );
+    assert.deepEqual(subscriptionMissing(scene.subscriptionId), [], 'subscription_missing 未写');
+    const schedule = getDb()
+      .prepare('SELECT last_scan_at, next_run_at FROM subscriptions WHERE id = ?')
+      .get(scene.subscriptionId) as { last_scan_at: string | null; next_run_at: string | null };
+    assert.equal(schedule.last_scan_at, null, 'last_scan_at 不动');
+    assert.equal(schedule.next_run_at, null, 'next_run_at 不动');
+    assert.equal(
+      count(
+        "SELECT COUNT(*) AS n FROM events WHERE category = 'scheduler' AND ref_id = ?",
+        String(scene.subscriptionId),
+      ),
+      0,
+      '失败轮不写扫描事件（event 是最后一步）',
+    );
+    assert.equal(
+      count('SELECT COUNT(*) AS n FROM sources WHERE id IS NOT NULL AND last_scan_at IS NOT NULL'),
+      0,
+      '来源扫描时间不动',
+    );
+
+    // The adapter recovers: the retry re-reads the same pages and loses nothing.
+    setAdapterForTests(original);
+    const retried = await runScan({
+      subscriptionId: scene.subscriptionId,
+      manual: true,
+      queueMissing: false,
+      hooks: {},
+    });
+    assert.equal(retried.status, 'scanned');
+    assert.equal(retried.status === 'scanned' ? retried.messages : null, 101, '头页 50 + 两个回补页 51 条全部重读');
+    assert.equal(
+      retried.status === 'scanned' ? retried.ingested : null,
+      101,
+      '丢消息 bug 的回归：重试后一条不丢（HEAD 只回补到 1 条）',
+    );
+    assert.equal(
+      count('SELECT COUNT(*) AS n FROM candidates WHERE subscription_id = ?', scene.subscriptionId),
+      101,
+    );
+    const cursor = cursorState(scene.subscriptionId);
+    assert.equal(cursor.exists, true);
+    assert.equal(cursor.backfillPages, 2, '两个回补页的推进这一次才落库');
+    assert.equal(cursor.backfillDone, true);
+  } finally {
+    setAdapterForTests(original);
+    await scene.close();
+  }
 });
