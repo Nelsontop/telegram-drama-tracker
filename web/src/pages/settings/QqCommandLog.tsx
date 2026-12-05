@@ -1,52 +1,44 @@
 import { useMemo, useState } from 'react';
+import {
+  isQqCommandFailure,
+  isQqCommandState,
+  qqCommandStateMeta as taxonomyQqCommandStateMeta,
+} from '../../../../shared/taxonomy.ts';
 import { api } from '../../api.ts';
 import { formatRelative } from '../../format.ts';
 import { useAsyncData } from '../../hooks.ts';
-import type { Tone } from '../../labels.ts';
+import { asTone, type StatusMeta, type Tone } from '../../labels.ts';
 import type { QqReplyDTO } from '../../types.ts';
 import { Icon } from '../../components/Icons.tsx';
 import { Button, EmptyState, ListSkeleton, Notice, Pill } from '../../components/Ui.tsx';
 
-const QQ_COMMAND_STATES: Record<string, string> = {
-  received: '已收到',
-  parsing: '解析中',
-  resolving: '匹配中',
-  matching: '匹配中',
-  binding: '绑定中',
-  queued: '已建任务',
-  running: '执行中',
-  downloading: '下载中',
-  completed: '已完成',
-  done: '已完成',
-  failed: '失败',
-  ignored: '已忽略',
-  rejected: '已拒绝',
-  rate_limited: '已限流',
-  unsupported: '不支持',
-};
-
-function qqCommandStateLabel(state?: string | null): string {
-  if (!state) return '未知';
-  return QQ_COMMAND_STATES[state] ?? state;
+/**
+ * Command-state copy comes from `shared/taxonomy.ts` — the same declaration the
+ * producer (`services/qq/**`) is gated against, so this log can no longer invent
+ * values the backend never writes (`parsing`/`matching`/`binding`/…) or print an
+ * unknown one as a bare English token.
+ */
+function qqCommandStateMeta(state?: string | null): StatusMeta {
+  const meta = taxonomyQqCommandStateMeta(state);
+  return { label: meta.label, tone: asTone(meta.tone) };
 }
 
-function qqCommandStateTone(state?: string | null): Tone {
-  if (state === 'completed' || state === 'done') return 'green';
-  if (state === 'failed' || state === 'rejected') return 'red';
-  if (state === 'ignored' || state === 'rate_limited' || state === 'unsupported') return 'orange';
-  if (
-    state === 'received' ||
-    state === 'parsing' ||
-    state === 'resolving' ||
-    state === 'matching' ||
-    state === 'binding' ||
-    state === 'queued' ||
-    state === 'running' ||
-    state === 'downloading'
-  ) {
-    return 'blue';
-  }
-  return 'gray';
+/**
+ * Tooltip for the state pill: a failure that still answered the user normally
+ * (`no_match`, `scan_failed`, `rate_limited`, …) must not read as success, and an
+ * unrecognised value keeps its raw token here instead of in the visible copy.
+ */
+function qqCommandStateHint(state?: string | null): string | undefined {
+  if (!state) return undefined;
+  if (!isQqCommandState(state)) return `后端状态值：${state}`;
+  if (isQqCommandFailure(state)) return '指令未执行，但已回复用户';
+  return undefined;
+}
+
+function QqCommandStatePill({ state }: { state?: string | null }) {
+  const pill = <Pill meta={qqCommandStateMeta(state)} dot={false} />;
+  const hint = qqCommandStateHint(state);
+  return hint ? <span title={hint}>{pill}</span> : pill;
 }
 
 /* Natural-language intent analysis (docs/implementation/qq-llm-intent.md §7). */
@@ -159,13 +151,7 @@ export function QqCommandLog() {
                     dot={false}
                   />
                 ) : null}
-                <Pill
-                  meta={{
-                    label: qqCommandStateLabel(command.state),
-                    tone: qqCommandStateTone(command.state),
-                  }}
-                  dot={false}
-                />
+                <QqCommandStatePill state={command.state} />
               </span>
             </div>
             <p className="qq-command-text">{command.rawText || '（无指令文本）'}</p>

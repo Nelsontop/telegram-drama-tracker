@@ -7,6 +7,23 @@ import { nowIso, pathExists, safeUnlink } from '../lib/util.ts';
 import type { CandidateRow } from './download.ts';
 import { getSettings } from './settings.ts';
 import type { WireTask, WireTaskAttempt } from '../../../shared/wire.ts';
+import {
+  TASK_ACTIVE_STATES as TAXONOMY_ACTIVE_STATES,
+  TASK_ATTENTION_STATES as TAXONOMY_ATTENTION_STATES,
+  TASK_CANCELLABLE_STATES as TAXONOMY_CANCELLABLE_STATES,
+  TASK_DELETABLE_STATES as TAXONOMY_DELETABLE_STATES,
+  TASK_IN_FLIGHT_STATES as TAXONOMY_IN_FLIGHT_STATES,
+  TASK_RETRYABLE_STATES as TAXONOMY_RETRYABLE_STATES,
+  TASK_STATES as TAXONOMY_TASK_STATES,
+  TASK_TERMINAL_STATES as TAXONOMY_TERMINAL_STATES,
+  TASK_UNSTARTED_STATES as TAXONOMY_UNSTARTED_STATES,
+  can as canTask,
+  isTaskActive as taxonomyIsTaskActive,
+  isTaskInFlight as taxonomyIsTaskInFlight,
+  isTaskState as taxonomyIsTaskState,
+  isTaskTerminal as taxonomyIsTaskTerminal,
+  type TaskState as TaxonomyTaskState,
+} from '../../../shared/taxonomy.ts';
 
 /**
  * Persistent download task queue: state machine, idempotency keys, leases and
@@ -17,23 +34,14 @@ import type { WireTask, WireTaskAttempt } from '../../../shared/wire.ts';
  * overwrite the state of the new owner.
  */
 
-export const TASK_STATES = [
-  'queued',
-  'downloading',
-  'verifying',
-  'archiving',
-  'waiting_network',
-  'waiting_storage',
-  'waiting_auth',
-  'retry_scheduled',
-  'failed',
-  'cancelled',
-  'needs_review',
-  'awaiting_manual',
-  'completed',
-] as const;
+/**
+ * The 13 download-task states. `shared/taxonomy.ts` owns the list and every
+ * group/predicate below; this module re-exports them under the names the routes,
+ * the workers and `server/test/91` already use.
+ */
+export const TASK_STATES = TAXONOMY_TASK_STATES;
 
-export type TaskState = (typeof TASK_STATES)[number];
+export type TaskState = TaxonomyTaskState;
 
 /* ------------------------------------------------- task-14 retry policies */
 
@@ -66,51 +74,30 @@ export function maxRecoveryRetries(): number {
 /* ------------------------------------------------- task status vocabulary */
 
 /**
- * Capability classes of `TASK_STATES`. The capability lists overlap, and the
- * predicates below are the only way callers should ask "can this be cancelled /
- * retried / deleted?". Routes and the web task center consume these instead of
- * restating the states in place; `server/test/91-task-status-vocabulary.test.ts`
- * fails when they drift.
+ * Capability classes of `TASK_STATES`, re-exported from `shared/taxonomy.ts`.
+ *
+ * The capability lists overlap, and `can(state, 'cancel'|'retry'|'delete')` is
+ * the single entry for "may this happen to the row?" — the `isTaskXxx` wrappers
+ * below are that one gate under the names routes, workers and the web task center
+ * already import, so no caller has to restate a state list in place. The groups
+ * that are not capabilities (active / terminal / attention) stay plain lists.
  */
 
 /** States in which a task holds a lease and may be writing files. */
-export const ACTIVE_TASK_STATES: readonly TaskState[] = [
-  'downloading',
-  'verifying',
-  'archiving',
-];
+export const ACTIVE_TASK_STATES: readonly TaskState[] = TAXONOMY_ACTIVE_STATES;
 
 /** Contract: users may only cancel queued/downloading/verifying tasks. */
-export const CANCELLABLE_TASK_STATES: readonly TaskState[] = [
-  'queued',
-  'downloading',
-  'verifying',
-];
+export const CANCELLABLE_TASK_STATES: readonly TaskState[] = TAXONOMY_CANCELLABLE_STATES;
 
-/** States a user may retry from. `needs_review` is included so conflicts can be
- * resolved from the UI after the operator fixes the media volume. */
-export const RETRYABLE_TASK_STATES: readonly TaskState[] = [
-  'failed',
-  'cancelled',
-  'waiting_network',
-  'waiting_storage',
-  'waiting_auth',
-  'needs_review',
-  'awaiting_manual',
-];
+/** States a user may retry from (`needs_review` included: the UI resolves conflicts). */
+export const RETRYABLE_TASK_STATES: readonly TaskState[] = TAXONOMY_RETRYABLE_STATES;
 
 /**
  * States no worker moves again without an explicit user action: the row is
  * finished (`completed`), abandoned (`failed`/`cancelled`) or parked for a human
  * (`needs_review`/`awaiting_manual`).
  */
-export const TERMINAL_TASK_STATES: readonly TaskState[] = [
-  'completed',
-  'failed',
-  'cancelled',
-  'needs_review',
-  'awaiting_manual',
-];
+export const TERMINAL_TASK_STATES: readonly TaskState[] = TAXONOMY_TERMINAL_STATES;
 
 /**
  * States whose row may be deleted (`DELETE /api/tasks/:id`). A live row is owned
@@ -118,80 +105,58 @@ export const TERMINAL_TASK_STATES: readonly TaskState[] = [
  * staging bytes; deletion therefore requires exactly the terminal set — this is
  * the same list, not a second one.
  */
-export const DELETABLE_TASK_STATES: readonly TaskState[] = TERMINAL_TASK_STATES;
-
-const ACTIVE_LOOKUP: ReadonlySet<string> = new Set(ACTIVE_TASK_STATES);
-const CANCELLABLE_LOOKUP: ReadonlySet<string> = new Set(CANCELLABLE_TASK_STATES);
-const RETRYABLE_LOOKUP: ReadonlySet<string> = new Set(RETRYABLE_TASK_STATES);
-const TERMINAL_LOOKUP: ReadonlySet<string> = new Set(TERMINAL_TASK_STATES);
-const DELETABLE_LOOKUP: ReadonlySet<string> = new Set(DELETABLE_TASK_STATES);
+export const DELETABLE_TASK_STATES: readonly TaskState[] = TAXONOMY_DELETABLE_STATES;
 
 /**
  * States the queue/worker side still considers "going on": the complement of
  * `TERMINAL_TASK_STATES`. This is the one vocabulary for "is something already
  * under way?" — the QQ live counts, the progress notifier, the resume guard and
  * every other read used to restate the same eight states.
- *
- * A terminal row is deliberately absent: `completed` is done, `failed` /
- * `cancelled` / `needs_review` / `awaiting_manual` wait for the automatic or
- * explicit retry policy instead of a worker.
  */
-export const IN_FLIGHT_TASK_STATES: readonly TaskState[] = TASK_STATES.filter(
-  (state) => !TERMINAL_LOOKUP.has(state),
-);
+export const IN_FLIGHT_TASK_STATES: readonly TaskState[] = TAXONOMY_IN_FLIGHT_STATES;
 
 /**
  * In-flight states that have not started yet (no worker holds a lease), i.e.
  * `IN_FLIGHT_TASK_STATES` minus `ACTIVE_TASK_STATES`. Cancelling an aired-boundary
  * violation is only legal here: a running download must never be yanked.
  */
-export const UNSTARTED_TASK_STATES: readonly TaskState[] = IN_FLIGHT_TASK_STATES.filter(
-  (state) => !ACTIVE_LOOKUP.has(state),
-);
+export const UNSTARTED_TASK_STATES: readonly TaskState[] = TAXONOMY_UNSTARTED_STATES;
 
 /**
- * States the dashboard lists under "needs attention": a failure, a parked
- * review, or a wait for an external condition (network/storage/auth/backoff).
- * Not the same question as "in flight" — a `queued` task is in flight but needs
- * nobody, and a `completed` task is neither.
+ * States the dashboard lists under "needs attention" (`GET
+ * /api/home/summary.needsAttention`). Declared once in the taxonomy, so the web
+ * task center cannot grow a second opinion about which states need attention.
  */
-export const ATTENTION_TASK_STATES: readonly TaskState[] = [
-  'failed',
-  'needs_review',
-  'waiting_network',
-  'waiting_storage',
-  'waiting_auth',
-  'retry_scheduled',
-];
+export const ATTENTION_TASK_STATES: readonly TaskState[] = TAXONOMY_ATTENTION_STATES;
 
 /** A worker currently holds the lease (or is writing files) for this state. */
 export function isTaskActive(state: string): boolean {
-  return ACTIVE_LOOKUP.has(state);
+  return taxonomyIsTaskActive(state);
 }
 
 /** No worker will touch this row again without an explicit user action. */
 export function isTaskTerminal(state: string): boolean {
-  return TERMINAL_LOOKUP.has(state);
+  return taxonomyIsTaskTerminal(state);
 }
 
 /** The queue/worker side still has work for this state (`!isTaskTerminal`). */
 export function isTaskInFlight(state: string): boolean {
-  return !TERMINAL_LOOKUP.has(state);
+  return taxonomyIsTaskInFlight(state);
 }
 
 /** `cancelTask` accepts exactly these states. */
 export function isTaskCancellable(state: string): boolean {
-  return CANCELLABLE_LOOKUP.has(state);
+  return canTask(state, 'cancel');
 }
 
 /** `retryTask` accepts exactly these states. */
 export function isTaskRetryable(state: string): boolean {
-  return RETRYABLE_LOOKUP.has(state);
+  return canTask(state, 'retry');
 }
 
 /** `DELETE /api/tasks/:id` accepts exactly these states. */
 export function isTaskDeletable(state: string): boolean {
-  return DELETABLE_LOOKUP.has(state);
+  return canTask(state, 'delete');
 }
 
 /**
@@ -285,8 +250,9 @@ export interface TaskAttemptRow {
 /** Wire shape of one download attempt; see `shared/wire.ts`. */
 export type TaskAttemptDTO = WireTaskAttempt;
 
+/** Type guard over `TASK_STATES` (forwarded to the taxonomy's single check). */
 export function isTaskState(value: string): value is TaskState {
-  return (TASK_STATES as readonly string[]).includes(value);
+  return taxonomyIsTaskState(value);
 }
 
 /**

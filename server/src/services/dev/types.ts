@@ -8,8 +8,8 @@
  * matching the rest of the codebase.
  *
  * The wire shapes are declared once in `shared/wire.ts`; the web tree re-uses
- * them. `DevJobStatus` stays local because `DEV_JOB_STATUSES` is the runtime
- * list this module owns, and the two are pinned to `WireDevJobStatus` below.
+ * them. The status vocabulary itself is declared once in `shared/taxonomy.ts`
+ * and re-exported below, so this module only owns the transition table.
  */
 
 import type {
@@ -19,41 +19,27 @@ import type {
   WireDevJobQuestion,
   WireDevJobStatus,
 } from '../../../../shared/wire.ts';
+import {
+  DEV_JOB_ACTIVE_STATES as TAXONOMY_ACTIVE_STATUSES,
+  DEV_JOB_BLOCKING_STATES as TAXONOMY_BLOCKING_STATUSES,
+  DEV_JOB_STATES as TAXONOMY_JOB_STATES,
+  DEV_JOB_TERMINAL_STATES as TAXONOMY_TERMINAL_STATUSES,
+  canDevJob,
+  isDevJobState as taxonomyIsDevJobState,
+  type DevJobState as TaxonomyDevJobState,
+} from '../../../../shared/taxonomy.ts';
 
-export const DEV_JOB_STATUSES = [
-  'received',
-  'clarifying',
-  'queued',
-  'provisioning',
-  'running',
-  'testing',
-  'merging',
-  'restarting',
-  'verifying',
-  'pushing',
-  'succeeded',
-  /** Slice 3A: live deploy ok but `push origin main` failed (manual retry). */
-  'push_failed',
-  /** Slice 3A: deploy failed and there is no restorable rollback. */
-  'deploy_failed',
-  'branch_ready',
-  'blocked',
-  'superseded',
-  'cancelled',
-  'timed_out',
-  'failed',
-  'paused',
-  'rolling_back',
-  'rolled_back',
-  'rollback_failed',
-  'interrupted',
-  // Slice 3A: finalizer died mid-deploy; live state must be re-verified.
-  'deploy_interrupted',
-] as const;
+/**
+ * The 25 dev job statuses. `shared/taxonomy.ts` owns the list, the terminal /
+ * active / blocking groups and the capability gates; this module keeps the
+ * server-side state machine (transitions) and the names callers already import.
+ */
+export const DEV_JOB_STATUSES = TAXONOMY_JOB_STATES;
 
-export type DevJobStatus = (typeof DEV_JOB_STATUSES)[number];
+export type DevJobStatus = TaxonomyDevJobState;
 
-/* `DEV_JOB_STATUSES` and the shared wire union must stay identical. */
+/* Both sides now derive from the taxonomy, so these two are `never`; the pin
+   stays as a compile-time tripwire in case a producer reintroduces its own list. */
 type DevJobStatusOnlyInServer = Exclude<DevJobStatus, WireDevJobStatus>;
 type DevJobStatusOnlyInWire = Exclude<WireDevJobStatus, DevJobStatus>;
 const _devJobStatusOnlyInServer: DevJobStatusOnlyInServer[] = [];
@@ -62,52 +48,21 @@ void _devJobStatusOnlyInServer;
 void _devJobStatusOnlyInWire;
 
 export function isDevJobStatus(value: unknown): value is DevJobStatus {
-  return typeof value === 'string' && (DEV_JOB_STATUSES as readonly string[]).includes(value);
+  return taxonomyIsDevJobState(value);
 }
 
 /** Terminal states never transition again (a new job is required instead). */
-export const DEV_TERMINAL_STATUSES: readonly DevJobStatus[] = [
-  'succeeded',
-  'push_failed',
-  'deploy_failed',
-  'branch_ready',
-  'blocked',
-  'superseded',
-  'cancelled',
-  'timed_out',
-  'failed',
-  'paused',
-  'rolled_back',
-  'rollback_failed',
-];
+export const DEV_TERMINAL_STATUSES: readonly DevJobStatus[] = TAXONOMY_TERMINAL_STATUSES;
 
 /**
  * Slice 3B1 G1: an unfinished auto-deploy blocks every new dev brief. These
  * states mean the previous run left the live service or `main` in a state a
  * human must resolve before another job may start.
  */
-export const DEV_BLOCKING_STATUSES: readonly DevJobStatus[] = [
-  'push_failed',
-  'rollback_failed',
-  'deploy_interrupted',
-];
+export const DEV_BLOCKING_STATUSES: readonly DevJobStatus[] = TAXONOMY_BLOCKING_STATUSES;
 
 /** Active states block a second job in the same group (plan §4 G1). */
-export const DEV_ACTIVE_STATUSES: readonly DevJobStatus[] = [
-  'received',
-  'clarifying',
-  'queued',
-  'provisioning',
-  'running',
-  'testing',
-  'merging',
-  'restarting',
-  'verifying',
-  'pushing',
-  'rolling_back',
-  'interrupted',
-  'deploy_interrupted',
-];
+export const DEV_ACTIVE_STATUSES: readonly DevJobStatus[] = TAXONOMY_ACTIVE_STATUSES;
 
 const ABORTS: readonly DevJobStatus[] = [
   'blocked',
@@ -171,8 +126,9 @@ export const DEV_JOB_TRANSITIONS: Record<DevJobStatus, readonly DevJobStatus[]> 
   rollback_failed: [],
 };
 
+/** Declared once in the taxonomy: terminal and cancel-legal are complements. */
 export function isDevJobTerminal(status: DevJobStatus): boolean {
-  return DEV_TERMINAL_STATUSES.includes(status);
+  return !canDevJob(status, 'cancel');
 }
 
 /** True only for transitions explicitly listed in the plan. */

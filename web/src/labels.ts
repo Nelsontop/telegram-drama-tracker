@@ -12,7 +12,8 @@ export interface StatusMeta {
 
 const TONES: readonly Tone[] = ['blue', 'green', 'orange', 'red', 'gray', 'purple', 'teal'];
 
-function asTone(value?: string): Tone {
+/** Narrow a taxonomy tone string (e.g. `shared/taxonomy.ts` meta) to a web tone. */
+export function asTone(value?: string): Tone {
   return value && (TONES as readonly string[]).includes(value) ? (value as Tone) : 'gray';
 }
 

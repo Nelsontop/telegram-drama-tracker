@@ -1,11 +1,16 @@
 /**
  * Wire contract shared by the server DTO builders and the web API client.
  *
- * This file is deliberately dependency-free (no imports, no runtime helpers): it
- * is loaded by Node 24 strip-only TS from `server/**` tests and bundled/typechecked
- * with the web tree, so both sides read the *same* declarations instead of
- * restating them. Types and frozen key lists only — behaviour stays in
- * `server/src/services/task-queue.ts` (`taskToDto` / `attemptToDto`).
+ * This file carries no runtime helpers: it is loaded by Node 24 strip-only TS
+ * from `server/**` tests and bundled/typechecked with the web tree, so both sides
+ * read the *same* declarations instead of restating them. Types and frozen key
+ * lists only — behaviour stays in `server/src/services/task-queue.ts`
+ * (`taskToDto` / `attemptToDto`).
+ *
+ * State vocabularies are **not** restated here: `shared/taxonomy.ts` owns the
+ * value lists and this file derives the wire unions from them (`WireTaskState`,
+ * `WireDevJobStatus`, `WireQqCommandState`), so a state added in one place can no
+ * longer be missing from the contract.
  *
  * `WIRE_TASK_KEYS` / `WIRE_TASK_ATTEMPT_KEYS` mirror the JSON emitted by those
  * builders; `server/test/93-wire-contract.test.ts` fails when they drift.
@@ -19,21 +24,10 @@
  * field added to either producer without the key list stops `tsc`.
  */
 
-/** Task states as they appear on the wire (mirrors `TASK_STATES`). */
-export type WireTaskState =
-  | 'queued'
-  | 'downloading'
-  | 'verifying'
-  | 'archiving'
-  | 'waiting_network'
-  | 'waiting_storage'
-  | 'waiting_auth'
-  | 'retry_scheduled'
-  | 'failed'
-  | 'cancelled'
-  | 'needs_review'
-  | 'awaiting_manual'
-  | 'completed';
+import type { DevJobState, QqCommandState, TaskState } from './taxonomy.ts';
+
+/** Task states as they appear on the wire (derived from `TASK_STATES`). */
+export type WireTaskState = TaskState;
 
 /** One download task (`download_tasks` row) as `taskToDto` exposes it. */
 export interface WireTask {
@@ -291,33 +285,8 @@ export const WIRE_COVERAGE_KEYS = [
   'archivedDates',
 ] as const satisfies readonly (keyof WireCoverage)[];
 
-/** Dev job states as they appear on the wire (mirrors `DEV_JOB_STATUSES`). */
-export type WireDevJobStatus =
-  | 'received'
-  | 'clarifying'
-  | 'queued'
-  | 'provisioning'
-  | 'running'
-  | 'testing'
-  | 'merging'
-  | 'restarting'
-  | 'verifying'
-  | 'pushing'
-  | 'succeeded'
-  | 'push_failed'
-  | 'deploy_failed'
-  | 'branch_ready'
-  | 'blocked'
-  | 'superseded'
-  | 'cancelled'
-  | 'timed_out'
-  | 'failed'
-  | 'paused'
-  | 'rolling_back'
-  | 'rolled_back'
-  | 'rollback_failed'
-  | 'interrupted'
-  | 'deploy_interrupted';
+/** Dev job states as they appear on the wire (derived from `DEV_JOB_STATES`). */
+export type WireDevJobStatus = DevJobState;
 
 /** Structured brief of a dev job (`dev_jobs.brief_json` after parsing). */
 export interface WireDevBrief {
@@ -422,6 +391,18 @@ export interface WireQqFinalReply {
   at: string | null;
 }
 
+/**
+ * QQ command states as they appear on the wire (derived from
+ * `QQ_COMMAND_STATES`).
+ *
+ * `WireQqCommand.state` stays a plain `string` on purpose: the column is TEXT,
+ * `routes/qq.ts` passes the stored value straight through, and rows written by an
+ * older build may carry a value this taxonomy no longer lists. Consumers render
+ * unknown values through `qqCommandStateMeta` (Chinese fallback), never by
+ * printing the token.
+ */
+export type WireQqCommandState = QqCommandState;
+
 /** One QQ command audit row as `routes/qq.ts` `commandDto` exposes it. */
 export interface WireQqCommand {
   id: number;
@@ -436,6 +417,7 @@ export interface WireQqCommand {
   rawText: string;
   command: string | null;
   args: Record<string, unknown>;
+  /** One of `WireQqCommandState`, permissive for legacy rows (see above). */
   state: string;
   result: string | null;
   dramaId: number | null;

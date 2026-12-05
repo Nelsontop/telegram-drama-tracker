@@ -1,12 +1,18 @@
 /**
- * Slice arch3-02 — one task-status vocabulary.
+ * Slice arch3-02 / S8 — one task-status vocabulary, one owner.
  *
  * The 13 download-task states were restated in five places and had drifted
  * (`queued` counted as active in the task center; the UI showed no 重试 button
  * for `needs_review`/`awaiting_manual` even though `retryTask` accepts them).
- * `server/src/services/task-queue.ts` now owns the list and the capability
- * predicates, `web/src/taskStatus.ts` mirrors them, and this suite fails as soon
- * as the two, or the delete route's gate, disagree again.
+ * `shared/taxonomy.ts` now owns the values, the groups and the capability gate;
+ * `server/src/services/task-queue.ts` and `web/src/taskStatus.ts` derive from it.
+ *
+ * S8 added the *group* assertions this suite was missing: it used to compare the
+ * value sets only, so `ATTENTION_TASK_STATES` (server/dashboard) and
+ * `TASK_STATUS_BUCKET` (web task center) could disagree about `needs_review` and
+ * `awaiting_manual` without a single failure. The two questions are now named
+ * apart in the taxonomy (`TASK_ATTENTION_STATES` vs `TASK_TAB` /
+ * `TASK_TAB_OFF_ATTENTION`) and pinned below.
  */
 
 import assert from 'node:assert/strict';
@@ -15,20 +21,25 @@ import { run } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
 import {
   ACTIVE_TASK_STATES as SERVER_ACTIVE_STATES,
+  ATTENTION_TASK_STATES as SERVER_ATTENTION_STATES,
   CANCELLABLE_TASK_STATES as SERVER_CANCELLABLE_STATES,
   DELETABLE_TASK_STATES as SERVER_DELETABLE_STATES,
+  IN_FLIGHT_TASK_STATES as SERVER_IN_FLIGHT_STATES,
   RETRYABLE_TASK_STATES as SERVER_RETRYABLE_STATES,
   TASK_STATES,
   TERMINAL_TASK_STATES as SERVER_TERMINAL_STATES,
+  UNSTARTED_TASK_STATES as SERVER_UNSTARTED_STATES,
   isTaskActive as serverIsTaskActive,
   isTaskCancellable as serverIsTaskCancellable,
   isTaskDeletable as serverIsTaskDeletable,
+  isTaskInFlight as serverIsTaskInFlight,
   isTaskRetryable as serverIsTaskRetryable,
   isTaskTerminal as serverIsTaskTerminal,
 } from '../src/services/task-queue.ts';
 import { createTestApp } from '../src/testing/harness.ts';
 import {
   TASK_ACTIVE_STATES,
+  TASK_ATTENTION_STATES,
   TASK_CANCELLABLE_STATES,
   TASK_DELETABLE_STATES,
   TASK_RETRYABLE_STATES,
@@ -37,12 +48,57 @@ import {
   TASK_STATUS_META,
   TASK_TERMINAL_STATES,
   isTaskActive,
+  isTaskAttention,
   isTaskCancellable,
   isTaskDeletable,
   isTaskRetryable,
   isTaskTerminal,
+  taskStatusBucket,
 } from '../../web/src/taskStatus.ts';
 import { taskStateMeta } from '../../web/src/labels.ts';
+import {
+  TASK_ATTENTION_STATES as TAXONOMY_ATTENTION_STATES,
+  TASK_GROUPS,
+  TASK_STATES as TAXONOMY_TASK_STATES,
+  TASK_TAB,
+  TASK_TAB_OFF_ATTENTION,
+  can,
+} from '../../shared/taxonomy.ts';
+
+/**
+ * The value list as it stood before S8 — verbatim from the old hand-written
+ * `TASK_STATES` in the server: `git show HEAD:server/src/services/task-queue.ts`.
+ * V2 of the slice contract: the set (and order) may not change.
+ */
+const HEAD_TASK_STATES = [
+  'queued',
+  'downloading',
+  'verifying',
+  'archiving',
+  'waiting_network',
+  'waiting_storage',
+  'waiting_auth',
+  'retry_scheduled',
+  'failed',
+  'cancelled',
+  'needs_review',
+  'awaiting_manual',
+  'completed',
+] as const;
+
+/**
+ * The dashboard attention set as it shipped: `git show
+ * HEAD:server/src/services/task-queue.ts` `ATTENTION_TASK_STATES`. Unifying the
+ * *owner* is behaviour-preserving, so the members may not change either.
+ */
+const HEAD_ATTENTION_STATES = [
+  'failed',
+  'needs_review',
+  'waiting_network',
+  'waiting_storage',
+  'waiting_auth',
+  'retry_scheduled',
+] as const;
 
 const STATES: readonly string[] = TASK_STATES;
 
@@ -71,6 +127,22 @@ test('状态清单：web 与 server 的 13 个 task 状态逐项一致', () => {
   assert.equal(new Set(TASK_STATUSES).size, TASK_STATUSES.length, '清单内不得重复');
 });
 
+test('V2 基线：13 个状态与 HEAD 的值集合（含顺序）相同', () => {
+  assert.deepEqual([...TAXONOMY_TASK_STATES], [...HEAD_TASK_STATES]);
+  assert.deepEqual([...STATES], [...HEAD_TASK_STATES]);
+  assert.deepEqual(
+    [...TASK_STATUSES].sort(),
+    [...HEAD_TASK_STATES].sort(),
+    '集合层面也不得多一个少一个',
+  );
+});
+
+test('单一 owner：server 与 web 直接引用 taxonomy 的清单，不再各自拷贝', () => {
+  // Identity, not just equality: a copy would drift again.
+  assert.equal(TASK_STATES, TAXONOMY_TASK_STATES);
+  assert.equal(TASK_STATUSES, TAXONOMY_TASK_STATES);
+});
+
 test('能力清单：活跃/终态/可取消/可重试/可删除逐项一致', () => {
   assert.deepEqual([...TASK_ACTIVE_STATES], [...SERVER_ACTIVE_STATES]);
   assert.deepEqual([...TASK_TERMINAL_STATES], [...SERVER_TERMINAL_STATES]);
@@ -79,17 +151,24 @@ test('能力清单：活跃/终态/可取消/可重试/可删除逐项一致', (
   assert.deepEqual([...TASK_DELETABLE_STATES], [...SERVER_DELETABLE_STATES]);
 });
 
+test('派生清单：in-flight = 非终态，unstarted = in-flight − active', () => {
+  const terminal = new Set<string>(TASK_TERMINAL_STATES);
+  const active = new Set<string>(TASK_ACTIVE_STATES);
+  assert.deepEqual(
+    [...SERVER_IN_FLIGHT_STATES],
+    STATES.filter((state) => !terminal.has(state)),
+  );
+  assert.deepEqual(
+    [...SERVER_UNSTARTED_STATES],
+    [...SERVER_IN_FLIGHT_STATES].filter((state) => !active.has(state)),
+  );
+});
+
 test('谓词逐项一致，且每个清单成员都是合法状态', () => {
   const all = new Set<string>(TASK_STATUSES);
-  const lists: readonly [string, readonly string[]][] = [
-    ['活跃', TASK_ACTIVE_STATES],
-    ['终态', TASK_TERMINAL_STATES],
-    ['可取消', TASK_CANCELLABLE_STATES],
-    ['可重试', TASK_RETRYABLE_STATES],
-    ['可删除', TASK_DELETABLE_STATES],
-  ];
-  for (const [name, list] of lists) {
-    for (const state of list) assert.ok(all.has(state), `${name}清单含非法状态：${state}`);
+  // The groups come from the taxonomy's single table, not from a test-local list.
+  for (const [name, list] of Object.entries(TASK_GROUPS)) {
+    for (const state of list) assert.ok(all.has(state), `${name} 清单含非法状态：${state}`);
   }
   for (const state of STATES) {
     assert.equal(isTaskActive(state), serverIsTaskActive(state), `${state} 活跃判定不一致`);
@@ -101,6 +180,23 @@ test('谓词逐项一致，且每个清单成员都是合法状态', () => {
     );
     assert.equal(isTaskRetryable(state), serverIsTaskRetryable(state), `${state} 可重试判定不一致`);
     assert.equal(isTaskDeletable(state), serverIsTaskDeletable(state), `${state} 可删除判定不一致`);
+    assert.equal(
+      serverIsTaskInFlight(state),
+      !serverIsTaskTerminal(state),
+      `${state} in-flight 与终态互补`,
+    );
+  }
+});
+
+test('单一入口：can(state, capability) 与 server/web 谓词三方等价', () => {
+  for (const state of STATES) {
+    assert.equal(can(state, 'cancel'), serverIsTaskCancellable(state), `${state} cancel`);
+    assert.equal(can(state, 'retry'), serverIsTaskRetryable(state), `${state} retry`);
+    assert.equal(can(state, 'delete'), serverIsTaskDeletable(state), `${state} delete`);
+    // Unknown values are never granted a capability.
+    assert.equal(can('not_a_state', 'cancel'), false);
+    assert.equal(can('not_a_state', 'retry'), false);
+    assert.equal(can('not_a_state', 'delete'), false);
   }
 });
 
@@ -112,7 +208,50 @@ test('分区：每个状态恰好落入一个 tab，活跃 tab 与 isTaskActive 
     assert.ok((buckets as readonly string[]).includes(bucket), `${state} 的 tab 非法：${bucket}`);
     assert.equal(bucket === 'active', isTaskActive(state), `${state} 的 tab 与活跃判定不一致`);
     assert.equal(isTaskTerminal(state) && isTaskActive(state), false, `${state} 不能既终态又活跃`);
+    // One table: the map callers read is the taxonomy's, value for value.
+    assert.equal(bucket, TASK_TAB[state as keyof typeof TASK_TAB], `${state} 的 tab 不是 taxonomy 的`);
+    assert.equal(taskStatusBucket(state), bucket, `${state} 的查表结果不一致`);
   }
+  assert.equal(taskStatusBucket('not_a_state'), null, '未知值不猜 tab');
+});
+
+test('漂移修复：attention 分组只有一份，且与任务中心的「失败/待人工」标签显式对齐', () => {
+  // One owner, three readers: taxonomy → server route → web.
+  assert.deepEqual([...TAXONOMY_ATTENTION_STATES], [...HEAD_ATTENTION_STATES]);
+  assert.deepEqual([...SERVER_ATTENTION_STATES], [...HEAD_ATTENTION_STATES]);
+  assert.deepEqual([...TASK_ATTENTION_STATES], [...HEAD_ATTENTION_STATES]);
+  assert.equal(SERVER_ATTENTION_STATES, TAXONOMY_ATTENTION_STATES);
+  assert.equal(TASK_ATTENTION_STATES, TAXONOMY_ATTENTION_STATES);
+  for (const state of STATES) {
+    assert.equal(
+      isTaskAttention(state),
+      (TASK_ATTENTION_STATES as readonly string[]).includes(state),
+      state,
+    );
+  }
+
+  // The old drift: `needs_review` was attention-worthy on the dashboard yet just
+  // another 失败 row in the task center, while `awaiting_manual` had its own tab
+  // and was absent from the count. Both facts are now declared in the taxonomy.
+  assert.equal(isTaskAttention('needs_review'), true);
+  assert.equal(TASK_STATUS_BUCKET.needs_review, 'error');
+  assert.equal(isTaskAttention('awaiting_manual'), false);
+  assert.equal(TASK_STATUS_BUCKET.awaiting_manual, 'manual');
+
+  // Structural guard: no attention state may hide in 进行中/已完成, and every
+  // state the 失败/待人工 tabs show without being counted as attention must be
+  // one of the two names the taxonomy publishes.
+  for (const state of TASK_ATTENTION_STATES) {
+    assert.ok(
+      ['waiting', 'error', 'manual'].includes(TASK_STATUS_BUCKET[state]),
+      `${state} 需要关注，却不在「等待/失败/待人工」标签里`,
+    );
+  }
+  const tabWithoutAttention = STATES.filter(
+    (state) =>
+      ['error', 'manual'].includes(TASK_STATUS_BUCKET[state]) && !isTaskAttention(state),
+  );
+  assert.deepEqual([...tabWithoutAttention].sort(), [...TASK_TAB_OFF_ATTENTION].sort());
 });
 
 test('漂移修复：needs_review / awaiting_manual 可重试，queued 不再算进行中', () => {

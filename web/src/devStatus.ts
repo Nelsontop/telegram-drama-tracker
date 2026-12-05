@@ -1,136 +1,66 @@
 /**
- * Dev job status vocabulary — the single source for the web UI, the API
- * normaliser and the deploy tooling.
+ * Dev job status vocabulary — the web-side view of the taxonomy.
  *
- * Mirrors `server/src/services/dev/types.ts` (statuses, terminal, active) and
- * `server/src/services/dev/jobs.ts` (delete gate). `server/test/86-dev-status-
- * vocabulary.test.ts` fails the suite when those drift, so this file never
- * quietly grows a sixth copy: change the server list first, then this one.
+ * Every value and group comes from `shared/taxonomy.ts` (the single owner);
+ * `server/src/services/dev/types.ts` re-exports the same lists for the server
+ * state machine, and `server/test/86-dev-status-vocabulary.test.ts` pins the web
+ * view, the server view and `scripts/dev-finalizer.mjs` together.
  *
- * Plain TypeScript with no imports, so tooling and tests can load it under
- * Node's type stripping without pulling React or the app shell in.
+ * This module keeps what is genuinely web-side: the Chinese copy/tone table and
+ * the names the dev pages import (`DEV_JOB_STATUSES`, `DELETE_BLOCKED_STATUSES`,
+ * `isDevTerminal`, …).
+ *
+ * Plain TypeScript whose only import is the dependency-free taxonomy, so tooling
+ * and tests can load it under Node's type stripping without pulling React in.
  */
 
-const DEV_JOB_STATUS_LIST = [
-  'received',
-  'clarifying',
-  'queued',
-  'provisioning',
-  'running',
-  'testing',
-  'merging',
-  'restarting',
-  'verifying',
-  'pushing',
-  'succeeded',
-  'push_failed',
-  'deploy_failed',
-  'branch_ready',
-  'blocked',
-  'superseded',
-  'cancelled',
-  'timed_out',
-  'failed',
-  'paused',
-  'rolling_back',
-  'rolled_back',
-  'rollback_failed',
-  'interrupted',
-  'deploy_interrupted',
-] as const;
+import {
+  DEV_JOB_ACTIVE_STATES as TAXONOMY_ACTIVE_STATUSES,
+  DEV_JOB_DELETE_BLOCKED_STATES as TAXONOMY_DELETE_BLOCKED_STATUSES,
+  DEV_JOB_STATE_META,
+  DEV_JOB_STATES,
+  DEV_JOB_TERMINAL_STATES as TAXONOMY_TERMINAL_STATUSES,
+  canDevJob,
+  isDevJobTerminal as taxonomyIsDevJobTerminal,
+  type DevJobState,
+} from '../../shared/taxonomy.ts';
 
-/** Union derived from the list above; `types.ts` re-exports it. */
-export type DevJobStatus = (typeof DEV_JOB_STATUS_LIST)[number];
+/** Union derived from the taxonomy; `types.ts` re-exports it. */
+export type { DevJobState };
 
-export const DEV_JOB_STATUSES: readonly DevJobStatus[] = DEV_JOB_STATUS_LIST;
+/** The 25 dev job statuses, in declaration order. */
+export const DEV_JOB_STATUSES: readonly DevJobState[] = DEV_JOB_STATES;
+
+/** Legacy alias kept for the pages that import `DevJobStatus` from here. */
+export type DevJobStatus = DevJobState;
 
 /** Terminal states never transition again; live durations stop advancing. */
-export const DEV_TERMINAL_STATUSES: readonly DevJobStatus[] = [
-  'succeeded',
-  'push_failed',
-  'deploy_failed',
-  'branch_ready',
-  'blocked',
-  'superseded',
-  'cancelled',
-  'timed_out',
-  'failed',
-  'paused',
-  'rolled_back',
-  'rollback_failed',
-];
+export const DEV_TERMINAL_STATUSES: readonly DevJobState[] = TAXONOMY_TERMINAL_STATUSES;
 
 /** Active states still hold the group: cancelling is legal, a second job is not. */
-export const DEV_ACTIVE_STATUSES: readonly DevJobStatus[] = [
-  'received',
-  'clarifying',
-  'queued',
-  'provisioning',
-  'running',
-  'testing',
-  'merging',
-  'restarting',
-  'verifying',
-  'pushing',
-  'rolling_back',
-  'interrupted',
-  'deploy_interrupted',
-];
+export const DEV_ACTIVE_STATUSES: readonly DevJobState[] = TAXONOMY_ACTIVE_STATUSES;
 
 /**
  * Statuses a web delete must never touch: a worker or finalizer still owns the
  * row, or a human must reconcile the live service first.
  */
-export const DELETE_BLOCKED_STATUSES: readonly DevJobStatus[] = [
-  'provisioning',
-  'running',
-  'testing',
-  'merging',
-  'restarting',
-  'verifying',
-  'pushing',
-  'rolling_back',
-  'push_failed',
-  'rollback_failed',
-  'deploy_interrupted',
-];
+export const DELETE_BLOCKED_STATUSES: readonly DevJobState[] = TAXONOMY_DELETE_BLOCKED_STATUSES;
 
-/**
- * Copy + tone per status. Where the two former tables disagreed the more
- * accurate wording won: `clarifying` is 澄清中 (the job is waiting), `queued`
- * stays 待运行 (matches the list filter), `running` stays 运行中, and
- * `succeeded` is 已上线 (the job only succeeds after deploy + push).
- */
+/** Copy + tone per status — the taxonomy's `DEV_JOB_STATE_META`, one owner. */
 export const DEV_JOB_STATUS_META: Record<string, { label: string; tone?: string }> = {
-  received: { label: '已收到', tone: 'blue' },
-  clarifying: { label: '澄清中', tone: 'orange' },
-  queued: { label: '待运行', tone: 'blue' },
-  provisioning: { label: '准备中', tone: 'blue' },
-  running: { label: '运行中', tone: 'blue' },
-  testing: { label: '验收中', tone: 'blue' },
-  merging: { label: '合并中', tone: 'orange' },
-  restarting: { label: '重启中', tone: 'orange' },
-  verifying: { label: '校验中', tone: 'orange' },
-  pushing: { label: '推送中', tone: 'orange' },
-  succeeded: { label: '已上线', tone: 'green' },
-  push_failed: { label: '推送失败', tone: 'red' },
-  deploy_failed: { label: '部署失败', tone: 'red' },
-  branch_ready: { label: '分支就绪', tone: 'green' },
-  blocked: { label: '已阻塞', tone: 'orange' },
-  superseded: { label: '已过期', tone: 'gray' },
-  cancelled: { label: '已取消', tone: 'gray' },
-  timed_out: { label: '已超时', tone: 'orange' },
-  failed: { label: '失败', tone: 'red' },
-  paused: { label: '已暂停', tone: 'orange' },
-  rolling_back: { label: '回滚中', tone: 'orange' },
-  rolled_back: { label: '已回滚', tone: 'orange' },
-  rollback_failed: { label: '回滚失败', tone: 'red' },
-  interrupted: { label: '已中断', tone: 'orange' },
-  deploy_interrupted: { label: '部署中断', tone: 'red' },
+  ...DEV_JOB_STATE_META,
 };
 
-const TERMINAL_LOOKUP: ReadonlySet<string> = new Set<string>(DEV_TERMINAL_STATUSES);
-
 export function isDevTerminal(status: string): boolean {
-  return TERMINAL_LOOKUP.has(status);
+  return taxonomyIsDevJobTerminal(status);
+}
+
+/** Capability gate for the web controls (`canDevJob(s, 'delete')` == not blocked). */
+export function canDeleteDevJob(status: string): boolean {
+  return canDevJob(status, 'delete');
+}
+
+/** Capability gate for the web cancel button (legal for every non-terminal row). */
+export function canCancelDevJob(status: string): boolean {
+  return canDevJob(status, 'cancel');
 }

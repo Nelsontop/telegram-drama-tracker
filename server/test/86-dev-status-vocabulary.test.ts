@@ -1,11 +1,12 @@
 /**
- * Slice arch2-07 — one dev-status vocabulary.
+ * Slice arch2-07 / S8 — one dev-status vocabulary, one owner.
  *
  * The 25 dev job statuses used to be restated in six places and had already
  * drifted (Settings vs labels copy, and a web delete gate that disagreed with
- * `dev/jobs.ts`). `web/src/devStatus.ts` is now the web-side source of truth;
- * this suite fails as soon as it, the server state machine, or the deployed
- * finalizer disagree about the vocabulary.
+ * `dev/jobs.ts`). `shared/taxonomy.ts` now owns the values and the groups;
+ * `server/src/services/dev/types.ts` and `web/src/devStatus.ts` derive from it.
+ * This suite fails as soon as either side, the deployed finalizer, or the
+ * taxonomy's HEAD baseline disagree about the vocabulary.
  */
 
 import assert from 'node:assert/strict';
@@ -23,9 +24,48 @@ import {
   DEV_JOB_STATUSES,
   DEV_JOB_STATUS_META,
   DEV_TERMINAL_STATUSES,
+  canCancelDevJob,
+  canDeleteDevJob,
   isDevTerminal,
 } from '../../web/src/devStatus.ts';
 import { devJobStatusMeta, taskStateMeta } from '../../web/src/labels.ts';
+import {
+  DEV_JOB_STATES as TAXONOMY_DEV_JOB_STATES,
+  DEV_JOB_TERMINAL_STATES as TAXONOMY_DEV_TERMINAL_STATES,
+} from '../../shared/taxonomy.ts';
+
+/**
+ * The value list as it stood before S8 — verbatim from the old hand-written
+ * `DEV_JOB_STATUSES`: `git show HEAD:server/src/services/dev/types.ts`.
+ * V2 of the slice contract: the set (and order) may not change.
+ */
+const HEAD_DEV_JOB_STATUSES = [
+  'received',
+  'clarifying',
+  'queued',
+  'provisioning',
+  'running',
+  'testing',
+  'merging',
+  'restarting',
+  'verifying',
+  'pushing',
+  'succeeded',
+  'push_failed',
+  'deploy_failed',
+  'branch_ready',
+  'blocked',
+  'superseded',
+  'cancelled',
+  'timed_out',
+  'failed',
+  'paused',
+  'rolling_back',
+  'rolled_back',
+  'rollback_failed',
+  'interrupted',
+  'deploy_interrupted',
+] as const;
 
 /** The finalizer guards its own CLI entry, so importing it has no side effects. */
 const finalizer = (await import(
@@ -40,6 +80,27 @@ test('状态清单：web 与 server 的 25 个 dev 状态逐项一致', () => {
   assert.equal(DEV_JOB_STATUSES.length, 25);
   assert.deepEqual([...DEV_JOB_STATUSES], [...SERVER_JOB_STATUSES]);
   assert.equal(new Set(DEV_JOB_STATUSES).size, DEV_JOB_STATUSES.length, '清单内不得重复');
+});
+
+test('V2 基线：25 个 dev 状态与 HEAD 的值集合（含顺序）相同', () => {
+  assert.deepEqual([...TAXONOMY_DEV_JOB_STATES], [...HEAD_DEV_JOB_STATUSES]);
+  assert.deepEqual([...SERVER_JOB_STATUSES], [...HEAD_DEV_JOB_STATUSES]);
+  assert.deepEqual([...DEV_JOB_STATUSES], [...HEAD_DEV_JOB_STATUSES]);
+  assert.deepEqual([...TAXONOMY_DEV_TERMINAL_STATES], [...SERVER_TERMINAL_STATUSES]);
+});
+
+test('单一 owner：server 与 web 直接引用 taxonomy 的清单，不再各自拷贝', () => {
+  assert.equal(SERVER_JOB_STATUSES, TAXONOMY_DEV_JOB_STATES);
+  assert.equal(DEV_JOB_STATUSES, TAXONOMY_DEV_JOB_STATES);
+});
+
+test('能力入口：canDevJob 的 cancel / delete 与两张清单一致', () => {
+  const terminal = new Set<string>(DEV_TERMINAL_STATUSES);
+  const blocked = new Set<string>(DELETE_BLOCKED_STATUSES);
+  for (const status of DEV_JOB_STATUSES) {
+    assert.equal(canCancelDevJob(status), !terminal.has(status), `${status} cancel`);
+    assert.equal(canDeleteDevJob(status), !blocked.has(status), `${status} delete`);
+  }
 });
 
 test('终态清单：web、server 与 dev-finalizer 三方一致', () => {

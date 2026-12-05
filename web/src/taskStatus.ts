@@ -1,137 +1,119 @@
 /**
- * Download task status vocabulary — the single web-side source for the task
- * center, the DTO union and the Chinese copy.
+ * Download task status vocabulary — the web-side view of the taxonomy.
  *
- * Mirrors `server/src/services/task-queue.ts` (states, active, terminal,
- * cancellable, retryable, deletable). `server/test/91-task-status-vocabulary.test.ts`
- * fails the suite when the two disagree, so this file never quietly grows
- * another copy: change the server list first, then this one.
+ * Every value, group and predicate comes from `shared/taxonomy.ts`, which is the
+ * single owner for the whole repo; this module only adds the Chinese copy/tone
+ * table and keeps the names the task center, `types.ts` and `server/test/91`
+ * import (`TASK_STATUSES`, `TASK_STATUS_BUCKET`, `isTaskCancellable`, …).
  *
- * Plain TypeScript with no imports, so tooling and tests can load it under
- * Node's type stripping without pulling React or the app shell in.
+ * Two different questions live here and must not be confused again:
+ *
+ * - `TASK_STATUS_BUCKET` — the task-center **tabs**: an exact partition, one tab
+ *   per state (derived from the taxonomy's `TASK_TAB`).
+ * - `TASK_ATTENTION_STATES` / `isTaskAttention` — the **dashboard** question
+ *   "does this need attention?" (`GET /api/home/summary.needsAttention`). Same
+ *   group the server route uses, because both read the taxonomy.
+ *
+ * `server/test/91-task-status-vocabulary.test.ts` pins both: the tab of every
+ * attention state must be 失败/等待/待人工, and the only states those tabs show
+ * without counting as attention are the taxonomy's `TASK_TAB_OFF_ATTENTION`.
+ *
+ * Plain TypeScript whose only import is the dependency-free taxonomy, so tooling
+ * and tests can load it under Node's type stripping without pulling React in.
  */
 
-const TASK_STATE_LIST = [
-  'queued',
-  'downloading',
-  'verifying',
-  'archiving',
-  'waiting_network',
-  'waiting_storage',
-  'waiting_auth',
-  'retry_scheduled',
-  'failed',
-  'cancelled',
-  'needs_review',
-  'awaiting_manual',
-  'completed',
-] as const;
+import {
+  TASK_ACTIVE_STATES as TAXONOMY_ACTIVE_STATES,
+  TASK_ATTENTION_STATES as TAXONOMY_ATTENTION_STATES,
+  TASK_CANCELLABLE_STATES as TAXONOMY_CANCELLABLE_STATES,
+  TASK_DELETABLE_STATES as TAXONOMY_DELETABLE_STATES,
+  TASK_RETRYABLE_STATES as TAXONOMY_RETRYABLE_STATES,
+  TASK_STATE_META,
+  TASK_STATES,
+  TASK_TAB,
+  TASK_TERMINAL_STATES as TAXONOMY_TERMINAL_STATES,
+  can,
+  isTaskActive as taxonomyIsTaskActive,
+  isTaskAttention as taxonomyIsTaskAttention,
+  isTaskTerminal as taxonomyIsTaskTerminal,
+  type TaskCapability,
+  type TaskState,
+  type TaskTab,
+} from '../../shared/taxonomy.ts';
 
-/** Union derived from the list above; `types.ts` re-exports it. */
-export type TaskState = (typeof TASK_STATE_LIST)[number];
+/** Union derived from the taxonomy; `types.ts` re-exports it. */
+export type { TaskState, TaskCapability };
 
-export const TASK_STATUSES: readonly TaskState[] = TASK_STATE_LIST;
+/** The 13 states, in declaration order. */
+export const TASK_STATUSES: readonly TaskState[] = TASK_STATES;
 
 /** A worker holds the lease: progress advances and the row is not deletable. */
-export const TASK_ACTIVE_STATES: readonly TaskState[] = [
-  'downloading',
-  'verifying',
-  'archiving',
-];
+export const TASK_ACTIVE_STATES: readonly TaskState[] = TAXONOMY_ACTIVE_STATES;
 
 /** No worker will touch the row again without an explicit user action. */
-export const TASK_TERMINAL_STATES: readonly TaskState[] = [
-  'completed',
-  'failed',
-  'cancelled',
-  'needs_review',
-  'awaiting_manual',
-];
+export const TASK_TERMINAL_STATES: readonly TaskState[] = TAXONOMY_TERMINAL_STATES;
 
 /** The server's `cancelTask` gate. */
-export const TASK_CANCELLABLE_STATES: readonly TaskState[] = [
-  'queued',
-  'downloading',
-  'verifying',
-];
+export const TASK_CANCELLABLE_STATES: readonly TaskState[] = TAXONOMY_CANCELLABLE_STATES;
 
-/** The server's `retryTask` gate (retry from `needs_review`/`awaiting_manual` too). */
-export const TASK_RETRYABLE_STATES: readonly TaskState[] = [
-  'failed',
-  'cancelled',
-  'waiting_network',
-  'waiting_storage',
-  'waiting_auth',
-  'needs_review',
-  'awaiting_manual',
-];
+/** The server's `retryTask` gate — including the two parked-review states. */
+export const TASK_RETRYABLE_STATES: readonly TaskState[] = TAXONOMY_RETRYABLE_STATES;
 
 /** The server's `DELETE /api/tasks/:id` gate: deleting a live row orphans the run. */
-export const TASK_DELETABLE_STATES: readonly TaskState[] = TASK_TERMINAL_STATES;
-
-/** Copy + tone per status (formerly the second table in `labels.ts`). */
-export const TASK_STATUS_META: Record<string, { label: string; tone?: string }> = {
-  queued: { label: '排队中', tone: 'blue' },
-  downloading: { label: '下载中', tone: 'blue' },
-  verifying: { label: '校验中', tone: 'teal' },
-  archiving: { label: '入库中', tone: 'purple' },
-  completed: { label: '已入库', tone: 'green' },
-  waiting_network: { label: '等待网络', tone: 'orange' },
-  waiting_storage: { label: '等待存储', tone: 'orange' },
-  waiting_auth: { label: '等待授权', tone: 'orange' },
-  retry_scheduled: { label: '稍后重试', tone: 'orange' },
-  failed: { label: '失败', tone: 'red' },
-  cancelled: { label: '已取消', tone: 'gray' },
-  needs_review: { label: '待核对', tone: 'purple' },
-  /** Retry budget exhausted; the task waits for a human (`queueing.ts`). */
-  awaiting_manual: { label: '待人工处理', tone: 'orange' },
-};
-
-export type TaskStatusBucket = 'active' | 'waiting' | 'error' | 'manual' | 'completed';
+export const TASK_DELETABLE_STATES: readonly TaskState[] = TAXONOMY_DELETABLE_STATES;
 
 /**
- * Which task-center tab a state belongs to. Exactly one bucket per state.
- * `queued` waits (no worker has claimed it yet and no bytes are moving), so it
- * never counts towards 进行中.
+ * The states the home dashboard counts as needing attention — the server's exact
+ * group, not a web-side opinion. `cancelled` is absent (the user chose it) and so
+ * is `awaiting_manual`; see the taxonomy's `TASK_TAB_OFF_ATTENTION`.
  */
-export const TASK_STATUS_BUCKET: Record<string, TaskStatusBucket> = {
-  downloading: 'active',
-  verifying: 'active',
-  archiving: 'active',
-  queued: 'waiting',
-  waiting_network: 'waiting',
-  waiting_storage: 'waiting',
-  waiting_auth: 'waiting',
-  retry_scheduled: 'waiting',
-  failed: 'error',
-  cancelled: 'error',
-  needs_review: 'error',
-  awaiting_manual: 'manual',
-  completed: 'completed',
+export const TASK_ATTENTION_STATES: readonly TaskState[] = TAXONOMY_ATTENTION_STATES;
+
+/**
+ * Copy + tone per status — the taxonomy's `TASK_STATE_META`, spread into the
+ * permissive `Record<string, …>` shape `labels.ts` indexes with a wire value.
+ * The web tree holds no second key list, so a state can never render as a bare
+ * token again.
+ */
+export const TASK_STATUS_META: Record<string, { label: string; tone?: string }> = {
+  ...TASK_STATE_META,
 };
 
-const ACTIVE_LOOKUP: ReadonlySet<string> = new Set(TASK_ACTIVE_STATES);
-const TERMINAL_LOOKUP: ReadonlySet<string> = new Set(TASK_TERMINAL_STATES);
-const CANCELLABLE_LOOKUP: ReadonlySet<string> = new Set(TASK_CANCELLABLE_STATES);
-const RETRYABLE_LOOKUP: ReadonlySet<string> = new Set(TASK_RETRYABLE_STATES);
-const DELETABLE_LOOKUP: ReadonlySet<string> = new Set(TASK_DELETABLE_STATES);
+export type TaskStatusBucket = TaskTab;
+
+/**
+ * Which task-center tab a state belongs to — the taxonomy's `TASK_TAB`, spread
+ * into the permissive `Record<string, …>` shape callers index with a wire value.
+ * Exactly one bucket per state; `queued` waits, so it never counts as 进行中.
+ */
+export const TASK_STATUS_BUCKET: Record<string, TaskStatusBucket> = { ...TASK_TAB };
+
+/** Tab of a state, or `null` for a value this build does not know. */
+export function taskStatusBucket(state: string): TaskStatusBucket | null {
+  return Object.hasOwn(TASK_STATUS_BUCKET, state) ? TASK_STATUS_BUCKET[state] : null;
+}
 
 export function isTaskActive(state: string): boolean {
-  return ACTIVE_LOOKUP.has(state);
+  return taxonomyIsTaskActive(state);
 }
 
 export function isTaskTerminal(state: string): boolean {
-  return TERMINAL_LOOKUP.has(state);
+  return taxonomyIsTaskTerminal(state);
 }
 
 export function isTaskCancellable(state: string): boolean {
-  return CANCELLABLE_LOOKUP.has(state);
+  return can(state, 'cancel');
 }
 
 export function isTaskRetryable(state: string): boolean {
-  return RETRYABLE_LOOKUP.has(state);
+  return can(state, 'retry');
 }
 
 export function isTaskDeletable(state: string): boolean {
-  return DELETABLE_LOOKUP.has(state);
+  return can(state, 'delete');
+}
+
+/** Does the dashboard's attention count include this state? */
+export function isTaskAttention(state: string): boolean {
+  return taxonomyIsTaskAttention(state);
 }
