@@ -1806,11 +1806,9 @@ a.stat:hover {
 /* ------------------------------------------------------------------ */
 
 .drama-grid {
-  display: flex;
-  flex-direction: column;
-  background: var(--surface);
-  border: 1px solid var(--card-border);
-  border-radius: var(--radius-lg);
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 194px), 1fr));
+  gap: clamp(10px, 1.2vw, 18px);
 }
 
 .library-sort {
@@ -1886,48 +1884,28 @@ a.stat:hover {
 }
 
 .drama-card {
-  position: relative;
-  display: grid;
-  grid-template-columns: 64px minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 13px;
-  padding: 10px 13px;
-  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  justify-self: start;
+  width: 100%;
+  max-inline-size: 240px;
   min-width: 0;
-}
-
-.drama-card:first-child {
-  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
-}
-
-.drama-card:last-child {
-  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
-}
-
-.drama-card:only-child {
+  overflow: hidden;
+  border: 1px solid var(--card-border);
   border-radius: var(--radius-lg);
-}
-
-.drama-card + .drama-card::before {
-  content: '';
-  position: absolute;
-  inset: 0 13px auto 90px;
-  border-top: 1px solid var(--sep);
+  background: var(--surface);
+  color: var(--text);
 }
 
 .drama-card:hover {
   background: var(--surface-hover);
 }
 
-.drama-card:focus-visible {
-  z-index: 1;
-}
-
 .poster {
   display: block;
   width: 100%;
   aspect-ratio: 2 / 3;
-  border-radius: var(--radius-md);
+  flex: 0 0 auto;
   overflow: hidden;
   background: var(--surface-2);
 }
@@ -1959,7 +1937,8 @@ a.stat:hover {
 .drama-info {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
+  padding: 10px 11px 11px;
   min-width: 0;
 }
 
@@ -1967,58 +1946,29 @@ a.stat:hover {
   font-size: 16px;
   font-weight: 720;
   line-height: 1.3;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-
-.drama-synopsis {
-  display: -webkit-box;
-  overflow: hidden;
-  max-width: 66ch;
-  color: var(--text-2);
-  font-size: 13px;
-  line-height: 1.45;
   overflow-wrap: anywhere;
-  -webkit-box-orient: vertical;
+  display: -webkit-box;
   -webkit-line-clamp: 2;
-}
-
-.drama-status {
-  justify-self: end;
-  white-space: nowrap;
-}
-
-.drama-card .drama-progress {
-  max-width: 320px;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 @media (max-width: 560px) {
-  .drama-card {
-    grid-template-columns: 49px minmax(0, 1fr) auto;
-    gap: 8px;
-    padding: 9px;
-  }
-
-  .drama-card + .drama-card::before {
-    inset-inline: 66px 9px;
+  .drama-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
   }
 
   .drama-card .poster-fallback {
-    font-size: 24px;
+    font-size: 30px;
   }
 
-  .drama-card .poster {
-    border-radius: 7px;
+  .drama-info {
+    padding: 8px;
   }
 
   .drama-title {
     font-size: 14px;
-  }
-
-  .drama-synopsis {
-    font-size: 12px;
   }
 
   .drama-progress-label,
