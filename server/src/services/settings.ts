@@ -94,6 +94,12 @@ export interface AppSettings {
   botQueryCacheTtlSeconds: number;
   /** Highest result page the API accepts (pages beyond it are refused). */
   botQueryMaxPages: number;
+  /**
+   * QQ 想看：频道侧 0 命中后是否再用机器人索引兜底（feat-12-05-qq-bot-fallback
+   * design §3）。默认开启；本轮不开放设置页/API 写入，但 `updateSettings` 必须
+   * 接受并持久化它，否则内部写入会被下一次保存丢掉。
+   */
+  qqWatchBotFallbackEnabled: boolean;
 }
 
 type SettingKind = 'string' | 'boolean' | 'number';
@@ -145,6 +151,7 @@ const SETTING_KINDS: Record<keyof AppSettings, SettingKind> = {
   botQueryTimeoutMs: 'number',
   botQueryCacheTtlSeconds: 'number',
   botQueryMaxPages: 'number',
+  qqWatchBotFallbackEnabled: 'boolean',
 };
 
 /** Empty stored string means `null` for these keys. */
@@ -269,6 +276,20 @@ function applyBotQueryPatch(next: AppSettings, patch: Partial<AppSettings>): voi
   }
 }
 
+/**
+ * Zero-hit bot fallback switch (feat-12-05-qq-bot-fallback design §3). Validated
+ * here for the same reason as the bot-query fields: every writer goes through
+ * `updateSettings`, and a truthy string would silently switch the fallback on.
+ */
+function applyWatchFallbackPatch(next: AppSettings, patch: Partial<AppSettings>): void {
+  if (patch.qqWatchBotFallbackEnabled !== undefined) {
+    if (typeof patch.qqWatchBotFallbackEnabled !== 'boolean') {
+      throw errors.badRequest('QQ 想看机器人兜底开关必须是布尔值');
+    }
+    next.qqWatchBotFallbackEnabled = patch.qqWatchBotFallbackEnabled;
+  }
+}
+
 export function defaultSettings(): AppSettings {
   const config = getConfig();
   return {
@@ -314,6 +335,7 @@ export function defaultSettings(): AppSettings {
     botQueryTimeoutMs: BOT_QUERY_TIMEOUT_DEFAULT_MS,
     botQueryCacheTtlSeconds: BOT_QUERY_TTL_DEFAULT_SECONDS,
     botQueryMaxPages: BOT_QUERY_MAX_PAGES_DEFAULT,
+    qqWatchBotFallbackEnabled: true,
   };
 }
 
@@ -424,6 +446,7 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
     (next as unknown as Record<string, unknown>)[key] = value;
   }
   applyBotQueryPatch(next, patch);
+  applyWatchFallbackPatch(next, patch);
   const db = getDb();
   const stamp = nowIso();
   const upsert = db.prepare(

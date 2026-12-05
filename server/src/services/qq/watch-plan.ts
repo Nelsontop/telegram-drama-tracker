@@ -35,6 +35,14 @@
  *
  * Reply text is byte-identical to the pre-refactor flow: the builders moved
  * here unchanged.
+ *
+ * Bot fallback (feat-12-05-qq-bot-fallback, design §0/§2): the two ADR-0004
+ * zero-hit branches (`no_match` / `no_sources`) — and only those — ask the
+ * `@Youxiu_bot` index once before returning. A deterministic match becomes a
+ * real drama + candidate + download task through `services/qq/bot-fallback.ts`
+ * and is reported as `bot_started`; anything else keeps the zero-hit semantics
+ * and only appends one plain-language line. The exception and its thresholds are
+ * recorded in ADR-0008; the channel-side ladder is untouched.
  */
 
 import { all, get, run } from '../../db/index.ts';
@@ -79,6 +87,7 @@ import {
   type SizeAcceptArgs,
 } from './pending.ts';
 import { createDramaForTitle, getDramaById, normalizeDramaTitle } from './resolve.ts';
+import { botFallbackDownload, type BotFallbackOutcome } from './bot-fallback.ts';
 
 export type DramaMediaType = 'tv' | 'variety' | 'movie' | 'unknown';
 
@@ -88,6 +97,12 @@ export interface WatchSettings {
   qqDefaultQuality: string;
   schedulerIntervalSeconds: number;
   timezone: string;
+  /**
+   * Zero-hit bot fallback switch (feat-12-05-qq-bot-fallback, design §3).
+   * Optional so callers/tests that predate the slice keep compiling: absent
+   * means "enabled" (`AppSettings` always fills it in production).
+   */
+  qqWatchBotFallbackEnabled?: boolean;
 }
 
 /** A drama the plan/execution can reason about (a structural `DramaDTO`). */
@@ -137,7 +152,10 @@ export type SubscribeOrigin =
  *  - `ask_size`: only below-floor episodes; persist a pending question, create
  *    nothing until the user accepts. The prompt text is built by the execution
  *    from the same floor value the question stores.
- *  - `no_match` / `no_sources`: ADR-0004 zero-hit outcomes; no writes.
+ *  - `no_match` / `no_sources`: ADR-0004 zero-hit outcomes; no writes. `title` is
+ *    the requested title and `allowBotFallback` says whether this very plan may
+ *    consult the bot index (ADR-0008) — only a fresh `想看 X` sets it, so `选 N`,
+ *    a source choice or an existing-drama continue never trigger the fallback.
  */
 export type WatchPlan =
   | {
@@ -162,8 +180,20 @@ export type WatchPlan =
       dramaId: number | null;
       candidate: SizeBlockedCandidate;
     }
-  | { kind: 'no_match'; reply: string[] }
-  | { kind: 'no_sources'; reply: string[] };
+  | {
+      kind: 'no_match';
+      title: string;
+      /** `true` only for a fresh `想看 X` (ADR-0008 G1). */
+      allowBotFallback: boolean;
+      reply: string[];
+    }
+  | {
+      kind: 'no_sources';
+      title: string;
+      /** `true` only for a fresh `想看 X` (ADR-0008 G1). */
+      allowBotFallback: boolean;
+      reply: string[];
+    };
 
 /* ----------------------------------------------------- small shared helpers */
 
@@ -531,6 +561,77 @@ function buildNoMatchLines(
   return lines;
 }
 
+/* ------------------------------------------------ bot-fallback text (ADR-0008) */
+
+/**
+ * Zero-hit + bot match. The sentence states where it was found so the group can
+ * tell the channel ladder and the bot index apart, then names the unit.
+ */
+function buildBotStartedLine(
+  outcome: Extract<BotFallbackOutcome, { kind: 'started' }>,
+): string {
+  return outcome.duplicate
+    ? `频道里没找到《${outcome.title}》，机器人索引里有，第 ${outcome.episode} 集已在下载队列里。`
+    : `频道里没找到《${outcome.title}》，机器人索引里有，已开始下载第 ${outcome.episode} 集。`;
+}
+
+/**
+ * One line appended to the unchanged channel-side zero-hit reply (design §2).
+ * `null` when the fallback did not run at all (switch off), so a disabled
+ * fallback keeps the historic reply byte-identical. Adapter messages, error
+ * codes and tokens never reach the group.
+ */
+function buildBotFallbackNote(title: string, outcome: BotFallbackOutcome | null): string | null {
+  if (outcome === null) return null;
+  switch (outcome.kind) {
+    case 'no_result':
+      return `机器人里也没找到《${title}》。`;
+    case 'ambiguous':
+      return `机器人里有多个相近结果（${outcome.titles.join(' / ')}），请回复更完整的片名。`;
+    case 'subscription_required':
+      return '机器人能搜到，但需要先在 Telegram 订阅它要求的两个频道。';
+    case 'not_connected':
+      return 'Telegram 未连接，暂时无法用机器人兜底。';
+    case 'cooldown':
+      return `刚查过《${title}》，请稍后再试。`;
+    case 'busy':
+      return '当前有下载/扫描在跑，稍后再试。';
+    case 'failed':
+      // 内部 message 只进 events（ADR-0008），群里永远是这句。
+      return '机器人查询失败，稍后再试。';
+    case 'started':
+      // 已由 buildBotStartedLine 回复，调用方不会走到这里。
+      return null;
+  }
+}
+
+/**
+ * Run the zero-hit fallback at most once. Two gates, in this order (ADR-0008 G1):
+ *  1. the plan itself must allow it (`选 N` / source choice / existing-drama
+ *     continue never do);
+ *  2. the settings switch must not be off (absent = on, design §3).
+ * An injected/real failure is downgraded to `failed` so a bot problem can never
+ * break the watch flow or write anything.
+ */
+async function runBotFallback(
+  ctx: WatchExecutionContext,
+  deps: ResolvedExecuteDeps,
+  plan: Extract<WatchPlan, { kind: 'no_match' | 'no_sources' }>,
+): Promise<BotFallbackOutcome | null> {
+  if (plan.allowBotFallback !== true) return null;
+  if (ctx.settings.qqWatchBotFallbackEnabled === false) return null;
+  const groupOpenId = ctx.groupOpenId ?? ctx.replyContext?.groupOpenId;
+  try {
+    return await deps.botFallback({
+      title: plan.title,
+      ...(groupOpenId === undefined ? {} : { groupOpenId }),
+    });
+  } catch {
+    // G4（Lead 接受）：模块自身异常不写事件，只降级成群可见的 failed。
+    return { kind: 'failed', message: 'bot fallback threw' };
+  }
+}
+
 /* ------------------------------------------------ coverage-first auto-pick */
 
 /**
@@ -647,6 +748,13 @@ export interface WatchPlanInput {
    * carries the subscription the execution must re-enable and re-scan.
    */
   existing?: WatchSubscription;
+  /**
+   * Whether the zero-hit branches of THIS plan may ask the bot index (ADR-0008).
+   * Default `false`; only the workflow's fresh `想看 X` entry point sets it, so a
+   * `选 N` / source-choice / existing-drama continue can never trigger a fallback
+   * even when it ends in `no_match` / `no_sources`.
+   */
+  allowBotFallback?: boolean;
   settings: WatchSettings;
   deps?: WatchPlanDeps;
 }
@@ -668,6 +776,7 @@ interface DecideContext {
 export async function planWatch(input: WatchPlanInput): Promise<WatchPlan> {
   const deps = input.deps ?? {};
   const bindFn = deps.bind ?? bindSourceForDrama;
+  const allowBotFallback = input.allowBotFallback === true;
 
   if (input.existing !== undefined) {
     const resumeId = input.dramaId ?? input.existing.dramaId;
@@ -685,31 +794,36 @@ export async function planWatch(input: WatchPlanInput): Promise<WatchPlan> {
     const titles = (deps.otherDramaTitles ?? otherDramaTitles)(drama.id);
     const bindInput = bindInputForDrama(drama, mediaType, input.settings, titles);
     const bind = await bindFn(bindInput);
-    return decide(bind, {
-      title: drama.title,
-      dramaId: drama.id,
-      mediaType,
-      bindInput,
-      deps,
-    });
+    return decide(
+      bind,
+      { title: drama.title, dramaId: drama.id, mediaType, bindInput, deps },
+      allowBotFallback,
+    );
   }
 
   const title = String(input.title ?? '').trim();
   const bindInput = bindInputForNewTitle(title, 'unknown', input.settings);
   const bind = await bindFn(bindInput);
-  return decide(bind, {
-    title,
-    dramaId: null,
-    mediaType: 'unknown',
-    bindInput,
-    deps,
-  });
+  return decide(
+    bind,
+    { title, dramaId: null, mediaType: 'unknown', bindInput, deps },
+    allowBotFallback,
+  );
 }
 
-async function decide(bind: BindResult, context: DecideContext): Promise<WatchPlan> {
+async function decide(
+  bind: BindResult,
+  context: DecideContext,
+  allowBotFallback: boolean,
+): Promise<WatchPlan> {
   // ADR 0004: no configured source is a zero-hit outcome — nothing is written.
   if (bind.status === 'no_sources') {
-    return { kind: 'no_sources', reply: buildNoMatchLines(context.title, 0, 0, 0) };
+    return {
+      kind: 'no_sources',
+      title: context.title,
+      allowBotFallback,
+      reply: buildNoMatchLines(context.title, 0, 0, 0),
+    };
   }
   // Only below-floor matches: ask instead of saying "not found", and create no
   // drama/subscription until the user accepts. A matched candidate always wins
@@ -743,7 +857,7 @@ async function decide(bind: BindResult, context: DecideContext): Promise<WatchPl
       failedCount,
       movieHintCount,
     );
-    return { kind: 'no_match', reply: lines };
+    return { kind: 'no_match', title: context.title, allowBotFallback, reply: lines };
   }
 
   // Hits exist: the only remaining outcome is a subscription. Near-tie lists are
@@ -942,6 +1056,12 @@ export interface WatchExecuteDeps {
   latestTask?: (dramaId: number) => DramaTaskSummary | null;
   /** Re-uses a failed/cancelled task (budgets reset). */
   retryTask?: (taskId: number) => { ok: boolean };
+  /**
+   * Zero-hit bot fallback (design §0). Defaults to
+   * `services/qq/bot-fallback.botFallbackDownload`; tests inject a fake so the
+   * watch flow never talks to a real bot.
+   */
+  botFallback?: (input: { title: string; groupOpenId?: string }) => Promise<BotFallbackOutcome>;
   /** Wording only: the LLM may rephrase, never re-decide (contract §5.4). */
   composeReply?: (input: {
     text: string;
@@ -960,6 +1080,8 @@ export interface WatchExecutionContext {
    * Omitted only when the execution has no earlier command to book.
    */
   updatePendingCommand?: (patch: WatchCommandPatch) => void;
+  /** QQ group the command came from (bot-fallback cooldown key). */
+  groupOpenId?: string;
   /** Original message context for reply wording (LLM prompt only). */
   replyContext?: { text: string; groupOpenId?: string };
   deps?: WatchExecuteDeps;
@@ -992,6 +1114,20 @@ export type WatchOutcome =
       reply: string[];
     }
   | { kind: 'no_source'; reply: string[] }
+  | {
+      /**
+       * The zero-hit branches found a deterministic bot match and a task was
+       * created (`duplicate` = the episode already had one). The command is
+       * booked `done` with the bot subscription/task, so the group sees one
+       * plain sentence and the web UI shows a real task.
+       */
+      kind: 'bot_started';
+      dramaId: number;
+      episode: number;
+      taskId: number;
+      duplicate: boolean;
+      reply: string[];
+    }
   | {
       kind: 'resumed';
       /** The resume ladder outcome; the caller never re-derives it. */
@@ -1026,6 +1162,7 @@ interface ResolvedExecuteDeps {
   initialCatchupRemaining: (subscriptionId: number) => number;
   latestTask: (dramaId: number) => DramaTaskSummary | null;
   retryTask: (taskId: number) => { ok: boolean };
+  botFallback: (input: { title: string; groupOpenId?: string }) => Promise<BotFallbackOutcome>;
   composeReply: (input: {
     text: string;
     groupOpenId?: string;
@@ -1070,6 +1207,7 @@ function resolveExecuteDeps(deps: WatchExecuteDeps = {}): ResolvedExecuteDeps {
     initialCatchupRemaining: deps.initialCatchupRemaining ?? getInitialCatchupRemaining,
     latestTask: deps.latestTask ?? latestDramaTask,
     retryTask: deps.retryTask ?? retryTask,
+    botFallback: deps.botFallback ?? ((input) => botFallbackDownload(input)),
     composeReply: deps.composeReply ?? composeQqUserReply,
   };
 }
@@ -1122,12 +1260,37 @@ export async function executeWatchPlan(
 
   switch (plan.kind) {
     case 'no_sources':
-      ctx.updateCommand({ state: 'no_source', error: 'no_sources' });
-      return { kind: 'no_source', reply: plan.reply };
-
-    case 'no_match':
+    case 'no_match': {
+      // ADR-0004 branches: the only place the bot index is consulted (ADR-0008),
+      // once, before the zero-hit bookkeeping. A deterministic match is a real
+      // write; everything else keeps the channel-side outcome and reply.
+      const fallback = await runBotFallback(ctx, deps, plan);
+      if (fallback !== null && fallback.kind === 'started') {
+        ctx.updateCommand({
+          state: 'done',
+          error: null,
+          dramaId: fallback.dramaId,
+          subscriptionId: fallback.subscriptionId,
+          taskIds: [fallback.taskId],
+        });
+        return {
+          kind: 'bot_started',
+          dramaId: fallback.dramaId,
+          episode: fallback.episode,
+          taskId: fallback.taskId,
+          duplicate: fallback.duplicate,
+          reply: [buildBotStartedLine(fallback)],
+        };
+      }
+      const note = buildBotFallbackNote(plan.title, fallback);
+      const reply = note === null ? plan.reply : [...plan.reply, note];
+      if (plan.kind === 'no_sources') {
+        ctx.updateCommand({ state: 'no_source', error: 'no_sources' });
+        return { kind: 'no_source', reply };
+      }
       ctx.updateCommand({ state: 'no_match', error: 'no_match' });
-      return { kind: 'no_match', reason: 'bind', dramaId: null, reply: plan.reply };
+      return { kind: 'no_match', reason: 'bind', dramaId: null, reply };
+    }
 
     case 'ask_size': {
       const candidate = plan.candidate;

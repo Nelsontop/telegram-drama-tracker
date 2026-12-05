@@ -947,18 +947,28 @@ async function handleWatch(
 /**
  * ADR 0004: scan first, persist later. A brand-new title only becomes a drama
  * after at least one source matched a resource; 0 hits stay zero-side-effect.
+ *
+ * This is the ONLY entry point that allows the zero-hit bot fallback (ADR-0008):
+ * the user literally asked for a title nobody subscribed to yet.
  */
 async function startWatchForNewTitle(ctx: CommandContext, title: string): Promise<void> {
-  await runWatchPlan(ctx, { title });
+  await runWatchPlan(ctx, { title, allowBotFallback: true });
 }
 
 /**
  * Thin adapter: one plan value → one execution → one reply. All ladder
  * branching lives in `planWatch`; all writes live in `executeWatchPlan`.
+ * `allowBotFallback` default `false`: 选 N / source choice / existing-drama
+ * continue are never allowed to ask the bot index (ADR-0008 G1).
  */
 async function runWatchPlan(
   ctx: CommandContext,
-  input: { title?: string; dramaId?: number; existing?: WatchSubscription },
+  input: {
+    title?: string;
+    dramaId?: number;
+    existing?: WatchSubscription;
+    allowBotFallback?: boolean;
+  },
 ): Promise<void> {
   const plan = await planWatch({ ...input, settings: ctx.settings });
   await runWatchExecution(ctx, plan);
@@ -978,6 +988,8 @@ async function runWatchExecution(
     commandId: ctx.command.id,
     settings: ctx.settings,
     updateCommand: (patch) => updateCommand(ctx.command.id, patch),
+    // Bot-fallback cooldown key (ADR-0008): one query per group + title per 60s.
+    groupOpenId: ctx.msg.groupOpenId,
     replyContext: { text: ctx.msg.text ?? '', groupOpenId: ctx.msg.groupOpenId },
     ...(pendingCommandId === undefined
       ? {}
@@ -1005,7 +1017,14 @@ async function runWatchExecution(
 async function continueWatch(ctx: CommandContext, dramaId: number): Promise<void> {
   const existing = getSubscriptionForDrama(dramaId);
   updateCommand(ctx.command.id, { dramaId });
-  await runWatchPlan(ctx, existing === null ? { dramaId } : { dramaId, existing });
+  // Never a bot fallback here: the drama already exists, and this path also serves
+  // 选 N — ADR-0008 keeps the exception to a fresh `想看 X` only.
+  await runWatchPlan(
+    ctx,
+    existing === null
+      ? { dramaId, allowBotFallback: false }
+      : { dramaId, existing, allowBotFallback: false },
+  );
 }
 
 /* ----------------------------------------------------------- choice flow */
