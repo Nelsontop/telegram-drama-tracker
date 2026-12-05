@@ -207,6 +207,48 @@ test('电影覆盖：missing/upcoming 为空、special=movie；tv 口径不变',
   }
 });
 
+test('电影命名：没有画质就不写画质段（null / 空串 / 全空白）', () => {
+  const drama = {
+    id: 1,
+    title: '不汗党',
+    year: 2017,
+    total_episodes: null,
+    status: 'watching',
+    poster_url: null,
+    notes: null,
+    created_at: '',
+    updated_at: '',
+    media_type: 'movie',
+  };
+  // 机器人来源的电影没有发布标签（`candidates.quality = NULL`）：旧实现把
+  // `quality ?? 'unknown'` 写进文件名，产出 `不汗党 (2017) - unknown.mp4`。
+  assert.equal(
+    movieRelativeTargetPath(drama, null, 'bu-han-dang.mp4'),
+    '不汗党 (2017)/不汗党 (2017).mp4',
+    'quality=null 不留画质段',
+  );
+  assert.equal(
+    movieRelativeTargetPath(drama, '', 'bu-han-dang.mp4'),
+    '不汗党 (2017)/不汗党 (2017).mp4',
+    "quality='' 与 null 同义",
+  );
+  assert.equal(
+    movieRelativeTargetPath(drama, '   ', 'bu-han-dang.mp4'),
+    '不汗党 (2017)/不汗党 (2017).mp4',
+    '全空白按没有画质处理（不能折成 untitled）',
+  );
+  // 其它扩展名走同一规则。
+  assert.equal(
+    movieRelativeTargetPath({ ...drama, year: null }, null, 'bu-han-dang.mkv'),
+    '不汗党/不汗党.mkv',
+  );
+  // 有画质时逐字不变。
+  assert.equal(
+    movieRelativeTargetPath(drama, '2160p', 'bu-han-dang.mp4'),
+    '不汗党 (2017)/不汗党 (2017) - 2160p.mp4',
+  );
+});
+
 test('电影命名：剧名 (年份)/剧名 (年份) - 2160p.ext，无 SxxEyy', () => {
   const drama = {
     id: 1,

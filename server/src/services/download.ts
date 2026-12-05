@@ -318,20 +318,27 @@ export function candidateRelativeTargetPath(
 
 /**
  * task-36 movie naming: `剧名 (年份)/剧名 (年份) - 2160p.ext` (no SxxEyy).
- * Year is omitted when unknown; quality falls back to `unknown` when the
- * provider post did not label one.
+ * Year is omitted when unknown.
+ *
+ * 没有画质就**不要那一段**：机器人来源的电影没有发布标签（`candidates.quality`
+ * 为 NULL），旧实现把 `quality ?? 'unknown'` 写进文件名，产出
+ * `不汗党 (2017)/不汗党 (2017) - unknown.mp4` —— 这一段对用户是噪音，也让同一部
+ * 电影因为"有没有标签"出现两种文件名。空串/全空白与 `null` 同义。
+ * 有画质时命名逐字不变（`剧名 (年份) - 2160p.ext`）。
  */
 export function movieRelativeTargetPath(
   drama: DramaRow,
-  quality: string | null,
+  quality: string | null | undefined,
   fileName?: string | null,
 ): string {
   const title = sanitizeSegment(drama.title);
   const yearTag = drama.year ? ` (${drama.year})` : '';
   const folder = `${title}${yearTag}`;
-  const qualityTag = sanitizeSegment(quality ?? 'unknown', 24);
+  // `sanitizeSegment` 会把空串/全空白折成 `untitled`，所以必须先判空再 sanitize。
+  const rawQuality = typeof quality === 'string' ? quality.trim() : '';
+  const qualitySuffix = rawQuality === '' ? '' : ` - ${sanitizeSegment(rawQuality, 24)}`;
   const extension = archiveExtensionFor(fileName ?? '').replace(/^\./, '');
-  return path.posix.join(folder, `${title}${yearTag} - ${qualityTag}.${extension}`);
+  return path.posix.join(folder, `${title}${yearTag}${qualitySuffix}.${extension}`);
 }
 
 export function candidateEpisodeNumbers(

@@ -1047,7 +1047,8 @@ test('服务层回归：`不汗党` + `不汗党 蓝光`（episode null）→ st
       outcome.taskId,
     );
     assert.equal(Number(task.drama_id), outcome.dramaId);
-    // 电影命名：`剧名 (年份)/剧名 (年份) - <画质>.<ext>`（画质未标注时写 `unknown`）。
+    // 电影命名：`剧名 (年份)/剧名 (年份) - <画质>.<ext>`；画质未标注（机器人来源电影的常态）
+    // 时**不写画质段**：`剧名 (年份)/剧名 (年份).ext`。
     assert.ok(task.target_path.includes('不汗党 (2017)/'), task.target_path);
     assert.ok(!task.target_path.includes('/S01E01'), `不应走分集命名：${task.target_path}`);
     assert.ok(task.target_path.endsWith('.mp4'), task.target_path);
