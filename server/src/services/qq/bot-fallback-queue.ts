@@ -295,10 +295,13 @@ function successText(outcome: Extract<BotFallbackOutcome, { kind: 'started' }>):
 }
 
 function ambiguousText(title: string, titles: readonly string[]): string {
+  // 与 watch-plan 的 `buildAmbiguousLine` 同一条规则：单条候选不说「多个」
+  // （R3 之后近失配可能只给出一条标题）。
+  const head = titles.length > 1 ? '有多个相近结果' : '有相近结果';
   if (titles.length === 0) {
-    return `排队任务完成：《${title}》机器人里有多个相近结果，请回复更完整的片名。`;
+    return `排队任务完成：《${title}》机器人里${head}，请回复更完整的片名。`;
   }
-  return `排队任务完成：《${title}》机器人里有多个相近结果（${titles.join(' / ')}），请回复更完整的片名。`;
+  return `排队任务完成：《${title}》机器人里${head}（${titles.join(' / ')}），请回复更完整的片名。`;
 }
 
 function timeoutText(title: string): string {

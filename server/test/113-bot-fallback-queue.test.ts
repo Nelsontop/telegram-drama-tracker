@@ -477,6 +477,64 @@ test('忙 → 入队 → 空闲执行 → 成功：建剧/任务、主动消息�
 /* 3) 失败路径：5 次 busy / not_connected / TTL                        */
 /* ------------------------------------------------------------------ */
 
+/** 机器人第 1 页：只填匹配需要的字段（index/title/episode/token）。 */
+function pageOf(titles: readonly string[]): BotSearchPage {
+  return {
+    query: 'x',
+    page: 1,
+    totalPages: 1,
+    totalCount: titles.length,
+    results: titles.map((title, index) => ({
+      index: index + 1,
+      title,
+      episode: 1,
+      year: 2026,
+      region: '韩国',
+      token: `nearToken${index + 1}`,
+    })),
+    cached: false,
+    fetchedAt: nowIso(),
+  };
+}
+
+test('排队结果 ambiguous：单条近失配用单数文案，多条仍是「多个」', async () => {
+  // R3 之后近失配（包含成立、短边 <4）也算 `ambiguous`，可能只有一条候选；
+  // 主动消息里的「多个」必须按条数收敛，否则群里看着像 bug。
+  const scene = await createScene();
+  try {
+    const single = enqueueBotFallbackRequest({ groupOpenId: 'group-near-1', title: '黑手党' });
+    assert.deepEqual(
+      await processBotFallbackQueue({
+        deps: { search: async () => pageOf(['黑手党时代']) },
+      }),
+      { processed: 1 },
+    );
+    assert.equal(queueRow(single.id).state, 'done');
+    assert.equal(
+      scene.transport.sent[0]?.text,
+      '排队任务完成：《黑手党》机器人里有相近结果（黑手党时代），请回复更完整的片名。',
+    );
+
+    const plural = enqueueBotFallbackRequest({ groupOpenId: 'group-near-2', title: '黑手党' });
+    assert.deepEqual(
+      await processBotFallbackQueue({
+        deps: { search: async () => pageOf(['黑手党时代', '黑手党家族']) },
+      }),
+      { processed: 1 },
+    );
+    assert.equal(queueRow(plural.id).state, 'done');
+    assert.equal(
+      scene.transport.sent[1]?.text,
+      '排队任务完成：《黑手党》机器人里有多个相近结果（黑手党时代 / 黑手党家族），请回复更完整的片名。',
+    );
+    // 近失配零业务写入
+    assert.equal(count('SELECT COUNT(*) AS n FROM dramas'), 0);
+    assert.equal(count('SELECT COUNT(*) AS n FROM download_tasks'), 0);
+  } finally {
+    await scene.close();
+  }
+});
+
 test('5 次仍 busy → failed + 超时文案，且只发一条主动消息', async () => {
   const scene = await createScene();
   try {

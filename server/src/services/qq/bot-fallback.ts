@@ -8,9 +8,11 @@
  * 三段职责，顺序固定（design §1 流程）：
  *  1. 冷却：进程内 `<groupOpenId>:<归一化片名>` → 时间戳，60s 内不再打扰机器人
  *     （一次查询就是一条真实 Telegram 消息，还会被 bot 侧的频率限制盯上）；
- *  2. 确定性匹配：只读第 1 页（不翻页，控制延迟），标题归一化后一方包含另一方、
- *     长度比 ≥ 0.5 且较短一方 ≥ 4 字才算命中；命中多组不同标题 ⇒ `ambiguous`
- *     （不猜）；
+ *  2. 确定性匹配：只读第 1 页（不翻页，控制延迟），标题归一化（含剥掉「蓝光/1080p/
+ *     国语」这类尾部格式后缀）后满足三条判据之一才算命中——归一化后完全相等且 ≥ 2 字；
+ *     或者一方包含另一方、长度比 ≥ 0.5 且较短一方 ≥ 4 字。命中多组不同标题 ⇒
+ *     `ambiguous`（不猜）；一条确定性判据都没过、但存在「包含且短边 ≥ 3 字」的近失配
+ *     ⇒ 也回 `ambiguous`（用户看到「有相近结果」，而不是「没找到」）；
  *  3. 落库：`importBotResource`（建剧/集/机器人订阅/候选）→ 取该剧 `kind='bot'`
  *     的订阅 + `findDrama` → `queueUnit(mode:'manual')`。任务幂等交给
  *     `queueUnit` 的 idempotency key，重复触发只得到 `duplicate`。
@@ -104,10 +106,24 @@ export const BOT_FALLBACK_COOLDOWN_MS = 60_000;
  */
 export const BOT_FALLBACK_LENGTH_RATIO = 0.5;
 /**
- * 确定性匹配的最短边长（≥4 字）。只靠比值挡不住「白色」「复仇」这类两字短词：
+ * **包含关系**判据的最短边长（≥4 字）。只靠比值挡不住「白色」「复仇」这类两字短词：
  * 3 字查询在 5 字标题里比值已达 0.6，仍然不是同一部剧。
+ *
+ * 只约束「包含」，不约束「相等」：相等没有歧义，见 `BOT_FALLBACK_MIN_EQUAL_LENGTH`。
  */
 export const BOT_FALLBACK_MIN_MATCH_LENGTH = 4;
+/**
+ * **完全相等**判据的最短边长（≥2 字）。真实故障 `不汗党`(3) 对 `不汗党 蓝光`：
+ * 剥掉后缀后两串相等，只是短边 3 < 4 被包含判据挡住。相等本身没有歧义（同一串
+ * 字符），所以下限降到 2；1 字仍拒绝（`片` 对 `片` 命中任何东西都没有意义）。
+ */
+export const BOT_FALLBACK_MIN_EQUAL_LENGTH = 2;
+/**
+ * **近失配**（`ambiguous` 而非 `none`）的最短边长（≥3 字）：包含关系成立但没过
+ * 确定性命据（短边 3，或比值 < 0.5）时，把候选标题交给用户判断，而不是静默说
+ * 「没找到」。2 字短词不算近失配（`白色` 几乎能被任何同题材标题包含）。
+ */
+export const BOT_FALLBACK_MIN_NEAR_MISS_LENGTH = 3;
 /** 歧义回复最多列出的标题数（design §1.3「带前 3 个标题」）。 */
 const MAX_AMBIGUOUS_TITLES = 3;
 /** 冷却表的上限：超过时顺手清理过期项，避免进程内无限增长。 */
@@ -117,22 +133,146 @@ const COOLDOWN_PRUNE_THRESHOLD = 256;
 
 /** 空白/标点/符号（NFKC 之后全角已折半角；CJK 是字母，不会被吞）。 */
 const TITLE_NOISE = /[\s\p{P}\p{S}]+/gu;
+/** 同一字符类的「切分」形态：阶段 1 按它把标题切成 token。 */
+const TOKEN_SEPARATOR = new RegExp(TITLE_NOISE.source, 'u');
+/**
+ * 字母/数字之间的点属于编码名的一部分（`h.264` / `x.265`），不是 token 分隔符。
+ * 阶段 1 切 token 之前先把它合上，否则 `H.264` 会被切成 `h` + `264` 两个 token，
+ * `264` 被弹掉、`h` 留下，反而比不处理更脏。
+ */
+const INNER_DOT = /(?<=[a-z0-9])\.(?=[a-z0-9])/gu;
+/**
+ * 拉丁词/数字之间的连字符同理（`web-dl`→`webdl`、`bd-rip`→`bdrip`）：不合并的话
+ * `WEB-DL`/`BD-Rip` 会被切成 `web`+`dl` 这类残片，阶段 1 认不出词表词（阶段 2 已
+ * 不再剥拉丁容器词，见 `LATIN_TOKEN_WORDS`）。跨 CJK 的连字符仍是分隔符。
+ */
+const INNER_HYPHEN = /(?<=[a-z0-9])-(?=[a-z0-9])/gu;
 /** 尾部「第N集 / 第N期 / 第N季 / EPn / En / 19xx / 20xx」（design §1.3）。 */
 const TRAILING_UNIT = /(?:第\s*\d{1,4}\s*[集话話期季]|ep\s*\d{1,4}|e\d{1,4}|(?:19|20)\d{2})$/u;
 
 /**
- * 匹配用的规范标题：NFKC → 小写 → 去空白/标点/`#` → 反复剥掉尾部集数/年份。
+ * 尾部「格式/语言/完结状态」噪声词表（feat-12-06）。**两个来源、两种生效范围**：
+ *
+ *  - `TEXT_SUFFIX_WORDS`（中文词 + 数字结尾的格式词）：**阶段 1 与阶段 2 都生效**，
+ *    所以连写的 `不汗党1080P`、`不汗党蓝光` 也能剥。这些词不会误削拉丁片名：中文词
+ *    不可能出现在拉丁名尾部；`1080p` / `10bit` 这类数字结尾词，只有当标题真的以它们
+ *    结尾时才算格式后缀。
+ *  - `LATIN_TOKEN_WORDS`（纯拉丁容器/编码词）：**只在阶段 1 按整 token 生效**，
+ *    不进阶段 2 的连写正则。理由：真实片名 `Ravi` 的尾部恰好是 `avi`，连写正则会把
+ *    它削成 `r`。代价：`不汗党avi` 这种连写不再剥，落近失配/歧义（安全失败）。
+ *
+ * 顺序约束：**只对有后缀包含关系的词有意义**——`简繁中字` 必须排在 `中字` 前、
+ * `中英双字` 必须排在 `双字` 前，否则 `$` 锚定会命中短词、把长词削成残渣
+ * （`…中英双字` → `…中英`）。`LATIN` 组是整 token 匹配，顺序自由。
+ *
+ * 写法：切 token 前已把「字母/数字之间的 `.`/`-`」合上（`h.264`→`h264`、
+ * `web-dl`→`webdl`、`bd-rip`→`bdrip`），归一化也已 `toLowerCase()`。
+ *
+ * 未收录且**有意**不收录：`ts`/`tc`/`cam`/`bd`/`web`/`v2`/`v3`/`双语`/`三语`
+ * （会削 `Cats`→`ca`、`Robots`→`robo` 这类真实片名）。`韩国` 这类地区词同样不收录。
+ */
+const TEXT_SUFFIX_WORDS = [
+  // 画质/来源（长词在前；数字结尾的词两个阶段都生效）
+  '蓝光原盘', '蓝光', '2160p', '1080p', '720p', '480p', '4k', '高清', '超清',
+  'hdr10', '10bit', '8bit', '60fps', 'mp4', 'mkv', 'rmvb',
+  // 语言（简繁都收：机器人条目混排版）
+  '国语', '粤语', '英语', '日语', '韩语', '法语', '德语', '泰语', '國語', '粵語', '英語', '韓語',
+  '国英双语',
+  // 字幕（组合词必须在 `中字`/`双字` 之前）
+  '简繁中字', '中英双字', '中字', '双字', '简中', '繁中', '内嵌', '外挂',
+  '中字版', '国语版', '粤语版', '英语版',
+  // 版本/剪辑
+  '导演剪辑版', '未删减', '无删减', '加长版', '修复版', '完整版',
+  // 完结状态
+  '完结', '全集', '连载中', '全\\d{1,4}集', '更新?至\\d{1,4}集',
+] as const;
+
+/**
+ * 纯拉丁容器/编码词：只进阶段 1（整 token），**不进**阶段 2 连写正则。
+ * 典型误伤：`Ravi` 末尾是 `avi`（连写正则会把它削成 `r`）。
+ */
+const LATIN_TOKEN_WORDS = [
+  'bluray', 'bdrip', 'brrip', 'webdl', 'webrip', 'remux', 'dvdrip', 'avi',
+  'x264', 'x265', 'h\\.?264', 'h\\.?265', 'hevc', 'avc', 'aac', 'dts',
+  'hd', 'hdtv', 'hdtc', 'hdrip', 'uhd', 'sdr', 'hdr',
+] as const;
+
+/** 阶段 2：连写尾部后缀（只含中文词与数字结尾格式词；拉丁容器词故意排除）。 */
+const TITLE_SUFFIX_NOISE = new RegExp(`(?:${TEXT_SUFFIX_WORDS.join('|')})$`, 'u');
+/** 阶段 1：单个完整 token 是否就是噪声词（两组都算：`BLURAY` 与 `中字版`）。 */
+const TITLE_NOISE_TOKEN = new RegExp(
+  `^(?:${[...TEXT_SUFFIX_WORDS, ...LATIN_TOKEN_WORDS].join('|')})$`,
+  'u',
+);
+
+/** token 级：数字 + 单位（`10bit` / `60fps` / `1080p` / `4k` / `2h`）。 */
+const NOISE_NUMBER_UNIT = /^\d{1,4}(?:bit|fps|mb|gb|min|p|k|h|s|f|m)$/u;
+/** token 级：集数 / 期数 / 季 / EPn / En（`第12集`、`ep3`、`e01`）。 */
+const NOISE_UNIT_TOKEN = /^(?:第\d{1,4}[集话話期季]|ep\d{1,4}|e\d{1,4})$/u;
+/**
+ * token 级：年份，口径与阶段 2 的 `TRAILING_UNIT` 完全一致（只认 19xx / 20xx）。
+ * 放行它的意义：`不汗党 BluRay 2026` 里的 `2026` 若不弹，会把 token 阶段卡住，
+ * `bluray` 就再也剥不掉（阶段 2 不剥拉丁容器词）；放行后链条能走到底。
+ * 注意只放行年份——`0080` / `731` / `13` / `2160` 仍不是噪声。
+ */
+const NOISE_YEAR = /^(?:19|20)\d{2}$/u;
+
+/**
+ * 这个 token 是不是「纯噪声」：词表词 / 数字+单位 / 集数标记 / 年份。
+ *
+ * **除年份外，裸数字一律不算噪声**：`机动战士高达 0080`、`战机 0080`、`731`、
+ * `2160` 里的数字是片名/画质的一部分，剥掉会并到正片（错误并榜、可能下错片）。
+ * 宁可留着落近失配/歧义（安全失败）。
+ */
+function isNoiseToken(token: string): boolean {
+  if (token === '') return true;
+  if (NOISE_YEAR.test(token)) return true;
+  if (NOISE_NUMBER_UNIT.test(token)) return true;
+  if (NOISE_UNIT_TOKEN.test(token)) return true;
+  return TITLE_NOISE_TOKEN.test(token);
+}
+
+/**
+ * 阶段 1：按 token 从尾部逐个弹出纯噪声 token，遇到第一个非噪声 token 就停。
+ *
+ * 为什么不加词表也能救：后缀剥离是「从尾部一次只吃一个」，只要最末那个 token 不在
+ * 词表里，它前面的已知后缀一个都剥不掉（`不汗党 4K HDR 22bit` 卡在 `22bit`）。
+ * 按 token 弹就不会被未知 token 阻塞：`22bit` 命中「数字+单位」规则即弹掉。
+ *
+ * 全被弹光 ⇒ 返回空串（调用方按 `no_result` 处理）；否则至少保留 1 个非噪声 token。
+ */
+function stripTrailingNoiseTokens(base: string): string {
+  const tokens = base
+    .replace(INNER_DOT, '')
+    .replace(INNER_HYPHEN, '')
+    .split(TOKEN_SEPARATOR)
+    .filter((token) => token !== '');
+  while (tokens.length > 0 && isNoiseToken(tokens.at(-1) ?? '')) tokens.pop();
+  return tokens.join('');
+}
+
+/**
+ * 匹配用的规范标题，两阶段串联：
+ *  0. NFKC → 小写 → 去 `#`（保留空白/标点，阶段 1 要靠它们切 token）；
+ *  1. **按 token 从尾部剥**纯噪声（`不汗党 BLURAY`、`不汗党 4K HDR 10bit`）——
+ *     不被未知尾部 token 阻塞；
+ *  2. **连写后缀正则剥到稳定**（`不汗党蓝光`、`不汗党2026`、`不汗党国语中字`）——
+ *     处理没有分隔符、后缀直接粘在名字上的情况。
+ *
+ * 阶段 1 已经把 token 拼回一串（无分隔符），所以不需要再做一轮 token 剥离。
  * 只用于比较，绝不写回 `dramas.title`。
  */
 export function normalizeBotTitle(raw: string): string {
-  let value = String(raw ?? '')
+  const base = String(raw ?? '')
     .normalize('NFKC')
-    .toLowerCase();
-  value = value.replace(/#/gu, '');
+    .toLowerCase()
+    .replace(/#/gu, '');
+  // 阶段 1：token 级剥尾（未知 token 不会阻塞前面的已知后缀）。
+  let value = stripTrailingNoiseTokens(base);
+  // 阶段 2：连写后缀，剥到稳定为止（`第1集 2024`「蓝光 1080P 国语」都要多轮）。
   value = value.replace(TITLE_NOISE, '');
-  // 「第1集 2024」这类尾巴要连续剥两轮才干净。
   for (;;) {
-    const stripped = value.replace(TRAILING_UNIT, '');
+    const stripped = value.replace(TRAILING_UNIT, '').replace(TITLE_SUFFIX_NOISE, '');
     if (stripped === value) break;
     value = stripped;
   }
@@ -140,18 +280,36 @@ export function normalizeBotTitle(raw: string): string {
 }
 
 /**
- * 确定性命中判据（design §1.3 + Lead 决策）：一方包含另一方，且
- *  - 长度比 `min/max ≥ 0.5`（防短查询命中长标题）；
- *  - 较短一方 `≥ 4` 字（挡「白色」「复仇」这类两字短词）。
- * 两条同时满足才算同一部剧，绝不靠"看起来像"。
+ * 确定性命中判据（design §1.3 + Lead 决策 + feat-12-06 修补）。三条判据，
+ * 命中任意一条即算同一部剧：
+ *  1. **完全相等且 ≥2 字**：相等没有歧义，不受 4 字下限约束（1 字仍拒绝）；
+ *  2. **包含**且长度比 `min/max ≥ 0.5` 且较短一方 `≥4` 字；
+ *  3. 都不满足的「近失配」不算命中，交给 `isNearMiss` 判成 `ambiguous`。
  */
 function isDeterministicMatch(left: string, right: string): boolean {
   if (left === '' || right === '') return false;
+  // 判据 1：相等即同一部剧（`不汗党` 对 `不汗党 蓝光` 剥后缀后相等，3 字也必须过）。
+  if (left === right) return left.length >= BOT_FALLBACK_MIN_EQUAL_LENGTH;
+  // 判据 2：包含 —— 短边 ≥4 + 比值 ≥0.5，与修补前逐字一致。
   if (!left.includes(right) && !right.includes(left)) return false;
   const shorter = Math.min(left.length, right.length);
   const longer = Math.max(left.length, right.length);
   if (shorter < BOT_FALLBACK_MIN_MATCH_LENGTH) return false;
   return longer > 0 && shorter / longer >= BOT_FALLBACK_LENGTH_RATIO;
+}
+
+/**
+ * 近失配：有包含关系、但没过 `isDeterministicMatch` 的判据 2，且短边 ≥3 字。
+ *
+ * 这类结果以前被当成 `none`（群里回「机器人里也没找到」），用户不知道其实搜到了
+ * 相近的东西。现在归 `ambiguous`：列出原始标题让用户回更完整的片名，仍然不猜。
+ * 相等/包含已由 `isDeterministicMatch` 处理，这里只看剩下的。
+ */
+function isNearMiss(left: string, right: string): boolean {
+  if (left === '' || right === '') return false;
+  if (left === right) return false;
+  if (!left.includes(right) && !right.includes(left)) return false;
+  return Math.min(left.length, right.length) >= BOT_FALLBACK_MIN_NEAR_MISS_LENGTH;
 }
 
 export type BotFallbackMatch =
@@ -162,9 +320,10 @@ export type BotFallbackMatch =
 /**
  * 第 1 页结果 → 确定性匹配（design §1.3）。
  *
- * - 判据见 `isDeterministicMatch`（包含 + 长度比 ≥0.5 + 短边 ≥4 字）；
+ * - 判据见 `isDeterministicMatch`（相等 ≥2 字 / 包含且短边 ≥4 字且比值 ≥0.5）；
  * - 按归一化标题分组：>1 组 ⇒ `ambiguous`（带前 3 个原始标题，绝不自动挑）；
- * - 0 组 ⇒ `none`；
+ * - 0 组且存在近失配（包含 + 短边 ≥3 字）⇒ `ambiguous`（同样是前 3 个原始标题）；
+ * - 0 组且连包含关系都没有 ⇒ `none`；
  * - 唯一一组 ⇒ 取 `episode` 最小且 ≥1 的条目；整组没有集数时取第一条。
  */
 export function pickBotFallbackMatch(
@@ -175,16 +334,26 @@ export function pickBotFallbackMatch(
   if (requested === '') return { kind: 'none' };
 
   const groups = new Map<string, BotResultEntry[]>();
+  // 近失配候选：归一化标题 → 原始标题（按结果顺序，同标题只记第一条）。
+  const nearMisses = new Map<string, string>();
   for (const entry of results) {
     const key = normalizeBotTitle(entry.title);
     if (key === '') continue;
-    if (!isDeterministicMatch(requested, key)) continue;
+    if (!isDeterministicMatch(requested, key)) {
+      if (isNearMiss(requested, key) && !nearMisses.has(key)) {
+        nearMisses.set(key, entry.title);
+      }
+      continue;
+    }
     const bucket = groups.get(key);
     if (bucket === undefined) groups.set(key, [entry]);
     else bucket.push(entry);
   }
 
-  if (groups.size === 0) return { kind: 'none' };
+  if (groups.size === 0) {
+    if (nearMisses.size === 0) return { kind: 'none' };
+    return { kind: 'ambiguous', titles: [...nearMisses.values()].slice(0, MAX_AMBIGUOUS_TITLES) };
+  }
   if (groups.size > 1) {
     const titles: string[] = [];
     for (const bucket of groups.values()) {
@@ -440,7 +609,7 @@ export async function botFallbackDownload(
       return { kind: 'no_result' };
     }
     if (match.kind === 'ambiguous') {
-      recordFallbackEvent('warning', `机器人里有多个相近结果：「${requested}」`, {
+      recordFallbackEvent('warning', `机器人里有相近结果：「${requested}」`, {
         groupOpenId: input.groupOpenId ?? null,
         query: requested,
         titles: match.titles,

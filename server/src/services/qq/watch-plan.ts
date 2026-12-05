@@ -576,6 +576,16 @@ function buildBotStartedLine(
 }
 
 /**
+ * Ambiguity line. R3 之后 `ambiguous` 也可能只有一个候选（近失配：包含成立但没过
+ * 确定性命据），所以「多个」只在真有多个标题时说；单条用「有相近结果（X）」。
+ */
+function buildAmbiguousLine(titles: readonly string[]): string {
+  const head = titles.length > 1 ? '机器人里有多个相近结果' : '机器人里有相近结果';
+  if (titles.length === 0) return `${head}，请回复更完整的片名。`;
+  return `${head}（${titles.join(' / ')}），请回复更完整的片名。`;
+}
+
+/**
  * One line appended to the unchanged channel-side zero-hit reply (design §2).
  * `null` when the fallback did not run at all (switch off), so a disabled
  * fallback keeps the historic reply byte-identical. Adapter messages, error
@@ -587,7 +597,7 @@ function buildBotFallbackNote(title: string, outcome: BotFallbackOutcome | null)
     case 'no_result':
       return `机器人里也没找到《${title}》。`;
     case 'ambiguous':
-      return `机器人里有多个相近结果（${outcome.titles.join(' / ')}），请回复更完整的片名。`;
+      return buildAmbiguousLine(outcome.titles);
     case 'subscription_required':
       return '机器人能搜到，但需要先在 Telegram 订阅它要求的两个频道。';
     case 'not_connected':
