@@ -114,9 +114,35 @@ test('能力入口：canDevJob 的 cancel / delete 与两张清单一致', () =>
   }
 });
 
-test('终态清单：web、server 与 dev-finalizer 三方一致', () => {
+test('终态清单：web、server 与 dev-finalizer 三方一致（finalizer 已改为引用 taxonomy）', () => {
   assert.deepEqual([...DEV_TERMINAL_STATUSES], [...SERVER_TERMINAL_STATUSES]);
   assert.deepEqual([...finalizer.TERMINAL_STATUSES], [...SERVER_TERMINAL_STATUSES]);
+  // S8.6: the script builds its Set from the taxonomy tuple, so the *loaded*
+  // order is the tuple order — an equality check that also proves derivation
+  // (a hand-written copy could coincidentally hold the same members in another
+  // order, which the assertions above would not catch).
+  assert.deepEqual([...finalizer.TERMINAL_STATUSES], [...TAXONOMY_DEV_TERMINAL_STATES]);
+});
+
+test('dev-finalizer 不再自带终态字面量：改为 import shared/taxonomy.ts', () => {
+  const source = readFileSync(
+    new URL('../../scripts/dev-finalizer.mjs', import.meta.url),
+    'utf8',
+  );
+  // The one import that replaced the local list.
+  assert.match(
+    source,
+    /import \{ DEV_JOB_TERMINAL_STATES \} from '\.\.\/shared\/taxonomy\.ts';/,
+    'finalizer 必须从 taxonomy 引入终态清单',
+  );
+  // The shape the old copy had; a re-listing is the regression this guards.
+  assert.equal(
+    /TERMINAL_STATUSES\s*=\s*new Set\(\s*\[/.test(source),
+    false,
+    'finalizer 不得再手写终态数组',
+  );
+  // Its Set is built from the imported tuple, not from another collection.
+  assert.match(source, /TERMINAL_STATUSES = new Set\(DEV_JOB_TERMINAL_STATES\)/);
 });
 
 test('分组合法性：DEV_JOB_GROUPS 的每个分组成员都是合法 dev 状态', () => {

@@ -78,7 +78,7 @@ import {
 import { mediaMetaOf, type MediaMeta } from './resolution.ts';
 import { recordScanResult } from './subscriptions.ts';
 import { identify } from './units.ts';
-import type { SubscriptionRow } from './scheduler.ts';
+import type { SubscriptionRow } from './subscriptions.ts';
 
 /* --------------------------------------------------------------- interface */
 

@@ -13,10 +13,15 @@
  * -> start -> health, ending in `rolled_back`; a failed rollback ends in
  * `rollback_failed` and disables `qqDevEnabled`.
  *
- * It is plain ESM and intentionally imports nothing from `server/src`: it talks
- * to SQLite (`node:sqlite`), git and systemctl directly so a broken application
- * build cannot take the finalizer down with it. The core (`runFinalizer`) takes
- * all external effects as dependencies so tests can drive every branch.
+ * It is plain ESM and imports nothing from `server/src`: it talks to SQLite
+ * (`node:sqlite`), git and systemctl directly so a broken application build
+ * cannot take the finalizer down with it. The core (`runFinalizer`) takes all
+ * external effects as dependencies so tests can drive every branch.
+ *
+ * The one import it does share is `shared/taxonomy.ts` — a dependency-free value
+ * module — so the terminal-status list exists once instead of being copied here
+ * and compared by `test/86` (S8.6). Loading `.ts` needs Node's type stripping,
+ * which the tracker already requires (`node server/src/index.ts`).
  */
 
 import { spawn } from 'node:child_process';
@@ -26,21 +31,18 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
+import { DEV_JOB_TERMINAL_STATES } from '../shared/taxonomy.ts';
 
-export const TERMINAL_STATUSES = new Set([
-  'succeeded',
-  'push_failed',
-  'deploy_failed',
-  'branch_ready',
-  'blocked',
-  'superseded',
-  'cancelled',
-  'timed_out',
-  'failed',
-  'paused',
-  'rolled_back',
-  'rollback_failed',
-]);
+/**
+ * Terminal dev job statuses, derived from the taxonomy (S8.6).
+ *
+ * The set was a hand-written copy here until S8.6; `test/86` kept it honest by
+ * comparing it with the server and web lists. It is now built from the single
+ * owner, and `test/86` still asserts the *loaded* value (a Set built from the
+ * tuple keeps insertion order, so an equality check also proves derivation) plus
+ * a source-level guard that no literal collection comes back.
+ */
+export const TERMINAL_STATUSES = new Set(DEV_JOB_TERMINAL_STATES);
 
 export const DEFAULT_HEALTH_TIMEOUT_MS = 90_000;
 export const DEFAULT_HEALTH_INTERVAL_MS = 2_000;

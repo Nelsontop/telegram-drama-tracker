@@ -22,10 +22,8 @@ import {
   DEFAULT_LEASE_MS,
   type CandidateRow,
 } from './download.ts';
-import {
-  ingestCandidateMessages,
-  type SubscriptionRow,
-} from './scheduler.ts';
+import { ingestCandidateMessages } from './scheduler.ts';
+import type { SubscriptionRow } from './subscriptions.ts';
 import { matchContextFor } from './match-context.ts';
 import { requestMovie, requestUnits } from './queueing.ts';
 import { identify, multiSegmentUnits, unitKey, usableMediaSql } from './units.ts';

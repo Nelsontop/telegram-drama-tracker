@@ -18,10 +18,9 @@ import { all } from '../db/index.ts';
 import type { DramaRow } from './download.ts';
 import type { MatchContext, MatchRules, Quality } from './matcher.ts';
 import { dramaAliases } from './catalog.ts';
-// The include/exclude rows belong to the subscription module (S2c).
-import { subscriptionKeywords } from './subscriptions.ts';
+// The include/exclude rows and the row shape belong to the subscription module.
+import { subscriptionKeywords, type SubscriptionRow } from './subscriptions.ts';
 import { minDownloadSizeBytes } from './settings.ts';
-import type { SubscriptionRow } from './scheduler.ts';
 
 export interface MatchContextInput {
   drama: DramaRow;

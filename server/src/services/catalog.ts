@@ -44,6 +44,7 @@ import {
   savePrimarySubscription,
   subscriptionKeywords as subscriptionKeywordsOf,
   type SubscriptionKeywordKind,
+  type SubscriptionRow,
 } from './subscriptions.ts';
 import { mediaMetaOf, type MediaMeta } from './resolution.ts';
 import { unitKey } from './units.ts';
@@ -76,9 +77,8 @@ const DEFAULT_PAGE_LIMIT = 20;
  * such a column to `episodes` — so it is named as a projection instead of being
  * glued onto the canonical row (`SELECT *` readers must stay truthful).
  *
- * `SubscriptionRow` is still declared locally: its canonical shape lives in
- * `services/scheduler.ts` (orchestration) and must move to the subscription
- * owner before this copy can go (S9b follow-up).
+ * `SubscriptionRow` is imported from the subscription owner (`subscriptions.ts`,
+ * S9b.2) instead of being restated here.
  */
 
 /** `episodes` row + the `media_file_id` alias this module's SELECTs compute. */
@@ -86,32 +86,6 @@ interface EpisodeWithMediaFile extends CanonicalEpisodeRow {
   media_file_id: number | null;
 }
 
-interface SubscriptionRow {
-  id: number;
-  drama_id: number;
-  source_id: number;
-  quality_pref: string | null;
-  start_episode: number | null;
-  schedule_interval_seconds: number;
-  timezone: string;
-  enabled: number;
-  rule_version: number;
-  last_scan_at: string | null;
-  next_run_at: string | null;
-  /** 'primary' (drama rule) or 'fallback' (per-episode helper, migration 015). */
-  kind: string;
-  /** Temporary bypass of the global minimum download size floor (migration 020). */
-  allow_small_files: number;
-  /** Automatic source-switch bookkeeping (migration 023; scheduler writes it). */
-  auto_switch_probe_at: string | null;
-  auto_switch_seen_max: number;
-  /** Outcome of the last probe (migration 024; scheduler writes it, manual reset clears it). */
-  auto_switch_probe_outcome: string | null;
-  auto_switch_at: string | null;
-  auto_switch_count: number;
-  created_at: string;
-  updated_at: string;
-}
 
 /**
  * The three `sources` columns the two lookups in this module select (id /

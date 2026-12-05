@@ -64,6 +64,52 @@ export interface QueueSubscriptionFacts {
   allow_small_files: number;
 }
 
+/**
+ * One `subscriptions` row (`SELECT *`).
+ *
+ * This is the canonical shape, declared next to the module that owns the row's
+ * writes and child tables. It used to live in `scheduler.ts` (the orchestration
+ * layer), so `match-context` / `scan-run` / `reconcile` / `catalog` had to import
+ * a row shape *from the thing that schedules it* — one of them kept a copy.
+ *
+ * `auto_switch_*` (migrations 023/024) is the automatic source-switch ledger; it
+ * is part of the row because a scan writes it and a source change resets it
+ * (both here), not because the scheduler invented it.
+ */
+export interface SubscriptionRow {
+  id: number;
+  drama_id: number;
+  source_id: number;
+  quality_pref: string | null;
+  start_episode: number | null;
+  schedule_interval_seconds: number;
+  timezone: string;
+  enabled: number;
+  rule_version: number;
+  last_scan_at: string | null;
+  next_run_at: string | null;
+  /** 'primary' (drama rule) or 'fallback' (per-episode helper, migration 015). */
+  kind: string;
+  /** Temporary bypass of the global minimum download size floor (migration 020). */
+  allow_small_files: number;
+  /** Last automatic source-switch probe, ISO (migration 023; cooldown anchor). */
+  auto_switch_probe_at: string | null;
+  /** Highest episode the current source was ever seen at (migration 023, monotonic). */
+  auto_switch_seen_max: number;
+  /**
+   * How the last probe ended (migration 024): `null` (never probed / manual
+   * source change reset), `'no_better_source'`, `'flood_wait'` or `'switched'`.
+   * Drives the cooldown length.
+   */
+  auto_switch_probe_outcome: string | null;
+  /** Last successful automatic switch, ISO (migration 023, history only). */
+  auto_switch_at: string | null;
+  /** Successful automatic switches (migration 023, history only). */
+  auto_switch_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
 /** Every column the write intents read back before deciding. */
 interface SubscriptionFacts extends QueueSubscriptionFacts {
   source_id: number;

@@ -42,7 +42,15 @@ import {
   applyFallbackSubscription,
   recordAutoSwitchChange,
   recordScanResult,
+  type SubscriptionRow,
 } from './subscriptions.ts';
+
+/**
+ * Compat re-export: the row is owned by `subscriptions.ts` (S9b.2), but
+ * `test/68,70,81,51` and older readers still import it from this path. New code
+ * should import it from the owner.
+ */
+export type { SubscriptionRow };
 import {
   runScan,
   scanRetryWindowUntil,
@@ -59,6 +67,10 @@ import { matchContextFor } from './match-context.ts';
  * subscriptions a retirement may create, and the manual trigger. *What* one
  * scan does — cursor advance, ingest, cross-source reuse, coverage, queueing —
  * lives in `./scan-run.ts` and is consumed through `ScanOutcome`.
+ *
+ * The `subscriptions` row shape is *not* owned here (S9b.2): it lives in
+ * `./subscriptions.ts` with the writes; this module re-exports it only for the
+ * call sites/tests that still name this path.
  *
  * Simplification (documented in docs): `next_run_at` is persisted as a UTC
  * ISO timestamp computed from `now + schedule_interval_seconds`. The stored
@@ -86,39 +98,6 @@ export function buildMatchContext(subscription: SubscriptionRow, drama: DramaRow
   return matchContextFor({ drama, subscription });
 }
 
-export interface SubscriptionRow {
-  id: number;
-  drama_id: number;
-  source_id: number;
-  quality_pref: string | null;
-  start_episode: number | null;
-  schedule_interval_seconds: number;
-  timezone: string;
-  enabled: number;
-  rule_version: number;
-  last_scan_at: string | null;
-  next_run_at: string | null;
-  /** 'primary' (drama rule) or 'fallback' (per-episode helper, migration 015). */
-  kind: string;
-  /** Temporary bypass of the global minimum download size floor (migration 020). */
-  allow_small_files: number;
-  /** Last automatic source-switch probe, ISO (migration 023; cooldown anchor). */
-  auto_switch_probe_at: string | null;
-  /** Highest episode the current source was ever seen at (migration 023, monotonic). */
-  auto_switch_seen_max: number;
-  /**
-   * How the last probe ended (migration 024): `null` (never probed / manual
-   * source change reset), `'no_better_source'`, `'flood_wait'` or `'switched'`.
-   * Drives the cooldown length.
-   */
-  auto_switch_probe_outcome: string | null;
-  /** Last successful automatic switch, ISO (migration 023, history only). */
-  auto_switch_at: string | null;
-  /** Successful automatic switches (migration 023, history only). */
-  auto_switch_count: number;
-  created_at: string;
-  updated_at: string;
-}
 
 /** Target episode of a fallback subscription. */
 interface FallbackEpisodeTarget {
