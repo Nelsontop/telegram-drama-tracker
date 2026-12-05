@@ -132,6 +132,15 @@ interface ResolvedBotPeer {
  */
 export const BOT_CHAT_BUSY_MESSAGE = '浏览器会话正被机器人查询占用，请稍后重试';
 
+/**
+ * 下载遇到 bot 会话动作时的有界等待（CAVEAT-C）：
+ * bot 查询进行中（一次约 10–15s）新建的下载不再立刻抛 `unsupported`（那会让
+ * 任务落 retry 并消耗 `hard_failures`，线上 max_attempts=3），而是最多等一次
+ * 机器人查询结束再继续；超过上限才保持原来的失败语义。
+ */
+export const BOT_CHAT_IDLE_WAIT_MS = 15_000;
+export const BOT_CHAT_IDLE_POLL_MS = 100;
+
 /** bot 三件套（发送 / 读消息 / `/start`）——只用于事件与准入判定的标签。 */
 export type BotChatAction = 'sendPeerText' | 'readPeerMessages' | 'openBotToken';
 
@@ -1215,6 +1224,46 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
   }
 
   /**
+   * 有界等待机器人会话动作结束（CAVEAT-C）。
+   *
+   * 只用于 `download()`：bot 查询进行中新建的下载最多等一次查询（15s，100ms
+   * 轮询），不再立即抛 `unsupported` 让任务落 retry / 消耗 `hard_failures`。
+   * `scan()` / `search()` 仍然用 `assertBotChatIdle()` 立即让路——扫描本来就有
+   * 调度器下次重试的机会，等 15s 只会拖住共享 tick。
+   *
+   * 超时抛的仍是原来的 `unsupported` + `BOT_CHAT_BUSY_MESSAGE`（含「占用」，
+   * 服务层据此映射 503 `adapter_busy`），失败语义不变。
+   */
+  private async waitForBotChatIdle(
+    timeoutMs: number = BOT_CHAT_IDLE_WAIT_MS,
+    pollMs: number = BOT_CHAT_IDLE_POLL_MS,
+  ): Promise<void> {
+    if (!this.activeBotChat) return;
+    try {
+      recordEvent({
+        category: 'adapter',
+        message: `下载等待机器人会话动作结束（最多 ${Math.max(1, Math.ceil(timeoutMs / 1000))}s）`,
+        // waitedMs = 本次等待预算（上限）；实际等待时长在超时/结束时才能确定，
+        // 这里先留下等待开始的可观测点。
+        data: { waitedMs: timeoutMs, timeoutMs, pollMs },
+      });
+    } catch {
+      /* event audit is best effort */
+    }
+    const startedAt = Date.now();
+    const interval = Math.max(1, Math.trunc(pollMs));
+    while (this.activeBotChat) {
+      const elapsed = Date.now() - startedAt;
+      if (elapsed >= timeoutMs) {
+        throw new AdapterError('unsupported', BOT_CHAT_BUSY_MESSAGE);
+      }
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, Math.min(interval, timeoutMs - elapsed));
+      });
+    }
+  }
+
+  /**
    * bot 动作准入（issue-12-05）：**下载在飞不拦 bot 查询**，只记一条事件。
    *
    * 拒绝只剩「另一个 bot 动作在跑」一种。这里不动 `activeDownload`、不碰下载流，
@@ -1820,7 +1869,8 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
   // ------------------------------------------------------------------ download
 
   async download(request: DownloadRequest): Promise<DownloadResult> {
-    this.assertBotChatIdle();
+    // CAVEAT-C：bot 查询在飞时先有界等待（最多一次查询），超时才抛 unsupported。
+    await this.waitForBotChatIdle();
     const page = this.requireReadyPage();
     if (this.activeDownload) {
       throw new AdapterError(

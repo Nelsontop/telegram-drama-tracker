@@ -9,12 +9,14 @@ import { test } from 'node:test';
 import type { AppConfig } from '../src/config.ts';
 import {
   BOT_CHAT_BUSY_MESSAGE,
+  BOT_CHAT_IDLE_WAIT_MS,
   PlaywrightTelegramAdapter,
   botChatGate,
   downloadStreamIdleTimeoutMs,
   looksLikeSameAttachment,
 } from '../src/adapters/playwright.ts';
 import { AdapterError } from '../src/adapters/types.ts';
+import { closeDb, getDb, initDb } from '../src/db/index.ts';
 import {
   PROFILE_LOCK_FILE,
   acquireProfileLock,
@@ -313,11 +315,73 @@ test('bot 三个方法只走 beginBotChat 准入：下载闸门不得再出现�
     const hits = source.match(new RegExp(`this\\.beginBotChat\\('${action}'\\)`, 'g')) ?? [];
     assert.equal(hits.length, 1, `${action} 必须且只能调用一次 beginBotChat`);
   }
-  // download() 反过来仍要守 bot 动作（bot 动作在跑时不新起下载），scan() 的
-  // 头部守卫仍按 activeDownload 拒绝重载页面——两者都是 issue-12-05 明确保留的。
+  // download() 不再立即拒绝：它必须是有界等待（CAVEAT-C），超时才抛原来的
+  // unsupported；scan()/search() 仍是立即让路（各自的机会成本不同）。
   assert.match(
     source,
-    /async download\(request: DownloadRequest\)[\s\S]{0,120}this\.assertBotChatIdle\(\);/,
-    'download() 必须继续在 bot 动作进行中拒绝',
+    /async download\(request: DownloadRequest\)[\s\S]{0,200}await this\.waitForBotChatIdle\(\);/,
+    'download() 必须改为有界等待 bot 会话结束（CAVEAT-C）',
   );
+  assert.equal(
+    (source.match(/this\.assertBotChatIdle\(\)/g) ?? []).length,
+    2,
+    'scan()/search() 仍必须立即让路（有界等待只给下载）',
+  );
+  assert.match(source, /下载等待机器人会话动作结束（最多/, '等待开始必须落 adapter 事件');
+  assert.match(source, /waitedMs/, '等待事件必须带 waitedMs');
+});
+
+test('下载等待 bot 会话（CAVEAT-C）：清零后继续；超时才抛 unsupported，事件带 waitedMs', async () => {
+  await withTempProfile(async (dir) => {
+    const dbDir = await mkdtemp(path.join(tmpdir(), 'drama-adapter-wait-db-'));
+    initDb(path.join(dbDir, 'test.db'));
+    try {
+      const adapter = new PlaywrightTelegramAdapter(makeConfig(dir)) as unknown as {
+        activeBotChat: boolean;
+        waitForBotChatIdle(timeoutMs?: number, pollMs?: number): Promise<void>;
+      };
+
+      // bot 动作 80ms 后结束：下载等待到清零即继续，不等满上限。
+      adapter.activeBotChat = true;
+      const timer = setTimeout(() => {
+        adapter.activeBotChat = false;
+      }, 80);
+      const started = Date.now();
+      await adapter.waitForBotChatIdle();
+      const waited = Date.now() - started;
+      clearTimeout(timer);
+      assert.ok(waited >= 50, `必须真的等 bot 动作结束：${waited}ms`);
+      assert.ok(waited < BOT_CHAT_IDLE_WAIT_MS, `不得等满上限：${waited}ms`);
+
+      const waitEvent = getDb()
+        .prepare("SELECT message, data_json FROM events WHERE category = 'adapter' ORDER BY id DESC LIMIT 1")
+        .get() as { message: string; data_json: string } | undefined;
+      assert.ok(waitEvent, '等待开始必须落一条 adapter 事件');
+      assert.match(waitEvent.message, /下载等待机器人会话动作结束（最多 15s）/);
+      const data = JSON.parse(waitEvent.data_json) as {
+        waitedMs?: number;
+        timeoutMs?: number;
+      };
+      assert.equal(data.waitedMs, BOT_CHAT_IDLE_WAIT_MS, '事件必须带等待预算 waitedMs');
+      assert.equal(data.timeoutMs, BOT_CHAT_IDLE_WAIT_MS);
+
+      // bot 动作不结束：等满超时后仍按原来的 unsupported 失败。
+      adapter.activeBotChat = true;
+      const timeoutStarted = Date.now();
+      await assert.rejects(
+        () => adapter.waitForBotChatIdle(60, 10),
+        (error: unknown) => {
+          assert.ok(error instanceof AdapterError, '超时必须抛 AdapterError');
+          assert.equal(error.code, 'unsupported');
+          assert.equal(error.message, BOT_CHAT_BUSY_MESSAGE);
+          return true;
+        },
+      );
+      assert.ok(Date.now() - timeoutStarted >= 55, '必须等满超时窗口再失败');
+      adapter.activeBotChat = false;
+    } finally {
+      closeDb();
+      await rm(dbDir, { recursive: true, force: true });
+    }
+  });
 });

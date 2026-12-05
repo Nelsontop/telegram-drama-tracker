@@ -19,9 +19,10 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { test } from 'node:test';
 import { MockTelegramAdapter } from '../src/adapters/mock.ts';
+import type { DownloadRequest, DownloadResult } from '../src/adapters/types.ts';
 import { createAdmin, createSession } from '../src/auth/store.ts';
 import { getDb } from '../src/db/index.ts';
-import { getAdapter } from '../src/runtime.ts';
+import { getAdapter, setAdapterForTests } from '../src/runtime.ts';
 import { resetBotQueryStateForTests } from '../src/services/bot-query.ts';
 import { updateSettings } from '../src/services/settings.ts';
 import {
@@ -80,6 +81,33 @@ function mockAdapter(): MockTelegramAdapter {
   const adapter = getAdapter();
   assert.ok(adapter instanceof MockTelegramAdapter, '测试必须运行在 mock 适配器上');
   return adapter;
+}
+
+/**
+ * CAVEAT-C 服务级替身：模拟 Playwright 适配器「下载有界等待 bot 会话结束」。
+ *
+ * 生产实现是 `adapters/playwright.ts` 的 `waitForBotChatIdle()`（纯逻辑由
+ * `10-playwright-adapter.test.ts` 锁住）；这里只验证服务层在下载被延后时
+ * 不会把它当成失败重试（attempts / hard_failures 不得变化）。
+ */
+class BotChatHoldMockAdapter extends MockTelegramAdapter {
+  private botChatHoldUntil = 0;
+  waitedMs = 0;
+
+  /** 模拟一个持续 ms 的机器人会话动作。 */
+  holdBotChatFor(ms: number): void {
+    this.botChatHoldUntil = Date.now() + Math.max(0, ms);
+  }
+
+  override async download(request: DownloadRequest): Promise<DownloadResult> {
+    const startedAt = Date.now();
+    while (Date.now() < this.botChatHoldUntil) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    const waited = Date.now() - startedAt;
+    if (waited > 0) this.waitedMs = waited;
+    return super.download(request);
+  }
 }
 
 function pageText(): string {
@@ -624,10 +652,12 @@ test('下载在飞时 bot 查询照常执行：不返回 adapter_busy，下载�
     assert.equal(created.status, 201, JSON.stringify(created.body));
     const taskId = created.body.task.id as number;
 
-    // 每块字节都慢下来（200ms/块），bot 查询必须落在这个窗口里。
+    // 每块字节都慢下来（2s/块 × 4 块 ≈ 8s 窗口），bot 查询必须落在这个窗口里。
+    // 200ms/块 只有 800ms：并行跑测试时 HTTP/事件循环排队就能把窗口耗掉，
+    // 下载先完成 → botActionsDuringDownload 为空 → 偶发失败（CAVEAT-2）。
     await writeFile(
       path.join(scene.t.dataDir, 'mock', 'telegram', 'faults.json'),
-      `${JSON.stringify({ downloadChunkDelayMs: 200 })}\n`,
+      `${JSON.stringify({ downloadChunkDelayMs: 2_000 })}\n`,
       'utf8',
     );
 
@@ -641,7 +671,13 @@ test('下载在飞时 bot 查询照常执行：不返回 adapter_busy，下载�
       },
       { timeoutMs: 3000, label: 'task downloading' },
     );
-    assert.equal(adapter.downloadsInFlight, 1, '下载必须真的在飞');
+    // 任务行先落 downloading，适配器侧计数要等 download() 真正被调用才 +1；
+    // 并行负载下这一段调度可能跨过好几个 tick，必须轮询到「适配器在飞」再断言
+    // （CAVEAT-2：只等 DB 状态会在并行跑时偶发 0 !== 1）。
+    await waitFor(async () => adapter.downloadsInFlight === 1, {
+      timeoutMs: 5_000,
+      label: 'adapter download in flight',
+    });
 
     // 事故现场复现：频道 0 命中 → 机器人兜底那一刻，另一个下载正占着会话。
     // 真实适配器修复前会在这里抛 `unsupported(…占用…)` → 503 `adapter_busy`
@@ -678,6 +714,50 @@ test('下载在飞时 bot 查询照常执行：不返回 adapter_busy，下载�
     assert.equal(facts.length, 1);
     assert.equal(facts[0]?.size, scene.media.length);
     assert.equal(facts[0]?.sha256, sha256(scene.media), '字节必须完整：下载流没有被会话切换打断');
+  } finally {
+    await scene.close();
+  }
+});
+
+test('bot 会话动作在飞时下载有界等待后成功：attempts=1、hard_failures=0（CAVEAT-C）', async () => {
+  const scene = await createScene();
+  try {
+    const imported = await scene.api.post('/api/bot/import', { token: RESOURCE_TOKEN });
+    assert.equal(imported.status, 200, JSON.stringify(imported.body));
+    const candidateId = imported.body.candidateId as number;
+
+    const created = await scene.api.post(`/api/candidates/${candidateId}/download`);
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const taskId = created.body.task.id as number;
+
+    // bot 查询在飞（模拟 1s）：适配器有界等待它结束再开始下载。
+    // 1s 给 tick 前的 reconcile/门禁留出余量，避免并行负载下窗口提前耗尽。
+    const adapter = new BotChatHoldMockAdapter(scene.t.dataDir);
+    adapter.holdBotChatFor(1_000);
+    setAdapterForTests(adapter);
+
+    const ticked = await scene.api.post('/api/_test/tick');
+    assert.equal(ticked.status, 200, JSON.stringify(ticked.body));
+    assert.ok(adapter.waitedMs >= 500, `下载必须真的等过 bot 会话：${adapter.waitedMs}ms`);
+
+    const row = one<{
+      state: string;
+      attempts: number;
+      hard_failures: number;
+      progress_bytes: number;
+    }>(
+      'SELECT state, attempts, hard_failures, progress_bytes FROM download_tasks WHERE id = ?',
+      taskId,
+    );
+    assert.equal(row.state, 'completed', JSON.stringify(row));
+    assert.equal(row.attempts, 1, '等待后必须一次完成，不得 retry');
+    assert.equal(row.hard_failures, 0, '等待不得消耗 hard_failures（max_attempts=3）');
+    assert.equal(Number(row.progress_bytes), scene.media.length);
+    assert.equal(
+      count('SELECT COUNT(*) AS n FROM task_attempts WHERE task_id = ?', taskId),
+      1,
+      '只允许一次尝试记录',
+    );
   } finally {
     await scene.close();
   }
