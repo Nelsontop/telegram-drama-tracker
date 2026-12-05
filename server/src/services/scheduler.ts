@@ -537,6 +537,11 @@ function advanceFallbackAfterRetire(info: RetirementInfo): void {
  * Side effects every scan gets from the scheduler: fallback subscriptions are
  * the scheduler's bookkeeping, so `scan-run` receives them as hooks instead of
  * importing this module back.
+ *
+ * Since S3 the hooks are a *writer* input: the scan's facts/decisions layers are
+ * pure values and never trigger them; `applyScanDecisions` calls `onRetiredTask`
+ * during the queue step and `onQueueSettled` at the hand-off step, in the same
+ * order as before.
  */
 const SCAN_HOOKS: ScanHooks = {
   onRetiredTask: advanceFallbackAfterRetire,
