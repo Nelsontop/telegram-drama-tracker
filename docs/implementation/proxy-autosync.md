@@ -166,3 +166,20 @@ updatedAt, lastError, tried:[{host,port,protocol,ok,ms,status|error}] }`。
 - 换内核（xray → sing-box）解决不了配额问题，但**配额恢复后**能让 51 个 hysteria2/anytls
   节点一起参与选优；切换时的关键点：订阅按 `UA=sing-box/1.14.7` 直接返回 JSON、
   删掉 `dns`/`tun`/`route` 段只留 socks 入站、hy2 与 vless 分组独立探活（hy2 超时 6s 会拖垮判定）。
+
+## 9. 供容器使用的监听地址（2026-12-05 追加）
+
+默认只监听 `127.0.0.1`。容器里的服务要过这个代理时必须走 docker 网桥网关
+（本机 `klein-local-runtime-net` → `172.24.0.1`），所以配置里加了：
+
+```json
+{ "listenHosts": ["127.0.0.1", "172.24.0.1"] }
+```
+
+生成器按 `listenHosts × {socks,http}` 展开 inbounds，每个地址一组 `socks-in@<host>`
+与 `http-in@<host>`；`127.0.0.1` 永远会被补上。实测：主机 `http://172.24.0.1:20971`
+→ `204 / 1.17s`，`klein-api-local`、`klein-worker-local` 容器内经该代理 wget 通。
+
+注意：这只对那一个 docker 网桥开放（`172.24.0.0/16`），局域网其它设备仍连不上；
+要对外提供再加对应网卡地址，**不要**直接写 `0.0.0.0`（xray 的 socks/http 入站是
+无认证的）。

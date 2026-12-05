@@ -50,6 +50,9 @@ const DEFAULTS = {
   probeUrl: 'https://api.telegram.org',
   probeTimeoutMs: 8000,
   xrayBin: path.join(HOME, '.local/bin/xray'),
+  // Extra interfaces the socks/http inbounds bind to. Containers reach the host
+  // through a docker bridge gateway, so deployments add that address here.
+  listenHosts: ['127.0.0.1'],
 };
 
 /** Neither links nor uuid/password may reach the log; track them for scrub(). */
@@ -128,6 +131,9 @@ function loadConfig() {
   cfg.httpPort = Number(cfg.httpPort);
   cfg.probeTimeoutMs = Number(cfg.probeTimeoutMs) || DEFAULTS.probeTimeoutMs;
   cfg.xrayBin = cfg.xrayBin || DEFAULTS.xrayBin;
+  const hosts = Array.isArray(cfg.listenHosts) ? cfg.listenHosts : DEFAULTS.listenHosts;
+  cfg.listenHosts = [...new Set(hosts.filter((h) => typeof h === 'string' && h.trim()).map((h) => h.trim()))];
+  if (!cfg.listenHosts.includes('127.0.0.1')) cfg.listenHosts.unshift('127.0.0.1');
   if (cfg.subscriptionUrl) secrets.add(cfg.subscriptionUrl);
   return cfg;
 }
@@ -374,22 +380,28 @@ function buildProxyOutbound(node) {
   };
 }
 
-function buildXrayConfig(node, { socksPort, httpPort, withHttp = true }) {
-  const socks = {
-    tag: 'socks-in',
-    protocol: 'socks',
-    listen: '127.0.0.1',
-    port: socksPort,
-    settings: { auth: 'noauth', udp: false },
-  };
-  const httpIn = {
-    tag: 'http-in',
-    protocol: 'http',
-    listen: '127.0.0.1',
-    port: httpPort,
-    settings: {},
-  };
-  const inbounds = withHttp ? [socks, httpIn] : [socks];
+function buildXrayConfig(node, { socksPort, httpPort, withHttp = true, listenHosts = ['127.0.0.1'] }) {
+  // One inbound per listen host: containers reach the host through a docker
+  // bridge gateway (e.g. 172.24.0.1), while host-local tools use 127.0.0.1.
+  const inbounds = [];
+  for (const host of listenHosts) {
+    inbounds.push({
+      tag: `socks-in@${host}`,
+      protocol: 'socks',
+      listen: host,
+      port: socksPort,
+      settings: { auth: 'noauth', udp: false },
+    });
+    if (withHttp) {
+      inbounds.push({
+        tag: `http-in@${host}`,
+        protocol: 'http',
+        listen: host,
+        port: httpPort,
+        settings: {},
+      });
+    }
+  }
   return {
     log: { loglevel: 'warning' },
     inbounds,
@@ -748,7 +760,11 @@ async function runSync(cfg, { reason, triggerEndpointOk }) {
       return null;
     }
   })();
-  const config = buildXrayConfig(bestNode, { socksPort: cfg.socksPort, httpPort: cfg.httpPort });
+  const config = buildXrayConfig(bestNode, {
+    socksPort: cfg.socksPort,
+    httpPort: cfg.httpPort,
+    listenHosts: cfg.listenHosts,
+  });
   writeFileAtomic(XRAY_CONFIG_PATH, `${JSON.stringify(config, null, 2)}\n`);
 
   const testApplied = spawnSync(cfg.xrayBin, ['-test', '-c', XRAY_CONFIG_PATH], { encoding: 'utf8', timeout: 15000 });
