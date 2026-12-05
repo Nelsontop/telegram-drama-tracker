@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { buildApp } from '../app.ts';
 import { loadConfig, type AppConfig } from '../config.ts';
+import { run } from '../db/index.ts';
 import { autoloadWorkers } from '../workers/registry.ts';
 import { resetSettingsCache } from '../services/settings.ts';
 
@@ -163,6 +164,88 @@ export async function createTestApp(options: CreateTestAppOptions = {}): Promise
       await rm(dataDir, { recursive: true, force: true });
     },
   };
+}
+
+export interface SeedSubscriptionSpec {
+  dramaId: number;
+  sourceId: number;
+  /** `kind` of the row (default `'primary'`). */
+  kind?: 'primary' | 'fallback' | 'bot';
+  /** Default `true` (`enabled = 1`). */
+  enabled?: boolean;
+  qualityPref?: string | null;
+  startEpisode?: number | null;
+  intervalSeconds?: number;
+  timezone?: string;
+  /** Temporary size-floor bypass (`allow_small_files = 1`); default `false`. */
+  allowSmallFiles?: boolean;
+  lastScanAt?: string | null;
+  nextRunAt?: string | null;
+  include?: string[];
+  exclude?: string[];
+  fallbackEpisodes?: { season: number; episode: number }[];
+  /** `created_at` / `updated_at` of the row; defaults to now. */
+  at?: string;
+}
+
+/**
+ * One `subscriptions` row, for tests only.
+ *
+ * Fixtures need states the production intents refuse to build (a *disabled*
+ * fallback with a `next_run_at`, a bot row with a custom interval, a row of
+ * another drama's source), so this builder writes the table directly instead of
+ * calling `services/subscriptions.ts`. Production code must not: the table has
+ * exactly one writer there (W1), and this helper exists so test files stop
+ * copying a column list that keeps drifting.
+ */
+export function seedSubscription(spec: SeedSubscriptionSpec): number {
+  const at = spec.at ?? new Date().toISOString();
+  const subscriptionId = run(
+    `INSERT INTO subscriptions
+       (drama_id, source_id, quality_pref, start_episode, schedule_interval_seconds,
+        timezone, enabled, rule_version, last_scan_at, next_run_at, kind,
+        allow_small_files, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
+    spec.dramaId,
+    spec.sourceId,
+    spec.qualityPref ?? null,
+    spec.startEpisode ?? null,
+    spec.intervalSeconds ?? 3600,
+    spec.timezone ?? 'Asia/Shanghai',
+    spec.enabled === false ? 0 : 1,
+    spec.lastScanAt ?? null,
+    spec.nextRunAt ?? null,
+    spec.kind ?? 'primary',
+    spec.allowSmallFiles ? 1 : 0,
+    at,
+    at,
+  ).lastInsertRowid;
+  const keywordRows = (table: 'subscription_include' | 'subscription_exclude', values: string[]) => {
+    for (const [index, keyword] of [...new Set(values)].entries()) {
+      run(
+        `INSERT INTO ${table} (subscription_id, keyword, sort_order) VALUES (?, ?, ?)`,
+        subscriptionId,
+        keyword,
+        index,
+      );
+    }
+  };
+  keywordRows('subscription_include', spec.include ?? []);
+  keywordRows('subscription_exclude', spec.exclude ?? []);
+  const seenTargets = new Set<string>();
+  for (const episode of spec.fallbackEpisodes ?? []) {
+    const key = `${episode.season}:${episode.episode}`;
+    if (seenTargets.has(key)) continue;
+    seenTargets.add(key);
+    run(
+      `INSERT INTO subscription_fallback_episodes (subscription_id, season, episode)
+       VALUES (?, ?, ?)`,
+      subscriptionId,
+      episode.season,
+      episode.episode,
+    );
+  }
+  return subscriptionId;
 }
 
 export interface MockChannelSpec {

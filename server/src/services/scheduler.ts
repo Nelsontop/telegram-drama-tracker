@@ -1,4 +1,4 @@
-import { all, get, run, transaction } from '../db/index.ts';
+import { all, get, transaction } from '../db/index.ts';
 import { recordEvent } from '../events.ts';
 import { nowIso } from '../lib/util.ts';
 import { getAdapter } from '../runtime.ts';
@@ -13,8 +13,6 @@ import {
 import { resolveDramaVarietyFormat } from './coverage.ts';
 import {
   dramaAliases,
-  replaceSubscriptionFallbackEpisodes,
-  replaceSubscriptionKeywords,
   subscriptionFallbackEpisodes,
   subscriptionKeywords,
 } from './catalog.ts';
@@ -40,6 +38,11 @@ import {
 import { findDrama, findSource, type CandidateRow, type DramaRow } from './download.ts';
 import { requestMovie } from './queueing.ts';
 import { cursorState, resetForSourceChange, seedBackfill } from './scan-plan.ts';
+import {
+  applyFallbackSubscription,
+  recordAutoSwitchChange,
+  recordScanResult,
+} from './subscriptions.ts';
 import {
   runScan,
   type ScanHooks,
@@ -180,9 +183,6 @@ function autoSwitchCooldownSeconds(): number {
   return clampEnvInt('AUTO_SWITCH_COOLDOWN_SECONDS', 21600, 300, 604800);
 }
 
-/** Outcome codes persisted in `subscriptions.auto_switch_probe_outcome` (migration 024). */
-type AutoSwitchProbeOutcomeCode = 'no_better_source' | 'flood_wait' | 'switched';
-
 /**
  * Cooldown of the *next* probe, given why this one is running and how the last
  * one ended (plan §2):
@@ -198,22 +198,6 @@ function autoSwitchCooldownFor(mode: AutoSwitchMode, lastOutcome: string | null)
   if (mode === 'target_ahead') return autoSwitchTargetCooldownSeconds();
   if (lastOutcome === 'no_better_source') return autoSwitchCooldownSeconds();
   return autoSwitchStalledCooldownSeconds();
-}
-
-/** Remember a probe that did not switch (its outcome selects the next cooldown). */
-function recordAutoSwitchProbeOutcome(
-  subscriptionId: number,
-  probeAt: string,
-  outcome: AutoSwitchProbeOutcomeCode,
-): void {
-  run(
-    `UPDATE subscriptions
-        SET auto_switch_probe_at = ?, auto_switch_probe_outcome = ?
-      WHERE id = ?`,
-    probeAt,
-    outcome,
-    subscriptionId,
-  );
 }
 
 /** Other sources probed per lag (default 3). */
@@ -371,14 +355,7 @@ function ensureFallbackSubscriptions(
       candidate.subscription_id,
     );
     if (failed && failed.kind === 'fallback' && failed.enabled === 1) {
-      run(
-        `UPDATE subscriptions
-            SET enabled = 0, updated_at = ?
-          WHERE id = ? AND kind = 'fallback'`,
-        nowIso(),
-        failed.id,
-      );
-      replaceSubscriptionFallbackEpisodes(failed.id, []);
+      applyFallbackSubscription({ action: 'retire', subscriptionId: failed.id, at: nowIso() });
       recordEvent({
         category: FALLBACK_EVENT_CATEGORY,
         severity: 'warning',
@@ -409,6 +386,13 @@ function ensureFallbackSubscriptions(
   const enabledSources: { id: number; title: string }[] = [];
   const primaryInclude = subscriptionKeywords(primary.id, 'include');
   const primaryExclude = subscriptionKeywords(primary.id, 'exclude');
+  // A fallback stands in for the primary's rule, so it copies its scalars.
+  const copiedRule = {
+    qualityPref: primary.quality_pref,
+    startEpisode: primary.start_episode,
+    scheduleIntervalSeconds: primary.schedule_interval_seconds,
+    timezone: primary.timezone,
+  };
   for (const source of sources) {
     const existing = get<SubscriptionRow>(
       'SELECT * FROM subscriptions WHERE drama_id = ? AND source_id = ?',
@@ -425,41 +409,27 @@ function ensureFallbackSubscriptions(
       if (!targets.some((item) => fallbackTargetKey(item) === fallbackTargetKey(target))) {
         targets.push(target);
       }
-      run(
-        `UPDATE subscriptions
-            SET kind = 'fallback', enabled = 1,
-                quality_pref = ?, start_episode = ?,
-                schedule_interval_seconds = ?, timezone = ?, next_run_at = NULL, updated_at = ?
-          WHERE id = ?`,
-        primary.quality_pref,
-        primary.start_episode,
-        primary.schedule_interval_seconds,
-        primary.timezone,
-        nowIso(),
-        existing.id,
-      );
-      replaceSubscriptionKeywords(existing.id, 'include', primaryInclude);
-      replaceSubscriptionKeywords(existing.id, 'exclude', primaryExclude);
-      replaceSubscriptionFallbackEpisodes(existing.id, targets);
+      applyFallbackSubscription({
+        action: 'ensure',
+        dramaId: drama.id,
+        sourceId: source.id,
+        copyFrom: copiedRule,
+        include: primaryInclude,
+        exclude: primaryExclude,
+        targets,
+        at: nowIso(),
+      });
     } else {
-      const inserted = run(
-        `INSERT INTO subscriptions
-           (drama_id, source_id, quality_pref, start_episode,
-            schedule_interval_seconds, timezone, enabled, rule_version, last_scan_at,
-            next_run_at, kind, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 1, 1, NULL, NULL, 'fallback', ?, ?)`,
-        drama.id,
-        source.id,
-        primary.quality_pref,
-        primary.start_episode,
-        primary.schedule_interval_seconds,
-        primary.timezone,
-        nowIso(),
-        nowIso(),
-      );
-      replaceSubscriptionKeywords(inserted.lastInsertRowid, 'include', primaryInclude);
-      replaceSubscriptionKeywords(inserted.lastInsertRowid, 'exclude', primaryExclude);
-      replaceSubscriptionFallbackEpisodes(inserted.lastInsertRowid, [target]);
+      applyFallbackSubscription({
+        action: 'ensure',
+        dramaId: drama.id,
+        sourceId: source.id,
+        copyFrom: copiedRule,
+        include: primaryInclude,
+        exclude: primaryExclude,
+        targets: [target],
+        at: nowIso(),
+      });
     }
     enabledSources.push(source);
   }
@@ -514,15 +484,12 @@ function completeFallbackIfSatisfied(
       liveOwner({ dramaId: drama.id, ...target }).owner === 'live',
   );
   if (!satisfied) return;
-  const result = run(
-    `UPDATE subscriptions
-        SET enabled = 0, updated_at = ?
-      WHERE id = ? AND kind = 'fallback'`,
-    nowIso(),
-    subscription.id,
-  );
-  if (result.changes !== 1) return;
-  replaceSubscriptionFallbackEpisodes(subscription.id, []);
+  const result = applyFallbackSubscription({
+    action: 'retire',
+    subscriptionId: subscription.id,
+    at: nowIso(),
+  });
+  if (!result.retired) return;
   recordEvent({
     category: FALLBACK_EVENT_CATEGORY,
     severity: 'info',
@@ -1218,11 +1185,7 @@ async function checkAndSwitchLaggingSource(
   // Monotonic history (plan §2). Written on every scan so `stalled` compares
   // against the last observation, not against whatever is currently stored.
   const seenMax = Number(subscription.auto_switch_seen_max ?? 0);
-  run(
-    'UPDATE subscriptions SET auto_switch_seen_max = MAX(auto_switch_seen_max, ?) WHERE id = ?',
-    currentMax,
-    subscriptionId,
-  );
+  recordAutoSwitchChange(subscriptionId, { action: 'observe', maxEpisode: currentMax });
 
   const coveredMax = Math.max(
     currentMax,
@@ -1278,7 +1241,11 @@ async function checkAndSwitchLaggingSource(
   if (probe.floodWait) {
     // The cooldown must also cover an aborted probe: otherwise every tick would
     // immediately hit the same flood wait again while Telegram is still angry.
-    recordAutoSwitchProbeOutcome(subscriptionId, now.toISOString(), 'flood_wait');
+    recordAutoSwitchChange(subscriptionId, {
+      action: 'probe',
+      at: now.toISOString(),
+      outcome: 'flood_wait',
+    });
     return { ...probed, reason: 'flood_wait' };
   }
 
@@ -1289,7 +1256,11 @@ async function checkAndSwitchLaggingSource(
   if (!winner || winner.maxEpisode <= baseline) {
     // No better source: only remember the probe. An info event every cooldown
     // would be pure noise; probe failures already wrote their own warning.
-    recordAutoSwitchProbeOutcome(subscriptionId, now.toISOString(), 'no_better_source');
+    recordAutoSwitchChange(subscriptionId, {
+      action: 'probe',
+      at: now.toISOString(),
+      outcome: 'no_better_source',
+    });
     return { ...probed, reason: 'no_better_source' };
   }
 
@@ -1298,22 +1269,14 @@ async function checkAndSwitchLaggingSource(
   // Optimistic lock on `source_id`: a concurrent manual switch wins (we give up
   // instead of overwriting the operator's choice).
   const switched = transaction(() => {
-    const updated = run(
-      `UPDATE subscriptions
-          SET source_id = ?, auto_switch_at = ?, auto_switch_probe_at = ?,
-              auto_switch_probe_outcome = 'switched',
-              auto_switch_seen_max = ?, auto_switch_count = auto_switch_count + 1,
-              updated_at = ?
-        WHERE id = ? AND source_id = ?`,
-      winner.sourceId,
-      stamp,
-      stamp,
-      Math.max(seenMax, winner.maxEpisode),
-      nowIso(),
-      subscriptionId,
-      subscription.source_id,
-    );
-    if (updated.changes !== 1) return false;
+    const won = recordAutoSwitchChange(subscriptionId, {
+      action: 'switch',
+      sourceId: winner.sourceId,
+      fromSourceId: subscription.source_id,
+      at: stamp,
+      seenMax: Math.max(seenMax, winner.maxEpisode),
+    });
+    if (!won) return false;
     // Message ids belong to the channel: a position produced by channel A would
     // make the next sweep of channel B skip everything. `resetForSourceChange`
     // owns that invariant (drop both positions, re-seed the backfill at the
@@ -1476,12 +1439,7 @@ export async function tickScheduler(
     const retryAt = new Date(
       now.getTime() + Math.min(ERROR_RECHECK_SECONDS, subscription.schedule_interval_seconds) * 1000,
     ).toISOString();
-    run(
-      'UPDATE subscriptions SET next_run_at = ?, updated_at = ? WHERE id = ?',
-      retryAt,
-      nowIso(),
-      subscription.id,
-    );
+    recordScanResult(subscription.id, { nextRunAt: retryAt });
     recordEvent({
       category: 'scheduler',
       severity: 'warning',
@@ -1544,12 +1502,7 @@ export function findSubscriptionByDrama(dramaId: number): SubscriptionRow | unde
  * away instead of waiting a full `schedule_interval_seconds`.
  */
 export function requestImmediateScan(subscriptionId: number, now: Date = new Date()): void {
-  run(
-    'UPDATE subscriptions SET next_run_at = ?, updated_at = ? WHERE id = ?',
-    now.toISOString(),
-    nowIso(),
-    subscriptionId,
-  );
+  recordScanResult(subscriptionId, { nextRunAt: now.toISOString() });
 }
 
 /**

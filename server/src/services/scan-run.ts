@@ -43,6 +43,7 @@ import { matchContextFor } from './match-context.ts';
 import { missingUnits, requestMovie, requestUnits } from './queueing.ts';
 import { planScan, recordScan, settleScan, type ScanMode } from './scan-plan.ts';
 import { mediaMetaOf, type MediaMeta } from './resolution.ts';
+import { recordScanResult } from './subscriptions.ts';
 import { identify } from './units.ts';
 import type { SubscriptionRow } from './scheduler.ts';
 
@@ -1216,15 +1217,7 @@ async function scanOnce(
       create: intent.queueMissing !== false,
       now,
     });
-    run(
-      `UPDATE subscriptions
-          SET last_scan_at = ?, next_run_at = ?, updated_at = ?
-        WHERE id = ?`,
-      now.toISOString(),
-      nextRunAt,
-      nowIso(),
-      subscription.id,
-    );
+    recordScanResult(subscription.id, { lastScanAt: now.toISOString(), nextRunAt });
     replaceSubscriptionMissing(subscription.id, []);
     persistSourceScanState(source.id, now);
     const matchedCandidates = countMatchedCandidates(subscription.id);
@@ -1310,11 +1303,7 @@ async function scanOnce(
   // batch (finished / channel end / 100-page cap, or no sweep pending at all),
   // restore the global floor. Tasks and media created by this scan are unaffected.
   if (subscription.allow_small_files === 1 && !settlement.catchUpContinues) {
-    run(
-      'UPDATE subscriptions SET allow_small_files = 0, updated_at = ? WHERE id = ?',
-      nowIso(),
-      subscription.id,
-    );
+    recordScanResult(subscription.id, { clearAllowSmallFiles: true });
     recordEvent({
       category: 'scheduler',
       refType: 'subscription',
@@ -1326,15 +1315,7 @@ async function scanOnce(
 
   // Fallbacks never publish drama coverage: their `subscription_missing` stays
   // empty so the home/list missing totals keep counting the primary only.
-  run(
-    `UPDATE subscriptions
-        SET last_scan_at = ?, next_run_at = ?, updated_at = ?
-      WHERE id = ?`,
-    now.toISOString(),
-    nextRunAt,
-    nowIso(),
-    subscription.id,
-  );
+  recordScanResult(subscription.id, { lastScanAt: now.toISOString(), nextRunAt });
   replaceSubscriptionMissing(
     subscription.id,
     subscription.kind === 'fallback' ? [] : coverage.missing,

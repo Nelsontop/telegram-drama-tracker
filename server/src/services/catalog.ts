@@ -34,6 +34,7 @@ import {
   type CoverageDTO,
 } from './coverage.ts';
 import { cursorState, resetForSourceChange } from './scan-plan.ts';
+import { savePrimarySubscription } from './subscriptions.ts';
 import { mediaMetaOf, type MediaMeta } from './resolution.ts';
 import { unitKey } from './units.ts';
 import type { WireDrama, WireDramaProgress } from '../../../shared/wire.ts';
@@ -1090,21 +1091,16 @@ export function getSubscriptionForDrama(dramaId: number): SubscriptionDTO | null
   return row ? toSubscriptionDto(row) : null;
 }
 
-function rulesSignature(row: SubscriptionRow | null): string | null {
-  if (!row) return null;
-  return JSON.stringify({
-    include: subscriptionKeywords(row.id, 'include'),
-    exclude: subscriptionKeywords(row.id, 'exclude'),
-    qualityPref: row.quality_pref,
-    startEpisode: row.start_episode,
-  });
-}
-
 /**
- * Saves (upserts) the single subscription rule draft of a drama. Rules live in
- * `subscription_include` / `subscription_exclude` / `quality_pref` /
- * `start_episode`; every rule change bumps `rule_version` and appends a
- * `subscription_revisions` row.
+ * Saves (upserts) the single subscription rule draft of a drama.
+ *
+ * The row itself — create, update, the primary↔fallback role swap, `kind`,
+ * `rule_version` and the size-floor bypass — belongs to `./subscriptions.ts`
+ * (one owner for one table). What stays here is the catalog half: the rule
+ * snapshot (`subscription_revisions`, appended inside the same transaction so a
+ * version and its snapshot can never disagree), the source-change follow-ups
+ * that are *not* subscription columns (cursor reset via `scan-plan`, machine
+ * candidate verdicts) and the event.
  */
 export function saveSubscription(dramaId: number, input: SubscriptionInput): SubscriptionDTO {
   const drama = getDramaRow(dramaId);
@@ -1114,179 +1110,55 @@ export function saveSubscription(dramaId: number, input: SubscriptionInput): Sub
 
   const existing = getSubscriptionRowByDrama(dramaId);
   const now = nowIso();
-  const requestedSignature = JSON.stringify({
-    include: input.include,
-    exclude: input.exclude,
-    qualityPref: input.qualityPref,
-    startEpisode: input.startEpisode,
-  });
 
-  // Source switch to a channel that already has a per-episode fallback row
-  // (migration 015): swap the two rows' roles in one transaction instead of
-  // rewriting `source_id`, which would violate UNIQUE(drama_id, source_id).
-  // Candidates and tasks stay attached to their original subscription row.
-  if (existing && existing.source_id !== input.sourceId) {
-    const promotedId = transaction(() => {
-      // Re-read inside the transaction so a concurrent switch cannot corrupt
-      // the pair (the loser sees a row that is no longer primary/fallback).
-      const currentPrimary = getSubscriptionRow(existing.id);
-      const target = get<SubscriptionRow>(
-        'SELECT * FROM subscriptions WHERE drama_id = ? AND source_id = ?',
-        dramaId,
-        input.sourceId,
-      );
-      if (
-        !currentPrimary ||
-        currentPrimary.kind !== 'primary' ||
-        !target ||
-        target.kind !== 'fallback'
-      ) {
-        return null;
-      }
-      const rulesChanged = rulesSignature(target) !== requestedSignature;
-      const ruleVersion = target.rule_version + (rulesChanged ? 1 : 0);
-      run(
-        `UPDATE subscriptions
-            SET kind = 'fallback', enabled = 0, updated_at = ?
-          WHERE id = ? AND kind = 'primary'`,
-        now,
-        currentPrimary.id,
-      );
-      replaceSubscriptionFallbackEpisodes(currentPrimary.id, []);
-      const promoted = run(
-        `UPDATE subscriptions
-            SET kind = 'primary', source_id = ?,
-                quality_pref = ?, start_episode = ?, schedule_interval_seconds = ?,
-                timezone = ?, enabled = ?, rule_version = ?, allow_small_files = ?,
-                auto_switch_probe_at = NULL, auto_switch_seen_max = 0,
-                auto_switch_probe_outcome = NULL,
-                updated_at = ?
-          WHERE id = ? AND kind = 'fallback'`,
-        input.sourceId,
-        input.qualityPref,
-        input.startEpisode,
-        input.scheduleIntervalSeconds,
-        input.timezone,
-        input.enabled ? 1 : 0,
-        ruleVersion,
-        input.allowSmallFiles === undefined
-          ? target.allow_small_files
-          : input.allowSmallFiles
-            ? 1
-            : 0,
-        now,
-        target.id,
-      );
-      if (promoted.changes !== 1) {
-        throw errors.internal('切换主订阅失败，请重试');
-      }
-      replaceSubscriptionKeywords(target.id, 'include', input.include);
-      replaceSubscriptionKeywords(target.id, 'exclude', input.exclude);
-      if (rulesChanged) {
-        insertSubscriptionRevision(target.id, ruleVersion, input, now);
-      }
-      return target.id;
-    });
-    if (promotedId !== null) {
-      const row = getSubscriptionRow(promotedId);
-      if (!row) throw errors.internal('保存订阅规则失败');
-      recordEvent({
-        category: 'subscription',
-        refType: 'subscription',
-        refId: row.id,
-        message: `已保存「${drama.title}」的订阅规则并切换主来源到「${source.title}」（版本 ${row.rule_version}）`,
-      });
-      return toSubscriptionDto(row);
-    }
-    // No fallback row to swap with: fall through to the regular source change.
-  }
-
-  let subscriptionId: number;
-  if (existing) {
-    const signatureBefore = rulesSignature(existing);
-    const signatureAfter = JSON.stringify({
+  const saved = atomically(() => {
+    const result = savePrimarySubscription({
+      dramaId,
+      sourceId: input.sourceId,
       include: input.include,
       exclude: input.exclude,
       qualityPref: input.qualityPref,
       startEpisode: input.startEpisode,
+      scheduleIntervalSeconds: input.scheduleIntervalSeconds,
+      timezone: input.timezone,
+      enabled: input.enabled,
+      ...(input.allowSmallFiles === undefined ? {} : { allowSmallFiles: input.allowSmallFiles }),
+      at: now,
     });
-    const rulesChanged = signatureBefore !== signatureAfter;
-    const ruleVersion = existing.rule_version + (rulesChanged ? 1 : 0);
+    // The snapshot of a new version is written by the same transaction that
+    // moved `rule_version` (the swap path used to need this too).
+    if (result.rulesChanged) {
+      insertSubscriptionRevision(result.subscriptionId, result.ruleVersion, input, now);
+    }
+    return result;
+  });
+
+  if (!saved.swapped && existing && existing.source_id !== input.sourceId) {
+    // A source change invalidates the whole scan bookkeeping: the auto-switch
+    // baseline restarts (the new channel is the baseline again;
+    // `auto_switch_at/count` stay as history — `savePrimarySubscription` already
+    // reset the ledger), and the cursors — message positions of the *old*
+    // channel — are dropped so the first sweep of the new channel starts over
+    // from the head. Both halves are owned by `./scan-plan.ts`.
+    resetForSourceChange(existing.id, { at: now });
+    // Old candidates point at messages of another channel; keep human decisions,
+    // drop machine verdicts so a new preview can rebuild them.
     run(
-      `UPDATE subscriptions
-       SET source_id = ?, quality_pref = ?,
-           start_episode = ?, schedule_interval_seconds = ?, timezone = ?, enabled = ?,
-           rule_version = ?, allow_small_files = ?, updated_at = ?
-       WHERE id = ?`,
-      input.sourceId,
-      input.qualityPref,
-      input.startEpisode,
-      input.scheduleIntervalSeconds,
-      input.timezone,
-      input.enabled ? 1 : 0,
-      ruleVersion,
-      input.allowSmallFiles === undefined
-        ? existing.allow_small_files
-        : input.allowSmallFiles
-          ? 1
-          : 0,
-      now,
+      `DELETE FROM candidates
+       WHERE subscription_id = ? AND review_state IN ('auto', 'needs_review')`,
       existing.id,
     );
-    replaceSubscriptionKeywords(existing.id, 'include', input.include);
-    replaceSubscriptionKeywords(existing.id, 'exclude', input.exclude);
-    subscriptionId = existing.id;
-    if (rulesChanged) {
-      insertSubscriptionRevision(existing.id, ruleVersion, input, now);
-    }
-    if (existing.source_id !== input.sourceId) {
-      // A source change invalidates the whole scan bookkeeping, and both halves
-      // are owned by `./scan-plan.ts`: the auto-switch baseline restarts (the
-      // new channel is the baseline again; `auto_switch_at/count` stay as
-      // history), and the cursors — message positions of the *old* channel —
-      // are dropped so the first sweep of the new channel starts over from the
-      // head (its backfill position was never written, same as an automatic
-      // source switch).
-      resetForSourceChange(existing.id, { at: now });
-      // Old candidates point at messages of another channel; keep human decisions,
-      // drop machine verdicts so a new preview can rebuild them.
-      run(
-        `DELETE FROM candidates
-         WHERE subscription_id = ? AND review_state IN ('auto', 'needs_review')`,
-        existing.id,
-      );
-    }
-  } else {
-    const inserted = run(
-      `INSERT INTO subscriptions (
-         drama_id, source_id, quality_pref, start_episode,
-         schedule_interval_seconds, timezone, enabled, rule_version,
-         allow_small_files, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
-      dramaId,
-      input.sourceId,
-      input.qualityPref,
-      input.startEpisode,
-      input.scheduleIntervalSeconds,
-      input.timezone,
-      input.enabled ? 1 : 0,
-      input.allowSmallFiles === true ? 1 : 0,
-      now,
-      now,
-    );
-    subscriptionId = inserted.lastInsertRowid;
-    replaceSubscriptionKeywords(subscriptionId, 'include', input.include);
-    replaceSubscriptionKeywords(subscriptionId, 'exclude', input.exclude);
-    insertSubscriptionRevision(subscriptionId, 1, input, now);
   }
 
-  const row = getSubscriptionRow(subscriptionId);
+  const row = getSubscriptionRow(saved.subscriptionId);
   if (!row) throw errors.internal('保存订阅规则失败');
   recordEvent({
     category: 'subscription',
     refType: 'subscription',
     refId: row.id,
-    message: `已保存「${drama.title}」的订阅规则（版本 ${row.rule_version}）`,
+    message: saved.swapped
+      ? `已保存「${drama.title}」的订阅规则并切换主来源到「${source.title}」（版本 ${row.rule_version}）`
+      : `已保存「${drama.title}」的订阅规则（版本 ${row.rule_version}）`,
   });
   return toSubscriptionDto(row);
 }

@@ -30,6 +30,7 @@ import {
   type AppSettings,
 } from './settings.ts';
 import { createDrama, dramaAliases, ensureEpisode, replaceDramaAliases } from './catalog.ts';
+import { ensureBotSubscription } from './subscriptions.ts';
 
 /* ------------------------------------------------------------------ 契约类型 */
 
@@ -917,50 +918,6 @@ function mergeAliases(dramaId: number, aliases: readonly string[]): void {
   replaceDramaAliases(dramaId, merged);
 }
 
-/**
- * 每部剧一条机器人订阅（`kind='bot'`、`enabled=0`）。
- *
- * 它存在的意义只是 candidate 的 `subscription_id` 归属（下载队列按订阅取
- * size floor / 幂等键）；调度不会扫描它（`enabled=0` + `kind <> 'bot'`），
- * 扫描来源也会 409。`UNIQUE(drama_id, source_id)` 保证幂等。
- */
-function ensureBotSubscription(
-  dramaId: number,
-  sourceId: number,
-  settings: AppSettings,
-): number {
-  const existing = get<{ id: number; kind: string; enabled: number }>(
-    'SELECT id, kind, enabled FROM subscriptions WHERE drama_id = ? AND source_id = ?',
-    dramaId,
-    sourceId,
-  );
-  if (existing) {
-    if (existing.kind !== 'bot' || Number(existing.enabled) !== 0) {
-      run(
-        "UPDATE subscriptions SET kind = 'bot', enabled = 0, updated_at = ? WHERE id = ?",
-        nowIso(),
-        existing.id,
-      );
-    }
-    return Number(existing.id);
-  }
-  const now = nowIso();
-  // 规则 JSON 列已被 016/017 换成子表（include/exclude/missing），这里只写
-  // 标量列：bot 订阅没有关键词规则，也不参与补集/回补。
-  const inserted = run(
-    `INSERT INTO subscriptions
-       (drama_id, source_id, quality_pref, start_episode, schedule_interval_seconds,
-        timezone, enabled, rule_version, allow_small_files, created_at, updated_at, kind)
-     VALUES (?, ?, NULL, NULL, 3600, ?, 0, 1, 0, ?, ?, 'bot')`,
-    dramaId,
-    sourceId,
-    settings.timezone,
-    now,
-    now,
-  );
-  return inserted.lastInsertRowid;
-}
-
 export interface BotImportResult {
   dramaId: number;
   episodeId: number;
@@ -1021,7 +978,14 @@ export async function importBotResource(input: {
 
   const source = ensureBotSource(settings);
   const episodeId = ensureEpisode(dramaId, 1, episodeNumber, null);
-  const subscriptionId = ensureBotSubscription(dramaId, source.id, settings);
+  // 每部剧一条机器人订阅（`kind='bot'`、`enabled=0`）：候选的 `subscription_id`
+  // 归属（下载队列按订阅取 size floor / 幂等键）。调度不会扫描它（`enabled=0`
+  // + `kind <> 'bot'`），扫描来源也会 409。`UNIQUE(drama_id, source_id)` 保证幂等。
+  const subscriptionId = ensureBotSubscription({
+    dramaId,
+    sourceId: source.id,
+    timezone: settings.timezone,
+  });
 
   const messageKey = resource.messageKey;
   const attachmentKey = resource.attachmentKey;

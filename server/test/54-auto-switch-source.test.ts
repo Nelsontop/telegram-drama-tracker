@@ -48,6 +48,7 @@ import { updateSettings } from '../src/services/settings.ts';
 import {
   createTestApp,
   makeMp4,
+  seedSubscription,
   seedTelegramFixtures,
   type MockMessageSpec,
   type TestApp,
@@ -812,14 +813,14 @@ test('自动换源：备用订阅与停用的主订阅都不触发', async () =>
     await scene.tick(T0);
 
     const stamp = nowIso();
-    getDb()
-      .prepare(
-        `INSERT INTO subscriptions
-           (drama_id, source_id, quality_pref, start_episode, schedule_interval_seconds,
-            timezone, enabled, rule_version, kind, next_run_at, created_at, updated_at)
-         VALUES (?, ?, '2160p', 1, 3600, 'Asia/Shanghai', 1, 1, 'fallback', NULL, ?, ?)`,
-      )
-      .run(dramaId, scene.sources[CHANNEL_C] as number, stamp, stamp);
+    seedSubscription({
+      dramaId,
+      sourceId: scene.sources[CHANNEL_C] as number,
+      kind: 'fallback',
+      qualityPref: '2160p',
+      startEpisode: 1,
+      at: stamp,
+    });
     const fallback = getDb()
       .prepare("SELECT id FROM subscriptions WHERE drama_id = ? AND kind = 'fallback'")
       .get(dramaId) as { id: number };
@@ -861,14 +862,15 @@ test('自动换源：已有订阅行的来源与需要重新授权的来源都�
     // B already has a (retired) fallback row: switching there would violate
     // UNIQUE(drama_id, source_id). D is unusable because it needs re-auth.
     const stamp = nowIso();
-    getDb()
-      .prepare(
-        `INSERT INTO subscriptions
-           (drama_id, source_id, quality_pref, start_episode, schedule_interval_seconds,
-            timezone, enabled, rule_version, kind, next_run_at, created_at, updated_at)
-         VALUES (?, ?, '2160p', 1, 3600, 'Asia/Shanghai', 0, 1, 'fallback', NULL, ?, ?)`,
-      )
-      .run(dramaId, sourceB, stamp, stamp);
+    seedSubscription({
+      dramaId,
+      sourceId: sourceB,
+      kind: 'fallback',
+      enabled: false,
+      qualityPref: '2160p',
+      startEpisode: 1,
+      at: stamp,
+    });
     scene.setSourceHealth(sourceD, 'reauth_required');
 
     const tick = await scene.tick(T0);
@@ -1160,14 +1162,15 @@ test('手动换源：普通换源与主/备换位都清空 probe_at/seen_max，�
 
     // (b) role swap: A already has a fallback row, so the two rows trade roles.
     const stamp = nowIso();
-    getDb()
-      .prepare(
-        `INSERT INTO subscriptions
-           (drama_id, source_id, quality_pref, start_episode, schedule_interval_seconds,
-            timezone, enabled, rule_version, kind, next_run_at, created_at, updated_at)
-         VALUES (?, ?, '2160p', 1, 3600, 'Asia/Shanghai', 0, 1, 'fallback', NULL, ?, ?)`,
-      )
-      .run(dramaId, sourceA, stamp, stamp);
+    seedSubscription({
+      dramaId,
+      sourceId: sourceA,
+      kind: 'fallback',
+      enabled: false,
+      qualityPref: '2160p',
+      startEpisode: 1,
+      at: stamp,
+    });
     const fallback = getDb()
       .prepare("SELECT id FROM subscriptions WHERE drama_id = ? AND source_id = ? AND kind = 'fallback'")
       .get(dramaId, sourceA) as { id: number };

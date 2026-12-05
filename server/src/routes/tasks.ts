@@ -12,13 +12,14 @@ import {
   findEpisode,
   type CandidateRow,
 } from '../services/download.ts';
-import { queueUnit, type QueueSubscription } from '../services/queueing.ts';
+import { queueUnit } from '../services/queueing.ts';
 import * as queue from '../services/task-queue.ts';
 import type { TaskRow } from '../services/task-queue.ts';
 import { getSettings } from '../services/settings.ts';
 import { formatBytes } from '../services/matcher.ts';
 import { sizeFloorBytesForSubscription } from '../services/size-blocked.ts';
 import { candidateParsed, type CandidateParsedColumns } from '../services/catalog.ts';
+import { subscriptionForQueue } from '../services/subscriptions.ts';
 import { mediaFileDto, type MediaFileRow } from './library.ts';
 
 /**
@@ -145,11 +146,10 @@ export function register(app: FastifyInstance): void {
     const drama = findDrama(candidate.drama_id);
     if (!drama) throw errors.notFound('候选资源关联的剧集不存在');
     // A candidate always belongs to its own subscription (FK); the floor and the
-    // idempotency key are that subscription's, never the global default.
-    const subscription = get<QueueSubscription>(
-      'SELECT * FROM subscriptions WHERE id = ?',
-      candidate.subscription_id,
-    );
+    // idempotency key are that subscription's, never the global default. The row
+    // comes from its owner (`services/subscriptions.ts`) as a projection, so the
+    // route never sees the column list.
+    const subscription = subscriptionForQueue(candidate.subscription_id);
     if (!subscription) throw errors.notFound('候选资源关联的订阅不存在');
 
     const entry = queueUnit(

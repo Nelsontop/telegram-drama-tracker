@@ -14,6 +14,7 @@ import {
   createTestApp,
   listFileFacts,
   makeMp4,
+  seedSubscription,
   seedTelegramFixtures,
   type TestApp,
 } from '../src/testing/harness.ts';
@@ -123,25 +124,16 @@ async function createScheduleScene(messages: MessageSpec[]): Promise<ScheduleSce
         )
         .run(spec.title, spec.year ?? 2026, spec.totalEpisodes ?? null, now, now);
       const dramaId = Number(dramaResult.lastInsertRowid);
-      const subscriptionResult = getDb()
-        .prepare(
-          `INSERT INTO subscriptions
-             (drama_id, source_id, quality_pref, start_episode,
-              schedule_interval_seconds, timezone, enabled, rule_version, last_scan_at, next_run_at,
-              created_at, updated_at)
-           VALUES (?, ?, NULL, NULL, ?, ?, ?, 1, NULL, ?, ?, ?)`,
-        )
-        .run(
-          dramaId,
-          sourceId,
-          spec.intervalSeconds ?? 3600,
-          spec.timezone ?? 'Asia/Shanghai',
-          spec.enabled ? 1 : 0,
-          spec.nextRunAt ?? null,
-          now,
-          now,
-        );
-      const subscriptionId = Number(subscriptionResult.lastInsertRowid);
+      const subscriptionId = seedSubscription({
+        dramaId,
+        sourceId,
+        intervalSeconds: spec.intervalSeconds ?? 3600,
+        timezone: spec.timezone ?? 'Asia/Shanghai',
+        // `spec.enabled ? 1 : 0` of the pre-S2 statement: an omitted flag is off.
+        enabled: spec.enabled === true,
+        nextRunAt: spec.nextRunAt ?? null,
+        at: now,
+      });
       replaceSubscriptionKeywords(subscriptionId, 'include', spec.include ?? []);
       replaceSubscriptionKeywords(subscriptionId, 'exclude', spec.exclude ?? []);
       return { dramaId, subscriptionId };

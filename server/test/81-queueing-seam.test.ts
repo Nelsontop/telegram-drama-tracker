@@ -47,7 +47,7 @@ import {
   retireExhausted,
   type TaskRow,
 } from '../src/services/task-queue.ts';
-import { createTestApp, type TestApp } from '../src/testing/harness.ts';
+import { createTestApp, seedSubscription, type TestApp } from '../src/testing/harness.ts';
 
 const SMALL_BYTES = 4096;
 const BIG_BYTES = 2 * 1024 * 1024;
@@ -59,7 +59,7 @@ interface Scene {
     title?: string;
     mediaType?: string;
     totalEpisodes?: number | null;
-    kind?: string;
+    kind?: 'primary' | 'fallback';
     startEpisode?: number | null;
   }): { dramaId: number; subscriptionId: number; sourceId: number };
   addCandidate(options: {
@@ -111,23 +111,13 @@ async function createScene(): Promise<Scene> {
           stamp,
         ).lastInsertRowid,
     );
-    const subscriptionId = Number(
-      db
-        .prepare(
-          `INSERT INTO subscriptions
-             (drama_id, source_id, quality_pref, start_episode, schedule_interval_seconds,
-              timezone, enabled, rule_version, last_scan_at, next_run_at, kind, created_at, updated_at)
-           VALUES (?, ?, NULL, ?, 3600, 'Asia/Shanghai', 1, 1, NULL, NULL, ?, ?, ?)`,
-        )
-        .run(
-          dramaId,
-          sourceId,
-          options.startEpisode ?? null,
-          options.kind ?? 'primary',
-          stamp,
-          stamp,
-        ).lastInsertRowid,
-    );
+    const subscriptionId = seedSubscription({
+      dramaId,
+      sourceId,
+      startEpisode: options.startEpisode ?? null,
+      kind: options.kind ?? 'primary',
+      at: stamp,
+    });
     return { dramaId, subscriptionId, sourceId };
   };
 
@@ -1068,16 +1058,12 @@ test('81: /api/candidates/:id/download 由 queueUnit 决策（allow_small_files 
         )
         .run(stamp, stamp).lastInsertRowid,
     );
-    const subscriptionId = Number(
-      db
-        .prepare(
-          `INSERT INTO subscriptions
-             (drama_id, source_id, quality_pref, start_episode, schedule_interval_seconds,
-              timezone, enabled, rule_version, allow_small_files, created_at, updated_at)
-           VALUES (?, ?, NULL, NULL, 3600, 'Asia/Shanghai', 1, 1, 1, ?, ?)`,
-        )
-        .run(dramaId, sourceId, stamp, stamp).lastInsertRowid,
-    );
+    const subscriptionId = seedSubscription({
+      dramaId,
+      sourceId,
+      allowSmallFiles: true,
+      at: stamp,
+    });
     const candidate = (episode: number): number =>
       Number(
         db

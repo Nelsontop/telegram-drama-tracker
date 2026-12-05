@@ -27,6 +27,7 @@
  *    automatic switch still passes its post-switch probe baseline).
  */
 import { get, run } from '../db/index.ts';
+import { recordAutoSwitchChange } from './subscriptions.ts';
 import { nowIso } from '../lib/util.ts';
 
 /* --------------------------------------------------------------- vocabulary */
@@ -492,14 +493,9 @@ export function resetForSourceChange(
 ): void {
   run('DELETE FROM subscription_cursors WHERE subscription_id = ?', subscriptionId);
   if ((options.probe ?? 'clear') === 'clear') {
-    run(
-      `UPDATE subscriptions
-          SET auto_switch_probe_at = NULL, auto_switch_seen_max = 0,
-              auto_switch_probe_outcome = NULL, updated_at = ?
-        WHERE id = ?`,
-      options.at ?? nowIso(),
-      subscriptionId,
-    );
+    // The `auto_switch_*` ledger is a subscription column group: its reset
+    // belongs to `./subscriptions.ts`, this module only owns the cursors.
+    recordAutoSwitchChange(subscriptionId, { action: 'reset', at: options.at });
   }
   seedBackfill(subscriptionId, options.seedCursor ?? null);
 }
