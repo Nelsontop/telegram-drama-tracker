@@ -27,13 +27,11 @@ import {
   storePoster,
 } from './poster.ts';
 import {
-  METADATA_FAILURE_TTL_SECONDS,
   METADATA_PROVIDER_ORDER,
   METADATA_SUCCESS_TTL_SECONDS,
   TOTAL_BUDGET_MS,
   type DramaMetadataSuggestion,
   type MetadataProvider,
-  type PosterAsset,
   type RawMetadataHit,
 } from './types.ts';
 import { purgeExpiredMetadataCache } from './cache.ts';
@@ -364,7 +362,6 @@ async function queryProvider(
   query: string,
   options: { force: boolean; deadlineMs: number },
 ): Promise<ProviderQueryOutcome> {
-  const deps = getMetadataDeps();
   if (!options.force) {
     const cached = readMetadataCache(provider, query);
     if (cached) {
@@ -514,7 +511,6 @@ export async function refreshDramaMetadata(
     }
     const providerDeadline =
       provider === 'baike' ? Math.min(deadlineMs, startedAt + 12_000) : deadlineMs;
-    let providerHit: RawMetadataHit | null = null;
     for (const query of queries) {
       if (deps.now().getTime() + 1_200 > providerDeadline) break;
       const outcome = await queryProvider(provider, query, {
@@ -525,7 +521,6 @@ export async function refreshDramaMetadata(
         providerNotes.push(`${provider}：触发验证码/403，已熔断（本次跳过）`);
       }
       if (outcome.hit) {
-        providerHit = outcome.hit;
         const suggestion = computeSuggestion(ctx, outcome.hit, deps.now().toISOString());
         suggestions.push(suggestion);
         if (chosen === null || suggestion.confidence > chosen.confidence) chosen = suggestion;

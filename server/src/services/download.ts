@@ -752,7 +752,6 @@ export async function resumeStagedTask(
   options: ProcessOptions,
 ): Promise<ProcessSummary | null> {
   const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
-  const settings = getSettings();
   const attempt = queue.latestStagedAttempt(task.id);
   if (!attempt || !attempt.staged_path || !(await pathExists(attempt.staged_path))) {
     const requeued = queue.transitionTask(task, {

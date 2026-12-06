@@ -1097,7 +1097,7 @@ function pendingChoiceContext(
 
 async function handleChoose(
   ctx: CommandContext,
-  parsed: ParsedQqCommand,
+  _parsed: ParsedQqCommand,
   index: number,
 ): Promise<void> {
   const pending = findPendingChoice(ctx.msg.groupOpenId);

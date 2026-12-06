@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { createReadStream, createWriteStream } from 'node:fs';
+import { createWriteStream } from 'node:fs';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -8,7 +8,6 @@ import {
   STALE_HISTORY_RETRY_AFTER_SECONDS,
   type AdapterMode,
   type AttachmentInfo,
-  type BotMedia,
   type BotMessage,
   type BotReadRequest,
   type BotSendRequest,

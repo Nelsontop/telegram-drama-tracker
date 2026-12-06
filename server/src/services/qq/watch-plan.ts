@@ -1923,7 +1923,7 @@ interface SubscribeReplyFacts {
 function buildSubscribeReply(
   facts: WatchScanFacts,
   drama: DramaDTO,
-  bind: BindResult,
+  _bind: BindResult,
   reply: SubscribeReplyFacts,
 ): string[] {
   const { scan, error, fallback, fallbackQuality, qualityPref, inferredMediaType } = reply;

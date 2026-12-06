@@ -363,22 +363,6 @@ async function prepareBrief(request: DevAgentRequest, homeDir: string): Promise<
   }
 }
 
-interface RoundInput {
-  args: string[];
-  env: Record<string, string>;
-  timeoutMs: number;
-  homeDir: string;
-  repoDir: string;
-  logDir: string;
-  signal?: AbortSignal;
-  opencodeBin: string;
-  nodeBin: string;
-  nodeModules: string | null;
-  bwrapBin?: string;
-  extraRoPaths: string[];
-  extraRwPaths: string[];
-  onSpawn?: (pid: number | null) => void;
-}
 
 /**
  * Real agent runner factory. Wired as the production default by

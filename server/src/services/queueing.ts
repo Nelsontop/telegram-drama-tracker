@@ -39,7 +39,7 @@
  *    below-floor fallback and the candidate-scoped idempotency key.
  */
 
-import { get, run } from '../db/index.ts';
+import { get } from '../db/index.ts';
 import { normalizeSegmentIndex } from './archive.ts';
 import { subscriptionFallbackEpisodes } from './catalog.ts';
 import { isUsable, usableCandidates } from './candidates.ts';

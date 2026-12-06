@@ -23,7 +23,6 @@
  */
 
 import { recordEvent as recordAppEvent } from '../../events.ts';
-import { nowIso } from '../../lib/util.ts';
 import type { QqIncomingMessage } from '../qq/transport.ts';
 import { parseDevCommand, DEV_HELP_TEXT, type ParsedDevCommand } from '../qq/dev-command.ts';
 import {

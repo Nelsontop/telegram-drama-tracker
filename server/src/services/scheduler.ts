@@ -37,7 +37,7 @@ import {
 } from './units.ts';
 import { findDrama, findSource, type CandidateRow, type DramaRow } from './download.ts';
 import { requestMovie } from './queueing.ts';
-import { cursorState, resetForSourceChange, seedBackfill } from './scan-plan.ts';
+import { cursorState, resetForSourceChange } from './scan-plan.ts';
 import {
   applyFallbackSubscription,
   recordAutoSwitchChange,
@@ -308,7 +308,7 @@ function ensureFallbackSubscriptions(
   task: TaskRow,
   candidate: CandidateRow | undefined,
   ref: { season: number | null; episode: number | null },
-  now: Date,
+  _now: Date,
 ): void {
   if (task.drama_id === null || ref.season === null || ref.episode === null) return;
   const drama = findDrama(task.drama_id);
@@ -451,7 +451,7 @@ function ensureFallbackSubscriptions(
 function completeFallbackIfSatisfied(
   subscription: SubscriptionRow,
   drama: DramaRow,
-  now: Date,
+  _now: Date,
 ): void {
   if (subscription.kind !== 'fallback') return;
   const targets = parseFallbackEpisodes(subscription.id);

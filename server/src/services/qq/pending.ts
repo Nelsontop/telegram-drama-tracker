@@ -16,7 +16,7 @@
  * the same `typeof x !== 'number'` / `x ?? fallback` behaviour callers rely on.
  */
 
-import { all, get, getDb, run, transaction } from '../../db/index.ts';
+import { all, getDb, run, transaction } from '../../db/index.ts';
 import type { AttachmentInfo, WebMessage } from '../../adapters/types.ts';
 import type { Quality } from '../matcher.ts';
 import type { SizeBlockedMatch } from './bind.ts';

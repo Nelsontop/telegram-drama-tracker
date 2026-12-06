@@ -550,7 +550,6 @@ export async function archiveTask(
   input: ArchiveTaskInput,
   options: { now?: () => Date; owner?: string } = {},
 ): Promise<ArchiveOutcome> {
-  const now = options.now ?? (() => new Date());
   const settings = getSettings();
   const mediaDir = path.resolve(settings.mediaDir);
   const task = input.task;

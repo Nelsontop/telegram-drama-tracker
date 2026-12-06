@@ -68,7 +68,6 @@ export interface WatchThresholds {
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
-const DAY = 24 * HOUR;
 const GIB = 1024 ** 3;
 
 export const DEFAULT_WATCH_THRESHOLDS: WatchThresholds = {

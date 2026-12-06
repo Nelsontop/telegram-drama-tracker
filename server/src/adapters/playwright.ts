@@ -38,7 +38,6 @@ import {
   findChromiumExecutable,
   probeBrowser,
   releaseProfileLock,
-  resolveProxySettings,
   type BrowserProbeResult,
   type ProfileLock,
   type ProxySettings,
@@ -589,7 +588,6 @@ export function classifyLaunchFailure(
 export class PlaywrightTelegramAdapter implements WebAdapter {
   readonly mode: AdapterMode = 'playwright';
 
-  private readonly config: AppConfig;
   private readonly profileDir: string;
 
   private state: TelegramConnectionState = 'disconnected';
@@ -628,7 +626,6 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
   private readonly botPeers = new Map<string, ResolvedBotPeer>();
 
   constructor(config: AppConfig) {
-    this.config = config;
     // Docker/NAS deployments mount a dedicated profile volume; fall back to
     // <dataDir>/browser-profile for local development (plan §10).
     this.profileDir =

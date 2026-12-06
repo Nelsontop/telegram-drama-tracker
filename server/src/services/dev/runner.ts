@@ -710,7 +710,7 @@ export async function runDevJob(
     }
   }
 
-  let { head, files, diff, policy } = current;
+  let { head, files, policy } = current;
   if (policy.branchOnly) {
     recordEvent(jobId, 'branch_only', '受保护路径，仅保留分支', {
       reasons: policy.reasons,
@@ -993,7 +993,6 @@ export async function runDevJob(
       }
       head = resynced.snapshot.head;
       files = resynced.snapshot.files;
-      diff = resynced.snapshot.diff;
       policy = resynced.snapshot.policy;
       recordEvent(jobId, 'diff', `resync 后改动 ${files.length} 个文件`, {
         round,

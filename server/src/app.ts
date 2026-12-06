@@ -6,7 +6,7 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest }
 import fastifyStatic, { type SetHeadersResponse } from '@fastify/static';
 import { loadConfig, type AppConfig } from './config.ts';
 import { initRuntime } from './runtime.ts';
-import { closeDb, initDb, isDbInitialized, schemaVersion } from './db/index.ts';
+import { closeDb, initDb, isDbInitialized } from './db/index.ts';
 import { getSessionAdmin } from './auth/store.ts';
 import { isMutationAllowed, readSessionToken } from './auth/http.ts';
 import { AppError, errors, toAppError } from './lib/errors.ts';

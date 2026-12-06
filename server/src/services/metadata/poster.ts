@@ -183,7 +183,7 @@ export async function storePoster(input: StorePosterInput): Promise<PosterAsset 
 
 /** Associate the local asset with a drama so `GET /api/dramas/:id/poster` can serve it. */
 export async function linkPosterToDrama(
-  dataDir: string,
+  _dataDir: string,
   dramaId: number,
   asset: PosterAsset,
 ): Promise<void> {
@@ -199,7 +199,7 @@ export async function linkPosterToDrama(
   });
 }
 
-export async function clearPosterForDrama(dataDir: string, dramaId: number): Promise<void> {
+export async function clearPosterForDrama(_dataDir: string, dramaId: number): Promise<void> {
   getDb().prepare('DELETE FROM poster_assets WHERE drama_id = ?').run(dramaId);
 }
 
