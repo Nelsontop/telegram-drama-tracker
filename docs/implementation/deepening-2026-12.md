@@ -268,7 +268,7 @@ date-mode / search-seeded / catch-up-progress）记录为后续增强，不影�
 - `server/src/routes/tasks.ts` 的任务详情序列化改发 `season`/`episode`。
 - `web/src/types.ts` 的 `EpisodeDTO` 只保留 `season`/`episode`（删 `seasonNumber`/`episodeNumber` 可选字段），
   其余附加字段（`airDate`/`part`/`hasMedia`/`mediaFileId`/`mediaFiles`）不变。
-- 清理 web 的兼容回退：`pages/Tasks.tsx:169`、`dto.ts:26`、`dto.ts:49`（`x ?? xNumber` 三处）。
+- 清理 web 的兼容回退：`pages/Tasks.tsx:169`、`dto.ts:26/30/49`（实际清掉 5 处 `x ?? xNumber`）。
 - `test/93-wire-contract` 增加：任务详情 episode 的 key 集 == `WIRE_TASK_DETAIL_EPISODE_KEYS`，
   且响应中不含 `seasonNumber`/`episodeNumber`。
 
@@ -277,3 +277,12 @@ date-mode / search-seeded / catch-up-progress）记录为后续增强，不影�
 
 **行为变化**：`GET /api/tasks/:id` 的 `episode` 字段改名——仓库内唯一消费者是 web（已同步），
 e2e 不读该字段。属用户已授权的对外契约变更。
+
+**S6.5 验收结果（20261206T1009-s65）**：PASS。全量 1550 tests / 1547 pass / 3 fail（预存在）；
+tsc 0；定向 63/63；build:web 三次数一致且产物里 `seasonNumber` 出现次数 1 → 0；e2e 9/9（221 断言）。
+
+**验收附带发现（待决策）**：`shared/wire.ts` 的 `_xKeyGaps` 一族常量是装饰性的——`const _g: Gaps[] = []`
+的空数组对任意 `Gaps` 均可赋值，缺字段时 `tsc` 不报。真正生效的是 `server/test/93-wire-contract.test.ts`
+里的 `Assert<Equal<keyof X, (typeof KEYS)[number]>>`（tsconfig 覆盖 server/**）。若要恢复「漏字段 = tsc 报错」，
+需要把该惯用法换成会产生类型错误的形态（例如 `type Check = Gaps extends never ? true : never; const c: Check = true;`），
+属一次独立的、跨所有 key 列表的小改。
