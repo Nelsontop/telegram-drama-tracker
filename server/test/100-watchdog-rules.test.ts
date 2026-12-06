@@ -308,7 +308,7 @@ test('100 规则 1/2：探针连续失败 2 次触发 P0，1 次不触发且不�
   assert.equal(findings[1]?.evidence.consecutiveFailures, 3);
 });
 
-test('100 规则 3：适配器事件按错误码分开，web_changed 可自动修复，暂停态兜底', () => {
+test('100 规则 3：只认带码事件与熔断暂停，web_changed 可自动修复，暂停态兜底', () => {
   const webChanged = evaluateRules(
     snap({ adapter: { events: [{ code: 'web_changed' }], pausedUntil: null } }),
   );
@@ -341,15 +341,19 @@ test('100 规则 3：适配器事件按错误码分开，web_changed 可自动�
   assert.equal(pausedOnly[0]?.autoFixable, false);
   assert.equal(pausedOnly[0]?.evidence.pauseMinutesLeft, 4);
 
-  // 有事件但拿不到错误码：:unknown 兜底。
-  const unknownCode = evaluateRules(
-    snap({ adapter: { events: [{ code: null }, { code: null }], pausedUntil: null } }),
+  // 无码事件不是失败证据，不再回退成 :unknown。2026-12-05T16:10Z 的 P1 误报就是把
+  // 3 条机器人会话 info 审计事件（set_peer / 输入框聚焦 / 发送成功）当成适配失败。
+  assert.deepEqual(
+    evaluateRules(
+      snap({
+        adapter: {
+          events: [{ code: null }, { code: null }, { code: null }],
+          pausedUntil: null,
+        },
+      }),
+    ),
+    [],
   );
-  assert.equal(unknownCode.length, 1);
-  assert.equal(unknownCode[0]?.fingerprint, 'network.adapter_failures:unknown');
-  assert.equal(unknownCode[0]?.autoFixable, false);
-  assert.equal(unknownCode[0]?.evidence.eventCount, 2);
-  assert.equal(unknownCode[0]?.evidence.codeCount, 0);
 
   const multi = evaluateRules(
     snap({
@@ -1382,6 +1386,29 @@ test('100 collectWatchSnapshot：真实库只读采集 + 规则联动，不写�
     }
     insertAttempt(stalledId, 6, 'completed', null, at(-8 * MIN));
 
+    // 2026-12-05T16:10Z 误报回归：机器人会话审计是 info 级、无 code 的 adapter 事件，
+    // 属于审计轨迹（开启/聚焦/发送回执），不能进健康快照。
+    for (const message of [
+      '机器人会话已打开（set_peer）：优影臻享',
+      '机器人会话输入框已聚焦（优影臻享）',
+      '已向机器人「优影臻享」发送 3 字消息（mid 2494.0001）',
+    ]) {
+      run(
+        `INSERT INTO events (created_at, severity, category, message, data_json)
+         VALUES (?, 'info', 'adapter', ?, NULL)`,
+        at(-1 * MIN),
+        message,
+      );
+    }
+
+    // 无 code 的 warning 是失败证据（进快照），但不足以按码建单——不能回退成 :unknown。
+    run(
+      `INSERT INTO events (created_at, severity, category, message, data_json)
+       VALUES (?, 'warning', 'adapter', '网页适配失败（未带错误码）', NULL)`,
+      at(-1 * MIN),
+    );
+
+    // 带码 warning 最后插入：快照按 id DESC，所以顺序是 [web_changed, null]。
     run(
       `INSERT INTO events (created_at, severity, category, message, data_json)
        VALUES (?, 'warning', 'adapter', '网页适配失败', ?)`,
@@ -1452,7 +1479,8 @@ test('100 collectWatchSnapshot：真实库只读采集 + 规则联动，不写�
     assert.equal(snapshot.attempts.failedTotal, 5);
     assert.deepEqual(snapshot.attempts.failedByCode, { web_changed: 5 });
 
-    assert.deepEqual(snapshot.adapter.events, [{ code: 'web_changed' }]);
+    // info 级审计事件被过滤；无 code 的 warning 保留在快照里（它是失败证据）。
+    assert.deepEqual(snapshot.adapter.events, [{ code: 'web_changed' }, { code: null }]);
     assert.equal(snapshot.adapter.pausedUntil, null);
     assert.equal(snapshot.reconcile, null);
     assert.equal(snapshot.alerts.p0Pending, 1);
@@ -1476,6 +1504,16 @@ test('100 collectWatchSnapshot：真实库只读采集 + 规则联动，不写�
         'business.alert_backlog',
         'business.qq_final_reply_stuck',
       ],
+    );
+
+    // 无码事件不再建单：适配器相关 finding 只有带码那一条，不允许出现 :unknown。
+    const adapterFingerprints = findings
+      .map((finding) => finding.fingerprint)
+      .filter((fingerprint) => fingerprint.startsWith('network.adapter_failures:'));
+    assert.deepEqual(
+      adapterFingerprints,
+      ['network.adapter_failures:web_changed'],
+      '无 code 的适配事件不得回退成 network.adapter_failures:unknown',
     );
 
     // 采集是只读的：不写 ops_incidents，也不改任务状态。

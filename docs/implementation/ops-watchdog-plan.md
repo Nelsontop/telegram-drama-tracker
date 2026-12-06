@@ -80,7 +80,7 @@ CREATE INDEX IF NOT EXISTS idx_ops_incident_events ON ops_incident_events(incide
 |---|---|---|---|---|
 | `network.proxy_unreachable` | 代理 TCP 探测 | 连续 2 次失败 | P0 | 否 |
 | `network.egress_unreachable` | `opsWatchdogProbeUrl` HTTP 探测 | 连续 2 次失败 | P0 | 否 |
-| `network.adapter_failures` | `events.category='adapter'` 或 breaker 暂停 | 15 分钟 ≥1 事件 / 暂停中 | P1 | 仅 `web_changed` |
+| `network.adapter_failures` | 带错误码的 `events.category='adapter'`（severity≠info）或 breaker 暂停 | 15 分钟 ≥1 条带码事件 / 暂停中 | P1 | 仅 `web_changed` |
 | `network.telegram_error` | `telegram_profile.state='error'` | 超 10 分钟 | P1 | 否 |
 | `download.stalled` | 活跃态 `updated_at` 超时 | 15 分钟，≥1 | P1 | 租约已过期 |
 | `download.failure_spike` | 30 分钟 attempts 失败数/占比 | ≥5 且 ≥50% | P1 | 真实代码类错误码；无 code 的 `unknown` 兜底不可自动修复 |
@@ -105,6 +105,8 @@ CREATE INDEX IF NOT EXISTS idx_ops_incident_events ON ops_incident_events(incide
 - `business.reconcile_failed`：`error_message` 含「尚未授权 / adapter_offline / 浏览器会话已关闭」时只由 `network.telegram_error` 处理，不建代码任务；对账在 adapter 非 ready 时写 `deferred` 并 30 分钟后重试，不消耗当日额度（`RECONCILE_DEFERRED_RETRY_MS`）。
 - `download.retry_storm` 窗口是「任务最近 30 分钟内有更新」，不是重试次数的窗口增量；文案必须写“累计”。
 - 无真实 error_code 的 `download.failure_spike:unknown` 只是聚合兜底，不可自动修复。
+- `network.adapter_failures` 的快照只收失败证据：`events.category='adapter'` 的 info 级是审计轨迹（附件下载开始、机器人会话开启/聚焦/发送回执、目标消息不在页面缓存），采集查询用 `severity <> 'info'` 过滤，不进健康快照。
+- `network.adapter_failures` 不再产出 `:unknown`：无 `data.code` 的事件不是失败证据（2026-12-05T16:10Z 的 P1 误报就是把 3 条机器人会话 info 审计事件当成适配失败并建了 `network.adapter_failures:unknown` incident）；带码事件按码分 fingerprint，breaker 暂停仍单独产出 `network.adapter_failures:paused`。
 
 每条规则输出 `WatchdogFinding`：
 

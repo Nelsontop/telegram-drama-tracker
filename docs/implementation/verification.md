@@ -2626,3 +2626,54 @@ HEAD / 被驳回的全局 nowrap / 最终版）。
   另 `totalEpisodes=12` 与覆盖统计「已知期数 13」的既有口径不一致，待定。
 - `mediaEpisodeLabel` 的非法 9 位兜底分支只有单测覆盖，浏览器侧没有真实脏数据可验（**未验证**，不是通过）。
 - 亚像素：本机同浏览器同字体下偏差为 0；跨机重跑允许 ±1px 漂移。
+
+## 2026-12-07 值守适配失败证据口径收口（P1「网页适配器失败」误报）
+
+**现象**：2026-12-05T16:10:55Z 值守产出 P1 `network.adapter_failures:unknown`
+（detail「15 分钟内出现 3 条适配事件，但未带错误码」，evidence
+`{"eventCount":3,"paused":false,"pauseMinutesLeft":null,"codeCount":0}`），并在
+`alert_messages` id=57 下发到日报（12-06T11:00:01Z 发出）。
+
+**根因**：`events.category='adapter'` 兼有「失败证据」与「正常审计」两种语义：
+
+1. 采集侧 `collectWatchSnapshot` 只按 `category` + 15 分钟窗口取行，把 info 级审计轨迹
+   （机器人会话打开 / 输入框聚焦 / 发送成功回执 / 附件下载开始）也算进健康快照；
+2. 规则 3 在「窗口内有事件但没有任何 `data.code`」时兜底成 `network.adapter_failures:unknown`。
+
+2026-12-05T16:06:31–32Z 的 3 条事件正是「向 `Youxiu_bot` 发送查询、并成功读到 20 条结果」的
+成功审计（同一窗口 `bot` 事件：「机器人查询「不汗党」第 1 页：20 条结果（共 50 页）」），
+适配器当时工作正常；incident 最终靠窗口过期 `self_cleared`（`absent_scans=3`），全程没有一次
+真实的适配失败。
+
+**修复**：
+
+- `server/src/services/watchdog/rules.ts`：adapter 快照查询加 `AND severity <> 'info'`；
+  规则 3 删除 `codes.size===0 && !paused` 的 `:unknown` 兜底——无码事件不建单，保留「带码事件按码
+  分 fingerprint」与「breaker 暂停 → `network.adapter_failures:paused`」，阈值/开关/`EXPECTED_BY_KIND`
+  与其它 12 条规则未动。
+- 全库复核：`category='adapter'` 共 247 条（info 238 / warning 9），带 `data.code` 的只有熔断器
+  那条 warning（`attachment_unavailable`），其余 warning 全是自愈提示（head guard 重读 ×2、页面
+  重载恢复 ×6）。
+
+**验证（独立验收 verify-watchdog，2026-12-07 01:07–01:40 +08，刻意与实现者独立执行）**：
+
+- 红/绿：`git worktree`（HEAD `ca20129`）+ 软链 `node_modules` + 拷入新测试，
+  `node --test --test-concurrency=1 server/test/100-watchdog-rules.test.ts`
+  **旧实现 25 pass / 2 fail**（失败点正是 `:unknown` 兜底与 info 未过滤：真库快照多出 3 条
+  `{code:null}`）；主树新实现 **27 pass / 0 fail**。
+- 回归：`server/test/115-adapter-failure-breaker.test.ts` **5 pass / 0 fail**；
+  `npx tsc -p tsconfig.json --noEmit` exit 0。
+- 只读现场复核：以 `first_seen_at` 为 now 重放旧 SQL → `eventCount=3`、`eventCode=[null,null,null]`，
+  与告警文本/evidence 逐字一致；重放新 SQL（`severity <> 'info'`）→ `eventCount=0`。
+- 线上重启（`systemctl --user restart drama-tracker.service`，Main PID 3094745）：启动后 **+4.8s**
+  首扫（`watchdog.lastScanAt=17:17:42.436Z`，`findings=0`）；`ops_incidents` max id 仍 2、
+  `alert_messages` max id 仍 58（零新增），incident id=2 仍 `resolved`；`telegram_profile.state=ready`；
+  重启后 scheduler「订阅 #14/#7/#8/#11 扫描完成」正常产出（`2 页/100 条`、`1 页/50 条`）。
+
+**已知边界**：修复后「无 `data.code` 的 warning」不再建单（现存 8 条均为自愈提示）；若未来某类
+适配失败只写无码 warning，值守会静默。部署后首扫窗口内 adapter 事件为 0，故 `findings=0` 属
+回归检查，新逻辑的行为证明由红/绿测试承担。
+
+**证据**：`artifacts/lead-acceptance/watchdog-adapter-evidence-20261207-0106/`
+（`phase1.md` 只读复核、`phase2.md` 验收报告、`red-head-tree.log`、`green-main-tree.log`、
+`regression-115-breaker.log`、`tsc.log`、`deploy-before/after.txt`、`final-whitelist.diff`）。

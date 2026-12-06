@@ -194,6 +194,12 @@ export interface AttemptStats {
 }
 
 export interface AdapterStats {
+  /**
+   * 只装「失败证据」候选：`events.category='adapter'` 里 severity 非 info 的行。
+   * info 级 adapter 事件是审计轨迹（附件下载开始、机器人会话开启/聚焦/发送回执、
+   * 目标消息不在页面缓存），不进健康快照；失败证据必须 severity=warning/error，
+   * 其中能按错误码建单的还要 `data.code` 有值（无码行保留在快照里但不建单）。
+   */
   events: Array<{ code: string | null }>;
   pausedUntil: number | null;
 }
@@ -453,13 +459,22 @@ export async function collectWatchSnapshot(
     () => [],
   );
 
+  /**
+   * 只收「适配失败证据」，不收审计轨迹。
+   *
+   * `events.category='adapter'` 的 info 级是正常流程留痕（附件下载开始、机器人会话
+   * 开启/聚焦/发送回执、目标消息不在页面缓存），不是失败证据；把它们算进健康快照
+   * 会让「读取消息成功」反过来触发告警——2026-12-05T16:10Z 的 P1 误报就是 3 条机器人
+   * 会话 info 事件被当成适配失败。失败证据必须 severity=warning/error，能按码建单
+   * 的还要 `data.code` 有值；无码的 warning 进快照但不建单（规则 3）。
+   */
   const adapterEventRows = safeQuery(
     errors,
     'adapterEvents',
     () =>
       all<{ data_json: string | null }>(
         `SELECT data_json FROM events
-          WHERE category = 'adapter' AND created_at >= ?
+          WHERE category = 'adapter' AND severity <> 'info' AND created_at >= ?
           ORDER BY id DESC
           LIMIT 200`,
         ago(t.adapterWindowMs),
@@ -894,7 +909,7 @@ export function evaluateRules(
     );
   }
 
-  /* 3. network.adapter_failures:<code|paused|unknown> */
+  /* 3. network.adapter_failures:<code|paused> */
   {
     const codes = new Map<string, number>();
     for (const event of snapshot.adapter.events) {
@@ -913,18 +928,20 @@ export function evaluateRules(
     const eventCount = snapshot.adapter.events.length;
 
     if (codes.size === 0) {
-      // 暂停优先于 unknown：熔断中的暂停本身就是最明确的证据。
-      if (paused || eventCount > 0) {
-        const suffix = paused ? 'paused' : 'unknown';
+      // 无码事件不是失败证据，不建单。2026-12-05T16:10Z 的 P1 误报就是拿
+      // 「eventCount>0 但没有 code」兜底成 :unknown：那 3 条其实是机器人会话
+      // info 审计事件（会话打开 / 输入框聚焦 / 发送成功），证明适配器工作正常。
+      // 现在采集侧已过滤 info；剩下的无码 warning/error 只说明失败没带分类，
+      // 不足以区分故障与正常留痕，交给带码事件或熔断暂停作为证据。
+      // 熔断暂停本身就是最明确的证据，单独产出 :paused。
+      if (paused) {
         findings.push(
           buildFinding({
-            fingerprint: `network.adapter_failures:${suffix}`,
+            fingerprint: 'network.adapter_failures:paused',
             kind: 'network.adapter_failures',
             severity: 'P1',
-            title: paused ? '网页适配器暂停认领' : '网页适配器失败',
-            detail: paused
-              ? `适配器熔断仍在生效，约 ${pauseMinutesLeft ?? 0} 分钟后解除`
-              : `${minutes(t.adapterWindowMs)} 分钟内出现 ${eventCount} 条适配事件，但未带错误码`,
+            title: '网页适配器暂停认领',
+            detail: `适配器熔断仍在生效，约 ${pauseMinutesLeft ?? 0} 分钟后解除`,
             evidence: {
               eventCount,
               paused,
