@@ -4,7 +4,8 @@ import { formatBytes, formatDate, qualityLabel } from '../format.ts';
 import { verifyStateMeta } from '../labels.ts';
 import { useAsyncData } from '../hooks.ts';
 import { libraryFileCount, libraryTotalBytes } from '../dto.ts';
-import { episodeHasMedia, mediaEpisodeLabel } from '../drama-grid.ts';
+import { episodeHasMedia } from '../drama-grid.ts';
+import { groupLibraryPeriods, type LibraryPeriod } from '../library-periods.ts';
 import { Link, useEnumSearchParam, useRouter, useSearchParam } from '../router.tsx';
 import type { LibraryGroupDTO, LibrarySeasonDTO, MediaFileDTO } from '../types.ts';
 import {
@@ -47,7 +48,10 @@ interface LibraryView {
   dramaId: number;
   title: string;
   seasons: LibrarySeasonDTO[];
-  episodeCount: number;
+  /** Visible 期 (date mode) or 集 (numbered) — the unit the counter prints. */
+  periodCount: number;
+  /** True when the visible rows are date-named, i.e. the counter says 期. */
+  dateMode: boolean;
   fileCount: number;
   bytes: number;
   latestArchivedAt: string | null;
@@ -83,7 +87,8 @@ function filterGroup(
 ): LibraryView | null {
   const titleMatches = keyword.length > 0 && group.title.toLowerCase().includes(keyword);
   const seasons: LibrarySeasonDTO[] = [];
-  let episodeCount = 0;
+  let periodCount = 0;
+  let dateMode = false;
   let fileCount = 0;
   let bytes = 0;
   let latestArchivedAt: string | null = null;
@@ -104,8 +109,8 @@ function filterGroup(
       // grid and `dto.episodeHasMedia` use, applied to the *filtered* file list.
       if (!episodeHasMedia({ mediaFiles })) continue;
 
-      episodes.push({ episodeNumber: episode.episodeNumber, mediaFiles });
-      episodeCount += 1;
+      // Spread keeps `airDate` / `part`: the period grouping needs both.
+      episodes.push({ ...episode, mediaFiles });
       for (const file of mediaFiles) {
         fileCount += 1;
         bytes += file.sizeBytes ?? 0;
@@ -117,7 +122,12 @@ function filterGroup(
         else if (isPendingState(state)) pendingCount += 1;
       }
     }
-    if (episodes.length > 0) seasons.push({ season: season.season, episodes });
+    if (episodes.length > 0) {
+      const periods = groupLibraryPeriods(episodes);
+      periodCount += periods.length;
+      if (periods.some((period) => period.dateMode)) dateMode = true;
+      seasons.push({ season: season.season, episodes });
+    }
   }
 
   if (seasons.length === 0) return null;
@@ -125,7 +135,8 @@ function filterGroup(
     dramaId: group.dramaId,
     title: group.title,
     seasons,
-    episodeCount,
+    periodCount,
+    dateMode,
     fileCount,
     bytes,
     latestArchivedAt,
@@ -162,14 +173,20 @@ function findSeason(view: LibraryView | null, value: string): LibrarySeasonDTO |
   return view.seasons[0] ?? null;
 }
 
-function findEpisode(season: LibrarySeasonDTO | null, value: string): number | null {
-  if (!season) return null;
-  const episodes = season.episodes ?? [];
+/**
+ * The period the `episode` URL parameter points at. The parameter stays a raw
+ * episode number (旧书签仍有效): a split 期 is matched when the number falls
+ * inside it, and an unknown value falls back to the first period.
+ */
+function findPeriod(periods: LibraryPeriod[], value: string): LibraryPeriod | null {
   const requested = Number.parseInt(value, 10);
-  if (Number.isFinite(requested) && episodes.some((episode) => episode.episodeNumber === requested)) {
-    return requested;
+  if (Number.isFinite(requested)) {
+    const hit = periods.find((period) =>
+      period.episodes.some((episode) => episode.episodeNumber === requested),
+    );
+    if (hit) return hit;
   }
-  return episodes[0]?.episodeNumber ?? null;
+  return periods[0] ?? null;
 }
 
 export function InventoryPage() {
@@ -228,10 +245,19 @@ export function InventoryPage() {
 
   const selectedView = views.find((view) => String(view.dramaId) === dramaParam) ?? null;
   const selectedSeason = findSeason(selectedView, seasonParam);
-  const selectedEpisode = findEpisode(selectedSeason, episodeParam);
-  const selectedEpisodeFiles =
-    selectedSeason?.episodes?.find((episode) => episode.episodeNumber === selectedEpisode)?.mediaFiles ?? [];
-  const selectedEpisodeLabel = mediaEpisodeLabel(selectedEpisode);
+  const selectedPeriods = groupLibraryPeriods(selectedSeason?.episodes ?? []);
+  const selectedPeriod = findPeriod(selectedPeriods, episodeParam);
+  // A split 期 merges its 上/下 rows: `part` ascending, then file id.
+  const selectedFiles = selectedPeriod
+    ? selectedPeriod.episodes
+        .slice()
+        .sort((a, b) => (a.part ?? 0) - (b.part ?? 0) || a.episodeNumber - b.episodeNumber)
+        .flatMap((episode) =>
+          [...(episode.mediaFiles ?? [])]
+            .sort((left, right) => left.id - right.id)
+            .map((file) => ({ file, part: episode.part ?? null })),
+        )
+    : [];
 
   const openSelection = (dramaId?: number) => {
     const params = new URLSearchParams(search);
@@ -376,7 +402,8 @@ export function InventoryPage() {
                           </span>
                         </span>
                         <span className="media-item-meta">
-                          {view.episodeCount} 集 · {view.fileCount} 文件 · {formatBytes(view.bytes)}
+                          {view.periodCount} {view.dateMode ? '期' : '集'} · {view.fileCount} 文件 ·{' '}
+                          {formatBytes(view.bytes)}
                         </span>
                         <span className="media-item-meta">
                           最近归档 {formatDate(view.latestArchivedAt)}
@@ -410,8 +437,8 @@ export function InventoryPage() {
                     </Link>
                   </div>
                   <p className="media-detail-meta">
-                    {selectedView.episodeCount} 集 · {selectedView.fileCount} 文件 ·{' '}
-                    {formatBytes(selectedView.bytes)} · 最近归档{' '}
+                    {selectedView.periodCount} {selectedView.dateMode ? '期' : '集'} ·{' '}
+                    {selectedView.fileCount} 文件 · {formatBytes(selectedView.bytes)} · 最近归档{' '}
                     {formatDate(selectedView.latestArchivedAt)}
                   </p>
                 </div>
@@ -432,37 +459,36 @@ export function InventoryPage() {
                   <div
                     className="episode-grid"
                     role="group"
-                    aria-label={`第 ${selectedSeason.season} 季 集数`}
+                    aria-label={`第 ${selectedSeason.season} 季 ${
+                      selectedPeriods.some((period) => period.dateMode) ? '期数' : '集数'
+                    }`}
                   >
-                    {(selectedSeason.episodes ?? []).map((episode) => {
-                      const active = episode.episodeNumber === selectedEpisode;
-                      // Date-driven shows arrive as `YYYYMMDD * 10 + part` keys;
-                      // the chip shows the same compact date the drama grid does.
-                      const cellLabel = mediaEpisodeLabel(episode.episodeNumber);
+                    {selectedPeriods.map((period) => {
+                      const active = period.key === selectedPeriod?.key;
                       return (
                         <button
-                          key={episode.episodeNumber}
+                          key={period.key}
                           type="button"
                           className="episode-cell have"
                           data-selected={active || undefined}
                           aria-pressed={active}
-                          aria-label={cellLabel.label}
-                          title={cellLabel.label}
-                          onClick={() => setEpisodeParam(String(episode.episodeNumber))}
+                          aria-label={period.label}
+                          title={period.label}
+                          onClick={() => setEpisodeParam(String(period.episodes[0].episodeNumber))}
                         >
-                          {cellLabel.display}
+                          {period.display}
                         </button>
                       );
                     })}
                   </div>
                 ) : null}
 
-                {selectedSeason && selectedEpisode !== null ? (
+                {selectedSeason && selectedPeriod ? (
                   <div className="media-files">
                     <p className="media-files-title">
-                      {selectedEpisodeLabel.label} · {selectedEpisodeFiles.length} 个文件
+                      {selectedPeriod.label} · {selectedFiles.length} 个文件
                     </p>
-                    {selectedEpisodeFiles.map((file, index) => {
+                    {selectedFiles.map(({ file, part }, index) => {
                       const sha = file.sha256 ?? '';
                       return (
                         <div className="media-file" key={`${file.path}-${index}`}>
@@ -471,6 +497,9 @@ export function InventoryPage() {
                               {file.quality ? qualityLabel(file.quality) : '未知'}
                               <span className="media-file-size">{formatBytes(file.sizeBytes)}</span>
                               <Pill meta={verifyStateMeta(file.verifyState)} dot={false} />
+                              {part === 1 || part === 2 ? (
+                                <span className="media-file-part">{part === 2 ? '下' : '上'}</span>
+                              ) : null}
                             </span>
                             <span className="media-file-path mono wrap-anywhere">{file.path}</span>
                             <span className="media-file-meta">

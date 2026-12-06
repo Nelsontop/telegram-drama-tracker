@@ -397,6 +397,10 @@ export interface WireMediaFile {
 export interface WireLibraryEpisode {
   episodeNumber: number;
   title: string | null;
+  /** `YYYY-MM-DD` for date-named variety episodes; null for numbered episodes. */
+  airDate: string | null;
+  /** 1=上 / 2=下 / null=整期（或非日期型） */
+  part: number | null;
   mediaFiles: WireMediaFile[];
 }
 
@@ -1054,6 +1058,8 @@ export const WIRE_MEDIA_FILE_KEYS = [
 export const WIRE_LIBRARY_EPISODE_KEYS = [
   'episodeNumber',
   'title',
+  'airDate',
+  'part',
   'mediaFiles',
 ] as const satisfies readonly (keyof WireLibraryEpisode)[];
 

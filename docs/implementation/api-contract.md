@@ -206,7 +206,7 @@
 - `POST /api/tasks/:id/cancel` → `202 {task}`；不可取消状态 `409`。
 - `POST /api/tasks/:id/retry` → 仅失败/取消/等待态；重置为 `queued`，`attempts` 递增，`network_retries/recovery_retries/hard_failures` 清零，`next_retry_at=null`。
 - `DELETE /api/tasks/:id` → 仅允许删除终态任务（`completed`/`failed`/`cancelled`/`needs_review`）：删除 `download_tasks` 行（`task_attempts`、`archive_operations` 按 FK 级联；`media_files.task_id` 置 NULL），并 best-effort 清理暂存目录 `<downloadsDir>/task-<id>`；**不删除已发布媒体文件**，不改 library。返回 `{ok:true, id}`；排队/执行/等待态 → `409`（「任务正在执行或等待中，请先取消后再删除」）；不存在 → `404`。
-- `GET /api/library` → `{groups:[{dramaId,title,seasons:[{season,episodes:[{episodeNumber,mediaFiles:[...]}]}]}]}`；`GET /api/library/dramas/:id`。
+- `GET /api/library` → `{groups:[{dramaId,title,seasons:[{season,episodes:[{episodeNumber,title,airDate,part,mediaFiles:[...]}]}]}]}`；`GET /api/library/dramas/:id`。`airDate` 为 `YYYY-MM-DD`（日期型综艺），`part` 为 1/2 表示上/下、`null` 为整期或非日期型；日期型综艺按 `airDate` 归并为期（`web/src/library-periods.ts`），普通剧仍一行一集。
 - `GET /api/home/summary` → `{tracking, completedToday, downloading, needsAttention, storage:{mediaOk,reason}, telegram:{state}, sources:{count,healthy}, missingTotal}`（首页）。
 - `POST /api/storage/check` → 媒体/下载目录诊断（与 VS01 复用 `probeStorage`；如需独立路径返回）。
 

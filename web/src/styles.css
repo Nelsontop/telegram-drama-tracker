@@ -2977,6 +2977,12 @@ button.episode-cell:disabled {
   color: var(--text-2);
 }
 
+/* 上/下 marker for a split 期 (only rendered when a period merged two rows). */
+.media-file-part {
+  font-size: 12px;
+  color: var(--text-3);
+}
+
 .media-file-path {
   font-size: 12px;
   color: var(--text-2);

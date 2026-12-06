@@ -27,6 +27,8 @@ interface LibraryRow extends MediaFileRow {
   season_number: number;
   episode_number: number;
   episode_title: string | null;
+  episode_air_date: string | null;
+  episode_part: number | null;
   drama_title: string;
 }
 
@@ -69,6 +71,7 @@ export function buildLibraryGroups(dramaId?: number): WireLibraryGroup[] {
     dramaId === undefined
       ? all<LibraryRow>(
           `SELECT m.*, e.season_number, e.episode_number, e.title AS episode_title,
+                  e.air_date AS episode_air_date, e.part AS episode_part,
                   d.title AS drama_title
              FROM media_files m
              JOIN episodes e ON e.id = m.episode_id
@@ -77,6 +80,7 @@ export function buildLibraryGroups(dramaId?: number): WireLibraryGroup[] {
         )
       : all<LibraryRow>(
           `SELECT m.*, e.season_number, e.episode_number, e.title AS episode_title,
+                  e.air_date AS episode_air_date, e.part AS episode_part,
                   d.title AS drama_title
              FROM media_files m
              JOIN episodes e ON e.id = m.episode_id
@@ -103,6 +107,8 @@ export function buildLibraryGroups(dramaId?: number): WireLibraryGroup[] {
       episode = {
         episodeNumber: row.episode_number,
         title: row.episode_title,
+        airDate: row.episode_air_date ?? null,
+        part: row.episode_part ?? null,
         mediaFiles: [],
       };
       season.episodes.push(episode);
