@@ -6,8 +6,9 @@
  * The shapes themselves are declared once in `shared/wire.ts`; the fallbacks
  * here no longer paper over *ghost* fields (a key the server never sent, such as
  * `subscription.missingJson` or `mediaFile.createdAt`). What remains is the
- * deliberate tolerance for two real variants: `season`/`seasonNumber` aliases and
- * the legacy `number | ref` coverage lists.
+ * deliberate tolerance for the legacy `number | ref` coverage lists; the old
+ * `season`/`seasonNumber` episode aliases are gone (S6.5 — the wire has one
+ * spelling, `season`/`episode`).
  */
 import type {
   BotResultEntry,
@@ -23,11 +24,11 @@ import type {
 } from './types.ts';
 
 export function seasonOfEpisode(episode: EpisodeDTO): number {
-  return episode.season ?? episode.seasonNumber ?? 1;
+  return episode.season ?? 1;
 }
 
 export function numberOfEpisode(episode: EpisodeDTO): number {
-  return episode.episode ?? episode.episodeNumber ?? 0;
+  return episode.episode ?? 0;
 }
 
 export function episodeHasMedia(episode: EpisodeDTO): boolean {
@@ -44,10 +45,7 @@ export function flattenEpisodes(drama: DramaDTO | null): EpisodeDTO[] {
   for (const season of drama.seasons ?? []) {
     const seasonNumber = season.number ?? season.season ?? 1;
     for (const episode of season.episodes ?? []) {
-      result.push({
-        ...episode,
-        season: episode.season ?? episode.seasonNumber ?? seasonNumber,
-      });
+      result.push({ ...episode, season: episode.season ?? seasonNumber });
     }
   }
   return result;

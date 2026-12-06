@@ -39,6 +39,7 @@ import type {
   WireTask,
   WireTaskAttempt,
   WireTaskDetail,
+  WireTaskDetailEpisode,
   WireTaskListItem,
   WireTaskPage,
   WireTaskSource,
@@ -319,12 +320,15 @@ export type DramaStatus = 'watching' | 'completed' | 'paused' | string;
  */
 export type MediaFileDTO = WireMediaFile;
 
+/**
+ * One episode row. `season`/`episode` are the only names on the wire — the old
+ * `seasonNumber`/`episodeNumber` aliases are gone (S6.5), which is also what
+ * `GET /api/tasks/:id`'s `episode` and the download bodies use.
+ */
 export interface EpisodeDTO {
   id?: number;
   season?: number;
-  seasonNumber?: number;
   episode?: number;
-  episodeNumber?: number;
   title?: string | null;
   /** `YYYY-MM-DD` for variety episodes named by air date (additive). */
   airDate?: string | null;
@@ -616,8 +620,8 @@ export type TaskDetailDTO = Omit<
   /** Absent when the client only knows the task row (`api.getTask` fallback). */
   attempts?: TaskAttemptDTO[];
   candidate?: CandidateDTO | null;
-  /** The detail route sends the task-shaped episode (`seasonNumber`/`episodeNumber`). */
-  episode?: EpisodeDTO | null;
+  /** The detail route sends the wire episode (`season`/`episode`, plus `dramaId`). */
+  episode?: WireTaskDetailEpisode | null;
   mediaFile?: MediaFileDTO | null;
 };
 

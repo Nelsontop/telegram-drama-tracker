@@ -166,8 +166,8 @@ function buildGroups(tasks: TaskDTO[]): DramaGroup[] {
 
 function taskEpisodeLabel(task: TaskDTO): string | null {
   if (!task.episode) return null;
-  const season = task.episode.season ?? task.episode.seasonNumber ?? 1;
-  const number = task.episode.episode ?? task.episode.episodeNumber;
+  const season = task.episode.season ?? 1;
+  const number = task.episode.episode;
   return typeof number === 'number' ? episodeLabel(season, number) : null;
 }
 

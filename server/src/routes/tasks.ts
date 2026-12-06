@@ -75,12 +75,15 @@ function taskDetail(task: TaskRow): WireTaskDetail {
     task: taskWithMetadata(task, taskMetadataById([task.id]).get(task.id)),
     attempts: queue.listAttempts(task.id).map(queue.attemptToDto),
     candidate: candidate ? candidateDto(candidate) : null,
+    // S6.5: the episode identity is `season`/`episode` everywhere on the wire
+    // (`GET /api/dramas/:id/episodes`, the download bodies). The task detail was
+    // the last place spelling it `seasonNumber`/`episodeNumber`.
     episode: episode
       ? {
           id: episode.id,
           dramaId: episode.drama_id,
-          seasonNumber: episode.season_number,
-          episodeNumber: episode.episode_number,
+          season: episode.season_number,
+          episode: episode.episode_number,
           title: episode.title,
         }
       : null,

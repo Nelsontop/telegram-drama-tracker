@@ -49,6 +49,7 @@ import {
   WIRE_SOURCE_KEYS,
   WIRE_SUBSCRIPTION_KEYS,
   WIRE_TASK_ATTEMPT_KEYS,
+  WIRE_TASK_DETAIL_EPISODE_KEYS,
   WIRE_TASK_DETAIL_KEYS,
   WIRE_TASK_ITEM_KEYS,
   WIRE_TASK_KEYS,
@@ -77,7 +78,9 @@ import type {
   WireSubscription,
   WireTask,
   WireTaskAttempt,
+  WireEpisode,
   WireTaskDetail,
+  WireTaskDetailEpisode,
   WireTaskListItem,
   WireTaskPage,
 } from '../../shared/wire.ts';
@@ -439,6 +442,11 @@ type _homeSummaryKeys = Assert<Equal<keyof WebHomeSummary, keyof WireHomeSummary
 type _homeSummaryAssigned = Assert<Extends<WireHomeSummary, WebHomeSummary>>;
 type _sizeBlockedKeys = Assert<Equal<keyof WebSizeBlockedResource, keyof WireSizeBlockedResource>>;
 type _taskDetailKeys = Assert<Equal<keyof WebTaskDetailDTO, keyof WireTaskDetail>>;
+type _taskDetailEpisodeKeys = Assert<
+  Equal<keyof WireTaskDetailEpisode, (typeof WIRE_TASK_DETAIL_EPISODE_KEYS)[number]>
+>;
+/** The task-detail episode is the shared episode identity plus its drama. */
+type _taskDetailEpisodeIsEpisode = Assert<Extends<WireTaskDetailEpisode, WireEpisode>>;
 /** The size-blocked producer and the wire declaration are the same shape. */
 type _sizeBlockedProducer = Assert<Extends<SizeBlockedResource, WireSizeBlockedResource>>;
 type _sizeBlockedProducerBack = Assert<Extends<WireSizeBlockedResource, SizeBlockedResource>>;
@@ -852,6 +860,63 @@ test('wire contract: QQ status/config/group/payload web types keep the wire key 
     for (const item of body.groups) {
       assert.deepEqual(sortedKeys(item), sortedKeys(group));
     }
+  } finally {
+    await app.close();
+  }
+});
+
+/**
+ * S6.5: one spelling for an episode's identity. `GET /api/tasks/:id` used to
+ * send `seasonNumber`/`episodeNumber` while `GET /api/dramas/:id/episodes` and
+ * the download bodies send `season`/`episode`; the detail now speaks the same
+ * language as everything else.
+ */
+test('wire contract: task detail episode is the shared season/episode shape', async () => {
+  const app = await createTestApp({ initialized: true });
+  try {
+    const fix = seedWireFixture();
+    assert.equal((await app.client.login('admin', 'test-password-123')).status, 200);
+
+    const detail = await app.client.get(`/api/tasks/${fix.taskId}`);
+    assert.equal(detail.status, 200, JSON.stringify(detail.body));
+    const body = detail.body as { episode: Record<string, unknown> | null };
+    assert.ok(body.episode, 'the seeded task must carry its episode');
+
+    assert.deepEqual(
+      sortedKeys(body.episode),
+      [...WIRE_TASK_DETAIL_EPISODE_KEYS].sort(),
+      'task detail episode keys drifted from WIRE_TASK_DETAIL_EPISODE_KEYS',
+    );
+    // The renamed keys are gone, the new ones carry the numbers.
+    assert.equal('seasonNumber' in body.episode, false, 'seasonNumber is not part of the wire');
+    assert.equal('episodeNumber' in body.episode, false, 'episodeNumber is not part of the wire');
+    assert.equal(body.episode.season, 1);
+    assert.equal(body.episode.episode, 1);
+    assert.equal(typeof body.episode.season, 'number');
+    assert.equal(typeof body.episode.episode, 'number');
+    assert.equal(body.episode.dramaId, fix.dramaId);
+
+    // Same identity spelling as the drama detail's `episodes[]`.
+    const dramaDetail = await app.client.get(`/api/dramas/${fix.dramaId}`);
+    assert.equal(dramaDetail.status, 200, JSON.stringify(dramaDetail.body));
+    const episodes = (dramaDetail.body as { episodes: Record<string, unknown>[] }).episodes;
+    const dramaEpisode = episodes.find((item) => item.id === body.episode?.id);
+    assert.ok(dramaEpisode, 'the same episode must be listed on the drama detail');
+    for (const key of ['id', 'season', 'episode', 'title']) {
+      assert.ok(key in dramaEpisode, `drama episode must keep ${key}`);
+      assert.ok(key in (body.episode as Record<string, unknown>), `task episode must keep ${key}`);
+    }
+    assert.equal(dramaEpisode.season, body.episode.season);
+    assert.equal(dramaEpisode.episode, body.episode.episode);
+    assert.equal('seasonNumber' in dramaEpisode, false);
+    assert.equal('episodeNumber' in dramaEpisode, false);
+
+    // Type-level: the detail's episode is the shared identity (+ dramaId), and
+    // the web alias names the same keys.
+    const wireEpisode: WireTaskDetailEpisode = body.episode as unknown as WireTaskDetailEpisode;
+    const shared: WireEpisode = wireEpisode;
+    assert.equal(shared.season, 1);
+    assert.equal(shared.episode, 1);
   } finally {
     await app.close();
   }

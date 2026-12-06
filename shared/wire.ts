@@ -467,14 +467,24 @@ export interface WireTaskPage {
   counts: Record<string, number>;
 }
 
-/** Episode projection of `GET /api/tasks/:id` (task-shaped, not catalog-shaped). */
-export interface WireTaskDetailEpisode {
+/**
+ * One episode as the read endpoints name it: `GET /api/dramas/:id/episodes`,
+ * the task detail's `episode` and the download bodies (`{season, episode}`) all
+ * use these two keys. The old task-detail spelling (`seasonNumber` /
+ * `episodeNumber`) was the last place that disagreed (S6.5).
+ */
+export interface WireEpisode {
   id: number;
-  dramaId: number;
-  seasonNumber: number;
-  episodeNumber: number;
+  season: number;
+  episode: number;
   title: string | null;
 }
+
+/**
+ * Episode projection of `GET /api/tasks/:id`: the same identity as `WireEpisode`
+ * plus the drama it belongs to (a task can be listed without the drama object).
+ */
+export type WireTaskDetailEpisode = WireEpisode & { dramaId: number };
 
 /** `GET /api/tasks/:id`. */
 export interface WireTaskDetail {
@@ -1090,6 +1100,15 @@ export const WIRE_TASK_DETAIL_KEYS = [
   'mediaFile',
 ] as const satisfies readonly (keyof WireTaskDetail)[];
 
+/** JSON keys of the task detail's `episode` projection. */
+export const WIRE_TASK_DETAIL_EPISODE_KEYS = [
+  'id',
+  'dramaId',
+  'season',
+  'episode',
+  'title',
+] as const satisfies readonly (keyof WireTaskDetailEpisode)[];
+
 /** JSON keys of `GET /api/home/summary`. */
 export const WIRE_HOME_SUMMARY_KEYS = [
   'tracking',
@@ -1157,6 +1176,10 @@ type SourceKeyGaps = Exclude<keyof WireSource, (typeof WIRE_SOURCE_KEYS)[number]
 type TaskItemKeyGaps = Exclude<keyof WireTaskListItem, (typeof WIRE_TASK_ITEM_KEYS)[number]>;
 type TaskPageKeyGaps = Exclude<keyof WireTaskPage, (typeof WIRE_TASK_PAGE_KEYS)[number]>;
 type TaskDetailKeyGaps = Exclude<keyof WireTaskDetail, (typeof WIRE_TASK_DETAIL_KEYS)[number]>;
+type TaskDetailEpisodeKeyGaps = Exclude<
+  keyof WireTaskDetailEpisode,
+  (typeof WIRE_TASK_DETAIL_EPISODE_KEYS)[number]
+>;
 type HomeSummaryKeyGaps = Exclude<keyof WireHomeSummary, (typeof WIRE_HOME_SUMMARY_KEYS)[number]>;
 type SizeBlockedKeyGaps = Exclude<
   keyof WireSizeBlockedResource,
@@ -1191,6 +1214,7 @@ const _sourceKeyGaps: SourceKeyGaps[] = [];
 const _taskItemKeyGaps: TaskItemKeyGaps[] = [];
 const _taskPageKeyGaps: TaskPageKeyGaps[] = [];
 const _taskDetailKeyGaps: TaskDetailKeyGaps[] = [];
+const _taskDetailEpisodeKeyGaps: TaskDetailEpisodeKeyGaps[] = [];
 const _homeSummaryKeyGaps: HomeSummaryKeyGaps[] = [];
 const _sizeBlockedKeyGaps: SizeBlockedKeyGaps[] = [];
 void _qqStatusKeyGaps;
@@ -1206,5 +1230,6 @@ void _sourceKeyGaps;
 void _taskItemKeyGaps;
 void _taskPageKeyGaps;
 void _taskDetailKeyGaps;
+void _taskDetailEpisodeKeyGaps;
 void _homeSummaryKeyGaps;
 void _sizeBlockedKeyGaps;
