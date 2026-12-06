@@ -2472,3 +2472,45 @@ npx tsc -p tsconfig.json --noEmit
 - 证据：`artifacts/implementation/ops-watchdog/reconcile-offline/`（`tests-32-100.log`、
   `tests-module-regression.log`、`tsc.log`、`patch.diff`）。
 - 部署后待观察：`ops_incidents#1` 不再被新 finding 刷新，连续 3 次未见 + 15 分钟窗口后自愈。
+
+#### 2026-12-06 c1 收深：三个下载入口收成 `download-intent` module
+
+来源：同日 `improve-codebase-architecture` 评审的 Top recommendation（10 条候选里的 c1）。
+
+现象：单集 / 候选 / 电影三个下载 handler 各自维护同一套阶梯（订阅与可用性校验 → 刷新一次
+来源 → `requestUnits` / `queueUnit` / `requestMovie`），并各写一份「9 值 `blocked.reason` →
+中文文案 → 状态码 → `details`」映射。`routes/dramas.ts` 的阶梯 315 行、`routes/tasks.ts` 105 行。
+
+改法：新增 `services/download-intent.ts`，interface 是
+`requestDownload(intent)` → 判别联合（`episode` / `candidate` / `movie`）+ `refusalError(failure)`。
+implementation 吞掉订阅与可用性校验、`unitState` 读需求、逐分段挑候选、刷新一次来源后重取、
+aired 边界同步、三种入队动词与原因映射表。三个 handler 收敛为 35 / 21 / 19 行，只做参数解析、
+成功 DTO 组装与 `throw refusalError(outcome)`。
+
+**行为保持**（这是本切片的硬约束，`scripts/e2e-controlled.mjs` 有 108 条含中文断言）：
+
+- 中文字面量逐条对拍 **43/43**：38 条进 module、5 条合法留在 route（`候选 ID` / `忽略体积下限` /
+  `自动刷新来源` 三个参数 label）；反向 39/39 全部在 HEAD 代码里已存在，新增措辞 0 条。
+- 与 pristine `52c94e4` 的 HTTP 对照：**19 场景 / 61 请求**，归一后 `diff` 为 0 字节，两侧
+  sha256 同为 `99cd0d1b…`。过程中修掉一处未申报差异：候选入口把 `season/episode/quality`
+  的解析点前移到路由后，「候选存在但季集号不可解析 + quality 超长」由 409+details 变成 400；
+  现在这三个字段以原值进入 module，解析时点按 HEAD 次序执行（404 → 400 → 409）。
+- 9 值 reason 的中文映射在 `server/src/routes/**` 已无副本（`grep` 8 条代表文案 0 命中）。
+
+**验证**：`npx tsc -p tsconfig.json --noEmit` exit 0；定向 15 个文件 **155 用例全绿**
+（新增 `test/130-download-intent` 26 条，直接对 module 断言，不必三次打 HTTP）；受控 e2e
+**9/9、221 断言**。M 级定向集合，未跑全量 `npm test`。证据
+`artifacts/e2e/c1-download-intent/20261206T172151-c1/`、
+`artifacts/lead-acceptance/c1-final-20261206T175043/`（含 `behaviour-diff/` 的 0 字节 diff）。
+
+**提交与重启**：`b9b8d94 refactor(download): 三个下载入口收成 download-intent module`。
+`systemctl --user restart drama-tracker.service` 后：旧 PID 2428147 收到 SIGTERM 优雅退出，
+新 PID 2563512 监听 9 个地址；`GET /api/health` 200 且 `build.commit=b9b8d94`、`uptimeSeconds`
+递增、`worker.lastTickAt` 两次采样推进（09:57:53 → 09:57:59）；重启后新增日志 4,513 字节，
+`error|exception|unhandled|TypeError` **0 条**；三个下载路由注册可达（无 `x-dsh-client` 头 403、
+带头 401，说明请求已进入鉴权链而非 404）。
+
+**已知边界**：`candidate_missing` / `rejected_candidate` 两个 `BlockedReason` 在三条入口上结构性
+不可达（`queueing` 只在 scheduled 扫描或"未钉住候选"时产生；本 module 三条 surface 恒为
+`manual`/`forced`），分支按现状保留为防御式映射；行为对拍不覆盖并发——「候选行在查找与入队
+之间被删」当前无 `await` 窗口，若将来引入 `await`，`candidate_missing` 会变成可达并需要新用例。
