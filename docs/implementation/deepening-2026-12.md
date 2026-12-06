@@ -257,3 +257,23 @@ scheduler 保留 compat re-export）、S6.3（QQ status/config/group/payload 的
 **距目标的剩余项**：仅 **S6.5**（`EpisodeDTO` 与 `WireTaskDetailEpisode` 双形状统一）——
 它会改 JSON 字段名，属对外行为变化，需要单独授权后另开切片。S3b（事件 data 其余分支快照：
 date-mode / search-seeded / catch-up-progress）记录为后续增强，不影响本轮目标。
+
+## 7. S6.5（用户授权后执行）：集数形状统一
+
+授权：用户在 2026-12-06 明确授权改 JSON 字段名。
+
+**契约**
+- `shared/wire.ts`：新增 `WireEpisode = {id, season, episode, title}`；
+  `WireTaskDetailEpisode = WireEpisode & {dramaId}`（旧 `seasonNumber/episodeNumber` 删除）。
+- `server/src/routes/tasks.ts` 的任务详情序列化改发 `season`/`episode`。
+- `web/src/types.ts` 的 `EpisodeDTO` 只保留 `season`/`episode`（删 `seasonNumber`/`episodeNumber` 可选字段），
+  其余附加字段（`airDate`/`part`/`hasMedia`/`mediaFileId`/`mediaFiles`）不变。
+- 清理 web 的兼容回退：`pages/Tasks.tsx:169`、`dto.ts:26`、`dto.ts:49`（`x ?? xNumber` 三处）。
+- `test/93-wire-contract` 增加：任务详情 episode 的 key 集 == `WIRE_TASK_DETAIL_EPISODE_KEYS`，
+  且响应中不含 `seasonNumber`/`episodeNumber`。
+
+**不动**：`WireCandidate` / `WireLibraryEpisode` 的 `seasonNumber`/`episodeNumber`（不同形状）；
+错误 details 里的 `seasonNumber/episodeNumber`；`api-contract.md` 的其它条目。
+
+**行为变化**：`GET /api/tasks/:id` 的 `episode` 字段改名——仓库内唯一消费者是 web（已同步），
+e2e 不读该字段。属用户已授权的对外契约变更。
