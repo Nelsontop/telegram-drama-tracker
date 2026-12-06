@@ -28,6 +28,9 @@
 - **usableMediaSql**：`units` 导出的可用性谓词片段（过渡态）。字面规则只在 `units` 里出现一次，但调用方仍在拼 SQL —— 后续切片应把它换成行级查询函数。
 - **final-reply**：QQ 指令「最终回复恰好一次」状态机的唯一 owner（ADR-0002）。
 - **active-message**：QQ 主动消息的配额、冷却与 `msg_seq` 分配，位于 transport seam 之上；告警只消费 `deferred`，不丢队列（ADR-0005）。
+- **download-intent**：`requestDownload(intent)` 是「操作员点一次下载」的唯一入口。三个 surface（`episode` / `candidate` / `movie`）
+  共用一个判别联合出口；`blocked[].reason` 的 9 个值 → 中文文案 → 状态码 → details 的映射表只在这里。
+  调用方（路由）只做参数解析、成功 DTO 组装与 `throw refusalError(failure)`；新增第四个下载入口时不得再抄一份阶梯。
 
 ## 反例（避免的说法）
 

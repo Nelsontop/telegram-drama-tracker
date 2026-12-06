@@ -4,21 +4,13 @@ import path from 'node:path';
 import { all, get, run, transaction } from '../db/index.ts';
 import { recordEvent } from '../events.ts';
 import { errors } from '../lib/errors.ts';
-import { bodyObject, idParam, optionalInt, optionalString } from '../lib/validate.ts';
-import {
-  candidateEpisodeNumbers,
-  findCandidate,
-  findDrama,
-  findEpisode,
-} from '../services/download.ts';
-import { queueUnit } from '../services/queueing.ts';
+import { bodyObject, idParam } from '../lib/validate.ts';
+import { findCandidate, findEpisode } from '../services/download.ts';
+import { requestDownload, refusalError } from '../services/download-intent.ts';
 import * as queue from '../services/task-queue.ts';
 import type { TaskRow } from '../services/task-queue.ts';
 import { getSettings } from '../services/settings.ts';
-import { formatBytes } from '../services/matcher.ts';
-import { sizeFloorBytesForSubscription } from '../services/size-blocked.ts';
 import { candidateDto } from '../services/catalog.ts';
-import { subscriptionForQueue } from '../services/subscriptions.ts';
 import { mediaFileDto, type MediaFileRow } from './library.ts';
 import type {
   WireTaskDetail,
@@ -110,83 +102,24 @@ export function register(app: FastifyInstance): void {
    */
   app.post('/api/candidates/:id/download', async (request, reply) => {
     const candidateId = idParam((request.params as { id?: string }).id);
+    // `bodyObject` (not `optionalBody`) keeps the historical 400 for a non-object
+    // body. The three fields stay raw on purpose: their parse point is
+    // `services/download-intent.ts`, because "which refusal wins" is this
+    // endpoint's contract (missing candidate 404 and unparseable 季集号 409 both
+    // outrank an invalid `season`/`episode`/`quality`).
     const body = bodyObject(request.body ?? {});
-    const candidate = findCandidate(candidateId);
-    if (!candidate) throw errors.notFound('候选资源不存在');
-    // Body `season`/`episode` are an explicit identity override for this click:
-    // the planned episode wins over the candidate's parsed number (historic
-    // behaviour of this endpoint — validated by `candidateEpisodeNumbers`).
-    const seasonParam = optionalInt(body, 'season', { min: 1, max: 99 });
-    const episodeParam = optionalInt(body, 'episode', { min: 1, max: 9999 });
-    const numbers = candidateEpisodeNumbers(candidate, {
-      season: seasonParam,
-      episode: episodeParam,
+    const outcome = await requestDownload({
+      surface: 'candidate',
+      candidateId,
+      season: body.season,
+      episode: body.episode,
+      quality: body.quality,
     });
-    if (!numbers) {
-      throw errors.conflict('候选资源缺少可用的季集号，请先确认候选', {
-        seasonNumber: candidate.season_number,
-        episodeNumber: candidate.episode_number,
-      });
-    }
-    const drama = findDrama(candidate.drama_id);
-    if (!drama) throw errors.notFound('候选资源关联的剧集不存在');
-    // A candidate always belongs to its own subscription (FK); the floor and the
-    // idempotency key are that subscription's, never the global default. The row
-    // comes from its owner (`services/subscriptions.ts`) as a projection, so the
-    // route never sees the column list.
-    const subscription = subscriptionForQueue(candidate.subscription_id);
-    if (!subscription) throw errors.notFound('候选资源关联的订阅不存在');
-
-    const entry = queueUnit(
-      subscription,
-      drama,
-      {
-        season: numbers.season,
-        episode: numbers.episode,
-        segment: candidate.segment_index ?? 1,
-        candidateId: candidate.id,
-      },
-      {
-        mode: 'manual',
-        candidateId: candidate.id,
-        quality: optionalString(body, 'quality', { max: 32 }),
-        // Only an explicit body field is an override; otherwise the candidate
-        // must match the unit it is requested for.
-        ...(seasonParam === undefined && episodeParam === undefined
-          ? {}
-          : { episodeOverride: { season: numbers.season, episode: numbers.episode } }),
-      },
-    );
-
-    if (entry.task !== null && (entry.status === 'created' || entry.status === 'duplicate')) {
-      void reply.code(entry.status === 'duplicate' ? 200 : 201);
-      return entry.status === 'duplicate'
-        ? { task: entry.task, duplicate: true }
-        : { task: entry.task };
-    }
-
-    // Blocked: each reason keeps the message/details this endpoint always sent.
-    if (entry.reason === 'candidate_excluded') {
-      throw errors.conflict('候选资源已被排除，不能下载', { verdict: candidate.verdict });
-    }
-    if (entry.reason === 'candidate_needs_confirmation') {
-      throw errors.conflict('候选资源需要人工确认季集映射后才能下载', {
-        verdict: candidate.verdict,
-        reviewState: candidate.review_state,
-      });
-    }
-    if (entry.reason === 'size_floor') {
-      const minSizeBytes = sizeFloorBytesForSubscription(subscription.id);
-      const sizeBytes = Number(candidate.size_bytes ?? 0);
-      throw errors.conflict(
-        `文件仅 ${formatBytes(sizeBytes)}，小于最小下载限制 ${formatBytes(minSizeBytes)}，已跳过`,
-        { sizeBytes: candidate.size_bytes, minSizeBytes },
-      );
-    }
-    if (entry.reason === 'already_archived') {
-      throw errors.conflict('该集已入库，无需重复下载');
-    }
-    throw errors.conflict('候选资源暂时无法下载');
+    if (!outcome.ok) throw refusalError(outcome);
+    void reply.code(outcome.created ? 201 : 200);
+    return outcome.duplicate
+      ? { task: outcome.task, duplicate: true }
+      : { task: outcome.task };
   });
 
   app.get('/api/tasks', async (request): Promise<WireTaskPage> => {

@@ -29,37 +29,19 @@ import {
   type SeasonSummary,
   type SubscriptionInput,
 } from '../services/catalog.ts';
-import { QUALITY_INPUT_HINT, formatBytes, normalizeQuality, type Quality } from '../services/matcher.ts';
-import { minDownloadSizeBytes } from '../services/settings.ts';
-import { findCandidate, findDrama, type CandidateRow } from '../services/download.ts';
+import { QUALITY_INPUT_HINT, normalizeQuality, type Quality } from '../services/matcher.ts';
 import {
   findSubscriptionByDrama,
   refreshCrossSourceCandidates,
   scanSubscriptionNow,
-  startMovieDownload,
   type ManualScanResult,
 } from '../services/scheduler.ts';
+import { deriveAiredBoundary, resolveDramaVarietyFormat } from '../services/coverage.ts';
 import {
-  pickBestCandidate,
-  requestMovie,
-  requestUnits,
-  type QueueUnit,
-} from '../services/queueing.ts';
-import { isUnitCovered, unitState } from '../services/units.ts';
-import { normalizeSegmentIndex } from '../services/archive.ts';
-import {
-  deriveAiredBoundary,
-  resolveDramaVarietyFormat,
-  syncAiredCompletion,
-} from '../services/coverage.ts';
-import {
-  findSizeBlockedResource,
-  isSizeBlockedCandidate,
   listSizeBlockedResources,
-  pickSizeBlockedMovieCandidate,
   sizeFloorBytesForSubscription,
-  type SizeBlockedResource,
 } from '../services/size-blocked.ts';
+import { requestDownload, refusalError } from '../services/download-intent.ts';
 import { all, get, run } from '../db/index.ts';
 import { nowIso } from '../lib/util.ts';
 import {
@@ -281,28 +263,6 @@ function telegramScanError(error: unknown): AppError {
     return errors.conflict(message);
   }
   return errors.serviceUnavailable(`手动扫描失败：${message}`);
-}
-
-/**
- * Additive 409 payload for "blocked only by the size floor": the UI uses it to
- * offer the explicit force download instead of a dead end.
- */
-function sizeFloorDetails(
-  resource: SizeBlockedResource,
-  overrides: { season?: number; episode?: number } = {},
-): Record<string, unknown> {
-  return {
-    reason: 'size_floor',
-    candidateId: resource.candidateId,
-    season: resource.season ?? overrides.season ?? null,
-    episode: resource.episode ?? overrides.episode ?? null,
-    airDate: resource.airDate,
-    part: resource.part,
-    sizeBytes: resource.sizeBytes,
-    minSizeBytes: resource.minSizeBytes,
-    quality: resource.quality,
-    messageLink: resource.messageLink,
-  };
 }
 
 function parseDramaInput(body: Record<string, unknown>): DramaInput {
@@ -715,92 +675,20 @@ export function register(app: FastifyInstance): void {
   app.post('/api/dramas/:id/movie/download', async (request, reply) => {
     const dramaId = pathId(request.params);
     const body = optionalBody(request.body);
-    const candidateId = optionalInt(body, 'candidateId', { min: 1, label: '候选 ID' }) ?? null;
-    const ignoreSizeFloor = optionalBool(body, 'ignoreSizeFloor', '忽略体积下限') ?? false;
-
-    if (ignoreSizeFloor) {
-      const drama = findDrama(dramaId);
-      if (!drama) throw errors.badRequest('剧集不存在');
-      if (drama.media_type !== 'movie') {
-        throw errors.badRequest('该剧不是电影类型（mediaType=movie），请使用剧集下载接口');
-      }
-      const subscription = findSubscriptionByDrama(dramaId);
-      if (!subscription) {
-        throw errors.conflict('请先保存该剧的订阅规则（来源与匹配规则）');
-      }
-      // Argument validation only: which resource the operator wants to force is
-      // the caller's stated intent. Availability, liveness, idempotency key and
-      // task creation are `requestMovie(mode:'forced')`.
-      const candidate =
-        candidateId !== null
-          ? findCandidate(candidateId)
-          : pickSizeBlockedMovieCandidate(subscription.id);
-      if (!candidate) {
-        throw errors.conflict('未找到被体积下限挡住的小体积电影资源');
-      }
-      if (candidate.drama_id !== dramaId || candidate.subscription_id !== subscription.id) {
-        throw errors.conflict('该候选不属于这部电影的订阅');
-      }
-      if (!isSizeBlockedCandidate(candidate, subscription.id)) {
-        throw errors.conflict('该候选不是被体积下限挡住的小体积资源，无法强制下载');
-      }
-
-      const outcome = requestMovie(subscription, drama, {
-        mode: 'forced',
-        candidateId: candidate.id,
-      });
-      const entry = outcome.units[0];
-      if (entry === undefined) {
-        throw errors.conflict('未找到被体积下限挡住的小体积电影资源');
-      }
-      if (entry.reason === 'already_archived') {
-        throw errors.conflict('该电影已入库，无需重复下载');
-      }
-      if (entry.reason === 'live_task') {
-        throw errors.conflict('该电影已有进行中的下载任务');
-      }
-      if (entry.task === null) {
-        throw errors.conflict('未找到被体积下限挡住的小体积电影资源');
-      }
-      const duplicate = entry.status === 'duplicate';
-      void reply.code(duplicate ? 200 : 201);
-      return {
-        taskId: entry.task.id,
-        message: duplicate ? '该电影已有下载任务' : '已创建电影下载任务，开始下载',
-        created: !duplicate,
-        targetPath: entry.task.targetPath,
-        task: entry.task,
-      };
-    }
-
-    const result = startMovieDownload(dramaId, { automated: false });
-    if (!result.ok) {
-      if (result.code === 'not_movie') throw errors.badRequest(result.message);
-      if (result.code === 'no_candidate') {
-        const subscription = findSubscriptionByDrama(dramaId);
-        const blocked = subscription
-          ? findSizeBlockedResource({
-              dramaId,
-              subscriptionId: subscription.id,
-              airedBoundary: 0,
-            })
-          : null;
-        if (blocked) {
-          throw errors.conflict(
-            `文件仅 ${formatBytes(blocked.sizeBytes)}，小于最小下载限制 ${formatBytes(blocked.minSizeBytes)}；可强制下载该小体积资源`,
-            sizeFloorDetails(blocked),
-          );
-        }
-      }
-      throw errors.conflict(result.message);
-    }
-    void reply.code(result.created ? 201 : 200);
+    const outcome = await requestDownload({
+      surface: 'movie',
+      dramaId,
+      candidateId: optionalInt(body, 'candidateId', { min: 1, label: '候选 ID' }) ?? null,
+      ignoreSizeFloor: optionalBool(body, 'ignoreSizeFloor', '忽略体积下限') ?? false,
+    });
+    if (!outcome.ok) throw refusalError(outcome);
+    void reply.code(outcome.created ? 201 : 200);
     return {
-      taskId: result.taskId,
-      message: result.message,
-      created: result.created,
-      targetPath: result.targetPath,
-      task: result.task,
+      taskId: outcome.task.id,
+      message: outcome.message,
+      created: outcome.created,
+      targetPath: outcome.targetPath,
+      task: outcome.task,
     };
   });
 
@@ -817,166 +705,31 @@ export function register(app: FastifyInstance): void {
       const season = idParam(params.season);
       const episode = idParam(params.episode);
       const body = optionalBody(request.body);
-      const candidateId = optionalInt(body, 'candidateId', { min: 1, label: '候选 ID' }) ?? null;
-      const allowScan = optionalBool(body, 'scan', '自动刷新来源') ?? true;
-      const ignoreSizeFloor = optionalBool(body, 'ignoreSizeFloor', '忽略体积下限') ?? false;
-
-      const drama = findDrama(dramaId);
-      if (!drama) throw errors.notFound('剧集不存在');
-      const subscription = findSubscriptionByDrama(dramaId);
-      if (!subscription) {
-        throw errors.conflict('请先保存该剧的订阅规则（来源与匹配规则）后再手动下载');
-      }
-      // "Already archived" means the whole 期 is complete: a partial split-期
-      // (seg1 only) must still allow the remaining segments to be downloaded.
-      if (isUnitCovered({ dramaId, season, episode })) {
-        throw errors.conflict('该集已入库，无需重复下载');
-      }
-
-      // Request-parameter validation for an explicitly chosen candidate stays
-      // here (it is argument validation, not queueing policy). Everything about
-      // "may this unit become a task" is `requestUnits()`.
-      let explicitCandidate: CandidateRow | null = null;
-      if (candidateId !== null) {
-        explicitCandidate = findCandidate(candidateId);
-        if (!explicitCandidate) throw errors.notFound('候选资源不存在');
-        if (explicitCandidate.subscription_id !== subscription.id) {
-          throw errors.conflict('该候选不属于这部剧的订阅');
-        }
-        if (
-          explicitCandidate.episode_number !== null &&
-          explicitCandidate.episode_number !== episode
-        ) {
-          throw errors.conflict('候选的集号与请求不一致');
-        }
-        if (ignoreSizeFloor) {
-          if (!isSizeBlockedCandidate(explicitCandidate, subscription.id)) {
-            throw errors.conflict('该候选不是被体积下限挡住的小体积资源，无法强制下载');
-          }
-        } else if (
-          explicitCandidate.verdict !== 'matched' &&
-          explicitCandidate.review_state !== 'confirmed'
-        ) {
-          throw errors.conflict('该候选处于待核对状态，请先在详情页确认后再下载');
-        }
-      }
-
-      const pinned = explicitCandidate;
-      const unitsFor = (missing: readonly number[]): QueueUnit[] =>
-        pinned
-          ? [
-              {
-                season,
-                episode,
-                segment: normalizeSegmentIndex(pinned.segment_index),
-                candidateId: pinned.id,
-              },
-            ]
-          : (missing.length > 0 ? missing : [1]).map((segment) => ({ season, episode, segment }));
-
-      let demand = unitState({ subscriptionId: subscription.id, dramaId, season, episode });
-      let units = unitsFor(demand.missing);
-      // Refresh the source once when nothing downloadable is observed yet, then
-      // replay the same demand (the scan may just have persisted the candidates
-      // and the auto-completed boundary).
-      const hasPick = units.some(
-        (unit) =>
-          pickBestCandidate(subscription.id, {
-            season,
-            episode,
-            segment: unit.segment ?? 1,
-          }) !== null,
-      );
-      let scanResult: ManualScanResult | null = null;
-      let scanError: string | null = null;
-      if (!hasPick && allowScan && pinned === null) {
-        try {
-          scanResult = await scanSubscriptionNow(subscription.id, { queueMissing: false });
-        } catch (error) {
-          scanError = (error as Error).message;
-        }
-        demand = unitState({ subscriptionId: subscription.id, dramaId, season, episode });
-        units = unitsFor(demand.missing);
-      }
-
-      // task-21 v2: the boundary is synced *after* the optional source refresh so
-      // an episode the scan just observed is not judged against a stale value.
-      // `syncAiredCompletion()` is a write path; read-only endpoints use the
-      // derived boundary instead.
-      const aired = syncAiredCompletion(dramaId);
-      const airedBoundary = aired.boundary.boundary;
-      const outcome = requestUnits(subscription, drama, units, {
-        mode: ignoreSizeFloor ? 'forced' : 'manual',
-        airedBoundary,
+      const outcome = await requestDownload({
+        surface: 'episode',
+        dramaId,
+        season,
+        episode,
+        candidateId: optionalInt(body, 'candidateId', { min: 1, label: '候选 ID' }) ?? null,
+        allowScan: optionalBool(body, 'scan', '自动刷新来源') ?? true,
+        ignoreSizeFloor: optionalBool(body, 'ignoreSizeFloor', '忽略体积下限') ?? false,
       });
-      const withTask = outcome.units.filter((unit) => unit.task !== null);
-      const first = withTask[0];
-      if (first === undefined) {
-        const reasons = new Set(outcome.blocked.map((blocked) => blocked.reason));
-        if (reasons.has('size_floor')) {
-          // Only a size-floor skip is actionable; tell the client which resource
-          // could be force-downloaded instead of a generic "no candidate". This
-          // outranks the aired guard so an observed-only `0` boundary (all
-          // resources below the floor) still yields size_floor.
-          const blocked = findSizeBlockedResource({
-            dramaId,
-            subscriptionId: subscription.id,
-            airedBoundary,
-            boundarySource: aired.boundary.source,
-            season,
-            episode,
-          });
-          if (blocked) {
-            throw errors.conflict(
-              `文件仅 ${formatBytes(blocked.sizeBytes)}，小于最小下载限制 ${formatBytes(blocked.minSizeBytes)}；可强制下载该小体积资源`,
-              sizeFloorDetails(blocked, { season, episode }),
-            );
-          }
-          if (pinned !== null && typeof pinned.size_bytes === 'number' && pinned.size_bytes > 0) {
-            const minBytes = minDownloadSizeBytes();
-            throw errors.conflict(
-              `文件仅 ${formatBytes(pinned.size_bytes)}，小于最小下载限制 ${formatBytes(minBytes)}，已跳过`,
-              { sizeBytes: pinned.size_bytes, minSizeBytes: minBytes },
-            );
-          }
-        }
-        if (reasons.has('not_aired')) {
-          throw errors.conflict(
-            `第 ${episode} 集尚未在来源中出现（可能尚未播出），已跳过（已播边界=${airedBoundary}）；未找到第 ${episode} 集可下载候选`,
-          );
-        }
-        if (reasons.has('rejected_candidate')) {
-          throw errors.conflict('该候选处于待核对状态，请先在详情页确认后再下载');
-        }
-        if (reasons.has('already_archived')) {
-          throw errors.conflict('该集已入库，无需重复下载');
-        }
-        throw errors.conflict(
-          scanError
-            ? `未找到第 ${episode} 集可下载候选，且刷新来源失败：${scanError}`
-            : `未找到第 ${episode} 集可下载候选：请确认频道中存在该集，或稍后重试`,
-        );
-      }
-
-      const firstCandidate = first.candidate;
-      if (firstCandidate === null || first.task === null) {
-        throw errors.conflict(`未找到第 ${episode} 集可下载候选：请确认频道中存在该集，或稍后重试`);
-      }
-      reply.code(outcome.created > 0 ? 201 : 200);
+      if (!outcome.ok) throw refusalError(outcome);
+      reply.code(outcome.created ? 201 : 200);
       return {
-        task: first.task,
-        duplicate: first.status === 'duplicate',
+        task: outcome.task,
+        duplicate: outcome.duplicate,
         candidate: {
-          id: firstCandidate.id,
-          messageKey: firstCandidate.message_key,
-          messageLink: firstCandidate.message_link,
-          quality: firstCandidate.quality,
+          id: outcome.candidate.id,
+          messageKey: outcome.candidate.message_key,
+          messageLink: outcome.candidate.message_link,
+          quality: outcome.candidate.quality,
           season,
           episode,
         },
-        scan: scanResult,
+        scan: outcome.scan,
         // Additive: every task created for this unit (one per missing segment).
-        tasks: withTask.map((unit) => unit.task),
+        tasks: outcome.tasks,
       };
     },
   );
