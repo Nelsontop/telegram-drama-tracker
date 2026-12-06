@@ -34,6 +34,7 @@ import {
   type CoverageDTO,
 } from './coverage.ts';
 import { cursorState, resetForSourceChange } from './scan-plan.ts';
+import { primarySubscriptionOf, progressOf, refreshProgress } from './drama-progress.ts';
 import type {
   CandidateRow,
   DramaRow,
@@ -47,7 +48,6 @@ import {
   type SubscriptionRow,
 } from './subscriptions.ts';
 import { mediaMetaOf, type MediaMeta } from './resolution.ts';
-import { unitKey } from './units.ts';
 import type {
   WireCandidate,
   WireDrama,
@@ -254,21 +254,6 @@ function uniqueStrings(values: readonly string[] | null | undefined): string[] {
   return result;
 }
 
-function uniqueEpisodes(values: readonly EpisodeRef[] | null | undefined): EpisodeRef[] {
-  const seen = new Set<string>();
-  const result: EpisodeRef[] = [];
-  for (const raw of values ?? []) {
-    const season = Math.trunc(Number(raw?.season));
-    const episode = Math.trunc(Number(raw?.episode));
-    if (!Number.isFinite(season) || !Number.isFinite(episode)) continue;
-    const key = unitKey(season, episode);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    result.push({ season, episode });
-  }
-  return result.sort((left, right) => left.season - right.season || left.episode - right.episode);
-}
-
 /** Aliases of one drama, in stored order. */
 export function dramaAliases(dramaId: number): string[] {
   return all<{ alias: string }>(
@@ -409,25 +394,6 @@ export function subscriptionMissing(subscriptionId: number): EpisodeRef[] {
       WHERE subscription_id = ? ORDER BY season ASC, episode ASC`,
     subscriptionId,
   ).map((row) => ({ season: Number(row.season), episode: Number(row.episode) }));
-}
-
-/** Replaces the subscription's missing rows. */
-export function replaceSubscriptionMissing(
-  subscriptionId: number,
-  missing: readonly EpisodeRef[],
-): void {
-  const values = uniqueEpisodes(missing);
-  atomically(() => {
-    run('DELETE FROM subscription_missing WHERE subscription_id = ?', subscriptionId);
-    for (const item of values) {
-      run(
-        'INSERT INTO subscription_missing (subscription_id, season, episode) VALUES (?, ?, ?)',
-        subscriptionId,
-        item.season,
-        item.episode,
-      );
-    }
-  });
 }
 
 /**
@@ -635,52 +601,6 @@ export interface DramaListFilter {
   q?: string | null;
 }
 
-/**
- * Total for the card progress bar: the configured episode count, or 1 for a
- * single-resource movie without one. NULL means "unknown" (no denominator).
- */
-function resolveProgressTotal(row: DramaRow): number | null {
-  if (typeof row.total_episodes === 'number' && row.total_episodes > 0) return row.total_episodes;
-  if (row.media_type === 'movie') return 1;
-  return null;
-}
-
-/** One aggregate query for every drama — avoids N+1 on the library grid. */
-function archiveProgressByDrama(): Map<number, { have: number; latest: string | null }> {
-  const rows = all<{ drama_id: number; have: number; latest: string | null }>(
-    `SELECT drama_id, COUNT(DISTINCT episode_id) AS have, MAX(archived_at) AS latest
-     FROM media_files
-     GROUP BY drama_id`,
-  );
-  const byDrama = new Map<number, { have: number; latest: string | null }>();
-  for (const row of rows) {
-    byDrama.set(Number(row.drama_id), { have: Number(row.have), latest: row.latest ?? null });
-  }
-  return byDrama;
-}
-
-/**
- * Missing episodes of every drama with at least one enabled subscription.
- * Same accounting as `/api/home/summary` `missingTotal`: the number of
- * `subscription_missing` rows (fallbacks never carry coverage gaps).
- */
-function missingByDrama(): Map<number, number> {
-  // Filtering by kind keeps the totals primary-only even if a legacy fallback
-  // row still holds JSON values.
-  const rows = all<{ drama_id: number; n: number }>(
-    `SELECT s.drama_id AS drama_id, COUNT(m.episode) AS n
-       FROM subscriptions s
-       JOIN subscription_missing m ON m.subscription_id = s.id
-      WHERE s.enabled = 1 AND s.kind = 'primary'
-      GROUP BY s.drama_id`,
-  );
-  const byDrama = new Map<number, number>();
-  for (const row of rows) {
-    byDrama.set(Number(row.drama_id), Number(row.n));
-  }
-  return byDrama;
-}
-
 export function listDramas(filter: DramaListFilter = {}): DramaDTO[] {
   const clauses: string[] = [];
   const params: (string | number | null)[] = [];
@@ -701,21 +621,23 @@ export function listDramas(filter: DramaListFilter = {}): DramaDTO[] {
     `SELECT * FROM dramas${where} ORDER BY updated_at DESC, id DESC`,
     ...params,
   );
-  const archived = archiveProgressByDrama();
-  const missing = missingByDrama();
+  // One batched progress read for the whole grid (`drama-progress.ts` owns both the
+  // media aggregate and the persisted gap projection). The library card keeps
+  // its historical reading: `availability: 'all'` counts every media row,
+  // including the ones reconciliation flagged `missing`.
+  const progress = progressOf(
+    rows.map((row) => row.id),
+    { availability: 'all' },
+  );
   const aliases = dramaAliasesByDrama(rows.map((row) => row.id));
   return rows.map((row) => {
-    const aggregate = archived.get(row.id);
-    return toDramaDto(
-      row,
-      aliases.get(row.id) ?? [],
-      {
-        have: aggregate?.have ?? 0,
-        total: resolveProgressTotal(row),
-        latestArchivedAt: aggregate?.latest ?? null,
-        missing: missing.get(row.id) ?? 0,
-      },
-    );
+    const entry = progress.get(row.id);
+    return toDramaDto(row, aliases.get(row.id) ?? [], {
+      have: entry?.have ?? 0,
+      total: entry?.total ?? null,
+      latestArchivedAt: entry?.latest ?? null,
+      missing: entry?.missing ?? 0,
+    });
   });
 }
 
@@ -959,10 +881,7 @@ export async function deleteDrama(
 /* -------------------------------------------------------- subscriptions */
 
 function getSubscriptionRowByDrama(dramaId: number): SubscriptionRow | undefined {
-  return get<SubscriptionRow>(
-    "SELECT * FROM subscriptions WHERE drama_id = ? AND kind = 'primary' ORDER BY id ASC LIMIT 1",
-    dramaId,
-  );
+  return primarySubscriptionOf(dramaId) ?? undefined;
 }
 
 function getSubscriptionRow(id: number): SubscriptionRow | undefined {
@@ -1627,9 +1546,11 @@ export function recomputeCoverage(dramaId: number, season?: number | null): Cove
   const drama = getDramaRow(dramaId);
   if (!drama) throw errors.notFound('剧集不存在');
   // The sync above persisted the decision; `coverageFor` now derives the same
-  // boundary from the stored row (one assembly path for every caller).
+  // boundary from the stored row (one assembly path for every caller). The
+  // projection write is `drama-progress.refreshProgress`'s, so the recompute and the
+  // scan/archive paths cannot drift.
   const coverage = coverageFor(dramaId, season);
-  replaceSubscriptionMissing(subscription.id, coverage.missingEpisodes);
+  refreshProgress(subscription.id, { season });
   const hint = buildCoverageHint(drama, coverage);
   recordEvent({
     category: 'catalog',

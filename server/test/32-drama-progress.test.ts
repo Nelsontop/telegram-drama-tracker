@@ -17,9 +17,28 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { seedSubscription, createTestApp, type TestApp } from '../src/testing/harness.ts';
 import { run } from '../src/db/index.ts';
-import { replaceSubscriptionMissing } from '../src/services/catalog.ts';
 import { nowIso } from '../src/lib/util.ts';
 import { createDrama, listDramas, type DramaDTO } from '../src/services/catalog.ts';
+/**
+ * Seed the persisted gap projection directly. The production write entry is
+ * `progress.refreshProgress()` (recompute + write); a test that only needs rows
+ * to exist writes them here instead of calling a production path out of context.
+ */
+function seedMissingProjection(
+  subscriptionId: number,
+  refs: readonly { season: number; episode: number }[],
+): void {
+  run('DELETE FROM subscription_missing WHERE subscription_id = ?', subscriptionId);
+  for (const ref of refs) {
+    run(
+      'INSERT INTO subscription_missing (subscription_id, season, episode) VALUES (?, ?, ?)',
+      subscriptionId,
+      ref.season,
+      ref.episode,
+    );
+  }
+}
+
 
 /* ------------------------------------------------------------------ */
 /* fixtures                                                           */
@@ -103,7 +122,7 @@ function insertSubscription(
     at: now,
   });
   // `subscription_missing` is authoritative.
-  replaceSubscriptionMissing(subscriptionId, missing ?? []);
+  seedMissingProjection(subscriptionId, missing ?? []);
   return subscriptionId;
 }
 

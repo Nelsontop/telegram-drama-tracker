@@ -44,7 +44,8 @@ import {
   type AiredBoundarySource,
   type CoverageDTO,
 } from './coverage.ts';
-import { dramaAliases, replaceSubscriptionMissing } from './catalog.ts';
+import { dramaAliases } from './catalog.ts';
+import { refreshProgress } from './drama-progress.ts';
 import { isUsable } from './candidates.ts';
 import { findDrama, findSource, type DramaRow, type SourceRow } from './download.ts';
 import {
@@ -1641,7 +1642,7 @@ function renderMovieScanEvent(
  * of that order (`at()`), so the value above stays authoritative instead of
  * becoming a comment. Every write goes through the owner module
  * (`scan-plan.recordScan`, `subscriptions.recordScanResult`,
- * `queueing.requestUnits/requestMovie`, `catalog.replaceSubscriptionMissing`,
+ * `queueing.requestUnits/requestMovie`, `drama-progress.refreshProgress`,
  * `coverage.syncAiredCompletion`).
  *
  * The two scheduler callbacks are a *writer* input (`effects`): facts and
@@ -1729,7 +1730,10 @@ export function applyScanDecisions(input: ScanWriteInput): ScanApplied {
       nextRunAt: decisions.nextRunAt,
     });
     at('missing-replace');
-    replaceSubscriptionMissing(subscription.id, []);
+    // A movie carries no episode gaps: `refreshProgress` derives that from
+    // coverage (the movie branch returns `missingEpisodes: []`), so the write
+    // entry stays the only place that knows the projection.
+    refreshProgress(subscription.id);
     at('source-state');
     persistSourceScanState(source.id, now);
     applied.matchedCandidates = countMatchedCandidates(subscription.id);
@@ -1813,10 +1817,11 @@ export function applyScanDecisions(input: ScanWriteInput): ScanApplied {
   });
 
   at('missing-replace');
-  replaceSubscriptionMissing(
-    subscription.id,
-    decisions.missingReplace === 'empty' ? [] : requireCoverage(applied).missing,
-  );
+  // The gap projection has one writer (`drama-progress.refreshProgress`): it recomputes
+  // coverage and writes, and a non-primary (fallback) subscription persists an
+  // empty list — the same reading `decisions.missingReplace` encodes for callers
+  // that assert the *decision* (test/123) instead of the write.
+  refreshProgress(subscription.id);
 
   at('source-state');
   persistSourceScanState(source.id, now);

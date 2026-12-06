@@ -26,7 +26,6 @@ import {
   listCandidates,
   listDramas,
   recomputeCoverage,
-  replaceSubscriptionMissing,
   revisionKeywords,
   saveSubscription,
   subscriptionFallbackEpisodes,
@@ -34,6 +33,26 @@ import {
   subscriptionMissing,
   updateDrama,
 } from '../src/services/catalog.ts';
+/**
+ * Seed the persisted gap projection directly. The production write entry is
+ * `progress.refreshProgress()` (recompute + write); a test that only needs rows
+ * to exist writes them here instead of calling a production path out of context.
+ */
+function seedMissingProjection(
+  subscriptionId: number,
+  refs: readonly { season: number; episode: number }[],
+): void {
+  run('DELETE FROM subscription_missing WHERE subscription_id = ?', subscriptionId);
+  for (const ref of refs) {
+    run(
+      'INSERT INTO subscription_missing (subscription_id, season, episode) VALUES (?, ?, ?)',
+      subscriptionId,
+      ref.season,
+      ref.episode,
+    );
+  }
+}
+
 import { fallbackTargets } from '../src/services/subscriptions.ts';
 import { applyManualMetadata, metadataAuditRecord } from '../src/services/metadata/index.ts';
 import {
@@ -240,7 +259,7 @@ test('phase2: recomputeCoverage 写入 subscription_missing 且列表/首页统�
     assert.equal((summary.body as { missingTotal: number }).missingTotal, 5);
 
     // Clearing the coverage replaces the rows (no stale episodes).
-    replaceSubscriptionMissing(subscription.id, []);
+    seedMissingProjection(subscription.id, []);
     assert.deepEqual(subscriptionMissing(subscription.id), []);
     assert.equal(
       (

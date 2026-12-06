@@ -5,8 +5,25 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { createAdmin, createSession } from '../src/auth/store.ts';
 import { getDb } from '../src/db/index.ts';
+/**
+ * Seed the persisted gap projection directly. The production write entry is
+ * `progress.refreshProgress()` (recompute + write); a test that only needs rows
+ * to exist writes them here instead of calling a production path out of context.
+ */
+function seedMissingProjection(
+  subscriptionId: number,
+  refs: readonly { season: number; episode: number }[],
+): void {
+  const db = getDb();
+  db.prepare('DELETE FROM subscription_missing WHERE subscription_id = ?').run(subscriptionId);
+  const insert = db.prepare(
+    'INSERT INTO subscription_missing (subscription_id, season, episode) VALUES (?, ?, ?)',
+  );
+  for (const ref of refs) insert.run(subscriptionId, ref.season, ref.episode);
+}
+
 import { nowIso } from '../src/lib/util.ts';
-import { replaceSubscriptionMissing, subscriptionMissing } from '../src/services/catalog.ts';
+import { subscriptionMissing } from '../src/services/catalog.ts';
 import type { IncidentInput } from '../src/services/incident.ts';
 import {
   activeLeaseRenewTimersForTests,
@@ -334,7 +351,7 @@ test('VS04: 归档成功后立即刷新 subscription_missing（网页缺集与 Q
       .run(new Date(Date.now() + 3600_000).toISOString(), scene.subscriptionId);
     // Stale coverage written by an earlier scan: episode 1 is still listed as
     // missing even though this test is about to archive it.
-    replaceSubscriptionMissing(scene.subscriptionId, [{ season: 1, episode: 1 }]);
+    seedMissingProjection(scene.subscriptionId, [{ season: 1, episode: 1 }]);
     const before = await scene.api.get('/api/dramas');
     const beforeDrama = (before.body.dramas as any[]).find((drama) => drama.id === scene.dramaId);
     assert.equal(beforeDrama?.progress?.missing, 1, 'precondition: stale missing rows are visible');

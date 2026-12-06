@@ -7,8 +7,8 @@ import { all, get, run } from '../db/index.ts';
 import { recordEvent } from '../events.ts';
 import { nowIso, newId, sha256File, safeUnlink } from '../lib/util.ts';
 import { archiveExtensionFor, probeMediaFile, resolvePathUnder } from '../lib/media.ts';
-import { coverageFor, syncAiredCompletion } from './coverage.ts';
-import { replaceSubscriptionMissing } from './catalog.ts';
+import { syncAiredCompletion } from './coverage.ts';
+import { primarySubscriptionOf, refreshProgress } from './drama-progress.ts';
 import { getSettings, probeStorage } from './settings.ts';
 import { normalizeSegmentIndex } from './units.ts';
 import {
@@ -498,25 +498,21 @@ async function cleanupStaging(stagedPath: string): Promise<void> {
  * "缺集" view could still list an episode that had just been archived while the
  * QQ completion card said "已追平/已全部完成".
  *
- * `coverageFor` derives the boundary and the downloadable set itself (S6): no
- * events, no scheduler cycles, no status writes — unlike catalog's
- * `recomputeCoverage`. Primary subscription only; a drama without one (manual
- * library entries) has nothing to refresh. Best-effort: a coverage failure must
- * never turn a successful archive into an error.
+ * `drama-progress.refreshProgress` recomputes coverage (`coverageFor` derives the
+ * boundary and the downloadable set itself, S6): no events, no scheduler cycles,
+ * no status writes — unlike catalog's `recomputeCoverage`. Primary subscription
+ * only; a drama without one (manual library entries) has nothing to refresh.
+ * Best-effort: a coverage failure must never turn a successful archive into an
+ * error.
  *
  * Multi-season limitation: coverage is primary-season based, so only the primary
  * season's missing list is persisted.
  */
 function refreshPrimarySubscriptionMissing(dramaId: number): void {
   try {
-    const subscription = get<{ id: number }>(
-      `SELECT id FROM subscriptions
-        WHERE drama_id = ? AND kind = 'primary' ORDER BY id ASC LIMIT 1`,
-      dramaId,
-    );
+    const subscription = primarySubscriptionOf(dramaId);
     if (!subscription) return;
-    const coverage = coverageFor(dramaId);
-    replaceSubscriptionMissing(subscription.id, coverage.missingEpisodes);
+    refreshProgress(subscription.id);
   } catch {
     /* coverage refresh is best-effort; archive success must not depend on it */
   }

@@ -345,7 +345,7 @@ function body(name: string): string {
 const WRITE_OWNERS = [
   'recordScan(',
   'recordScanResult(',
-  'replaceSubscriptionMissing(',
+  'refreshProgress(',
   'requestUnits(',
   'requestMovie(',
   'ingestCandidateMessages(',

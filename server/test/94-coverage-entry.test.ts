@@ -615,7 +615,9 @@ test('电影：有可用媒体即完结；只有 missing 行不算（ADR-0006/00
 /* ------------------------------------------------------------------ */
 
 test('调用点不再拼装 CoverageInput：catalog/scheduler/archive/scan-run 只调 coverageFor', () => {
-  const modules = ['catalog.ts', 'scheduler.ts', 'archive.ts', 'scan-run.ts'];
+  // `drama-progress.ts` (c7) is the projection owner: it reads coverage through
+  // `coverageFor` and must not assemble a `CoverageInput` either.
+  const modules = ['catalog.ts', 'scheduler.ts', 'archive.ts', 'scan-run.ts', 'drama-progress.ts'];
   for (const module of modules) {
     const source = readFileSync(new URL(`../src/services/${module}`, import.meta.url), 'utf8');
     assert.equal(
@@ -632,8 +634,17 @@ test('调用点不再拼装 CoverageInput：catalog/scheduler/archive/scan-run �
       );
     }
   }
-  for (const module of ['catalog.ts', 'archive.ts', 'scan-run.ts']) {
+  for (const module of ['catalog.ts', 'scan-run.ts', 'drama-progress.ts']) {
     const source = readFileSync(new URL(`../src/services/${module}`, import.meta.url), 'utf8');
     assert.ok(source.includes('coverageFor('), `${module} 应通过 coverageFor 取覆盖`);
   }
+  // `archive` no longer reads coverage itself: after an archive it refreshes the
+  // persisted gap projection through its only write entry (c7).
+  const archive = readFileSync(new URL('../src/services/archive.ts', import.meta.url), 'utf8');
+  assert.equal(
+    archive.includes('coverageFor('),
+    false,
+    'archive 不得自己取覆盖；缺集投影由 drama-progress.refreshProgress 刷新',
+  );
+  assert.ok(archive.includes('refreshProgress('), 'archive 应通过缺集投影的唯一写入口刷新');
 });

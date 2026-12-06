@@ -29,7 +29,6 @@ import {
   getSubscriptionForDrama,
   listDramas,
   replaceSubscriptionKeywords,
-  replaceSubscriptionMissing,
   saveSubscription,
   subscriptionFallbackEpisodes,
   subscriptionKeywords,
@@ -47,6 +46,23 @@ import { REBUILD_HARD_CAP } from '../src/services/task-queue.ts';
 import { updateSettings } from '../src/services/settings.ts';
 import { fallbackTargets } from '../src/services/subscriptions.ts';
 import { liveOwner } from '../src/services/units.ts';
+/**
+ * Seed the persisted gap projection directly. The production write entry is
+ * `progress.refreshProgress()` (recompute + write); a test that only needs rows
+ * to exist writes them here instead of calling a production path out of context.
+ */
+function seedMissingProjection(
+  subscriptionId: number,
+  refs: readonly { season: number; episode: number }[],
+): void {
+  const db = getDb();
+  db.prepare('DELETE FROM subscription_missing WHERE subscription_id = ?').run(subscriptionId);
+  const insert = db.prepare(
+    'INSERT INTO subscription_missing (subscription_id, season, episode) VALUES (?, ?, ?)',
+  );
+  for (const ref of refs) insert.run(subscriptionId, ref.season, ref.episode);
+}
+
 import {
   createTestApp,
   makeMp4,
@@ -166,7 +182,7 @@ async function createScene(messages: Record<string, MessageSpec[]>): Promise<Sce
         at: now,
       });
       replaceSubscriptionKeywords(subscriptionId, 'include', subOptions.include ?? []);
-      replaceSubscriptionMissing(subscriptionId, subOptions.missing ?? []);
+      seedMissingProjection(subscriptionId, subOptions.missing ?? []);
       fallbackTargets(subscriptionId, subOptions.fallback ?? []);
       return subscriptionId;
     },

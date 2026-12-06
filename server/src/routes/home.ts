@@ -1,10 +1,11 @@
 import type { FastifyInstance } from 'fastify';
-import { get } from '../db/index.ts';
+import { all, get } from '../db/index.ts';
 import { getAdapter } from '../runtime.ts';
 import { bodyObject, optionalString } from '../lib/validate.ts';
 import { errors } from '../lib/errors.ts';
 import { getSettings, probeStorage, type StorageDiagnosis } from '../services/settings.ts';
 import { ACTIVE_TASK_STATES, ATTENTION_TASK_STATES } from '../services/task-queue.ts';
+import { progressOf } from '../services/drama-progress.ts';
 import type { WireHomeSummary } from '../../../shared/wire.ts';
 
 /**
@@ -42,15 +43,12 @@ export function register(app: FastifyInstance): void {
       telegramState = 'error';
     }
 
-    // Fallback subscriptions (migration 015) never contribute: coverage is the
-    // primary subscription's view (avoids double-counting the same episode).
-    // `subscription_missing` is the only coverage-gap store (migration 017
-    // dropped the legacy JSON column).
-    const missingTotal = count(
-      `SELECT COUNT(*) AS n FROM subscription_missing m
-         JOIN subscriptions s ON s.id = m.subscription_id
-        WHERE s.enabled = 1 AND s.kind = 'primary'`,
-    );
+    // Fallback subscriptions (migration 015) and disabled rules never contribute:
+    // `drama-progress.ts` owns that reading (`kind = 'primary' AND enabled = 1`) and the
+    // persisted gap projection it counts.
+    const progress = progressOf(all<{ id: number }>('SELECT id FROM dramas').map((row) => row.id));
+    let missingTotal = 0;
+    for (const entry of progress.values()) missingTotal += entry.missing;
 
     return {
       tracking: count('SELECT COUNT(*) AS n FROM dramas'),

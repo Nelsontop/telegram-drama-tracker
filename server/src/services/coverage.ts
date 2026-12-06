@@ -50,6 +50,7 @@ import {
   unitKey,
   usableMediaSql,
 } from './units.ts';
+import { primarySubscriptionOf } from './drama-progress.ts';
 import type { WireCoverage } from '../../../shared/wire.ts';
 
 export interface CoverageEpisodeRef {
@@ -883,12 +884,8 @@ export function computeCoverage(input: CoverageInput): WireCoverage {
 export function coverageFor(dramaId: number, season?: number | null): CoverageDTO {
   const drama = getDramaState(dramaId);
   const mediaType = resolveDramaMediaType(dramaId);
-  const subscription = get<{ start_episode: number | null }>(
-    `SELECT start_episode FROM subscriptions
-      WHERE drama_id = ? AND kind = 'primary'
-      ORDER BY id ASC LIMIT 1`,
-    dramaId,
-  );
+  // The primary subscription (oldest row) has one owner: `drama-progress.ts`.
+  const subscription = primarySubscriptionOf(dramaId);
   const boundary = deriveBoundary(dramaId, drama, mediaType);
   return computeCoverage({
     dramaId,
