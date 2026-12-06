@@ -1,6 +1,6 @@
-import { Fragment, useEffect, useMemo, useState } from 'react';
+import { Fragment, useMemo, useState } from 'react';
 import type { AppEventDTO } from '../types.ts';
-import { api, openEventStream } from '../api.ts';
+import { api } from '../api.ts';
 import {
   formatCount,
   formatDateTime,
@@ -9,7 +9,7 @@ import {
   truncate,
 } from '../format.ts';
 import { eventCategoryLabel, severityMeta, telegramStateMeta } from '../labels.ts';
-import { useAsyncData } from '../hooks.ts';
+import { useEventStream, useLiveData } from '../hooks.ts';
 import { Link } from '../router.tsx';
 import {
   AsyncSection,
@@ -93,52 +93,15 @@ function eventRefLink(event: AppEventDTO): { to: string; label: string } | null 
 }
 
 export function HomePage() {
-  const summary = useAsyncData(() => api.getHomeSummary(), []);
-  const events = useAsyncData(() => api.getRecentEvents(8), []);
+  // 一条 SSE 服务两块统计：事件合并成一次重读，重读时保留旧值（不闪骨架）。
+  const stream = useEventStream({ debounceMs: 500, reconnectMs: 30_000 });
+  const summary = useLiveData({ load: () => api.getHomeSummary(), stream });
+  const events = useLiveData({ load: () => api.getRecentEvents(8), stream });
   const data = summary.data;
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   const [attentionFilter, setAttentionFilter] = useState<AttentionFilter>('all');
 
   const groups = useMemo(() => groupHomeEvents(events.data ?? []), [events.data]);
-
-  useEffect(() => {
-    let debounce: number | null = null;
-    let reconnect: number | null = null;
-    let close: (() => void) | null = null;
-    let disposed = false;
-
-    const connect = () => {
-      close = openEventStream({
-        onEvent: () => {
-          if (debounce !== null) window.clearTimeout(debounce);
-          debounce = window.setTimeout(() => {
-            debounce = null;
-            if (disposed) return;
-            summary.reload();
-            events.reload();
-          }, 500);
-        },
-        onError: () => {
-          close?.();
-          close = null;
-          if (disposed || reconnect !== null) return;
-          reconnect = window.setTimeout(() => {
-            reconnect = null;
-            if (!disposed) connect();
-          }, 30_000);
-        },
-      });
-    };
-
-    connect();
-
-    return () => {
-      disposed = true;
-      if (debounce !== null) window.clearTimeout(debounce);
-      if (reconnect !== null) window.clearTimeout(reconnect);
-      close?.();
-    };
-  }, [summary.reload, events.reload]);
 
   const toggleGroup = (key: string) => {
     setExpanded((current) => {

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { api, dramaPosterSrc, openEventStream, toApiError, type ApiError } from '../api.ts';
+import { api, dramaPosterSrc, toApiError } from '../api.ts';
 import {
   basename,
   episodeLabel,
@@ -21,7 +21,7 @@ import {
   isTaskRetryable,
   type TaskState,
 } from '../taskStatus.ts';
-import { useAsyncData, useFlash } from '../hooks.ts';
+import { useAsyncData, useFlash, useLiveData } from '../hooks.ts';
 import { useEnumSearchParam, useSearchParam } from '../router.tsx';
 import type { TaskAttemptDTO, TaskDTO, TaskSourceDTO } from '../types.ts';
 import {
@@ -45,7 +45,16 @@ import {
 import { Icon } from '../components/Icons.tsx';
 
 type TaskFilter = 'all' | 'active' | 'waiting' | 'error' | 'manual' | 'completed';
-type LiveMode = 'connecting' | 'sse' | 'polling';
+
+/** 一页任务的全部读结果：实时重读与「加载更多」都改这一份。 */
+interface TaskPageState {
+  tasks: TaskDTO[];
+  total: number;
+  counts: Record<string, number>;
+}
+
+const EMPTY_TASKS: TaskDTO[] = [];
+const EMPTY_COUNTS: Record<string, number> = {};
 
 /** One page holds 100 tasks; refreshing after SSE keeps every loaded page. */
 const PAGE_SIZE = 100;
@@ -220,13 +229,7 @@ function taskSizeLabel(...sizes: Array<number | null | undefined>): string {
 }
 
 export function TasksPage() {
-  const [tasks, setTasks] = useState<TaskDTO[]>([]);
-  const [total, setTotal] = useState(0);
-  const [serverCounts, setServerCounts] = useState<Record<string, number>>({});
-  const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [error, setError] = useState<ApiError | null>(null);
-  const [live, setLive] = useState<LiveMode>('connecting');
   const [filter, setFilter] = useEnumSearchParam<TaskFilter>(
     'state',
     ['all', 'active', 'waiting', 'error', 'manual', 'completed'],
@@ -240,53 +243,53 @@ export function TasksPage() {
   const { flash, showFlash } = useFlash();
   const loadedRef = useRef(0);
 
-  useEffect(() => {
-    loadedRef.current = tasks.length;
-  }, [tasks]);
-
-  /** Re-read the first N rows, where N keeps every already loaded page. */
-  const load = useCallback(async (silent: boolean) => {
-    const limit = Math.min(Math.max(PAGE_SIZE, loadedRef.current), MAX_TASKS);
-    try {
+  /**
+   * 列表的实时生命周期：SSE 优先、断流回退 3s 轮询、事件合并 500ms、
+   * 重读保留旧值（后台刷新不再闪骨架）。
+   */
+  const list = useLiveData<TaskPageState>({
+    load: async () => {
+      const limit = Math.min(Math.max(PAGE_SIZE, loadedRef.current), MAX_TASKS);
       const page = await api.listTasksPage({ limit, offset: 0 });
-      setTasks(page.tasks);
-      setTotal(page.total);
-      setServerCounts(page.counts);
-      setError(null);
-    } catch (reason) {
-      setError(toApiError(reason));
-    } finally {
-      if (!silent) setLoading(false);
-    }
-  }, []);
+      loadedRef.current = page.tasks.length;
+      return { tasks: page.tasks, total: page.total, counts: page.counts };
+    },
+    plan: { debounceMs: 500, pollMs: 3000, reconnectMs: 30_000 },
+  });
+  const tasks = list.data?.tasks ?? EMPTY_TASKS;
+  const total = list.data?.total ?? 0;
+  const serverCounts = list.data?.counts ?? EMPTY_COUNTS;
+  const loading = list.loading;
+  const error = list.error;
+  const live = list.mode;
+  const { setData: setPageState, setError: setListError } = list;
 
   /** Manual refresh starts over from one page. */
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(() => {
     loadedRef.current = PAGE_SIZE;
-    await load(false);
-  }, [load]);
+    list.reload();
+  }, [list.reload]);
 
   const loadMore = useCallback(async () => {
     setLoadingMore(true);
     try {
       const page = await api.listTasksPage({ limit: PAGE_SIZE, offset: loadedRef.current });
-      setTasks((previous) => {
-        const seen = new Set(previous.map((task) => task.id));
-        return [...previous, ...page.tasks.filter((task) => !seen.has(task.id))];
+      setPageState((previous) => {
+        const seen = new Set((previous?.tasks ?? EMPTY_TASKS).map((task) => task.id));
+        const merged = [
+          ...(previous?.tasks ?? EMPTY_TASKS),
+          ...page.tasks.filter((task) => !seen.has(task.id)),
+        ];
+        loadedRef.current = merged.length;
+        return { tasks: merged, total: page.total, counts: page.counts };
       });
-      setTotal(page.total);
-      setServerCounts(page.counts);
-      setError(null);
+      setListError(null);
     } catch (reason) {
-      setError(toApiError(reason));
+      setListError(toApiError(reason));
     } finally {
       setLoadingMore(false);
     }
-  }, []);
-
-  useEffect(() => {
-    void load(false);
-  }, [load]);
+  }, [setPageState, setListError]);
 
   // Posters are optional; failures simply fall back to the gradient tile.
   const dramas = useAsyncData(() => api.listDramas(), []);
@@ -298,72 +301,6 @@ export function TasksPage() {
     }
     return map;
   }, [dramas.data]);
-
-  // Live updates: SSE first, automatic 3s task polling when the stream drops (§9).
-  useEffect(() => {
-    let disposed = false;
-    let closeStream: (() => void) | null = null;
-    let pollTimer: number | null = null;
-    let reconnectTimer: number | null = null;
-    let debounceTimer: number | null = null;
-
-    const scheduleReload = () => {
-      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
-      debounceTimer = window.setTimeout(() => {
-        debounceTimer = null;
-        void load(true);
-      }, 500);
-    };
-
-    const stopPolling = () => {
-      if (pollTimer !== null) {
-        window.clearInterval(pollTimer);
-        pollTimer = null;
-      }
-      if (reconnectTimer !== null) {
-        window.clearInterval(reconnectTimer);
-        reconnectTimer = null;
-      }
-    };
-
-    const startPolling = () => {
-      if (disposed || pollTimer !== null) return;
-      setLive('polling');
-      pollTimer = window.setInterval(() => {
-        void load(true);
-      }, 3000);
-      reconnectTimer = window.setInterval(() => {
-        if (!disposed) connect();
-      }, 30_000);
-    };
-
-    const connect = () => {
-      if (disposed) return;
-      closeStream?.();
-      closeStream = openEventStream({
-        onOpen: () => {
-          if (disposed) return;
-          setLive('sse');
-          stopPolling();
-        },
-        onEvent: () => scheduleReload(),
-        onError: () => {
-          closeStream?.();
-          closeStream = null;
-          startPolling();
-        },
-      });
-    };
-
-    connect();
-
-    return () => {
-      disposed = true;
-      closeStream?.();
-      stopPolling();
-      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
-    };
-  }, [load]);
 
   // Tab counters come from the server (whole filtered set), not from the rows
   // currently loaded — otherwise a tab would undercount before "load more".
@@ -444,7 +381,7 @@ export function TasksPage() {
             ? `任务 #${task.id} 已重新排队`
             : `任务 #${task.id} 已删除`,
       );
-      await load(true);
+      list.reload();
     } catch (reason) {
       const apiError = toApiError(reason);
       // 409 = the task is still queued/running and has to be cancelled first.
