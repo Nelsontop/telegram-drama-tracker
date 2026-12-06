@@ -286,3 +286,25 @@ tsc 0；定向 63/63；build:web 三次数一致且产物里 `seasonNumber` 出�
 现在改为 `type AssertNoGaps<G extends never> = G` + 24 条 `type _x = AssertNoGaps<XKeyGaps>`，
 未登记字段会在 `shared/wire.ts` 自身报 TS2344（两次负控制：加字段 / 删 key 列表项）。
 取舍：tsconfig 无 `noUnusedLocals` 时干净；若开启该选项，改写成 `void (0 as unknown as AssertNoGaps<X>)`。
+
+## 8. 未使用符号清理（2026-12-06，用户授权）
+
+目标：`tsconfig.json` 开启 `noUnusedLocals` + `noUnusedParameters`。存量 119 条（61 TS6133 +
+57 TS6196 + 1 TS6192）按三片清零：
+
+- **A** `shared/wire.ts` + `server/test/93-wire-contract.test.ts`：56 条类型级断言别名改为
+  `void (0 as unknown as AssertNoGaps<X>);` 表达式语句——断言仍被 tsc 检查、运行时 no-op、
+  不再触发未使用告警；断言数守恒（24/30），负控制证明约束力未减。
+- **B** `server/src/**`：24 条真死代码删除（含 `playwright` 从不读取的私有 `config` 字段、
+  `dev/agent` 的 `RoundInput`、`metadata/index` 的只写 `providerHit` 等）；6 处属于签名/回调的
+  未用参数改 `_` 前缀，签名与调用点零改动。
+- **C** 其余 `server/test/**` + `web/src`：39 条删除（未用 import、未调用测试助手、只写局部、
+  回调参数 `_t`/`_target`）；未删任何 `test(...)` 用例。
+- **D** `tsconfig.json` 落开关，`include` 不变、无 exclude、无压制注释。
+
+**验收**：`npx tsc -p tsconfig.json --noEmit`（不传 flags）0 输出；两条负控制（未用局部 / 未用参数）
+均 TS6133；全量 1547/1550（3 条预存在）；`build:web` 产物逐字节零变化；e2e 9/9。
+证据 `artifacts/lead-acceptance/20261206T1124-unused/`。
+
+**取舍与已知边界**：`_` 前缀参数永久免检；`noUnusedLocals` 不覆盖未使用的 **export**（导出的死函数
+仍不会被发现）；`void (0 as unknown as …)` 会在 wire/test93 留下运行时 no-op 语句。
