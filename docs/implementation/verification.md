@@ -2677,3 +2677,90 @@ HEAD / 被驳回的全局 nowrap / 最终版）。
 **证据**：`artifacts/lead-acceptance/watchdog-adapter-evidence-20261207-0106/`
 （`phase1.md` 只读复核、`phase2.md` 验收报告、`red-head-tree.log`、`green-main-tree.log`、
 `regression-115-breaker.log`、`tsc.log`、`deploy-before/after.txt`、`final-whitelist.diff`）。
+
+## 2026-12-07 集格最小列宽 46→64px（日期标签单行）
+
+**现象**：`/dramas/:id` 日期型集格把 `10-29上` 折成 `10-` / `29上` 两行，格子在视觉上被压成两层。
+
+**根因**：`.episode-grid` 是 `repeat(auto-fill, minmax(46px, 1fr))`，`.episode-cell` 用 UA 默认的
+`1px 6px` padding → 内容盒约 34.8px，而 `10-29上` 的墨迹宽 46.25px，必然折行。
+
+**修复**（`web/src/styles.css`）：最小列宽改 64px（内容盒 54px、余量 7.75px），padding 显式 `1px 4px`；
+**刻意不加全局 `white-space: nowrap`** —— 字体更宽时优雅折行，而不是把字挤出药丸
+（`.media-detail` 那段只改注释措辞，声明未动）。
+
+**验证**（四档视口 2242×736 / 1600×900 / 1280×900 / 390×844）：
+
+| 项 | 结果 |
+| --- | --- |
+| `/dramas/11` 13 格 · `/dramas/12` 24 格 | 每格 `lines` 全为 **1** |
+| ink 溢出 | **0** 格 |
+| 相邻 ink 间隙 | **23.89–36.75px** |
+| `/inventory?drama=11` | 逐格 `rect` / `inkRect` 偏差 **0px** |
+| 产物比对 | 764 条 CSS 规则中仅 **2** 条变化；12 个 JS chunk 在资源 hash 归一后**逐字节相同** |
+
+**构建事实**：CSS 注释被 esbuild 剥离、不进产物——改注释后重建的 `index-*.css` sha256 与字节完全不变；
+只有 `/*! */` 这类 legal comment 才会移动 hash。
+
+**已知边界**：390px 下日期格每行 6 → 4 格（13 格变 4 行）；24 集在 1280 下变 13+11 两行；
+字体面只覆盖本机 Chromium，跨平台宽度差异未验证。
+
+**提交**：`3101fad fix(web): 集格最小列宽 46→64px，日期标签单行显示`。
+
+**证据**：`artifacts/e2e/media-chips/20261207T011956/grid-width/`。
+
+## 2026-12-07 媒体库按「期」聚合日期型综艺
+
+**现象**：日期型综艺把一期拆成上/下两行存 `episodes`，媒体库按行计数——《后会友期》（drama 11）
+13 行 15 文件显示成「13 集」，实际只有 7 期；期格还是 9 位合成键（上一片刚修掉键名，这一片修掉单位）。
+
+**修复**：
+
+- `shared/wire.ts`：`WireLibraryEpisode` 增 `airDate` / `part`（`episodes` 表既有列，迁移 025），
+  两个查询与 DTO 同步（`server/src/routes/library.ts` select `e.air_date` / `e.part`）。
+- 新增 DOM-free `web/src/library-periods.ts`：`groupLibraryPeriods()` 按 `airDate` 合并上/下，
+  `display` 复用 `dateCellDisplay()`（不另写日期截断），`airDate` 做**日历合法性**校验，
+  非法值降级为单行期（不抛错，也不把 9 位机器键放回 UI）。
+- `web/src/pages/Inventory.tsx` 改成期驱动：期格、「N 期」计数、文件区合并该期所有行并按 `part`
+  标 `上` / `下`；URL 的 `episode` 参数仍写该期首个集号的数字（旧书签不失效，非法值回落第一期）。
+- `docs/implementation/api-contract.md` §5 的 `GET /api/library` DTO 同步。
+
+**修正记录**：上/下标记最初用「该期还剩几行 > 1」门控，`?q=下` 这类筛选让 `10-29` 只剩「下」一段时
+标记会消失、看起来像整期（信息丢失）。改为只看 `part`（`part === 1 || 2`），并用 `q=上` / `q=下`
+各 6 期「单段仍带标记」锁住。
+
+**验证**（独立验收 **29/29**）：
+
+| 项 | 结果 |
+| --- | --- |
+| `airDate` / `part` 与 DB 副本逐行对账 | 13 bucket，`mismatches=[]` |
+| 期格 | 7 个，`10-22, 10-29, 11-05, 11-12, 11-19, 11-26, 12-03`；`title` / `aria-label` 为 `2026-10-22 … 2026-12-03` |
+| ink | 溢出 **0**、相邻最小 ink 间隙 **28px** |
+| 拆期 `10-29` | 两行 `["上","下"]` |
+| 整期 `10-22` | 三行、上/下标记 **0** |
+| 旧书签 | `?episode=202610292` 落 `10-29`；`9999` 回落 `10-22` |
+| 筛选 `q=上` / `q=下` | 各 6 期，单段仍带标记 |
+| 普通剧 | `/inventory?drama=12` 仍 24 格 / `24 集 · 24 文件` / 容器名「集数」 |
+| `/dramas/11` | 13 格单行、无回归 |
+| 测试 | `tsc` + 8 个文件 **75 pass**（`134` 7/7、`93` 14/14、`04` 13/13、`127` 10/10、`31` 14/14、`00/01/11` 17/17）；`93-wire-contract.test.ts` 未改 |
+| 产物 | 独立重建 **54/54 sha256 全等** |
+
+**方法论**（与前一条并读）：
+
+- **盒几何不足以判文字拥挤**：`getBoundingClientRect()` 与 `scrollWidth` 都测不到墨迹，要量 ink
+  （`Range.selectNodeContents()` + `getClientRects()` 并集）。
+- **行数也是判据**：A 片 before 的 ink 溢出恰为 0，缺陷表现为「折行」，只量溢出会漏掉。
+- **筛选后的分段标记不能靠「行数 > 1」推断**：过滤会改变行数，语义要挂在 `part` 上。
+
+**已知边界**：
+
+- 筛选 + 期聚合目前只有本切片 harness 覆盖，仓库没有入库的浏览器 harness（要固化需另开基建切片）。
+- 非法 `airDate` / `part` 仅单测 `134` 覆盖，浏览器侧无真实脏数据。
+- 混排剧（同日既有日期行又有集号行）统一显示「期」。
+- 筛选后期格文案仍是不带上下标的 `10-29`，上下信息由文件行承载。
+- 已归档 7 期与元数据 `totalEpisodes=12` 是两个独立口径，本片不改覆盖统计。
+
+**提交**：`c5d2295 feat(web): 媒体库按「期」聚合日期型综艺`。
+
+**证据**：`artifacts/e2e/media-chips/20261207T020038/periods-verify/`、
+`artifacts/e2e/media-chips/20261207T021420/periods-recheck/`。
