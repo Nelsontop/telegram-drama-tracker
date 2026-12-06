@@ -2514,3 +2514,44 @@ aired 边界同步、三种入队动词与原因映射表。三个 handler 收�
 不可达（`queueing` 只在 scheduled 扫描或"未钉住候选"时产生；本 module 三条 surface 恒为
 `manual`/`forced`），分支按现状保留为防御式映射；行为对拍不覆盖并发——「候选行在查找与入队
 之间被删」当前无 `await` 窗口，若将来引入 `await`，`candidate_missing` 会变成可达并需要新用例。
+
+#### 2026-12-06 波次 A（c3 / c4 / c5 / c7）：四片一次落地
+
+来源：同日架构评审的 c3（平台失败做成值）、c4（adapter 失败语义出口）、c5（响应解码）、c7（进度投影 owner）。
+
+| 片 | 提交 | 关键证据 |
+| --- | --- | --- |
+| c3 QQ 失败值 | `08322f7` | 表内码 0 差异、表外码 `errorCode` 恢复同值；`isActiveBackoffCode`/`qqErrorCodeFromMessage`/`isActiveBackoffResult` 归零；定向 227 条 + 43 8/8；一处刻意变化：transport 完全不分类时不再从异常文本猜码 |
+| c4 adapter 失败语义 | `973eafd` | `playwright.ts` 2663 → 2466 行 + 新增 `playwright/failure.ts` 519 行；pristine 采 349 行码表 replay **逐字符 0 差异**；鉴权 token 的分叉保留成数据 `uses:['driver']`（收敛会把 409 reauth 带进 `/api/telegram/status`） |
+| c5 响应解码 | `089feee` | `api.ts` 1496 → 830 行 + `decode.ts`（52 shape）+ `urls.ts`；81 个方法签名逐个未变；49 端点 × 59 payload = **2842 组对照 0 不一致**；新增 `test/131` 25 条 decode 用例；`shared/defaults` 唯一消费者随之移到 decode（`test/93` 换地址不放宽） |
+| c7 进度 owner | `a22f461` | 新增 `drama-progress.ts`；三处写点收成一个 `refreshProgress`；固定 fixture 下列表/详情/首页/重算四条读路径 + 写后缓存行 **diff 0 字节**；`test/95` 9 条含真归档路径用例 |
+
+**波次 A 证据**：tsc 0；并集定向 750 条（748 pass / 2 条 `test/10` Chromium 环境预存在）；
+`build:web` 两次整目录同指纹；e2e 9/9、221 断言；28 个非 public 路径全部归属四片。
+`systemctl --user restart drama-tracker.service` 后 `build.commit=a22f461`、worker 心跳推进、
+日志 0 error、`/` 与 `/api/health` 均 200。
+
+**已知边界**：c7 的 `availability:'all'` 是过渡态（列表卡片历史口径），接线决策见 ADR-0010；
+`refreshProgress` 每次多一次 `coverageFor`（实测 14 条语句）；`coverage ↔ drama-progress`
+的 ESM 环只在"无求值期调用"下安全（两侧都只有函数声明与常量）。
+
+#### 2026-12-06 波次 B（c2 / c6 / c8 / c9 / c10）：五片一次落地
+
+| 片 | 提交 | 关键证据 |
+| --- | --- | --- |
+| c2 指令生命周期 | `9701a7b` | 新增 `qq/command-lifecycle.ts`；54 个写点归零（`updateCommand` 在 module 外 0 处、`state:` 字面量 0 处）；写入值 21 == 词表 22 − legacy `awaiting_source_choice`（双向 deepEqual 未放宽）；`workflow.ts` 1636 → 1409 行；定向 240/240 |
+| c6 实时读生命周期 | `fed0d51` | 新增 DOM-free `web/src/live.ts`（转移表）+ `useLiveData`；三页实时 effect 收敛（Home 38 行 → 3 行、Tasks 91 → 31、DevTasks 113 → 39）；`test/132` 17 条；收益：收到事件不再闪骨架，DevTasks 日志轮询有退避 |
+| c8 集格视图模型 | `ade5c82` | 新增 `web/src/drama-grid.ts`；`DramaDetail.tsx` 1738 → 1520 行、`useMemo` 6 → 3；5 份 fixture / 21 格新旧逐字段 **0 差异**（含 `archived+upcoming` 双类与锁条件）；`test/133` 17 条；ADR-0007 **未接线**（见 ADR-0010） |
+| c9 页面 runtime | `aed1c5a` | 新增 `page-runtime.ts`，适配器 `addInitScript` 预置；`web-state.ts` 3150 → 2818 行、导出函数 21 → 2、`isObj` 14→0、`fail` 13→1、`mediaMetaOfDocument` 8→0、`__dramaAdapterMessages` 11→1；20 个入口归入 4 个能力组；`test/120` 20 → 23 条 |
+| c10 任务回收 | `43b80ac` | `discardTask` + `stagingDirOf`；`DELETE FROM download_tasks` 3 处 → 1、`task-${` 5 处 → 1、路由删除 handler 37 → 14 行；6 类删除输入 + 整剧级联 **diff 0 字节**；`test/105` 含回滚窗口契约用例 |
+
+**波次 B 最终门**：tsc 0；**全量 1674 用例 / 1671 pass / 3 fail**（三条均在 pristine `a22f461`
+复现：`test/10` ×2 Chromium、`test/69` ×1 陈旧断言）；`build:web` 两次整目录指纹
+`0921dd01…` 完全一致；e2e 9/9、221 断言；交叉冒烟 80/80；32 个非 public 路径全部归属五片，
+禁改区（`db/**`、`package.json`、`tsconfig.json`、`shared/**`）零改动。
+`systemctl --user restart` 后 `build.commit=43b80ac`、worker 心跳 `13:13:20Z`、日志 0 error。
+
+**已知边界**：c6 的页面渲染层仍无浏览器级断言（只有转移表用例 + `vite build`）；c9 的
+`addInitScript` 真实注入路径未验证（本机 Chromium 起不来），`attachmentName` 多属性取最后一个
+是已文档化的有意收敛；c10 的暂存删除在调用方事务内，回滚会带回行但不带回目录（镜像于旧实现
+的崩溃窗口，已钉成契约）。

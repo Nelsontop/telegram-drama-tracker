@@ -31,6 +31,24 @@
 - **download-intent**：`requestDownload(intent)` 是「操作员点一次下载」的唯一入口。三个 surface（`episode` / `candidate` / `movie`）
   共用一个判别联合出口；`blocked[].reason` 的 9 个值 → 中文文案 → 状态码 → details 的映射表只在这里。
   调用方（路由）只做参数解析、成功 DTO 组装与 `throw refusalError(failure)`；新增第四个下载入口时不得再抄一份阶梯。
+- **command-lifecycle**：QQ 指令生命周期的唯一 owner。`beginCommand` / `answer(target, outcome)` / `commandState`；
+  `outcome` 是判别联合（received / processing / awaiting / terminal / unchanged），转移表与终止集在 module 内。
+  `updateCommand` 的 11 字段 patch 已不存在，`state` 不再以裸字符串穿过 seam。
+- **QqFailure**：QQ 平台失败的**值**（`kind` / `code?` / `actionable?` / `retryActiveAfterMs?`）。
+  唯一构造点是 `official.classifiedSendFailure`，`QQ_PLATFORM_ERRORS` 是唯一码表；调用方 switch 它，
+  不从 `errorCode` 字符串里反解析。表外平台码只带 `code`（没有 kind 之外的语义）。
+- **classifyFailure**：adapter 失败语义的唯一出口（`adapters/playwright/failure.ts`）。`(error, {phase, surface}) → AdapterError`；
+  page code ↔ adapter code 映射、flood/auth/channel/network token 表、超时按阶段归码都在它内部。
+- **page-runtime**：Playwright 页面侧的 runtime 预置（`installPageRuntime()`，挂在 `window.__dramaPageRuntime`）。
+  20 个页面入口只声明要用哪个能力组（auth / history / media / peer），prelude 与页面内状态不再各写一份。
+- **decode / shape 表**：`web/src/decode.ts` 的 `readObject` / `readList` / `readPage` 是 wire 载荷的唯一解码入口；
+  键猜测与变体容忍在 shape 表里，`api.ts` 只剩端点表。
+- **live**：web 的「读的实时生命周期」——`nextLiveAction` 转移表决定何时重读、旧响应怎么办、失败怎么退避、
+  重读要不要保留旧值；重读类转移一律不清数据（不闪骨架）。
+- **drama-grid**：`dramaGrid(input) → Grid` 是「一集显示成什么」的唯一判定点（6 种状态 + 日期/集号两种命名法 +
+  是否拥有）；页面只渲染 `Grid`。ADR-0007 的可用性口径尚未接线，见 ADR-0010。
+- **drama-progress**：`progressOf` / `refreshProgress` / `primarySubscriptionOf` 拥有「这部剧到哪儿了」。
+  读入口批量、写入口唯一；口径用 `availability: 'usable' | 'all'` 显式表达（列表卡片走 `all`，默认 `usable`）。
 
 ## 反例（避免的说法）
 
