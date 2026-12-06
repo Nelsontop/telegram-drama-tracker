@@ -35,11 +35,52 @@ export interface QqTransportStatus {
   appIdMasked: string | null;
 }
 
+/** What kind of platform problem a failed send ran into. */
+export type QqFailureKind =
+  | 'auth'
+  | 'network'
+  | 'rate_limit'
+  | 'permission'
+  | 'passive_expired'
+  | 'content'
+  | 'bot_offline'
+  | 'unknown';
+
+/**
+ * One classified platform failure: the value this seam carries so no caller has
+ * to decode a code out of an error string again. `official.ts` fills it from
+ * `QQ_PLATFORM_ERRORS` (the only code table), `active-message.ts` reads it.
+ *
+ * Invariant: `retryActiveAfterMs` is present exactly when the platform told us
+ * to back off active pushes (the documented quota / no-permission codes), so
+ * "should this send count as a quota hit" is answered by the value itself.
+ */
+export interface QqFailure {
+  kind: QqFailureKind;
+  /** Human-readable, already sanitized (no secret, token or URL). */
+  message: string;
+  /**
+   * Platform error code (e.g. 40034105) when the response carried one. For a
+   * code outside `QQ_PLATFORM_ERRORS` this number is the whole value: no
+   * `actionable` and no `retryActiveAfterMs` exists for it.
+   */
+  code?: number;
+  /** User-facing, actionable next step (never contains secrets). */
+  actionable?: string;
+  /** How long active pushes to the group should back off (ms). */
+  retryActiveAfterMs?: number;
+}
+
 export interface QqSendResult {
   ok: boolean;
   messageId?: string;
   passive?: boolean;
   error?: string;
+  /**
+   * Present ⇔ the transport classified the failure. A transport that cannot
+   * classify (unsupported platform, local validation) leaves it out.
+   */
+  failure?: QqFailure;
 }
 
 export interface QqReplyTarget {

@@ -358,7 +358,14 @@ test('主动消息配额错误 → 30 分钟退避 pending，不丢弃', async (
         ({
           ok: false,
           error: '主动消息配额已用尽 code 40034105',
-          errorCode: '40034105',
+          failure: {
+            kind: 'permission',
+            message: '主动消息配额已用尽 code 40034105',
+            code: 40034105,
+            actionable:
+              '未认证/未权限的机器人可能无法主动推送；请在群内 @机器人 发送「帮助」做被动回复测试，或在设置中关闭通知仅使用被动回复',
+            retryActiveAfterMs: 30 * 60 * 1000,
+          },
         }) as QqSendResult,
     );
     const queued = await enqueueAlert(
@@ -417,7 +424,14 @@ test('混合一轮：一个群冷却、另一个群真失败 → 保留真实错
             ok: false,
             passive: false,
             error: '主动消息配额已用尽 code 40034100',
-            errorCode: '40034100',
+            failure: {
+              kind: 'rate_limit',
+              message: '主动消息配额已用尽 code 40034100',
+              code: 40034100,
+              actionable:
+                '主动消息配额或频控受限；该群暂停主动推送 30 分钟，期间可用「状态」等被动回复查询，恢复后自动继续',
+              retryActiveAfterMs: 30 * 60 * 1000,
+            },
           } as QqSendResult),
     );
     // Arm the shared cooldown for group-cool in the alert clock domain.
@@ -514,7 +528,14 @@ test('P1 发送失败进入退避后，常规维护也会在到期时补发', as
         ({
           ok: false,
           error: '主动消息配额已用尽 code 40034105',
-          errorCode: '40034105',
+          failure: {
+            kind: 'permission',
+            message: '主动消息配额已用尽 code 40034105',
+            code: 40034105,
+            actionable:
+              '未认证/未权限的机器人可能无法主动推送；请在群内 @机器人 发送「帮助」做被动回复测试，或在设置中关闭通知仅使用被动回复',
+            retryActiveAfterMs: 30 * 60 * 1000,
+          },
         }) as QqSendResult,
     );
     const summary = await sendDailySummary({ ...FAST, now: () => now });
@@ -1026,7 +1047,11 @@ test('task26 告警发送失败通知：不得含 markdown 星号/级别前缀�
   const { t, fake } = await setupAlerts(['group-a']);
   try {
     // P0 立即投递；失败后生成「告警通道发送失败」P0 通知。
-    fake.setHandler(async () => ({ ok: false, error: '连接被重置', errorCode: '500' }));
+    fake.setHandler(async () => ({
+      ok: false,
+      error: '连接被重置',
+      failure: { kind: 'network', message: '连接被重置', code: 500 },
+    }));
     await enqueueAlert(
       {
         level: 'P0',

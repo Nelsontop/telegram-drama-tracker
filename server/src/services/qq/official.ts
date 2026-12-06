@@ -19,6 +19,8 @@
 
 import {
   maskAppId,
+  type QqFailure,
+  type QqFailureKind,
   type QqIncomingMessage,
   type QqMemberRole,
   type QqProvider,
@@ -29,6 +31,13 @@ import {
   type QqReplyTarget,
 } from './transport.ts';
 import { humanizeDatesForClient } from '../../lib/dates.ts';
+
+/**
+ * The failure value itself lives in `transport.ts` (it is what the send seam
+ * carries); this module owns the only table that fills it, so the types stay
+ * importable from here too.
+ */
+export type { QqFailure, QqFailureKind } from './transport.ts';
 
 export const QQ_TOKEN_URL = 'https://api.bot.qq.com/app/getAppAccessToken';
 export const QQ_GATEWAY_URL = 'https://api.bot.qq.com/gateway';
@@ -109,33 +118,19 @@ const defaultSocketFactory: QqSocketFactory = (url) =>
 
 /* -------------------------------------------------------------- error model */
 
-export type QqFailureKind =
-  | 'auth'
-  | 'network'
-  | 'rate_limit'
-  | 'permission'
-  | 'passive_expired'
-  | 'content'
-  | 'bot_offline'
-  | 'unknown';
-
-export interface QqFailure {
-  kind: QqFailureKind;
-  message: string;
-  /** Platform error code (e.g. 40034105) when the response carried one. */
-  code?: number;
-  /** User-facing, actionable next step (never contains secrets). */
-  actionable?: string;
-  /** How long active pushes to the group should back off (ms). */
-  retryActiveAfterMs?: number;
+/** A send result whose failure was classified: `failure` is always present. */
+export interface QqSendFailure extends QqSendResult {
+  ok: false;
+  failure: QqFailure;
 }
 
-/** Send results carry the classified platform error so callers can degrade. */
-export interface QqSendFailure extends QqSendResult {
-  errorCode?: string;
-  errorKind?: QqFailureKind;
-  actionable?: string;
-  retryActiveAfterMs?: number;
+/**
+ * The one place a classified failure becomes a send result: the message the
+ * callers render is the value's own `message`, and the structured conclusion
+ * travels with it. Nothing here stringifies the platform code.
+ */
+function classifiedSendFailure(failure: QqFailure, passive: boolean): QqSendFailure {
+  return { ok: false, passive, error: failure.message, failure };
 }
 
 interface PlatformErrorSpec {
@@ -203,30 +198,6 @@ export function explainQqErrorCode(
   return spec ? { ...spec, code } : null;
 }
 
-/** 40034105 / 40034100: active pushes to the group must back off. */
-export function isActiveBackoffCode(code: number | null | undefined): boolean {
-  return code === 40034105 || code === 40034100;
-}
-
-/** Extract a platform code from an already-formatted error string. */
-export function qqErrorCodeFromMessage(message: string | null | undefined): number | null {
-  if (!message) return null;
-  const match = /code\s*(\d{5,})/i.exec(message) ?? /\b(4003\d{4}|4005\d{4})\b/.exec(message);
-  if (!match) return null;
-  const parsed = Number.parseInt(match[1] ?? '', 10);
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
-/** True when a send result means "stop trying active messages for a while". */
-export function isActiveBackoffResult(result: QqSendResult | null | undefined): boolean {
-  if (!result || result.ok) return false;
-  const enriched = result as QqSendFailure;
-  if (enriched.errorCode !== undefined) {
-    return isActiveBackoffCode(Number.parseInt(enriched.errorCode, 10));
-  }
-  return isActiveBackoffCode(qqErrorCodeFromMessage(result.error));
-}
-
 const AUTH_CODES = new Set([
   40001, 40002, 40012, 40013, 40014, 11241, 11242, 11243, 11244, 11252, 11253, 11254, 11255,
   11281, 11282, 11283, 11284, 11285,
@@ -264,6 +235,15 @@ export function classifyQqHttpFailure(status: number, payload: unknown, rawText 
     '';
   const detail = sanitizeQqError(platformMessage || `HTTP ${status}`);
   const hint = code === null ? '' : `（code ${code}）`;
+  /**
+   * Table-outside branch: the platform's numeric code still travels with the
+   * value. It is the only identity such a code has — `QQ_PLATFORM_ERRORS` says
+   * nothing about it, so no `actionable` and no `retryActiveAfterMs` is invented
+   * (the heuristic `kind` is all the semantics there is). Dropping the number
+   * here would erase `errorCode` from every caller's failed-send presentation.
+   */
+  const undocumented = (failure: QqFailure): QqFailure =>
+    code === null ? failure : { ...failure, code };
 
   // Documented platform codes win over heuristics: they tell us what to do next.
   const documented = explainQqErrorCode(code);
@@ -293,21 +273,30 @@ export function classifyQqHttpFailure(status: number, payload: unknown, rawText 
   }
 
   if (status === 429 || (code !== null && RATE_LIMIT_PATTERN.test(detail))) {
-    return { kind: 'rate_limit', message: `QQ 接口限频${hint}：${detail}` };
+    return undocumented({ kind: 'rate_limit', message: `QQ 接口限频${hint}：${detail}` });
   }
   if (status === 403 || (code !== null && PERMISSION_PATTERN.test(detail))) {
-    return { kind: 'permission', message: `QQ 接口权限不足${hint}：${detail}` };
+    return undocumented({ kind: 'permission', message: `QQ 接口权限不足${hint}：${detail}` });
   }
   if (status === 401 || (code !== null && AUTH_CODES.has(code))) {
-    return { kind: 'auth', message: `QQ 鉴权失败，请检查 AppID/AppSecret${hint}：${detail}` };
+    return undocumented({
+      kind: 'auth',
+      message: `QQ 鉴权失败，请检查 AppID/AppSecret${hint}：${detail}`,
+    });
   }
   if (code !== null && AUTH_PATTERN.test(detail) && !PERMISSION_PATTERN.test(detail)) {
-    return { kind: 'auth', message: `QQ 接口凭据无效${hint}：${detail}` };
+    return undocumented({ kind: 'auth', message: `QQ 接口凭据无效${hint}：${detail}` });
   }
   if (status >= 500) {
-    return { kind: 'network', message: `QQ 接口暂时不可用（HTTP ${status}）${hint}：${detail}` };
+    return undocumented({
+      kind: 'network',
+      message: `QQ 接口暂时不可用（HTTP ${status}）${hint}：${detail}`,
+    });
   }
-  return { kind: 'unknown', message: `QQ 接口调用失败（HTTP ${status}）${hint}：${detail}` };
+  return undocumented({
+    kind: 'unknown',
+    message: `QQ 接口调用失败（HTTP ${status}）${hint}：${detail}`,
+  });
 }
 
 function classifyThrown(error: unknown, secrets: readonly string[]): QqFailure {
@@ -1102,11 +1091,16 @@ export function createOfficialQqTransport(options: OfficialQqTransportOptions): 
     return next;
   }
 
+  /**
+   * One send attempt. Platform answers come back as `QqSendFailure` (the typed
+   * value); local validation refusals stay plain results without a `failure`,
+   * because no platform classification exists for them.
+   */
   async function sendGroupMessage(
     groupOpenId: string,
     body: Record<string, unknown>,
     passive: boolean,
-  ): Promise<QqSendFailure> {
+  ): Promise<QqSendResult> {
     if (!groupOpenId) {
       return { ok: false, passive, error: '缺少 group_openid，无法发送 QQ 消息' };
     }
@@ -1141,17 +1135,7 @@ export function createOfficialQqTransport(options: OfficialQqTransportOptions): 
           error: failure.message,
           passive,
         });
-        return {
-          ok: false,
-          passive,
-          error: failure.message,
-          ...(failure.code === undefined ? {} : { errorCode: String(failure.code) }),
-          errorKind: failure.kind,
-          ...(failure.actionable === undefined ? {} : { actionable: failure.actionable }),
-          ...(failure.retryActiveAfterMs === undefined
-            ? {}
-            : { retryActiveAfterMs: failure.retryActiveAfterMs }),
-        } satisfies QqSendFailure;
+        return classifiedSendFailure(failure, passive);
       }
       const messageId = payload && typeof payload.id === 'string' ? payload.id : undefined;
       return { ok: true, passive, ...(messageId ? { messageId } : {}) };
@@ -1160,14 +1144,7 @@ export function createOfficialQqTransport(options: OfficialQqTransportOptions): 
         error instanceof QqFailureError ? error.failure : classifyThrown(error, secrets);
       lastError = failure.message;
       logger.warn('QQ 消息发送异常', { kind: failure.kind, error: failure.message, passive });
-      return {
-        ok: false,
-        passive,
-        error: failure.message,
-        ...(failure.code === undefined ? {} : { errorCode: String(failure.code) }),
-        errorKind: failure.kind,
-        ...(failure.actionable === undefined ? {} : { actionable: failure.actionable }),
-      } satisfies QqSendFailure;
+      return classifiedSendFailure(failure, passive);
     }
   }
 

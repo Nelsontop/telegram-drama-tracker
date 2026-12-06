@@ -13,7 +13,7 @@ import { all, get, getDb, isDbInitialized, run, transaction } from '../../db/ind
 import { recordEvent } from '../../events.ts';
 import { formatAirDateUnitLabel } from '../../lib/dates.ts';
 import { nowIso } from '../../lib/util.ts';
-import type { QqIncomingMessage } from './transport.ts';
+import type { QqIncomingMessage, QqSendResult } from './transport.ts';
 import { getQqTransport } from './transport.ts';
 import { getSettings } from '../settings.ts';
 import { IN_FLIGHT_TASK_STATES } from '../task-queue.ts';
@@ -65,10 +65,6 @@ import {
   type QqIntent,
   type QqStatusFacts,
 } from './llm.ts';
-import {
-  qqErrorCodeFromMessage,
-  type QqSendFailure,
-} from './official.ts';
 import {
   activeCooldownRemaining,
   activeDeferHorizonMs,
@@ -635,10 +631,12 @@ export async function sendPassiveReplyForTests(
 const activeBackoffNoted = new Set<string>();
 let finalReplyFlusher: ReturnType<typeof setInterval> | null = null;
 
-function isPassiveExpiredResult(result: { ok: boolean; error?: string }): boolean {
-  const enriched = result as QqSendFailure;
-  if (enriched.errorKind === 'passive_expired' || enriched.errorCode === '40034005') return true;
-  return qqErrorCodeFromMessage(result.error) === 40034005;
+/**
+ * A passive reply failed because the platform window closed. The transport
+ * classifies that as `passive_expired`; nothing here re-reads the error text.
+ */
+function isPassiveExpiredResult(result: QqSendResult): boolean {
+  return result.failure?.kind === 'passive_expired';
 }
 
 function noteFinalReplyDeferred(groupOpenId: string): void {

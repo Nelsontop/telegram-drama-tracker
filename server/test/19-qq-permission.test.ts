@@ -39,11 +39,15 @@ const PERMISSION_FAILURE: QqSendFailure = {
   ok: false,
   passive: false,
   error: 'QQ 接口权限不足（code 40034105，主动消息无权限）：主动消息失败, 无权限',
-  errorCode: '40034105',
-  errorKind: 'permission',
-  actionable:
-    '未认证/未权限的机器人可能无法主动推送；请在群内 @机器人 发送「帮助」做被动回复测试，或在设置中关闭通知仅使用被动回复',
-  retryActiveAfterMs: 30 * 60 * 1000,
+  // The transport classifies once; the send result carries the whole value.
+  failure: {
+    kind: 'permission',
+    message: 'QQ 接口权限不足（code 40034105，主动消息无权限）：主动消息失败, 无权限',
+    code: 40034105,
+    actionable:
+      '未认证/未权限的机器人可能无法主动推送；请在群内 @机器人 发送「帮助」做被动回复测试，或在设置中关闭通知仅使用被动回复',
+    retryActiveAfterMs: 30 * 60 * 1000,
+  },
 };
 
 interface ScriptedTransport extends QqTransport {
@@ -169,16 +173,40 @@ test('POST /api/qq/test：主动消息 40034105 返回可操作 hint（HTTP 200 
     );
     assert.ok(Number(audit?.n ?? 0) >= 1);
 
-    // Error string-only variants (no errorCode field) are still recognised.
+    // A transport that carries no classified value names no code: the response
+    // must not guess one out of the error text (no reverse parsing anywhere).
     fake.setActiveResult({
       ok: false,
       passive: false,
       error: 'QQ 接口权限不足（code 40034105）：主动消息失败, 无权限',
     });
-    const stringOnly = await t.client.post('/api/qq/test', {});
-    assert.equal(stringOnly.status, 200);
-    assert.equal((stringOnly.body as Record<string, unknown>).errorCode, '40034105');
-    assert.match(String((stringOnly.body as Record<string, unknown>).hint ?? ''), /@机器人/);
+    const unclassified = await t.client.post('/api/qq/test', {});
+    assert.equal(unclassified.status, 200);
+    const unclassifiedBody = unclassified.body as Record<string, unknown>;
+    assert.equal(unclassifiedBody.ok, false);
+    assert.equal('errorCode' in unclassifiedBody, false);
+    assert.equal('errorKind' in unclassifiedBody, false);
+    assert.doesNotMatch(String(unclassifiedBody.hint ?? ''), /@机器人/);
+
+    // A code outside the platform table keeps its `errorCode` presentation: the
+    // number travels inside the value, and no table semantics are invented.
+    fake.setActiveResult({
+      ok: false,
+      passive: false,
+      error: 'QQ 接口调用失败（HTTP 400）（code 40034199）：未知平台错误',
+      failure: {
+        kind: 'unknown',
+        message: 'QQ 接口调用失败（HTTP 400）（code 40034199）：未知平台错误',
+        code: 40034199,
+      },
+    });
+    const undocumented = await t.client.post('/api/qq/test', {});
+    assert.equal(undocumented.status, 200);
+    const undocumentedBody = undocumented.body as Record<string, unknown>;
+    assert.equal(undocumentedBody.ok, false);
+    assert.equal(undocumentedBody.errorCode, '40034199');
+    assert.equal(undocumentedBody.errorKind, 'unknown');
+    assert.equal('retryActiveAfterMs' in undocumentedBody, false);
 
     // A healthy send keeps working.
     fake.setActiveResult({ ok: true, messageId: 'active-1', passive: false });

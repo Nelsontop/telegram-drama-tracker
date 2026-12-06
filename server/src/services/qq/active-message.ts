@@ -31,30 +31,31 @@ import { recordEvent } from '../../events.ts';
 import { nowIso } from '../../lib/util.ts';
 import { sanitizeReplyText } from './commands.ts';
 import {
-  QQ_PLATFORM_ERRORS,
-  isActiveBackoffCode,
-  qqErrorCodeFromMessage,
+  getQqTransport,
+  type QqFailure,
   type QqFailureKind,
-} from './official.ts';
-import { getQqTransport, type QqSendResult } from './transport.ts';
+  type QqSendResult,
+} from './transport.ts';
 
 /** Why a policy suppressed a send (callers pick a retry horizon per reason). */
 export type ActiveDeferralReason = 'cooldown' | 'throttle' | 'daily_cap' | 'duplicate';
 
-/** Documented spec of a platform code (`official.ts` is the source of truth). */
-type PlatformSpec = (typeof QQ_PLATFORM_ERRORS)[number];
-
 /** Why a send failed, for callers that render or persist the reason. */
 export interface ActiveSendFailure {
-  /** Platform code parsed from the result; `null` when the failure carried none. */
+  /** Platform code carried by the transport's classified failure. */
   code: number | null;
   /** Sanitized error text (plain text, no URLs/paths/secrets). */
   error: string;
-  /** Per-code values from `QQ_PLATFORM_ERRORS` (null for undocumented codes). */
-  spec: PlatformSpec | null;
-  /** Classification reported by the transport when the code is undocumented. */
+  /** Classification reported by the transport; `null` when it carried none. */
   kind: QqFailureKind | null;
+  /** User-facing next step from the platform table (null when undocumented). */
   actionable: string | null;
+  /**
+   * Present ⇔ the platform asked us to back off active pushes. This is the
+   * quota signal (the table only sets it on the documented quota/permission
+   * codes), so no code comparison happens here.
+   */
+  retryActiveAfterMs: number | null;
 }
 
 /**
@@ -258,31 +259,27 @@ function textAlreadyDelivered(
   return deliveredTexts.get(`${groupOpenId}|${utcDay(nowMs)}`)?.has(text) ?? false;
 }
 
-function classifyFailure(result: QqSendResult): ActiveSendFailure {
-  const enriched = result as {
-    errorCode?: string;
-    errorKind?: QqFailureKind;
-    actionable?: string;
-  };
-  const fromField =
-    enriched.errorCode === undefined ? null : Number.parseInt(enriched.errorCode, 10);
-  const code =
-    fromField !== null && Number.isFinite(fromField)
-      ? fromField
-      : qqErrorCodeFromMessage(result.error);
+/**
+ * Read the transport's classified failure once. No code is re-parsed here: a
+ * result without `failure` was never classified, and stays unclassified (the
+ * `null` fields keep the wire shape unchanged for such results).
+ */
+function failureOf(result: QqSendResult): ActiveSendFailure {
+  const platform: QqFailure | undefined = result.failure;
+  const message = platform === undefined ? String(result.error ?? '') : platform.message;
   return {
-    code,
-    error: sanitizeReplyText(String(result.error ?? '') || '发送失败', 200),
-    spec: code === null ? null : (QQ_PLATFORM_ERRORS[code] ?? null),
-    kind: enriched.errorKind ?? null,
-    actionable: enriched.actionable ?? null,
+    code: platform?.code ?? null,
+    error: sanitizeReplyText(String(message ?? '') || '发送失败', 200),
+    kind: platform?.kind ?? null,
+    actionable: platform?.actionable ?? null,
+    retryActiveAfterMs: platform?.retryActiveAfterMs ?? null,
   };
 }
 
 /**
  * Arm the shared cooldown and audit the degradation once per episode. The value
- * comes from `official.ts`'s per-code `retryActiveAfterMs`, so a future platform
- * change updates every sender at once.
+ * comes from the platform table (`official.ts`'s per-code `retryActiveAfterMs`),
+ * so a future platform change updates every sender at once.
  */
 function armCooldown(
   groupOpenId: string,
@@ -292,7 +289,7 @@ function armCooldown(
 ): void {
   const cooldownMs = Math.max(
     0,
-    overrideMs ?? failure.spec?.retryActiveAfterMs ?? FALLBACK_QUOTA_COOLDOWN_MS,
+    overrideMs ?? failure.retryActiveAfterMs ?? FALLBACK_QUOTA_COOLDOWN_MS,
   );
   const previous = cooldowns.get(groupOpenId);
   const wasCooling =
@@ -372,9 +369,9 @@ export async function sendActiveOnce(input: {
       failure: {
         code: null,
         error: '发送目标或内容为空',
-        spec: null,
         kind: null,
         actionable: null,
+        retryActiveAfterMs: null,
       },
     };
   }
@@ -407,7 +404,7 @@ export async function sendActiveOnce(input: {
   }
 
   const result = await postActive(groupOpenId, text);
-  const failure = result.ok === true ? null : classifyFailure(result);
+  const failure = result.ok === true ? null : failureOf(result);
 
   if (failure === null) {
     lastSentAt.set(groupOpenId, nowMs);
@@ -432,7 +429,9 @@ export async function sendActiveOnce(input: {
   if (commandId !== null) {
     appendReplySafely({ commandId, kind: 'active', text, ok: false, error: failure.error });
   }
-  if (failure.code !== null && isActiveBackoffCode(failure.code)) {
+  // Quota hit = the platform told us how long to stay quiet (documented codes
+  // 40034105 / 40034100 are the only table entries carrying that horizon).
+  if (failure.retryActiveAfterMs !== null) {
     armCooldown(groupOpenId, nowMs, failure, policy.quotaCooldownMs);
     return { outcome: 'quota', failure };
   }

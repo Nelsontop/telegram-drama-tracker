@@ -586,10 +586,10 @@ export function register(app: FastifyInstance): void {
     });
     const failure =
       result.outcome === 'quota' || result.outcome === 'failed' ? result.failure : null;
-    const spec = failure?.spec ?? null;
     const errorCode = failure?.code ?? null;
-    const errorKind = spec?.kind ?? failure?.kind ?? null;
-    const actionable = spec?.actionable ?? failure?.actionable ?? null;
+    const errorKind = failure?.kind ?? null;
+    const actionable = failure?.actionable ?? null;
+    const retryActiveAfterMs = failure?.retryActiveAfterMs ?? null;
     const ok = result.outcome === 'sent';
     const messageId = result.outcome === 'sent' ? result.messageId : undefined;
     recordEvent({
@@ -624,9 +624,7 @@ export function register(app: FastifyInstance): void {
             '未认证/未权限的机器人可能无法主动推送；请在群内 @机器人 发送「帮助」做被动回复测试，或在设置中关闭通知仅使用被动回复')
           : (actionable ?? '真实 QQ 发送结果以平台回执为准，待真实接入验收'),
         ...(errorKind === null ? {} : { errorKind }),
-        ...(spec?.retryActiveAfterMs === undefined
-          ? {}
-          : { retryActiveAfterMs: spec.retryActiveAfterMs }),
+        ...(retryActiveAfterMs === null ? {} : { retryActiveAfterMs }),
       };
     }
     return {

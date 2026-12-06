@@ -25,10 +25,7 @@ import {
   classifyQqHttpFailure,
   createOfficialQqTransport,
   explainQqErrorCode,
-  isActiveBackoffCode,
-  isActiveBackoffResult,
   mapGroupAtMessageEvent,
-  qqErrorCodeFromMessage,
   sanitizeQqError,
   truncateQqText,
   type QqFetch,
@@ -552,22 +549,32 @@ test('官方 transport：平台错误码映射带 code/actionable，发送失败
     assert.equal(failure.code, code);
     assert.ok(failure.message.includes(`code ${code}`));
     assert.equal(failure.actionable, spec.actionable);
-    assert.equal(isActiveBackoffCode(code), code === 40034105 || code === 40034100);
+    // Only the two documented quota/permission codes carry a back-off horizon:
+    // that horizon is what `active-message.ts` reads instead of comparing codes.
+    assert.equal(
+      failure.retryActiveAfterMs,
+      code === 40034105 || code === 40034100 ? 30 * 60 * 1000 : undefined,
+    );
   }
   assert.equal(explainQqErrorCode(999999), null);
   assert.equal(explainQqErrorCode(null), null);
-  assert.equal(isActiveBackoffCode(40034005), false);
+  assert.equal(QQ_PLATFORM_ERRORS[40034005]?.retryActiveAfterMs, undefined);
   assert.equal(QQ_PLATFORM_ERRORS[40034105]?.retryActiveAfterMs, 30 * 60 * 1000);
   assert.equal(QQ_PLATFORM_ERRORS[40034100]?.retryActiveAfterMs, 30 * 60 * 1000);
-  assert.equal(
-    qqErrorCodeFromMessage('QQ 接口权限不足（code 40034105）：主动消息失败'),
-    40034105,
-  );
-  assert.equal(qqErrorCodeFromMessage('群 openid 5758FB... 40034005 tail'), 40034005);
-  assert.equal(qqErrorCodeFromMessage('no code here'), null);
-  assert.equal(isActiveBackoffResult({ ok: false, error: 'x（code 40034105）y' }), true);
-  assert.equal(isActiveBackoffResult({ ok: false, error: '普通失败' }), false);
-  assert.equal(isActiveBackoffResult({ ok: true }), false);
+
+  // A code outside the table: the number is the only identity it has, so it must
+  // still travel (callers render `errorCode` from it) while no documented
+  // kind/actionable/back-off is invented for it.
+  const undocumented = classifyQqHttpFailure(400, {
+    code: 40034199,
+    message: '平台原始错误',
+  });
+  assert.equal(undocumented.kind, 'unknown');
+  assert.equal(undocumented.code, 40034199);
+  assert.equal(undocumented.actionable, undefined);
+  assert.equal(undocumented.retryActiveAfterMs, undefined);
+  assert.match(undocumented.message, /code 40034199/);
+  assert.equal(explainQqErrorCode(40034199), null);
 
   // Active message without permission: classified result, no thrown exception.
   const api = createFakeApi({
@@ -585,12 +592,12 @@ test('官方 transport：平台错误码映射带 code/actionable，发送失败
     const active = (await transport.sendActive('group-1', '测试主动消息')) as QqSendFailure;
     assert.equal(active.ok, false);
     assert.equal(active.passive, false);
-    assert.equal(active.errorCode, '40034105');
-    assert.equal(active.errorKind, 'permission');
+    // The classified value travels with the result; no flat string fields.
+    assert.equal(active.failure.code, 40034105);
+    assert.equal(active.failure.kind, 'permission');
     assert.match(active.error ?? '', /主动消息无权限/);
-    assert.match(active.actionable ?? '', /@机器人/);
-    assert.equal(active.retryActiveAfterMs, 30 * 60 * 1000);
-    assert.equal(isActiveBackoffResult(active), true);
+    assert.match(active.failure.actionable ?? '', /@机器人/);
+    assert.equal(active.failure.retryActiveAfterMs, 30 * 60 * 1000);
     assert.ok(!JSON.stringify(active).includes('super-secret-value'));
     assert.match(transport.status().lastError ?? '', /code 40034105/);
 
@@ -601,7 +608,7 @@ test('官方 transport：平台错误码映射带 code/actionable，发送失败
     )) as QqSendFailure;
     assert.equal(passive.ok, false);
     assert.equal(passive.passive, true);
-    assert.equal(passive.errorCode, '40034105');
+    assert.equal(passive.failure.code, 40034105);
   } finally {
     await transport.stop();
   }
@@ -624,11 +631,37 @@ test('官方 transport：平台错误码映射带 code/actionable，发送失败
       '窗口外回复',
     )) as QqSendFailure;
     assert.equal(expired.ok, false);
-    assert.equal(expired.errorCode, '40034005');
-    assert.equal(expired.errorKind, 'passive_expired');
-    assert.match(expired.actionable ?? '', /重新 @机器人/);
+    assert.equal(expired.failure.code, 40034005);
+    assert.equal(expired.failure.kind, 'passive_expired');
+    assert.match(expired.failure.actionable ?? '', /重新 @机器人/);
   } finally {
     await expiredTransport.stop();
+  }
+
+  // Same for a table-outside code on the real send path: the value carries the
+  // number through `classifiedSendFailure`, so `String(failure.code)` still
+  // renders the `errorCode` the pre-value code produced.
+  const unknownApi = createFakeApi({
+    send: () => jsonResponse(400, { code: 40034199, message: '未知平台错误' }),
+  });
+  const unknownTransport = createOfficialQqTransport({
+    appId: '102030405',
+    appSecret: 'super-secret-value',
+    fetchImpl: unknownApi.fetchImpl,
+    socketFactory: unknownApi.socketFactory,
+    autoReconnect: false,
+  });
+  await unknownTransport.start();
+  try {
+    const unknown = (await unknownTransport.sendActive('group-1', '测试主动消息')) as QqSendFailure;
+    assert.equal(unknown.ok, false);
+    assert.equal(unknown.failure.kind, 'unknown');
+    assert.equal(unknown.failure.code, 40034199);
+    assert.equal(String(unknown.failure.code), '40034199');
+    assert.equal(unknown.failure.actionable, undefined);
+    assert.equal(unknown.failure.retryActiveAfterMs, undefined);
+  } finally {
+    await unknownTransport.stop();
   }
 });
 

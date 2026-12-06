@@ -421,8 +421,12 @@ test('P3-02: msg_id 已过期（40034005）时，最终结果仍通过主动消�
       ok: false,
       passive: true,
       error: 'QQ 被动回复窗口已过期（code 40034005）：msg_id 已过期',
-      errorCode: '40034005',
-      errorKind: 'passive_expired',
+      failure: {
+        kind: 'passive_expired',
+        message: 'QQ 被动回复窗口已过期（code 40034005）：msg_id 已过期',
+        code: 40034005,
+        actionable: '被动回复窗口已过期（5 分钟或已回复 5 次），请重新 @机器人 触发指令',
+      },
     } as QqSendResult);
     const message = nextMessage('想看 测试剧');
     const dispatched = await enqueueIncomingMessage(message);
@@ -471,8 +475,14 @@ test('P3-03: 主动消息频控按退避补发；补发有上限并可从状态�
       ok: false,
       passive: false,
       error: 'QQ 接口限频（code 40034100）：主动消息频控',
-      errorCode: '40034100',
-      errorKind: 'rate_limit',
+      failure: {
+        kind: 'rate_limit',
+        message: 'QQ 接口限频（code 40034100）：主动消息频控',
+        code: 40034100,
+        actionable:
+          '主动消息配额或频控受限；该群暂停主动推送 30 分钟，期间可用「状态」等被动回复查询，恢复后自动继续',
+        retryActiveAfterMs: 30 * 60 * 1000,
+      },
     } as QqSendResult);
 
     const message = nextMessage('想看 测试剧');

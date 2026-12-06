@@ -149,8 +149,16 @@ function quotaEventCount(groupOpenId: string): number {
 const QUOTA_FAILURE: QqSendResult = {
   ok: false,
   passive: false,
-  // No `errorCode` field: the code must be recovered from the documented text.
   error: 'QQ 接口限频（code 40034100）：主动消息频控',
+  // The transport classifies once; `retryActiveAfterMs` is the quota signal.
+  failure: {
+    kind: 'rate_limit',
+    message: 'QQ 接口限频（code 40034100）：主动消息频控',
+    code: 40034100,
+    actionable:
+      '主动消息配额或频控受限；该群暂停主动推送 30 分钟，期间可用「状态」等被动回复查询，恢复后自动继续',
+    retryActiveAfterMs: 30 * 60 * 1000,
+  },
 };
 
 async function withApp(
