@@ -28,7 +28,6 @@ import {
   pendingQuestionWire,
   savePendingQuestion,
   type ChoiceArgs,
-  type PendingQuestion,
   type SizeAcceptArgs,
 } from '../src/services/qq/pending.ts';
 import { createTestApp, type TestApp } from '../src/testing/harness.ts';

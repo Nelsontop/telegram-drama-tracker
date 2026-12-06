@@ -72,7 +72,7 @@ function shapeOf(subscriptionId: number): SubscriptionShape {
   };
 }
 
-function addSource(t: TestApp, channelKey: string): number {
+function addSource(_t: TestApp, channelKey: string): number {
   return run(
     `INSERT INTO sources (channel_key, title, username, health, last_scan_at, created_at, updated_at)
      VALUES (?, ?, NULL, 'healthy', NULL, ?, ?)`,
@@ -83,7 +83,7 @@ function addSource(t: TestApp, channelKey: string): number {
   ).lastInsertRowid;
 }
 
-function addDrama(t: TestApp, title: string): number {
+function addDrama(_t: TestApp, title: string): number {
   return run(
     `INSERT INTO dramas (title, year, total_episodes, status, media_type, created_at, updated_at)
      VALUES (?, 2026, 12, 'watching', 'tv', ?, ?)`,

@@ -270,15 +270,6 @@ function latestCommand(): CommandAuditRow {
   return row;
 }
 
-function commandByMessageId(messageId: string): CommandAuditRow {
-  const row = get<CommandAuditRow>(
-    `SELECT ${COMMAND_AUDIT_COLUMNS} FROM qq_commands WHERE message_id = ?`,
-    messageId,
-  );
-  assert.ok(row, `command row for ${messageId} must exist`);
-  return row;
-}
-
 interface IntentAudit {
   kind: string;
   dramaTitle: string | null;

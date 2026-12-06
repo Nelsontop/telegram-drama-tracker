@@ -419,7 +419,7 @@ test('93: tick 与手动扫描消费同一个 ScanOutcome（计数不再各自�
   });
   try {
     // 1. the scheduled tick
-    const scheduled = scene.addDrama({
+    scene.addDrama({
       title: '排期剧',
       totalEpisodes: 2,
       channelKey: 'scheduled-ch',

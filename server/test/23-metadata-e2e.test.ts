@@ -24,7 +24,6 @@ import {
   metadataQueueIdle,
   resetMetadataQueueForTests,
 } from '../src/services/metadata/queue.ts';
-import { resetBaikeRuntimeForTests } from '../src/services/metadata/baike.ts';
 import type {
   MetadataDeps,
   MetadataFetcher,

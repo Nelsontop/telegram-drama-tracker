@@ -26,12 +26,7 @@ import {
   deriveAiredBoundary,
   syncAiredCompletion,
 } from '../src/services/coverage.ts';
-import {
-  createTestApp,
-  makeMp4,
-  seedTelegramFixtures,
-  type TestApp,
-} from '../src/testing/harness.ts';
+import { createTestApp, makeMp4, seedTelegramFixtures } from '../src/testing/harness.ts';
 
 const PASSWORD = 'test-password-123';
 const CHANNEL_KEY = 'movie-completion-channel';

@@ -48,10 +48,6 @@ const SAMPLE_LOG = [
   '2026-12-06T00:04:27+08:00  remain=719.00GB  delta_remain=-0.60GB  reset=27d  source=103.14.76.98',
 ].join('\n');
 
-function singleLineLog(delta: string, remain = '450.00GB'): string {
-  return `2026-12-05T15:04:53+08:00  remain=${remain}  delta_remain=${delta}  reset=27d  source=103.14.76.98`;
-}
-
 /** `readUsage` 注入：固定返回一份用量，避免测试碰真实日志。 */
 function usageOf(usedGb: number, remainingGb: number | null = 448.2): DailyProxyUsage {
   return { available: true, dateKey: DAY, usedGb, remainingGb, source: '103.14.76.98', samples: 3 };

@@ -19,17 +19,12 @@
  */
 
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
-import path from 'node:path';
 import { test } from 'node:test';
 import { all, get, getDb } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
 import { ensureEpisode, type DramaRow } from '../src/services/download.ts';
 import {
   missingUnits,
-  pickBestCandidate,
-  pickMovieCandidate,
   queueUnit,
   requestMovie,
   requestUnits,
@@ -39,12 +34,9 @@ import type { SubscriptionRow } from '../src/services/scheduler.ts';
 import { updateSettings } from '../src/services/settings.ts';
 import { listSizeBlockedResources } from '../src/services/size-blocked.ts';
 import {
-  REBUILD_BACKOFF_MS,
   REBUILD_HARD_CAP,
   RETIRED_CANDIDATE_REASON,
   createTask,
-  rebuildOrEscalate,
-  retireExhausted,
   type TaskRow,
 } from '../src/services/task-queue.ts';
 import { createTestApp, seedSubscription, type TestApp } from '../src/testing/harness.ts';

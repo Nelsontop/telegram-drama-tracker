@@ -23,8 +23,8 @@ import {
   resetMetadataRuntimeForTests,
   type MetadataDramaContext,
 } from '../src/services/metadata/index.ts';
-import { metadataQueueIdle, resetMetadataQueueForTests } from '../src/services/metadata/queue.ts';
-import { baikeUsesProxy, parseBaikeHtml, resetBaikeRuntimeForTests } from '../src/services/metadata/baike.ts';
+import { resetMetadataQueueForTests } from '../src/services/metadata/queue.ts';
+import { baikeUsesProxy, parseBaikeHtml } from '../src/services/metadata/baike.ts';
 import { metadataUsesProxy } from '../src/services/metadata/deps.ts';
 import { clearMetadataCache } from '../src/services/metadata/cache.ts';
 import { updateSettings } from '../src/services/settings.ts';

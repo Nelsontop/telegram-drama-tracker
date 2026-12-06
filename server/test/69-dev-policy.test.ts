@@ -22,10 +22,6 @@ import {
 } from '../src/services/dev/policy.ts';
 import { selectVerification } from '../src/services/dev/verify.ts';
 
-function codes(input: Parameters<typeof evaluateDiff>[0]): string[] {
-  return evaluateDiff(input).violations;
-}
-
 function has(input: Parameters<typeof evaluateDiff>[0], prefix: string): boolean {
   return evaluateDiff(input).violations.some((code) => code.startsWith(prefix));
 }

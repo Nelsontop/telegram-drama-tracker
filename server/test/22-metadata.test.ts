@@ -10,10 +10,8 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { existsSync } from 'node:fs';
-import path from 'node:path';
 import { createTestApp, type TestApp } from '../src/testing/harness.ts';
-import { get, run } from '../src/db/index.ts';
+import { get } from '../src/db/index.ts';
 import { configureMetadataDeps, resetMetadataDeps } from '../src/services/metadata/deps.ts';
 import {
   resetMetadataRuntimeForTests,

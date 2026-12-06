@@ -831,7 +831,6 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
   if (drama?.episodeRuntime) infoChips.push(`单集 ${drama.episodeRuntime}`);
   const completedByBoundary =
     total !== null && total > 0 && boundary !== null && boundary.episode === total;
-  const hasAiredInfo = boundary !== null || upcoming !== null;
   const statusMeta =
     drama?.status === 'completed'
       ? { label: '已完结', tone: 'blue' as const }

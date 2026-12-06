@@ -40,7 +40,6 @@ import type {
   WireTaskAttempt,
   WireTaskDetail,
   WireTaskDetailEpisode,
-  WireTaskListItem,
   WireTaskPage,
   WireTaskSource,
   WireWatchdogIncident,

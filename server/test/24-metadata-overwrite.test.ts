@@ -24,8 +24,7 @@ import { createTestApp, type TestApp } from '../src/testing/harness.ts';
 import { get } from '../src/db/index.ts';
 import { configureMetadataDeps, resetMetadataDeps } from '../src/services/metadata/deps.ts';
 import { resetMetadataRuntimeForTests } from '../src/services/metadata/index.ts';
-import { metadataQueueIdle, resetMetadataQueueForTests } from '../src/services/metadata/queue.ts';
-import { resetBaikeRuntimeForTests } from '../src/services/metadata/baike.ts';
+import { resetMetadataQueueForTests } from '../src/services/metadata/queue.ts';
 import { clearMetadataCache } from '../src/services/metadata/cache.ts';
 import type {
   DramaMetadataSuggestion,

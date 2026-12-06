@@ -20,7 +20,7 @@ import { get } from '../src/db/index.ts';
 import { configureMetadataDeps, resetMetadataDeps } from '../src/services/metadata/deps.ts';
 import { resetMetadataRuntimeForTests } from '../src/services/metadata/index.ts';
 import { resetMetadataQueueForTests } from '../src/services/metadata/queue.ts';
-import { parseBaikeHtml, resetBaikeRuntimeForTests } from '../src/services/metadata/baike.ts';
+import { parseBaikeHtml } from '../src/services/metadata/baike.ts';
 import { parseDoubanSuggest } from '../src/services/metadata/douban.ts';
 import { clearMetadataCache } from '../src/services/metadata/cache.ts';
 import type {

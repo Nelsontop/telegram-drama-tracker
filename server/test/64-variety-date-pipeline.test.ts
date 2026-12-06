@@ -857,7 +857,7 @@ function createFakeTransport(): FakeTransport {
     onMessage(_handler: QqMessageHandler) {
       return () => undefined;
     },
-    async reply(target, text): Promise<QqSendResult> {
+    async reply(_target, text): Promise<QqSendResult> {
       sent.push({ text });
       return { ok: true, messageId: `fake-${sent.length}`, passive: true };
     },

@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import path from 'node:path';
 import { test } from 'node:test';
 import { getDb } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';

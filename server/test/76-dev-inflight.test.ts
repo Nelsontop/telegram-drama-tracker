@@ -21,7 +21,7 @@ import { run } from '../src/db/index.ts';
 import { createTestApp, waitFor, type TestApp } from '../src/testing/harness.ts';
 import { updateSettings } from '../src/services/settings.ts';
 import { createJob, getJob, listEvents } from '../src/services/dev/jobs.ts';
-import type { DevDiffFile, GitOperationResult } from '../src/services/dev/git.ts';
+import type { DevDiffFile } from '../src/services/dev/git.ts';
 import { type DevGit, type DevRunnerDeps } from '../src/services/dev/runner.ts';
 import { selectVerification } from '../src/services/dev/verify.ts';
 import {
@@ -38,7 +38,6 @@ const BASE_SHA = 'a'.repeat(40);
 const HEAD_SHA = 'b'.repeat(40);
 
 function createFakeGit(): DevGit {
-  const ok = (): GitOperationResult => ({ ok: true, error: null });
   const files: DevDiffFile[] = [{ path: 'server/src/services/coverage.ts', status: 'modified' }];
   return {
     async resolveRepoInfo() {

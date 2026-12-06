@@ -14,7 +14,6 @@ import { createTestApp } from '../src/testing/harness.ts';
 import { updateSettings } from '../src/services/settings.ts';
 import { QQ_HELP_TEXT } from '../src/services/qq/commands.ts';
 import {
-  clearQqLlmApiKey,
   composeQqChatReply,
   QQ_CHAT_SYSTEM_PROMPT,
   resetQqLlmForTests,
@@ -142,7 +141,7 @@ function createFakeTransport(): FakeTransport {
       handlers.add(handler);
       return () => handlers.delete(handler);
     },
-    async reply(target, text): Promise<QqSendResult> {
+    async reply(_target, text): Promise<QqSendResult> {
       sent.push({ kind: 'passive', text });
       return { ok: true, messageId: `fake-${sent.length}`, passive: true };
     },

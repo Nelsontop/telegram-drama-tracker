@@ -16,7 +16,7 @@ import {
   type QqReplyFacts,
 } from '../src/services/qq/llm.ts';
 import { parseQqCommand, sanitizeReplyText, QQ_HELP_TEXT } from '../src/services/qq/commands.ts';
-import { normalizeDramaTitle, resolveDramaTitle } from '../src/services/qq/resolve.ts';
+import { normalizeDramaTitle } from '../src/services/qq/resolve.ts';
 import {
   commandTaskIds,
   drainQqQueueForTests,
@@ -541,11 +541,6 @@ function installFallbackLlm(responses: FakeLlmResponse[]): { bodies: string[] } 
   };
   setQqLlmFetchForTests(fetchImpl);
   return { bodies };
-}
-
-function clearFallbackLlm(): void {
-  resetQqLlmForTests();
-  updateSettings({ qqLlmEnabled: false });
 }
 
 function preinsertMovieMedia(dramaId: number): void {

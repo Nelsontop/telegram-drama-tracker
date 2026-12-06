@@ -6,7 +6,7 @@ import type { FastifyInstance } from 'fastify';
 import { buildApp } from '../src/app.ts';
 import { getDb, schemaVersion } from '../src/db/index.ts';
 import { resetSettingsCache, type AppSettings, type StorageDiagnosis } from '../src/services/settings.ts';
-import { createTestApp, TestClient, type TestApp } from '../src/testing/harness.ts';
+import { createTestApp, TestClient } from '../src/testing/harness.ts';
 
 const ADMIN = 'admin';
 const PASSWORD = 'test-password-123';
@@ -32,13 +32,6 @@ interface SettingsBody extends AppSettings {
 function dbCount(sql: string): number {
   const row = getDb().prepare(sql).get() as { n: number } | undefined;
   return Number(row?.n ?? 0);
-}
-
-async function setupAndLogin(t: TestApp): Promise<void> {
-  const setup = await t.client.setupAdmin(ADMIN, PASSWORD);
-  assert.equal(setup.status, 201, JSON.stringify(setup.body));
-  const login = await t.client.login(ADMIN, PASSWORD);
-  assert.equal(login.status, 200, JSON.stringify(login.body));
 }
 
 test('空库初始化：状态未初始化 → 创建管理员、settings 与媒体标识', async () => {

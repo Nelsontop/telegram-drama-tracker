@@ -785,7 +785,6 @@ test('D2b 崩溃：DB 已在 - seg1、文件仍在 canonical → 改名后合并
     await addSegment(scene, 2);
     await addSegment(scene, 3);
 
-    const canonicalAbs = resolveMediaAbsolutePath(canonicalRelativePath());
     const altAbs = resolveMediaAbsolutePath(segmentOneAltPath());
     run('UPDATE media_files SET path = ? WHERE id = ?', segmentOneAltPath(), seg1.id);
     assert.equal((await listFileFacts(scene.mediaDir)).some((file) => file.relativePath === canonicalRelativePath()), true);
