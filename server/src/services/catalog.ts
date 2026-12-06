@@ -6,7 +6,7 @@
  * Preview never creates download tasks — it only upserts `candidates`.
  */
 
-import { realpath, rmdir, rm, unlink } from 'node:fs/promises';
+import { realpath, rmdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { all, get, getDb, run, transaction } from '../db/index.ts';
 import { getAdapter } from '../runtime.ts';
@@ -16,7 +16,7 @@ import { resolvePathUnder } from '../lib/media.ts';
 import { nowIso } from '../lib/util.ts';
 import { recordEvent } from '../events.ts';
 import { getSettings } from './settings.ts';
-import { cancelTask, isTaskCancellable } from './task-queue.ts';
+import { cancelTask, discardTask, isTaskCancellable } from './task-queue.ts';
 import { matchContextFor } from './match-context.ts';
 import {
   QUALITIES,
@@ -814,13 +814,21 @@ function collectParentDirs(file: string, mediaDir: string, into: Set<string>): v
  *
  * Deleting never blocks: the old 「仍有媒体文件 / 下载任务」 409 guards are gone.
  *  - every `download_tasks` row of the drama is cancelled through the shared
- *    `cancelTask` contract first (queued / downloading / verifying), then all
- *    task rows are deleted; `task_attempts` / `archive_operations` cascade via
- *    FK and the `<downloadsDir>/task-<id>` staging dirs are cleaned best-effort;
+ *    `cancelTask` contract first (queued / downloading / verifying), then the
+ *    rows are discarded through `task-queue.discardTask`: `task_attempts` /
+ *    `archive_operations` cascade via FK, `media_files.task_id` detaches, and the
+ *    `<downloadsDir>/task-<id>` staging dirs are removed best-effort;
  *  - archived media bytes stay untouched unless `deleteFiles` is true, so the
- *    default is a pure database delete;
- *  - all database changes commit first and the filesystem work runs after, so a
- *    rolled-back transaction can never leave bytes deleted for a live drama.
+ *    default is a pure database delete; that filesystem work still runs after the
+ *    commit;
+ *  - the task discard, however, runs **inside** this function's transaction
+ *    (`discardTask` reuses it), so its staging removal cannot roll back with the
+ *    rows: a rolled-back delete restores every task row but leaves their staging
+ *    directories gone. API and database results are unchanged; the cost is that
+ *    such a (rolled-back) task retries without its staged bytes and downloads
+ *    once more. The previous order — commit first, then delete directories — had
+ *    the mirror-image window (a crash left orphan directories instead); filesystem
+ *    work cannot join the transaction, so one side of it has to be picked.
  */
 export async function deleteDrama(
   id: number,
@@ -843,19 +851,13 @@ export async function deleteDrama(
       // worker lease so nothing writes the row we are about to remove.
       if (isTaskCancellable(task.state)) cancelTask(task.id);
     }
-    if (tasks.length > 0) run('DELETE FROM download_tasks WHERE drama_id = ?', id);
+    // A drama deletion owns its rows and therefore does not ask the user gate:
+    // `discardTask` deletes the row (attempts/operations cascade, media detaches)
+    // and drops the staging directory, all inside this transaction.
+    for (const task of tasks) discardTask({ taskId: task.id, reason: 'drama_delete' });
     run('DELETE FROM dramas WHERE id = ?', id);
     return tasks.map((task) => task.id);
   });
-
-  const downloadsDir = getSettings().downloadsDir;
-  await Promise.all(
-    taskIds.map((taskId) =>
-      rm(path.join(downloadsDir, `task-${taskId}`), { recursive: true, force: true }).catch(
-        () => undefined,
-      ),
-    ),
-  );
 
   const leftovers = deleteFiles ? await removeDramaMediaFiles(mediaPaths) : [];
   recordEvent({

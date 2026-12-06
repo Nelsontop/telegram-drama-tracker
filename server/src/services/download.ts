@@ -6,7 +6,6 @@ import { sha256File, pathExists } from '../lib/util.ts';
 import { probeMediaFile, archiveExtensionFor } from '../lib/media.ts';
 import { isAdapterError } from '../adapters/types.ts';
 import { getAdapter } from '../runtime.ts';
-import { getSettings } from './settings.ts';
 import {
   archiveTask,
   buildMediaRelativePath,
@@ -499,9 +498,8 @@ export async function processTask(task: TaskRow, options: ProcessOptions): Promi
 
 async function processTaskInner(task: TaskRow, options: ProcessOptions): Promise<void> {
   const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
-  const settings = getSettings();
   const attemptNo = Math.max(1, task.attempts);
-  const stagingDir = path.join(settings.downloadsDir, `task-${task.id}`, `attempt-${attemptNo}`);
+  const stagingDir = queue.stagingDirOf(task.id, attemptNo);
   const stagedPath = path.join(stagingDir, 'payload.tmp');
 
   const candidate = task.candidate_id ? findCandidate(task.candidate_id) : null;

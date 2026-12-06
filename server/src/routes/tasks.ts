@@ -1,15 +1,11 @@
 import type { FastifyInstance } from 'fastify';
-import { rm } from 'node:fs/promises';
-import path from 'node:path';
-import { all, get, run, transaction } from '../db/index.ts';
-import { recordEvent } from '../events.ts';
+import { all, get } from '../db/index.ts';
 import { errors } from '../lib/errors.ts';
 import { bodyObject, idParam } from '../lib/validate.ts';
 import { findCandidate, findEpisode } from '../services/download.ts';
 import { requestDownload, refusalError } from '../services/download-intent.ts';
 import * as queue from '../services/task-queue.ts';
 import type { TaskRow } from '../services/task-queue.ts';
-import { getSettings } from '../services/settings.ts';
 import { candidateDto } from '../services/catalog.ts';
 import { mediaFileDto, type MediaFileRow } from './library.ts';
 import type {
@@ -182,48 +178,23 @@ export function register(app: FastifyInstance): void {
    * DELETE /api/tasks/:id — remove one finished task record.
    *
    * Only terminal states are deletable: a queued/running/waiting task may still
-   * be written by a worker, and deleting its row would orphan that run. The
-   * transaction deletes the `download_tasks` row only; `task_attempts` and
-   * `archive_operations` cascade via FK, `media_files.task_id` becomes NULL
-   * (ON DELETE SET NULL) so the published file/library entry is kept. The
-   * task's staging directory `<downloadsDir>/task-<id>` is cleaned best-effort
-   * after the commit; the media directory is never touched.
+   * be written by a worker, and deleting its row would orphan that run. The gate,
+   * the row deletion (with its FK cascades and the `media_files.task_id` detach),
+   * the staging cleanup and the `已删除` event all live in
+   * `task-queue.discardTask`; the media directory is never touched.
    */
   app.delete('/api/tasks/:id', async (request) => {
     const taskId = idParam((request.params as { id?: string }).id);
-    const task = transaction(() => {
-      const current = queue.getTaskRow(taskId);
-      if (!current) throw errors.notFound('任务不存在');
-      if (!queue.isTaskDeletable(current.state)) {
-        throw errors.conflict('任务正在执行或等待中，请先取消后再删除', {
-          state: current.state,
-        });
-      }
-      const deleted = run(
-        'DELETE FROM download_tasks WHERE id = ? AND state = ?',
-        taskId,
-        current.state,
-      );
-      if (deleted.changes !== 1) {
-        // Lost a race with a worker/state transition: treat as not deletable.
-        throw errors.conflict('任务正在执行或等待中，请先取消后再删除', {
-          state: current.state,
-        });
-      }
-      return current;
-    });
-
-    const stagingDir = path.join(getSettings().downloadsDir, `task-${taskId}`);
-    await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
-
-    recordEvent({
-      severity: 'info',
-      category: 'task',
-      refType: 'task',
-      refId: taskId,
-      message: `任务 #${taskId} 已删除（原状态 ${task.state}）`,
-      data: { state: task.state, kind: task.kind, targetPath: task.target_path },
-    });
+    // The row, its cascades, the staging directory and the delete event are the
+    // queue's own verb (`task-queue.discardTask`); the route only maps the
+    // refusal to HTTP. A lost race with a worker counts as "not deletable".
+    const result = queue.discardTask({ taskId, reason: 'user_delete' });
+    if (!result.ok) {
+      if (result.refusal === 'not_found') throw errors.notFound('任务不存在');
+      throw errors.conflict('任务正在执行或等待中，请先取消后再删除', {
+        state: result.state ?? null,
+      });
+    }
     return { ok: true, id: taskId };
   });
 }

@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { rmSync } from 'node:fs';
 import { rm, stat } from 'node:fs/promises';
-import { all, get, run, transaction } from '../db/index.ts';
+import { all, get, getDb, run, transaction } from '../db/index.ts';
 import { publishEvent, recordEvent } from '../events.ts';
 import { nowIso, pathExists, safeUnlink } from '../lib/util.ts';
 import type { CandidateRow } from './download.ts';
@@ -54,6 +54,45 @@ export type TaskState = TaxonomyTaskState;
  */
 export const DEFAULT_MAX_NETWORK_RETRIES = 50;
 export const DEFAULT_MAX_RECOVERY_RETRIES = 10;
+
+/* ------------------------------------------------------------ staging layout */
+
+/**
+ * `<downloadsDir>/task-<id>` or its `attempt-<n>` child — the **only** place the
+ * staging layout is spelled out.
+ *
+ * The worker writes into it (`download.processTaskInner`), the discard/retire
+ * verbs remove it, and a route that removed a task used to rebuild the same
+ * string by hand. Callers ask for the directory; nobody concatenates it.
+ */
+export function stagingDirOf(taskId: number, attempt?: number): string {
+  const base = path.join(getSettings().downloadsDir, `task-${Math.trunc(taskId)}`);
+  return attempt === undefined ? base : path.join(base, `attempt-${Math.trunc(attempt)}`);
+}
+
+/**
+ * Best-effort: an operator may have mounted the volume read-only.
+ *
+ * This runs *inside* the caller's transaction (see `discardTask`), so a ROLLBACK
+ * brings the `download_tasks` row back but not these bytes: the directory is gone
+ * by the time the transaction unwinds. Deliberate, not an oversight — filesystem
+ * work cannot join a SQLite transaction, so the footprint is removed either before
+ * COMMIT (this) or after it (the old order, which left orphan directories behind
+ * when the process died in between). The retry cost of this side: the task finds
+ * no reusable staged attempt and downloads once more.
+ */
+function removeStagingDir(taskId: number): void {
+  try {
+    rmSync(stagingDirOf(taskId), { recursive: true, force: true });
+  } catch {
+    /* best effort: a read-only volume must never fail the caller */
+  }
+}
+
+/** Reuse the caller's transaction when there is one (node:sqlite has no nesting). */
+function atomically<T>(fn: () => T): T {
+  return getDb().isTransaction ? fn() : transaction(fn);
+}
 
 function envLimit(name: string, fallback: number, max: number): number {
   const raw = process.env[name];
@@ -433,14 +472,7 @@ function reviveTerminalTask(task: TaskRow, input: CreateTaskInput): TaskRow | nu
   // resource (`findReusableStagedAttempt`). Same target keeps the staging so an
   // archive-only retry does not re-download GBs.
   if (candidateId !== task.candidate_id || input.targetPath !== task.target_path) {
-    try {
-      rmSync(path.join(getSettings().downloadsDir, `task-${task.id}`), {
-        recursive: true,
-        force: true,
-      });
-    } catch {
-      /* best effort: a read-only volume must never fail the manual download */
-    }
+    removeStagingDir(task.id);
   }
   const result = run(
     `UPDATE download_tasks
@@ -733,6 +765,86 @@ function taskEpisodeRef(task: TaskRow): { season: number | null; episode: number
     : { season: null, episode: null };
 }
 
+/* ------------------------------------------------------------- discard */
+
+/** Why a task row is being discarded. The reason decides the gate and events. */
+export type DiscardReason = 'user_delete' | 'drama_delete' | 'exhausted';
+
+export interface DiscardTaskInput {
+  taskId: number;
+  reason: DiscardReason;
+}
+
+/**
+ * Why `discardTask` refused. The caller renders its own message/status from it
+ * (`DELETE /api/tasks/:id` answers 404 vs 409 with `{state}`); the rule itself
+ * (which states a user may delete) stays here.
+ */
+export type DiscardRefusal = 'not_found' | 'not_deletable' | 'lost_race';
+
+export interface DiscardResult {
+  /** The row is gone — or, for `drama_delete`, may never have existed. */
+  ok: boolean;
+  /** This call physically deleted a row. */
+  removed: boolean;
+  refusal?: DiscardRefusal;
+  /** State the gate/CAS saw; the caller's 409 detail. */
+  state?: string;
+}
+
+/**
+ * Delete one task row and everything that hangs off it: `task_attempts` and
+ * `archive_operations` cascade (FK), `media_files.task_id` becomes NULL so the
+ * published file keeps its library entry, and the staging directory
+ * (`stagingDirOf`) is removed best-effort.
+ *
+ * The gate is the reason's: a user may only delete a **terminal** row
+ * (`isTaskDeletable`), while a drama deletion and a retirement act on rows they
+ * already own and never ask. That is also why events are the reason's: only
+ * `user_delete` reports a plain deletion here — a retirement carries its own
+ * candidate/rebuild payload and a drama deletion is reported once for the drama.
+ *
+ * Safe inside the caller's transaction (`atomically`), which is how `deleteDrama`
+ * discards a whole drama's tasks in one commit. The staging removal is the one
+ * part that does not join that transaction: a ROLLBACK restores the row but not
+ * the directory, so a retried task re-downloads instead of reusing staged bytes
+ * (`removeStagingDir` records the same trade-off from the other side).
+ */
+export function discardTask(input: DiscardTaskInput): DiscardResult {
+  const taskId = Math.trunc(Number(input.taskId));
+  const current = getTaskRow(taskId);
+  if (!current) {
+    return input.reason === 'drama_delete'
+      ? { ok: true, removed: false }
+      : { ok: false, removed: false, refusal: 'not_found' };
+  }
+  if (input.reason === 'user_delete' && !isTaskDeletable(current.state)) {
+    return { ok: false, removed: false, refusal: 'not_deletable', state: current.state };
+  }
+  // Conditional on the state we decided on: a worker transition that landed in
+  // between loses the delete instead of removing a row it just took over.
+  const deleted = atomically(() =>
+    run('DELETE FROM download_tasks WHERE id = ? AND state = ?', taskId, current.state),
+  );
+  if (deleted.changes !== 1) {
+    return input.reason === 'drama_delete'
+      ? { ok: true, removed: false }
+      : { ok: false, removed: false, refusal: 'lost_race', state: current.state };
+  }
+  removeStagingDir(taskId);
+  if (input.reason === 'user_delete') {
+    recordEvent({
+      severity: 'info',
+      category: 'task',
+      refType: 'task',
+      refId: taskId,
+      message: `任务 #${taskId} 已删除（原状态 ${current.state}）`,
+      data: { state: current.state, kind: current.kind, targetPath: current.target_path },
+    });
+  }
+  return { ok: true, removed: true };
+}
+
 /**
  * Retire a task whose scheduler rebuild budget is exhausted: delete the row,
  * tombstone the auto candidate that fed it and drop its staging directory.
@@ -758,7 +870,9 @@ export function retireExhausted(
   if (candidate && candidate.review_state !== 'auto') return false;
   const ref = taskEpisodeRef(task);
   const rebuilds = task.scheduler_rebuilds ?? 0;
-  const deleted = transaction(() => {
+  // The tombstone and the row deletion stay in one transaction: a retirement
+  // either disables the candidate *and* drops the task, or does neither.
+  const discarded = transaction(() => {
     if (candidate) {
       run(
         `UPDATE candidates
@@ -769,19 +883,11 @@ export function retireExhausted(
         candidate.id,
       );
     }
-    return run('DELETE FROM download_tasks WHERE id = ? AND state = ?', task.id, task.state);
+    // The row, its cascades and its staging directory are the discard verb's
+    // (`discardTask`); the retirement policy above/below is this function's.
+    return discardTask({ taskId: task.id, reason: 'exhausted' });
   });
-  if (deleted.changes !== 1) return false;
-  // The staging directory belongs to the task; its removal is best-effort (an
-  // operator may have mounted it read-only) and must never fail the scan.
-  try {
-    rmSync(path.join(getSettings().downloadsDir, `task-${task.id}`), {
-      recursive: true,
-      force: true,
-    });
-  } catch {
-    /* best effort */
-  }
+  if (!discarded.ok || !discarded.removed) return false;
   recordEvent({
     category: 'task.retired',
     severity: 'warning',
