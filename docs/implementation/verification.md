@@ -2585,7 +2585,7 @@ aired 边界同步、三种入队动词与原因映射表。三个 handler 收�
 - `server/test/133-drama-grid.test.ts`：+4 用例（日期键三态、普通集号、脏值兜底、13 个真实键格式），
   17 → 21。
 
-**验证**（真实构建产物 + Fastify 进程 + `data/` 只读副本，playwright 逐格度量；1280×900 与 390×844 两档）：
+**验证**（真实构建产物 + Fastify 进程 + `data/` 只读副本，playwright 逐格度量；验收方 2242×736 与 1600×900 两档，另实现侧 1280×900 自查与 390×844 移动端）：
 
 | 项 | 修复前 → 修复后 |
 | --- | --- |
@@ -2610,6 +2610,8 @@ aired 边界同步、三种入队动词与原因映射表。三个 handler 收�
 **证据**：`artifacts/e2e/media-chips/20261206T224051/after/`（验收：`verdict-after.json`、
 `diff-table.md`、截图）；`artifacts/e2e/media-chips/20261206T222730/`（实现三态 ink 表：
 HEAD / 被驳回的全局 nowrap / 最终版）。
+
+被驳回的中间版（全局 nowrap）反面样本与撤回说明：`artifacts/e2e/media-chips/20261206T215438/NOTE-superseded.md`。
 
 **已知边界 / 未闭环**：
 
