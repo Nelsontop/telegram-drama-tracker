@@ -9,7 +9,6 @@ import { nowIso, sleep } from '../lib/util.ts';
 import {
   AdapterError,
   STALE_HISTORY_RETRY_AFTER_SECONDS,
-  type AdapterErrorCode,
   type AdapterMode,
   type AttachmentInfo,
   type BotMessage,
@@ -38,7 +37,6 @@ import {
   findChromiumExecutable,
   probeBrowser,
   releaseProfileLock,
-  type BrowserProbeResult,
   type ProfileLock,
   type ProxySettings,
 } from './playwright/browser.ts';
@@ -82,6 +80,14 @@ import {
   type StartDownloadResult,
 } from './playwright/web-state.ts';
 import {
+  classifyFailure,
+  isChannelAccessError,
+  matchFloodWaitSeconds,
+  needsAuthorizationProbe,
+  timeoutCodeForPhase,
+  type TimeoutPhase,
+} from './playwright/failure.ts';
+import {
   HEAD_GUARD_EVENT_INTERVAL_MS,
   HEAD_RELOAD_COOLDOWN_MS,
   decideHeadAction,
@@ -102,6 +108,8 @@ import {
  *    second writer a typed, explained failure instead of a corrupt profile.
  *  - `disconnect()`/`shutdown()` close the browser context normally. They do
  *    not click "log out", so the persistent profile keeps its authorization.
+ *  - Failure semantics live in `playwright/failure.ts` (`classifyFailure`).
+ *    This file only says which phase/surface a failure happened on.
  */
 
 interface MessageMeta {
@@ -407,182 +415,31 @@ function toBotMessage(row: PeerMessageRow): BotMessage {
 /**
  * 给页面 evaluate 套一层硬超时。
  *
- * 超时码默认 `web_changed`：页面结构/能力探测超时通常意味着构建变更，需要人工核对。
- * 下载链路显式传 `network`：大文件下载在合并/校验等重 IO 期间会短暂不产字节，
- * 按可重试的网络错误处理，避免把资源钉死在 `needs_review`。
+ * 超时抛什么码由 `phase` 决定（`timeoutCodeForPhase`）：扫描/下载/导航/连接期的
+ * 超时是页面繁忙或 IO 抖动，归 `network` 走重试预算；页面/搜索/状态期更可能是结构
+ * 或能力不匹配，归 `web_changed` 交人工核对。调用点只说明「这是哪一步」，不再各自
+ * 写码——阶段语义只住在 `playwright/failure.ts` 一处。
  */
 export async function withAdapterTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,
   message: string,
-  code: AdapterErrorCode = 'web_changed',
+  phase: TimeoutPhase = 'page',
 ): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       promise,
       new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new AdapterError(code, message)), timeoutMs);
+        timer = setTimeout(
+          () => reject(new AdapterError(timeoutCodeForPhase(phase), message)),
+          timeoutMs,
+        );
       }),
     ]);
   } finally {
     if (timer) clearTimeout(timer);
   }
-}
-
-/**
- * 把页面/浏览器抛出的原生错误归一成 AdapterError。
- *
- * 超时按阶段区分：`navigation`/`connect`/`download`/`scan` 是网络/IO/页面繁忙抖动，
- * 归 `network` 走重试预算；其它阶段（`page`/`search`/`status`）超时更可能是
- * 页面结构或能力不匹配，仍归 `web_changed`。
- *
- * 扫描期归网络：2026-11-13 08:08–08:12Z source 3 连续三次「读取频道消息超时」，
- * 一分钟内重试即成功；按 `web_changed` 记录会被读成「页面改版」，与事实不符。
- */
-export function classifyAdapterFailure(error: unknown, phase: string): AdapterError {
-  if (error instanceof AdapterError) return error;
-  const message = errorMessage(error);
-
-  const flood = /FLOOD_WAIT_(\d+)/i.exec(message);
-  if (flood) {
-    const seconds = Number.parseInt(flood[1]!, 10);
-    return new AdapterError('flood_wait', `Telegram 限流，需等待 ${seconds} 秒`, seconds);
-  }
-  if (
-    /AUTH_KEY_UNREGISTERED|AUTH_KEY_INVALID|SESSION_REVOKED|SESSION_EXPIRED|USER_DEACTIVATED|AUTH_RESTART/i.test(
-      message,
-    )
-  ) {
-    return new AdapterError('unauthorized', 'Telegram 登录状态已失效，请重新扫码授权');
-  }
-  if (
-    /Target page, context or browser has been closed|Target closed|Browser has been closed|browser has disconnected|Protocol error/i.test(
-      message,
-    )
-  ) {
-    return new AdapterError(
-      'network',
-      '浏览器会话已关闭或页面已崩溃，请重新连接 Telegram Web',
-    );
-  }
-  if (
-    /ProcessSingleton|SingletonLock|cannot open user data directory|profile.*(?:already|in) use/i.test(
-      message,
-    )
-  ) {
-    return new AdapterError(
-      'unsupported',
-      `Chromium profile 目录正被其它进程占用或残留单实例锁：${truncate(message)}。` +
-        '请确认没有其它 Chromium 使用同一 profile 后清理残留锁再重试。',
-    );
-  }
-  if (
-    /ENOENT|ENOEXEC|Executable doesn't exist|Failed to launch|browserType\.launch|spawn .* ENOENT/i.test(
-      message,
-    )
-  ) {
-    return new AdapterError(
-      'unsupported',
-      `无法启动 Chromium：${truncate(message)}。请检查 CHROMIUM_EXECUTABLE 与容器内浏览器依赖。`,
-    );
-  }
-  if (
-    /net::ERR_|NS_ERROR_|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|socket hang up/i.test(
-      message,
-    )
-  ) {
-    return new AdapterError('network', `访问 Telegram Web 的网络请求失败：${truncate(message)}`);
-  }
-  if (/Timeout .* exceeded|timed out|Timeout of \d+ms|超时/i.test(message)) {
-    if (phase === 'navigation' || phase === 'connect') {
-      return new AdapterError('network', `访问 Telegram Web 超时：${truncate(message)}`);
-    }
-    if (phase === 'download') {
-      return new AdapterError('network', `下载阶段等待页面响应超时：${truncate(message)}`);
-    }
-    if (phase === 'scan') {
-      // 扫描期页面繁忙/网络抖动是可重试的：与下载期一致归 network，不按页面改版处理。
-      return new AdapterError('network', `扫描频道消息等待页面响应超时：${truncate(message)}`);
-    }
-    return new AdapterError('web_changed', `等待页面结构超时（${phase}）：${truncate(message)}`);
-  }
-  return new AdapterError('unknown', `Telegram Web 适配器操作失败（${phase}）：${truncate(message)}`);
-}
-
-/**
- * 把失败文案里的绝对路径压成 basename。
- *
- * 错误原文（Playwright 的 call log）与 `probeBrowser` 的 reason 都可能带
- * `CHROMIUM_EXECUTABLE` 的完整路径；响应/事件里只允许出现 `chrome` 这样的文件名
- * （VS02：不泄露绝对路径）。URL 里的 `//host/path` 不是文件路径，先摘出来保护。
- */
-function scrubAbsolutePaths(text: string): string {
-  const urls: string[] = [];
-  let sanitized = text.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s'"`]+/gi, (match) => {
-    urls.push(match);
-    return `\u0000url${urls.length - 1}\u0000`;
-  });
-  sanitized = sanitized.replace(
-    /[A-Za-z]:[\\/][^\s'"`,;:<>[\](){}|]+/g,
-    (match) => path.win32.basename(match) || match,
-  );
-  sanitized = sanitized.replace(/(?:\/[^\s'"`,;:<>[\](){}|]+)+/g, (match) => {
-    const base = path.posix.basename(match);
-    return base || match;
-  });
-  return sanitized.replace(
-    /\u0000url(\d+)\u0000/g,
-    (_match, index: string) => urls[Number(index)] ?? '',
-  );
-}
-
-/** 错误原文里的换行/多空格压成一行：这段文案会进 `lastError` 与 UI。 */
-function oneLine(text: string): string {
-  return text.replace(/\s+/g, ' ').trim();
-}
-
-/** `<process did exit: …>` 是「二进制崩了」的关键证据，不会被截断吃掉。 */
-function describeRawError(text: string, limit: number): string {
-  const compact = oneLine(text);
-  const evidence = /<process did exit:[^>]*>/.exec(compact);
-  if (!evidence) return truncate(compact, limit);
-  const body = truncate(compact.replace(evidence[0], '').trim(), limit);
-  return `${body} ${evidence[0]}`;
-}
-
-/**
- * launch 阶段（`launchPersistentContext`）失败专用分类：Chromium 进程根本没起来。
- *
- * 2026-12-05 线上故障：`CHROMIUM_EXECUTABLE` 指向的 full Chrome for Testing 149
- * 在本机启动即 SIGTRAP（exit 133、stderr 全空）。Playwright 只抛出
- * `Target page, context or browser has been closed`，被运行期分支归成 `network`，
- * 用户被文案引去查代理。因此 launch 阶段单独成码，并附带一次可执行文件自检结论。
- *
- * 路径先清洗再截断：否则 160 字窗口会切在 `/home/ji…` 中间，basename 证据
- * （到底是哪个 `chrome`）反而被截没了。
- *
- * `probe === null`（自检本身异常）仍归 `browser_launch_failed`：原始错误已经证明
- * 进程没起来，只是没有额外的自检证据可写。
- */
-export function classifyLaunchFailure(
-  error: unknown,
-  probe: BrowserProbeResult | null,
-): AdapterError {
-  const raw = scrubAbsolutePaths(errorMessage(error));
-  if (probe === null || probe.ok) {
-    return new AdapterError(
-      'browser_launch_failed',
-      'Chromium 启动失败，但自检可通过（更可能是浏览器 profile 被占用或启动参数问题）：' +
-        describeRawError(raw, 160),
-    );
-  }
-  return new AdapterError(
-    'browser_launch_failed',
-    `Chromium 启动自检失败，可执行文件在本机无法运行：` +
-      `${oneLine(scrubAbsolutePaths(probe.reason ?? '自检未给出原因'))}` +
-      `（原始错误：${describeRawError(raw, 120)}）`,
-  );
 }
 
 export class PlaywrightTelegramAdapter implements WebAdapter {
@@ -674,7 +531,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     } catch (error) {
       // 自检自身出错时 probe 记 null：自检错误不得覆盖真正导致失败的原因。
       const probe = await probeBrowser(executable).catch(() => null);
-      throw classifyLaunchFailure(error, probe);
+      throw classifyFailure(error, { phase: 'launch', surface: 'driver', probe });
     }
   }
 
@@ -685,7 +542,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
         if (snapshot) this.applySnapshot(snapshot);
         return this.toStatus();
       } catch (error) {
-        throw this.classify(error, 'connect');
+        throw classifyFailure(error, { phase: 'connect', surface: 'driver' });
       }
     }
 
@@ -719,7 +576,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
       try {
         await page.goto(TELEGRAM_WEB_URL, { waitUntil: 'domcontentloaded', timeout: 45_000 });
       } catch (error) {
-        throw this.classify(error, 'navigation');
+        throw classifyFailure(error, { phase: 'navigation', surface: 'driver' });
       }
 
       const snapshot = await this.waitForLoginSurface(60_000);
@@ -750,7 +607,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
       }
       return this.toStatus();
     } catch (error) {
-      const adapterError = this.classify(error, 'connect');
+      const adapterError = classifyFailure(error, { phase: 'connect', surface: 'driver' });
       await this.teardownBrowser();
       const lock = this.lock;
       this.lock = null;
@@ -814,7 +671,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
           }
         }
       } catch (error) {
-        const adapterError = this.classify(error, 'status');
+        const adapterError = classifyFailure(error, { phase: 'status', surface: 'driver' });
         this.lastError = adapterError.message;
         this.lastStateAt = nowIso();
         if (!this.page || this.page.isClosed()) {
@@ -837,7 +694,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     try {
       snapshot = await this.refreshAuthSnapshot();
     } catch (error) {
-      throw this.classify(error, 'page');
+      throw classifyFailure(error, { phase: 'page', surface: 'driver' });
     }
     if (!snapshot) return null;
     this.applySnapshot(snapshot);
@@ -875,7 +732,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
         const snapshot = await this.refreshAuthSnapshot();
         if (snapshot) this.applySnapshot(snapshot);
       } catch (error) {
-        throw this.classify(error, 'page');
+        throw classifyFailure(error, { phase: 'page', surface: 'driver' });
       }
       if (this.currentState() === 'ready') {
         throw new AdapterError('not_connected', '当前已登录，不需要提交两步验证密码');
@@ -892,9 +749,15 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     try {
       submitted = await page.evaluate(submitPasswordInPage, password);
     } catch (error) {
-      throw this.classify(error, 'page');
+      throw classifyFailure(error, { phase: 'page', surface: 'driver' });
     }
-    if (!submitted.ok) throw this.mapPageFailure(submitted, { context: '提交两步验证密码' });
+    if (!submitted.ok) {
+      throw classifyFailure(submitted, {
+        phase: 'page',
+        surface: 'page',
+        context: '提交两步验证密码',
+      });
+    }
     const method = submitted.method;
 
     const deadline = Date.now() + 60_000;
@@ -908,7 +771,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
       try {
         snapshot = await currentPage.evaluate(snapshotAuthState);
       } catch (error) {
-        throw this.classify(error, 'page');
+        throw classifyFailure(error, { phase: 'page', surface: 'driver' });
       }
       if (snapshot.kind === 'ready') {
         this.applySnapshot(snapshot);
@@ -945,9 +808,11 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     try {
       result = await page.evaluate(listChannelsInPage);
     } catch (error) {
-      throw this.classify(error, 'page');
+      throw classifyFailure(error, { phase: 'page', surface: 'driver' });
     }
-    if (!result.ok) throw this.mapPageFailure(result, { context: '列出频道' });
+    if (!result.ok) {
+      throw classifyFailure(result, { phase: 'page', surface: 'page', context: '列出频道' });
+    }
     return result.channels.map((channel) => ({
       channelKey: channel.channelKey,
       title: channel.title,
@@ -978,7 +843,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     try {
       result = await page.evaluate(resolveChannelInPage, target);
     } catch (error) {
-      throw this.classify(error, 'page');
+      throw classifyFailure(error, { phase: 'page', surface: 'driver' });
     }
 
     if (!result.ok) {
@@ -988,10 +853,15 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
       }
       if (result.code === 'resolve_error') {
         const message = result.reason;
-        const flood = /FLOOD_WAIT_(\d+)/i.exec(message);
-        if (flood) {
-          const seconds = Number.parseInt(flood[1]!, 10);
-          throw new AdapterError('flood_wait', `Telegram 限流，解析频道需等待 ${seconds} 秒`, seconds);
+        // 限流与「频道不可访问」两张判据住在 `playwright/failure.ts`：此处只决定
+        // 「返回 null / 返回不可访问 / 抛错」，不再自带第三、第四份正则。
+        const floodSeconds = matchFloodWaitSeconds(message);
+        if (floodSeconds !== null) {
+          throw new AdapterError(
+            'flood_wait',
+            `Telegram 限流，解析频道需等待 ${floodSeconds} 秒`,
+            floodSeconds,
+          );
         }
         if (
           /USERNAME_NOT_OCCUPIED|USERNAME_NOT_FOUND|USERNAME_INVALID|USERNAME_PURCHASE_AVAILABLE/i.test(
@@ -1000,7 +870,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
         ) {
           return null;
         }
-        if (/CHANNEL_PRIVATE|CHANNEL_INVALID|USER_NOT_PARTICIPANT|CHANNEL_PUBLIC_GROUP_NA/i.test(message)) {
+        if (isChannelAccessError(message)) {
           const fallbackKey =
             target.username !== null ? `@${target.username}` : `id:${target.numericId}`;
           return {
@@ -1011,9 +881,9 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
             reason: '当前账号无权访问该频道（私有频道、未加入或已失效）',
           };
         }
-        throw this.adapterErrorFromMessage('解析频道失败', message);
+        throw classifyFailure(message, { phase: 'page', surface: 'page', context: '解析频道失败' });
       }
-      throw this.mapPageFailure(result, { context: '解析频道' });
+      throw classifyFailure(result, { phase: 'page', surface: 'page', context: '解析频道' });
     }
 
     const channel = result.channel;
@@ -1079,7 +949,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     try {
       result = await page.evaluate(resolvePeerInPage, target);
     } catch (error) {
-      throw this.classify(error, 'page');
+      throw classifyFailure(error, { phase: 'page', surface: 'driver' });
     }
     if (!result.ok) {
       if (result.code === 'not_found') {
@@ -1088,7 +958,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
       if (result.code === 'no_capability') {
         throw new AdapterError('web_changed', `机器人会话解析能力缺失：${result.reason}`);
       }
-      throw await this.mapBotPageFailure(result, '解析机器人会话');
+      throw await this.classifyBotPageFailure(result, '解析机器人会话');
     }
     const peer = result.peer;
     const numeric = Number(peer.peerId);
@@ -1155,7 +1025,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
       25_000,
       `${context}：打开会话超时`,
     );
-    if (!result.ok) throw await this.mapBotPageFailure(result, `${context}（打开会话）`);
+    if (!result.ok) throw await this.classifyBotPageFailure(result, `${context}（打开会话）`);
     try {
       recordEvent({
         category: 'adapter',
@@ -1210,29 +1080,16 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
   /**
    * bot 会话的页面失败 → AdapterError。
    *
-   * `not_found`（打不开会话 / 没有输入框）**绝不能**变成 `unauthorized`：那会被
-   * HTTP 层翻成 409 `reauth_required`，把「会话打不开」误导成「需要重新登录」。
-   * 只有页面真的回到扫码/口令界面（`snapshotAuthState` 判据）才算授权失效。
+   * 失败语义（哪三个码要先看登录态、两种文案怎么选）住在 `playwright/failure.ts`；
+   * 这里只做两件事：按 module 给的谓词决定要不要问页面，再把结论交给分类出口。
+   * 顺序约束由此成立——`needsAuthorizationProbe` 为 false 时不产生额外的页面探测。
    */
-  private async mapBotPageFailure(failure: PageFailure, context: string): Promise<AdapterError> {
-    if (
-      failure.code === 'not_found' ||
-      failure.code === 'web_changed' ||
-      failure.code === 'no_capability'
-    ) {
-      const authorized = await this.pageLooksAuthorized();
-      if (!authorized) {
-        return new AdapterError(
-          'unauthorized',
-          `${context}失败：${failure.reason}（页面已回到登录/扫码状态，需要重新授权）`,
-        );
-      }
-      return new AdapterError(
-        'web_changed',
-        `${context}失败：${failure.reason}。这是页面结构/会话打开问题，不是授权失效，无需重新扫码。`,
-      );
-    }
-    return this.mapPageFailure(failure, { context });
+  private async classifyBotPageFailure(
+    failure: PageFailure,
+    context: string,
+  ): Promise<AdapterError> {
+    const authorized = needsAuthorizationProbe(failure) ? await this.pageLooksAuthorized() : undefined;
+    return classifyFailure(failure, { phase: 'page', surface: 'bot', context, authorized });
   }
 
   /** `true` = 页面不在登录/扫码/口令界面（或无法判定）。 */
@@ -1347,9 +1204,9 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
           '等待己方消息回显超时',
         );
       } catch (error) {
-        throw this.classify(error, 'page');
+        throw classifyFailure(error, { phase: 'page', surface: 'driver' });
       }
-      if (!echo.ok) throw await this.mapBotPageFailure(echo, '向机器人发送消息（读取回显）');
+      if (!echo.ok) throw await this.classifyBotPageFailure(echo, '向机器人发送消息（读取回显）');
       try {
         recordEvent({
           category: 'adapter',
@@ -1366,7 +1223,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
       }
       return { mid: echo.mid, delivered: echo.mid !== null };
     } catch (error) {
-      throw this.classify(error, 'page');
+      throw classifyFailure(error, { phase: 'page', surface: 'driver' });
     } finally {
       this.activeBotChat = false;
     }
@@ -1389,10 +1246,16 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
         30_000,
         '读取机器人会话消息超时',
       );
-      if (!result.ok) throw this.mapPageFailure(result, { context: '读取机器人会话消息' });
+      if (!result.ok) {
+        throw classifyFailure(result, {
+          phase: 'page',
+          surface: 'page',
+          context: '读取机器人会话消息',
+        });
+      }
       return result.messages.map(toBotMessage);
     } catch (error) {
-      throw this.classify(error, 'page');
+      throw classifyFailure(error, { phase: 'page', surface: 'driver' });
     } finally {
       this.activeBotChat = false;
     }
@@ -1435,9 +1298,9 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
           '等待机器人回复超时',
         );
       } catch (error) {
-        throw this.classify(error, 'page');
+        throw classifyFailure(error, { phase: 'page', surface: 'driver' });
       }
-      if (!result.ok) throw await this.mapBotPageFailure(result, '打开机器人资源（读取回复）');
+      if (!result.ok) throw await this.classifyBotPageFailure(result, '打开机器人资源（读取回复）');
       if (!result.message) return null;
 
       const message = toBotMessage(result.message);
@@ -1512,13 +1375,15 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
         page.evaluate(scanMessagesInPage, { peerId, limit, offsetId, cachePrefix }),
         45_000,
         '读取频道消息超时',
-        // 扫描期超时多为页面繁忙/网络抖动（重试即恢复），归可重试的网络错误。
-        'network',
+        // 扫描期超时多为页面繁忙/网络抖动（重试即恢复），阶段语义归可重试的网络错误。
+        'scan',
       );
     } catch (error) {
-      throw this.classify(error, 'scan');
+      throw classifyFailure(error, { phase: 'scan', surface: 'driver' });
     }
-    if (!result.ok) throw this.mapPageFailure(result, { context: '扫描频道消息' });
+    if (!result.ok) {
+      throw classifyFailure(result, { phase: 'scan', surface: 'page', context: '扫描频道消息' });
+    }
     return result;
   }
 
@@ -1636,7 +1501,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     try {
       await page.reload({ waitUntil: 'domcontentloaded', timeout: 45_000 });
     } catch (error) {
-      throw this.classify(error, 'scan');
+      throw classifyFailure(error, { phase: 'scan', surface: 'driver' });
     }
     const snapshot = await this.waitForLoginSurface(60_000);
     this.applySnapshot(snapshot);
@@ -1738,11 +1603,14 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
         page.evaluate(searchMessagesInPage, { peerId, query, limit, offsetId, cachePrefix }),
         45_000,
         '搜索频道消息超时',
+        'search',
       );
     } catch (error) {
-      throw this.classify(error, 'search');
+      throw classifyFailure(error, { phase: 'search', surface: 'driver' });
     }
-    if (!result.ok) throw this.mapPageFailure(result, { context: '搜索频道消息' });
+    if (!result.ok) {
+      throw classifyFailure(result, { phase: 'search', surface: 'page', context: '搜索频道消息' });
+    }
 
     return this.toScanPage({
       page,
@@ -1772,7 +1640,9 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     result: ScanResult;
   }): Promise<ScanPage> {
     const { page, channelKey, cachePrefix, cursor, result } = options;
-    if (!result.ok) throw this.mapPageFailure(result, { context: '读取频道消息' });
+    if (!result.ok) {
+      throw classifyFailure(result, { phase: 'page', surface: 'page', context: '读取频道消息' });
+    }
 
     for (const row of result.rows) {
       for (const attachment of row.attachments) {
@@ -1971,10 +1841,10 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
           30_000,
           '启动浏览器下载超时',
           // 下载期超时是可重试的网络/IO 抖动，不按页面结构变更处理。
-          'network',
+          'download',
         );
       } catch (error) {
-        throw this.classify(error, 'download');
+        throw classifyFailure(error, { phase: 'download', surface: 'driver' });
       }
       // 页面重载补救最多发生一次；flag 只用于把终态 reason 标清楚。
       let recycledForLookup = false;
@@ -1997,7 +1867,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
               // 页面函数自带 15s 轮询预算，外层再留一跳给 evaluate 往返。
               20_000,
               '按消息链接加载目标消息超时',
-              'network',
+              'download',
             );
           } catch (error) {
             const message = String((error as Error)?.message ?? error);
@@ -2021,10 +1891,10 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
                 page.evaluate(startDownloadInPage, startArg),
                 30_000,
                 '启动浏览器下载超时',
-                'network',
+                'download',
               );
             } catch (error) {
-              throw this.classify(error, 'download');
+              throw classifyFailure(error, { phase: 'download', surface: 'driver' });
             }
           }
           // 二级补救：大文件下载完成后 Web K 的消息解析器会失效（见
@@ -2050,10 +1920,10 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
                 page.evaluate(startDownloadInPage, startArg),
                 30_000,
                 '启动浏览器下载超时',
-                'network',
+                'download',
               );
             } catch (error) {
-              throw this.classify(error, 'download');
+              throw classifyFailure(error, { phase: 'download', surface: 'driver' });
             }
           }
         }
@@ -2063,17 +1933,17 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
           throw new AdapterError('network', '下载已取消');
         }
         if (start.code === 'message_not_loaded') {
-          throw this.mapPageFailure(
+          throw classifyFailure(
             {
               ...start,
               reason:
                 (recycledForLookup ? '页面重载后仍不可读：' : '') +
                 `按消息链接强制加载后仍不可读：${start.reason}`,
             },
-            { context: '启动附件下载' },
+            { phase: 'download', surface: 'page', context: '启动附件下载' },
           );
         }
-        throw this.mapPageFailure(start, { context: '启动附件下载' });
+        throw classifyFailure(start, { phase: 'download', surface: 'page', context: '启动附件下载' });
       }
       if (start.attachmentKey !== request.attachmentKey) {
         // task-14: same bytes may come back under a refreshed document id.
@@ -2148,14 +2018,14 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
             idleMs + 5_000,
             '读取浏览器下载流超时',
             // 大文件读取在重 IO 期间会短暂不产字节：归网络重试，不进人工核对。
-            'network',
+            'download',
           );
         } catch (error) {
-          throw this.classify(error, 'download');
+          throw classifyFailure(error, { phase: 'download', surface: 'driver' });
         }
         if (!batch.ok) {
           if (batch.code === 'cancelled') throw new AdapterError('network', '下载已取消');
-          throw this.mapPageFailure(batch, { context: '读取附件下载流' });
+          throw classifyFailure(batch, { phase: 'download', surface: 'page', context: '读取附件下载流' });
         }
         if (batch.size > 0) {
           const buffer = Buffer.from(batch.base64, 'base64');
@@ -2213,7 +2083,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
           /* partial file cleanup is best effort */
         }
       }
-      throw this.classify(error, 'download');
+      throw classifyFailure(error, { phase: 'download', surface: 'driver' });
     } finally {
       request.signal?.removeEventListener('abort', onAbort);
       this.activeDownload = false;
@@ -2490,7 +2360,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
         last = await page.evaluate(snapshotAuthState);
         lastError = null;
       } catch (error) {
-        lastError = this.classify(error, 'page').message;
+        lastError = classifyFailure(error, { phase: 'page', surface: 'driver' }).message;
       }
       if (last && (last.kind === 'ready' || last.kind === 'qr' || last.kind === 'password')) {
         return last;
@@ -2591,73 +2461,8 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     promise: Promise<T>,
     timeoutMs: number,
     message: string,
-    code: AdapterErrorCode = 'web_changed',
+    phase: TimeoutPhase = 'page',
   ): Promise<T> {
-    return withAdapterTimeout(promise, timeoutMs, message, code);
-  }
-
-  private classify(error: unknown, phase: string): AdapterError {
-    return classifyAdapterFailure(error, phase);
-  }
-
-  private mapPageFailure(failure: PageFailure, options: { context: string }): AdapterError {
-    const context = options.context;
-    switch (failure.code) {
-      case 'no_capability':
-        return new AdapterError(
-          'web_changed',
-          `${context}失败：${failure.reason}。官方 Web 页面对象与适配器不匹配，已停止本次操作。`,
-        );
-      case 'web_changed':
-        return new AdapterError('web_changed', `${context}失败：${failure.reason}`);
-      case 'not_found':
-        return new AdapterError('unauthorized', `${context}失败：${failure.reason}`);
-      case 'forbidden':
-        return new AdapterError('unauthorized', `${context}失败：${failure.reason}`);
-      case 'flood_wait':
-        return new AdapterError(
-          'flood_wait',
-          `${context}失败：${failure.reason}`,
-          failure.floodWaitSeconds ?? 60,
-        );
-      case 'network':
-        return new AdapterError('network', `${context}失败：${failure.reason}`);
-      case 'message_deleted':
-        return new AdapterError('message_deleted', `${context}失败：${failure.reason}`);
-      case 'attachment_unavailable':
-        return new AdapterError('attachment_unavailable', `${context}失败：${failure.reason}`);
-      case 'message_not_loaded':
-        // 防御映射：正常路径由 download() 先按消息链接强制加载再重试，走到这里
-        // 说明强制加载没成功或调用方漏了处理——仍按「附件拿不到」终态收口，
-        // 不能落到 default 变成 unknown（那会让任务失去既有失败语义）。
-        return new AdapterError('attachment_unavailable', `${context}失败：${failure.reason}`);
-      case 'unsupported':
-        return new AdapterError('unsupported', `${context}失败：${failure.reason}`);
-      case 'cancelled':
-        return new AdapterError('network', '下载已取消');
-      case 'resolve_error':
-      case 'unknown':
-        return this.adapterErrorFromMessage(context, failure.reason);
-      default:
-        return new AdapterError('unknown', `${context}失败：${failure.reason}`);
-    }
-  }
-
-  private adapterErrorFromMessage(context: string, message: string): AdapterError {
-    const flood = /FLOOD_WAIT_(\d+)/i.exec(message);
-    if (flood) {
-      const seconds = Number.parseInt(flood[1]!, 10);
-      return new AdapterError('flood_wait', `${context}：Telegram 要求等待 ${seconds} 秒`, seconds);
-    }
-    if (/AUTH_KEY_UNREGISTERED|SESSION_REVOKED|AUTH_KEY_INVALID|USER_DEACTIVATED/i.test(message)) {
-      return new AdapterError('unauthorized', `${context}：登录状态已失效，请重新扫码授权`);
-    }
-    if (/CHANNEL_PRIVATE|USER_NOT_PARTICIPANT|CHANNEL_INVALID/i.test(message)) {
-      return new AdapterError('unauthorized', `${context}：当前账号无权访问该频道`);
-    }
-    if (/net::ERR_|ECONN|ENOTFOUND|ETIMEDOUT|socket hang up/i.test(message)) {
-      return new AdapterError('network', `${context}：网络异常（${truncate(message, 160)}）`);
-    }
-    return new AdapterError('unknown', `${context}：${truncate(message, 200)}`);
+    return withAdapterTimeout(promise, timeoutMs, message, phase);
   }
 }

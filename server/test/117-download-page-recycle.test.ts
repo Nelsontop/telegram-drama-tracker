@@ -19,10 +19,11 @@ import { test } from 'node:test';
  * 队列验证**，由 18:43 熔断解除后的重试验证（观察事件
  * 「目标消息在页面重载后重试解析」/「页面已重载并恢复消息解析」）。这里钉的是
  * 可离线验证的源码级约束：两级补救的结构、hash 门禁、恰好一次、终态语义、
- * withTimeout 的 network 归类，以及 manager 轮询判据。
+ * withTimeout 的 download 阶段（→ network）与 manager 轮询判据。
  */
 
 const PLAYWRIGHT_URL = new URL('../src/adapters/playwright.ts', import.meta.url);
+const FAILURE_URL = new URL('../src/adapters/playwright/failure.ts', import.meta.url);
 
 function readSource(url: URL): string {
   return readFileSync(url, 'utf8');
@@ -140,11 +141,13 @@ test('download(): 两次重跑都用同一个 startArg，且 withTimeout 归 net
   // 首跑 + 按链接后重跑 + 重载后重跑，共 3 处 30s 启动超时，全部按 network 归类。
   assert.equal(count(DOWNLOAD, "'启动浏览器下载超时'"), 3);
   const networkPairs = DOWNLOAD.match(
-    /'启动浏览器下载超时',(\s*\/\/[^\n]*\n)?\s*'network'/g,
+    /'启动浏览器下载超时',(\s*\/\/[^\n]*\n)?\s*'download'/g,
   );
   assert.equal(networkPairs?.length ?? 0, 3);
   // 3 处启动下载失败 + 写入阶段 + 方法外层兜底。
-  assert.ok(count(DOWNLOAD, "throw this.classify(error, 'download')") >= 3);
+  assert.ok(
+    count(DOWNLOAD, "classifyFailure(error, { phase: 'download', surface: 'driver' })") >= 3,
+  );
 });
 
 test('download(): 每次重跑只调用一次 page.evaluate，没有循环', () => {
@@ -159,14 +162,9 @@ test('download(): 重载后重试仍失败时，终态仍是 attachment_unavaila
   assert.match(DOWNLOAD, /\(recycledForLookup \? '页面重载后仍不可读：' : ''\)/);
   assert.match(DOWNLOAD, /按消息链接强制加载后仍不可读：\$\{start\.reason\}/);
   // 终态映射：message_not_loaded 依旧收敛为 attachment_unavailable（不落 unknown）。
-  const mapStart = SOURCE.indexOf('  private mapPageFailure(');
-  assert.ok(mapStart > 0);
-  const mapBody = SOURCE.slice(mapStart);
-  const caseIndex = mapBody.indexOf("case 'message_not_loaded':");
-  assert.ok(caseIndex > 0, 'mapPageFailure 缺少 message_not_loaded 分支');
-  const caseBody = mapBody.slice(caseIndex, mapBody.indexOf("case 'unsupported':", caseIndex));
-  assert.match(caseBody, /new AdapterError\('attachment_unavailable'/);
-  assert.equal(/new AdapterError\('unknown'/.test(caseBody), false);
+  const failureSource = readSource(FAILURE_URL);
+  assert.match(failureSource, /message_not_loaded: 'attachment_unavailable',/);
+  assert.equal(/message_not_loaded[^\n]*'unknown'/.test(failureSource), false);
 });
 
 test('download(): 重载前写「目标消息在页面重载后重试解析」事件（best effort）', () => {

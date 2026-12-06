@@ -21,6 +21,7 @@ import { messageHashForChannel } from '../src/adapters/playwright/web-state.ts';
 
 const WEB_STATE_URL = new URL('../src/adapters/playwright/web-state.ts', import.meta.url);
 const PLAYWRIGHT_URL = new URL('../src/adapters/playwright.ts', import.meta.url);
+const FAILURE_URL = new URL('../src/adapters/playwright/failure.ts', import.meta.url);
 
 function readSource(url: URL): string {
   return readFileSync(url, 'utf8');
@@ -120,11 +121,16 @@ test('download(): 按链接加载失败/超时归为可重试 network，并留 b
   assert.match(source, /目标消息不在页面缓存，按链接加载失败：\$\{loaded\.reason\}/);
 });
 
-test('mapPageFailure: message_not_loaded 有防御映射到 attachment_unavailable', () => {
-  const source = readSource(PLAYWRIGHT_URL);
+test('失败码表: message_not_loaded 有防御映射到 attachment_unavailable', () => {
+  const source = readSource(FAILURE_URL);
   assert.match(
     source,
-    /case 'message_not_loaded':[\s\S]{0,400}?new AdapterError\('attachment_unavailable'/,
+    /message_not_loaded: 'attachment_unavailable',/,
     '漏处理的 message_not_loaded 不能落到 default 变成 unknown',
+  );
+  assert.equal(
+    /message_not_loaded[^\n]*'unknown'/.test(source),
+    false,
+    'message_not_loaded 不得映射成 unknown',
   );
 });

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { AdapterError } from '../src/adapters/types.ts';
-import { classifyAdapterFailure, withAdapterTimeout } from '../src/adapters/playwright.ts';
+import { withAdapterTimeout } from '../src/adapters/playwright.ts';
+import { classifyFailure } from '../src/adapters/playwright/failure.ts';
 import { classifyDownloadError } from '../src/services/download.ts';
 
 /**
@@ -12,8 +13,8 @@ import { classifyDownloadError } from '../src/services/download.ts';
  * 且 `classifyDownloadError` 的 `web_changed` 分支丢弃了原始错误文本。
  *
  * 断言范围：
- *  - `withAdapterTimeout` 默认 `web_changed`，下载链路显式传 `network`；
- *  - `classifyAdapterFailure` 对超时按阶段区分（download/navigation → network）；
+ *  - `withAdapterTimeout` 默认 `page` 阶段（`web_changed`），下载链路显式传 `download`（`network`）；
+ *  - `classifyFailure` 对超时按阶段区分（download/navigation → network）；
  *  - `web_changed` 落库文案保留原始细节，但仍是 review（不自动重试）；
  *  - 既有 network / message_deleted 分类不被放宽或改写。
  */
@@ -34,9 +35,9 @@ test('withAdapterTimeout: 默认超时抛 web_changed', async () => {
   );
 });
 
-test('withAdapterTimeout: 显式传 network 时超时抛 network', async () => {
+test('withAdapterTimeout: 传 download 阶段时超时抛 network', async () => {
   await assert.rejects(
-    () => withAdapterTimeout(NEVER, 10, '读取浏览器下载流超时', 'network'),
+    () => withAdapterTimeout(NEVER, 10, '读取浏览器下载流超时', 'download'),
     (error: unknown) => {
       assert.ok(error instanceof AdapterError);
       assert.equal(error.code, 'network');
@@ -51,21 +52,29 @@ test('withAdapterTimeout: 未超时时原样返回结果', async () => {
   assert.equal(value, 'ok');
 });
 
-test('classifyAdapterFailure: 下载阶段超时 → network（走网络重试预算）', () => {
-  const error = classifyAdapterFailure(new Error('Timeout of 30000ms exceeded'), 'download');
+test('classifyFailure: 下载阶段超时 → network（走网络重试预算）', () => {
+  const error = classifyFailure(new Error('Timeout of 30000ms exceeded'), {
+    phase: 'download',
+    surface: 'driver',
+  });
   assert.equal(error.code, 'network');
   assert.match(error.message, /Timeout of 30000ms exceeded/);
 });
 
-test('classifyAdapterFailure: 页面阶段超时仍是 web_changed（不放宽结构变更判定）', () => {
-  const error = classifyAdapterFailure(new Error('Timeout of 30000ms exceeded'), 'page');
+test('classifyFailure: 页面阶段超时仍是 web_changed（不放宽结构变更判定）', () => {
+  const error = classifyFailure(new Error('Timeout of 30000ms exceeded'), {
+    phase: 'page',
+    surface: 'driver',
+  });
   assert.equal(error.code, 'web_changed');
   assert.match(error.message, /等待页面结构超时（page）/);
 });
 
-test('classifyAdapterFailure: navigation/connect 超时行为不变', () => {
-  assert.equal(classifyAdapterFailure(new Error('Timeout of 45000ms exceeded'), 'navigation').code, 'network');
-  assert.equal(classifyAdapterFailure(new Error('Timeout of 60000ms exceeded'), 'connect').code, 'network');
+test('classifyFailure: navigation/connect 超时行为不变', () => {
+  const driver = (message: string, phase: 'navigation' | 'connect') =>
+    classifyFailure(new Error(message), { phase, surface: 'driver' });
+  assert.equal(driver('Timeout of 45000ms exceeded', 'navigation').code, 'network');
+  assert.equal(driver('Timeout of 60000ms exceeded', 'connect').code, 'network');
 });
 
 test('classifyDownloadError: web_changed 保留原始细节，但仍是 review（不自动重试）', () => {
@@ -79,7 +88,10 @@ test('classifyDownloadError: web_changed 保留原始细节，但仍是 review�
 });
 
 test('classifyDownloadError: 下载超时归 network 后仍走网络重试', () => {
-  const error = classifyAdapterFailure(new Error('Timeout of 65000ms exceeded'), 'download');
+  const error = classifyFailure(new Error('Timeout of 65000ms exceeded'), {
+    phase: 'download',
+    surface: 'driver',
+  });
   const disposition = classifyDownloadError(error);
   assert.equal(disposition.kind, 'network');
   assert.equal(disposition.code, 'network');

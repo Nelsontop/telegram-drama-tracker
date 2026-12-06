@@ -4,8 +4,8 @@
  * 生产故障（2026-11-13 08:08–08:12Z source 3）：连续三次「读取频道消息超时」被归成
  * `web_changed`（`withTimeout` 默认值），语义上等同「页面改版需要人工核对」；
  * 实际 08:13:45 重试即成功，属于页面繁忙/网络抖动。这里钉住：
- *  - `classifyAdapterFailure` 对超时按阶段区分：`scan` → `network`，`page`/`search` 仍 `web_changed`；
- *  - `readScanPage` 的调用点真的给 `withTimeout` 传了 `45_000` + `'network'`（4 参接线）；
+ *  - `classifyFailure` 对超时按阶段区分：`scan` → `network`，`page`/`search` 仍 `web_changed`；
+ *  - `readScanPage` 的调用点真的给 `withTimeout` 传了 `45_000` + `'scan'` 阶段（4 参接线）；
  *  - 扫描超时不会继续触发头部探针，正常路径行为不变；
  *  - 搜索超时仍 `web_changed`（H5 不涉及）。
  */
@@ -15,9 +15,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import type { AppConfig } from '../src/config.ts';
-import { PlaywrightTelegramAdapter, classifyAdapterFailure } from '../src/adapters/playwright.ts';
+import { PlaywrightTelegramAdapter } from '../src/adapters/playwright.ts';
+import { classifyFailure } from '../src/adapters/playwright/failure.ts';
 import { AdapterError } from '../src/adapters/types.ts';
-import type { AdapterErrorCode } from '../src/adapters/types.ts';
+import type { TimeoutPhase } from '../src/adapters/playwright/failure.ts';
 import {
   readPeerHeadInPage,
   resolveChannelInPage,
@@ -27,32 +28,43 @@ import {
 
 /* ------------------------------------------------------------- 1. classify */
 
-test('classifyAdapterFailure: 扫描期超时 → network（可重试），文案保留原始细节', () => {
-  const error = classifyAdapterFailure(new Error('Timeout of 45000ms exceeded'), 'scan');
+test('classifyFailure: 扫描期超时 → network（可重试），文案保留原始细节', () => {
+  const error = classifyFailure(new Error('Timeout of 45000ms exceeded'), {
+    phase: 'scan',
+    surface: 'driver',
+  });
   assert.equal(error.code, 'network');
   assert.match(error.message, /扫描频道消息等待页面响应超时/);
   assert.match(error.message, /Timeout of 45000ms exceeded/);
 });
 
-test('classifyAdapterFailure: page / search 超时仍是 web_changed（不放宽结构变更判定）', () => {
-  const page = classifyAdapterFailure(new Error('Timeout of 45000ms exceeded'), 'page');
+test('classifyFailure: page / search 超时仍是 web_changed（不放宽结构变更判定）', () => {
+  const page = classifyFailure(new Error('Timeout of 45000ms exceeded'), {
+    phase: 'page',
+    surface: 'driver',
+  });
   assert.equal(page.code, 'web_changed');
   assert.match(page.message, /等待页面结构超时（page）/);
 
-  const search = classifyAdapterFailure(new Error('Timeout of 45000ms exceeded'), 'search');
+  const search = classifyFailure(new Error('Timeout of 45000ms exceeded'), {
+    phase: 'search',
+    surface: 'driver',
+  });
   assert.equal(search.code, 'web_changed');
   assert.match(search.message, /等待页面结构超时（search）/);
 });
 
-test('classifyAdapterFailure: navigation/connect/download 超时行为不变', () => {
-  assert.equal(classifyAdapterFailure(new Error('Timeout of 45000ms exceeded'), 'navigation').code, 'network');
-  assert.equal(classifyAdapterFailure(new Error('Timeout of 60000ms exceeded'), 'connect').code, 'network');
-  assert.equal(classifyAdapterFailure(new Error('Timeout of 30000ms exceeded'), 'download').code, 'network');
+test('classifyFailure: navigation/connect/download 超时行为不变', () => {
+  const driver = (message: string, phase: 'navigation' | 'connect' | 'download') =>
+    classifyFailure(new Error(message), { phase, surface: 'driver' });
+  assert.equal(driver('Timeout of 45000ms exceeded', 'navigation').code, 'network');
+  assert.equal(driver('Timeout of 60000ms exceeded', 'connect').code, 'network');
+  assert.equal(driver('Timeout of 30000ms exceeded', 'download').code, 'network');
 });
 
-test('classifyAdapterFailure: 已是 AdapterError 时原样透传（不重复分类）', () => {
+test('classifyFailure: 已是 AdapterError 时原样透传（不重复分类）', () => {
   const original = new AdapterError('network', '读取频道消息超时');
-  assert.equal(classifyAdapterFailure(original, 'scan'), original);
+  assert.equal(classifyFailure(original, { phase: 'scan', surface: 'driver' }), original);
 });
 
 /* ------------------------------------------------------- 2. 适配器接线（fake Page） */
@@ -180,7 +192,7 @@ test('adapter.scan: 页面 evaluate 超时 → AdapterError(network)，且不触
   }
 });
 
-test('adapter.scan: 调用点接线 —— 45_000 + network（用缩短的超时替身，避免真等 45s）', async () => {
+test('adapter.scan: 调用点接线 —— 45_000 + scan 阶段（用缩短的超时替身，避免真等 45s）', async () => {
   const handlers = new Map<unknown, (arg: unknown) => unknown>();
   handlers.set(resolveChannelInPage, resolveHandler());
   handlers.set(scanMessagesInPage, () => new Promise<never>(() => {
@@ -196,15 +208,15 @@ test('adapter.scan: 调用点接线 —— 45_000 + network（用缩短的超时
       promise: Promise<unknown>,
       timeoutMs: number,
       message: string,
-      code?: AdapterErrorCode,
+      phase?: TimeoutPhase,
     ) => Promise<unknown>;
   };
   const original = internals.withTimeout.bind(harness.adapter);
-  const wired: Array<{ timeoutMs: number; message: string; code: string }> = [];
-  internals.withTimeout = (promise, timeoutMs, message, code) => {
-    wired.push({ timeoutMs, message, code: code ?? 'web_changed' });
+  const wired: Array<{ timeoutMs: number; message: string; phase: string }> = [];
+  internals.withTimeout = (promise, timeoutMs, message, phase) => {
+    wired.push({ timeoutMs, message, phase: phase ?? 'page' });
     // 只把定时器换成 10ms，参数原样转交，验证调用点第 4 参数真的接上。
-    return original(promise, 10, message, code);
+    return original(promise, 10, message, phase);
   };
 
   try {
@@ -218,7 +230,7 @@ test('adapter.scan: 调用点接线 —— 45_000 + network（用缩短的超时
       },
     );
     assert.deepEqual(wired, [
-      { timeoutMs: 45_000, message: '读取频道消息超时', code: 'network' },
+      { timeoutMs: 45_000, message: '读取频道消息超时', phase: 'scan' },
     ]);
     assert.deepEqual(harness.calls, ['resolve', 'scan']);
   } finally {

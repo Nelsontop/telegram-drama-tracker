@@ -4,11 +4,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import type { AppConfig } from '../src/config.ts';
-import {
-  PlaywrightTelegramAdapter,
-  classifyAdapterFailure,
-  classifyLaunchFailure,
-} from '../src/adapters/playwright.ts';
+import { PlaywrightTelegramAdapter } from '../src/adapters/playwright.ts';
+import { classifyFailure } from '../src/adapters/playwright/failure.ts';
 import {
   AdapterError,
   type TelegramConnectionState,
@@ -44,10 +41,11 @@ const SIGTRAP_ERROR = new Error(
     '<process did exit: exitCode=null, signal=SIGTRAP>',
 );
 
-test('classifyLaunchFailure：自检失败时归 browser_launch_failed，保留 SIGTRAP 证据且不泄露绝对路径', () => {
-  const error = classifyLaunchFailure(SIGTRAP_ERROR, {
-    ok: false,
-    reason: '启动 Chromium 失败：/home/x/chrome',
+test('classifyFailure(launch)：自检失败时归 browser_launch_failed，保留 SIGTRAP 证据且不泄露绝对路径', () => {
+  const error = classifyFailure(SIGTRAP_ERROR, {
+    phase: 'launch',
+    surface: 'driver',
+    probe: { ok: false, reason: '启动 Chromium 失败：/home/x/chrome' },
   });
 
   assert.equal(error.code, 'browser_launch_failed');
@@ -65,8 +63,12 @@ test('classifyLaunchFailure：自检失败时归 browser_launch_failed，保留 
   assert.match(error.message, /browserType\.launchPersistentContext/);
 });
 
-test('classifyLaunchFailure：自检可通过时仍归 browser_launch_failed，指向 profile/启动参数', () => {
-  const error = classifyLaunchFailure(SIGTRAP_ERROR, { ok: true, reason: null });
+test('classifyFailure(launch)：自检可通过时仍归 browser_launch_failed，指向 profile/启动参数', () => {
+  const error = classifyFailure(SIGTRAP_ERROR, {
+    phase: 'launch',
+    surface: 'driver',
+    probe: { ok: true, reason: null },
+  });
 
   assert.equal(error.code, 'browser_launch_failed');
   assert.match(error.message, /自检可通过/);
@@ -74,8 +76,12 @@ test('classifyLaunchFailure：自检可通过时仍归 browser_launch_failed，�
   assert.match(error.message, /profile/);
 });
 
-test('classifyLaunchFailure：自检本身异常（probe=null）不抛异常且归类不变', () => {
-  const error = classifyLaunchFailure(SIGTRAP_ERROR, null);
+test('classifyFailure(launch)：自检本身异常（probe=null）不抛异常且归类不变', () => {
+  const error = classifyFailure(SIGTRAP_ERROR, {
+    phase: 'launch',
+    surface: 'driver',
+    probe: null,
+  });
 
   assert.equal(error.code, 'browser_launch_failed');
   assert.match(error.message, /自检可通过|自检失败/);
@@ -83,9 +89,10 @@ test('classifyLaunchFailure：自检本身异常（probe=null）不抛异常且�
 
 test('toTelegramAppError：browser_launch_failed → 503，文案指向 CHROMIUM_EXECUTABLE 而不是网络', () => {
   const appError = toTelegramAppError(
-    classifyLaunchFailure(SIGTRAP_ERROR, {
-      ok: false,
-      reason: '启动 Chromium 失败：/home/x/chrome',
+    classifyFailure(SIGTRAP_ERROR, {
+      phase: 'launch',
+      surface: 'driver',
+      probe: { ok: false, reason: '启动 Chromium 失败：/home/x/chrome' },
     }),
   );
 
@@ -98,22 +105,23 @@ test('toTelegramAppError：browser_launch_failed → 503，文案指向 CHROMIUM
 });
 
 test('回归：连接之后的 Target closed 仍是 network（运行期语义没被改坏）', () => {
-  const scanError = classifyAdapterFailure(
+  const scanError = classifyFailure(
     new Error('Target page, context or browser has been closed'),
-    'scan',
+    { phase: 'scan', surface: 'driver' },
   );
   assert.equal(scanError.code, 'network');
 
   // launch 之外的既有分支同样保持原样。
   assert.equal(
-    classifyAdapterFailure(new Error('spawn /x/chrome ENOENT'), 'connect').code,
+    classifyFailure(new Error('spawn /x/chrome ENOENT'), { phase: 'connect', surface: 'driver' })
+      .code,
     'unsupported',
   );
   assert.equal(
-    classifyAdapterFailure(
-      new Error('ProcessSingleton: cannot open user data directory'),
-      'connect',
-    ).code,
+    classifyFailure(new Error('ProcessSingleton: cannot open user data directory'), {
+      phase: 'connect',
+      surface: 'driver',
+    }).code,
     'unsupported',
   );
 });
