@@ -1150,6 +1150,11 @@ export const WIRE_SIZE_BLOCKED_KEYS = [
  * array literal is assignable to any element type, including a non-`never` gap
  * union, so the guard only held because `server/test/93-wire-contract.test.ts`
  * independently compared the key sets.
+ *
+ * The assertions are `void (0 as unknown as AssertNoGaps<…>)` statements rather
+ * than `type _x = AssertNoGaps<…>` aliases: an alias would be an unused local
+ * type once `noUnusedLocals` is on (TS6196), while a statement keeps the type
+ * check and emits a runtime no-op.
  */
 type AssertNoGaps<G extends never> = G;
 
@@ -1198,27 +1203,27 @@ type SizeBlockedKeyGaps = Exclude<
   keyof WireSizeBlockedResource,
   (typeof WIRE_SIZE_BLOCKED_KEYS)[number]
 >;
-type _taskKeyGaps = AssertNoGaps<TaskKeyGaps>;
-type _taskAttemptKeyGaps = AssertNoGaps<TaskAttemptKeyGaps>;
-type _dramaKeyGaps = AssertNoGaps<DramaKeyGaps>;
-type _coverageKeyGaps = AssertNoGaps<CoverageKeyGaps>;
-type _devJobKeyGaps = AssertNoGaps<DevJobKeyGaps>;
-type _devJobQuestionKeyGaps = AssertNoGaps<DevJobQuestionKeyGaps>;
-type _devJobEventKeyGaps = AssertNoGaps<DevJobEventKeyGaps>;
-type _qqCommandKeyGaps = AssertNoGaps<QqCommandKeyGaps>;
-type _qqStatusKeyGaps = AssertNoGaps<QqStatusKeyGaps>;
-type _qqConfigKeyGaps = AssertNoGaps<QqConfigKeyGaps>;
-type _qqGroupKeyGaps = AssertNoGaps<QqGroupKeyGaps>;
-type _qqStatusPayloadKeyGaps = AssertNoGaps<QqStatusPayloadKeyGaps>;
-type _candidateKeyGaps = AssertNoGaps<CandidateKeyGaps>;
-type _subscriptionKeyGaps = AssertNoGaps<SubscriptionKeyGaps>;
-type _mediaFileKeyGaps = AssertNoGaps<MediaFileKeyGaps>;
-type _libraryEpisodeKeyGaps = AssertNoGaps<LibraryEpisodeKeyGaps>;
-type _libraryGroupKeyGaps = AssertNoGaps<LibraryGroupKeyGaps>;
-type _sourceKeyGaps = AssertNoGaps<SourceKeyGaps>;
-type _taskItemKeyGaps = AssertNoGaps<TaskItemKeyGaps>;
-type _taskPageKeyGaps = AssertNoGaps<TaskPageKeyGaps>;
-type _taskDetailKeyGaps = AssertNoGaps<TaskDetailKeyGaps>;
-type _taskDetailEpisodeKeyGaps = AssertNoGaps<TaskDetailEpisodeKeyGaps>;
-type _homeSummaryKeyGaps = AssertNoGaps<HomeSummaryKeyGaps>;
-type _sizeBlockedKeyGaps = AssertNoGaps<SizeBlockedKeyGaps>;
+void (0 as unknown as AssertNoGaps<TaskKeyGaps>);
+void (0 as unknown as AssertNoGaps<TaskAttemptKeyGaps>);
+void (0 as unknown as AssertNoGaps<DramaKeyGaps>);
+void (0 as unknown as AssertNoGaps<CoverageKeyGaps>);
+void (0 as unknown as AssertNoGaps<DevJobKeyGaps>);
+void (0 as unknown as AssertNoGaps<DevJobQuestionKeyGaps>);
+void (0 as unknown as AssertNoGaps<DevJobEventKeyGaps>);
+void (0 as unknown as AssertNoGaps<QqCommandKeyGaps>);
+void (0 as unknown as AssertNoGaps<QqStatusKeyGaps>);
+void (0 as unknown as AssertNoGaps<QqConfigKeyGaps>);
+void (0 as unknown as AssertNoGaps<QqGroupKeyGaps>);
+void (0 as unknown as AssertNoGaps<QqStatusPayloadKeyGaps>);
+void (0 as unknown as AssertNoGaps<CandidateKeyGaps>);
+void (0 as unknown as AssertNoGaps<SubscriptionKeyGaps>);
+void (0 as unknown as AssertNoGaps<MediaFileKeyGaps>);
+void (0 as unknown as AssertNoGaps<LibraryEpisodeKeyGaps>);
+void (0 as unknown as AssertNoGaps<LibraryGroupKeyGaps>);
+void (0 as unknown as AssertNoGaps<SourceKeyGaps>);
+void (0 as unknown as AssertNoGaps<TaskItemKeyGaps>);
+void (0 as unknown as AssertNoGaps<TaskPageKeyGaps>);
+void (0 as unknown as AssertNoGaps<TaskDetailKeyGaps>);
+void (0 as unknown as AssertNoGaps<TaskDetailEpisodeKeyGaps>);
+void (0 as unknown as AssertNoGaps<HomeSummaryKeyGaps>);
+void (0 as unknown as AssertNoGaps<SizeBlockedKeyGaps>);

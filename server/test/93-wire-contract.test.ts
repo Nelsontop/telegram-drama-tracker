@@ -13,7 +13,7 @@ import { createDrama, saveSubscription, type DramaDTO } from '../src/services/ca
 import { ensureEpisode } from '../src/services/download.ts';
 import { listSizeBlockedResources, type SizeBlockedResource } from '../src/services/size-blocked.ts';
 import { updateSettings } from '../src/services/settings.ts';
-import { computeCoverage, type CoverageDTO } from '../src/services/coverage.ts';
+import { computeCoverage } from '../src/services/coverage.ts';
 import { get, run } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
 import {
@@ -69,7 +69,6 @@ import type {
   WireQqCommand,
   WireQqConfig,
   WireQqDelivery,
-  WireQqGroup,
   WireQqModules,
   WireQqStatus,
   WireQqStatusPayload,
@@ -419,55 +418,59 @@ test('wire contract: QQ LLM defaults are one shared binding', async () => {
 /**
  * Type-level equality: a field added/renamed on one side (or a key the other
  * side does not declare) fails `tsc`, not just the runtime assertion below.
+ *
+ * The assertions are `void (0 as unknown as Assert<…>)` statements, not
+ * `type _x = Assert<…>` aliases: aliases become unused locals under
+ * `noUnusedLocals` (TS6196), statements keep the check and emit a no-op.
  */
 type Equal<A, B> =
   (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
 type Assert<T extends true> = T;
 type Extends<A, B> = [A] extends [B] ? true : false;
 
-type _candidateKeys = Assert<Equal<keyof WebCandidateDTO, keyof WireCandidate>>;
-type _candidateAssigned = Assert<Extends<WireCandidate, WebCandidateDTO>>;
-type _subscriptionKeys = Assert<Equal<keyof WebSubscriptionDTO, keyof WireSubscription>>;
-type _subscriptionAssigned = Assert<Extends<WireSubscription, WebSubscriptionDTO>>;
-type _mediaFileKeys = Assert<Equal<keyof WebMediaFileDTO, keyof WireMediaFile>>;
-type _mediaFileAssigned = Assert<Extends<WireMediaFile, WebMediaFileDTO>>;
-type _libraryEpisodeKeys = Assert<Equal<keyof WebLibraryEpisodeDTO, keyof WireLibraryEpisode>>;
-type _libraryEpisodeAssigned = Assert<Extends<WireLibraryEpisode, WebLibraryEpisodeDTO>>;
-type _libraryGroupKeys = Assert<Equal<keyof WebLibraryGroupDTO, keyof WireLibraryGroup>>;
-type _libraryGroupAssigned = Assert<Extends<WireLibraryGroup, WebLibraryGroupDTO>>;
-type _taskPageKeys = Assert<Equal<keyof WebTaskPageDTO, keyof WireTaskPage>>;
-type _sourceKeys = Assert<Equal<keyof WebSourceDTO, keyof WireSource>>;
-type _sourceAssigned = Assert<Extends<WireSource, WebSourceDTO>>;
-type _homeSummaryKeys = Assert<Equal<keyof WebHomeSummary, keyof WireHomeSummary>>;
-type _homeSummaryAssigned = Assert<Extends<WireHomeSummary, WebHomeSummary>>;
-type _sizeBlockedKeys = Assert<Equal<keyof WebSizeBlockedResource, keyof WireSizeBlockedResource>>;
-type _taskDetailKeys = Assert<Equal<keyof WebTaskDetailDTO, keyof WireTaskDetail>>;
-type _taskDetailEpisodeKeys = Assert<
+void (0 as unknown as Assert<Equal<keyof WebCandidateDTO, keyof WireCandidate>>);
+void (0 as unknown as Assert<Extends<WireCandidate, WebCandidateDTO>>);
+void (0 as unknown as Assert<Equal<keyof WebSubscriptionDTO, keyof WireSubscription>>);
+void (0 as unknown as Assert<Extends<WireSubscription, WebSubscriptionDTO>>);
+void (0 as unknown as Assert<Equal<keyof WebMediaFileDTO, keyof WireMediaFile>>);
+void (0 as unknown as Assert<Extends<WireMediaFile, WebMediaFileDTO>>);
+void (0 as unknown as Assert<Equal<keyof WebLibraryEpisodeDTO, keyof WireLibraryEpisode>>);
+void (0 as unknown as Assert<Extends<WireLibraryEpisode, WebLibraryEpisodeDTO>>);
+void (0 as unknown as Assert<Equal<keyof WebLibraryGroupDTO, keyof WireLibraryGroup>>);
+void (0 as unknown as Assert<Extends<WireLibraryGroup, WebLibraryGroupDTO>>);
+void (0 as unknown as Assert<Equal<keyof WebTaskPageDTO, keyof WireTaskPage>>);
+void (0 as unknown as Assert<Equal<keyof WebSourceDTO, keyof WireSource>>);
+void (0 as unknown as Assert<Extends<WireSource, WebSourceDTO>>);
+void (0 as unknown as Assert<Equal<keyof WebHomeSummary, keyof WireHomeSummary>>);
+void (0 as unknown as Assert<Extends<WireHomeSummary, WebHomeSummary>>);
+void (0 as unknown as Assert<Equal<keyof WebSizeBlockedResource, keyof WireSizeBlockedResource>>);
+void (0 as unknown as Assert<Equal<keyof WebTaskDetailDTO, keyof WireTaskDetail>>);
+void (0 as unknown as Assert<
   Equal<keyof WireTaskDetailEpisode, (typeof WIRE_TASK_DETAIL_EPISODE_KEYS)[number]>
->;
+>);
 /** The task-detail episode is the shared episode identity plus its drama. */
-type _taskDetailEpisodeIsEpisode = Assert<Extends<WireTaskDetailEpisode, WireEpisode>>;
+void (0 as unknown as Assert<Extends<WireTaskDetailEpisode, WireEpisode>>);
 /** The size-blocked producer and the wire declaration are the same shape. */
-type _sizeBlockedProducer = Assert<Extends<SizeBlockedResource, WireSizeBlockedResource>>;
-type _sizeBlockedProducerBack = Assert<Extends<WireSizeBlockedResource, SizeBlockedResource>>;
+void (0 as unknown as Assert<Extends<SizeBlockedResource, WireSizeBlockedResource>>);
+void (0 as unknown as Assert<Extends<WireSizeBlockedResource, SizeBlockedResource>>);
 
 /* QQ status payloads: the web types are aliases of the wire declarations, and
  * `web/src/api.ts`' `normaliseQq*` produce exactly these key sets. */
-type _qqStatusKeys = Assert<
+void (0 as unknown as Assert<
   Equal<keyof WebQqStatusDTO, (typeof WIRE_QQ_STATUS_KEYS)[number]>
->;
-type _qqConfigKeys = Assert<
+>);
+void (0 as unknown as Assert<
   Equal<keyof WebQqConfigDTO, (typeof WIRE_QQ_CONFIG_KEYS)[number]>
->;
-type _qqGroupKeys = Assert<Equal<keyof WebQqGroupDTO, (typeof WIRE_QQ_GROUP_KEYS)[number]>>;
-type _qqPayloadKeys = Assert<
+>);
+void (0 as unknown as Assert<Equal<keyof WebQqGroupDTO, (typeof WIRE_QQ_GROUP_KEYS)[number]>>);
+void (0 as unknown as Assert<
   Equal<keyof WebQqStatusResponse, (typeof WIRE_QQ_STATUS_PAYLOAD_KEYS)[number]>
->;
-type _qqModulesKeys = Assert<Equal<keyof WebQqModulesDTO, keyof WireQqModules>>;
-type _qqDeliveryKeys = Assert<Equal<keyof WebQqDeliveryDTO, keyof WireQqDelivery>>;
-type _qqStatusAssigned = Assert<Extends<WireQqStatus, WebQqStatusDTO>>;
-type _qqConfigAssigned = Assert<Extends<WireQqConfig, WebQqConfigDTO>>;
-type _qqPayloadAssigned = Assert<Extends<WireQqStatusPayload, WebQqStatusResponse>>;
+>);
+void (0 as unknown as Assert<Equal<keyof WebQqModulesDTO, keyof WireQqModules>>);
+void (0 as unknown as Assert<Equal<keyof WebQqDeliveryDTO, keyof WireQqDelivery>>);
+void (0 as unknown as Assert<Extends<WireQqStatus, WebQqStatusDTO>>);
+void (0 as unknown as Assert<Extends<WireQqConfig, WebQqConfigDTO>>);
+void (0 as unknown as Assert<Extends<WireQqStatusPayload, WebQqStatusResponse>>);
 
 interface WireFixture {
   dramaId: number;
