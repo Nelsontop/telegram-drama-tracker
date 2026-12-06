@@ -356,7 +356,15 @@ test('wire contract: QQ command DTO keys match WIRE_QQ_COMMAND_KEYS', async () =
 
 const REPO_ROOT = new URL('../../', import.meta.url);
 
-/** Every module that used to restate the QQ LLM defaults. */
+/**
+ * Every module that needs the shared QQ LLM defaults — the modules that used to
+ * restate them.
+ *
+ * The web half moved with the code (c5): the defaults fill fields an *absent*
+ * wire field left empty, so the payload decoder is their real consumer.
+ * `web/src/api.ts` keeps only transport and the endpoint table, so listing it
+ * here would assert an import it must not need.
+ */
 const DEFAULTS_CONSUMERS: ReadonlyArray<{ file: string; specifier: string }> = [
   { file: 'server/src/services/settings.ts', specifier: '../../../shared/defaults.ts' },
   { file: 'server/src/services/qq/llm.ts', specifier: '../../../../shared/defaults.ts' },
@@ -364,7 +372,7 @@ const DEFAULTS_CONSUMERS: ReadonlyArray<{ file: string; specifier: string }> = [
     file: 'web/src/pages/settings/SettingsForm.tsx',
     specifier: '../../../../shared/defaults.ts',
   },
-  { file: 'web/src/api.ts', specifier: '../../shared/defaults.ts' },
+  { file: 'web/src/decode.ts', specifier: '../../shared/defaults.ts' },
 ];
 
 test('wire contract: QQ LLM defaults are one shared binding', async () => {
