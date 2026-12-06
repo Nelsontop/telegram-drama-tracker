@@ -2555,3 +2555,72 @@ aired 边界同步、三种入队动词与原因映射表。三个 handler 收�
 `addInitScript` 真实注入路径未验证（本机 Chromium 起不来），`attachmentName` 多属性取最后一个
 是已文档化的有意收敛；c10 的暂存删除在调用方事务内，回滚会带回行但不带回目录（镜像于旧实现
 的崩溃窗口，已钉成契约）。
+
+## 2026-12-07 媒体库集格沿用日期标签（c8 漏迁修复）
+
+路由提醒：媒体库页面挂在 `/inventory`（`/library` 是「追剧库」）。
+
+**现象**：`/inventory` 剧集详情的集格显示成 9 位机器键（`202610220…`），46px 定宽格子装不下，
+文字左右溢出药丸、相邻格子的数字贴成一条号码带；文件区标题同样是 `第 202610220 集 · 3 个文件`。
+
+**根因**（三层叠加）：
+
+1. `/api/library` 的 `episodeNumber` 是合成键 `YYYYMMDD * 10 + part`（`part` 0=整期 / 1=上 / 2=下）。
+   样本剧「后会友期」（drama 11，variety）13 条即
+   `202610220, 202610291, 202610292, 202611051, … 202612032`。
+2. `web/src/pages/Inventory.tsx` 在 c8（`ade5c82`）重构后**漏迁**：直接打印原始键，并把它拼成
+   `第 N 集`；`/dramas/:id` 早已走 `dateLabelFromEpisodeKey()` + `dateCellDisplay()`。
+3. `.episode-grid` 是 `repeat(auto-fill, minmax(46px, 1fr))`、居中文本、无溢出保护，
+   墨迹跨过 6px 间隙压到相邻格。
+
+**修复**：
+
+- `web/src/drama-grid.ts`：新增 `EpisodeCellLabel` / `mediaEpisodeLabel()`，作为「日期键 → 人类标签」的
+  唯一真源（日期型 `display:'10-29上'` / `label:'2026-10-29 上'`；普通型 `12` / `第 12 集`；
+  非法 9 位键兜底 `—` / `未知集`，不再打印机器键）。
+- `web/src/pages/Inventory.tsx`：集格文案 / `title` / `aria-label` / `.media-files-title` 全部改走它；
+  `key`、`className`、`data-selected`、`aria-pressed`、`onClick` 未变。
+- `web/src/styles.css`：纯新增 25 行，仅 `.media-detail` 作用域——集格按内容取宽并换行
+  （`width:auto` 压过 `button.episode-cell{width:100%}`），`nowrap` / `overflow` 兜底不外溢到 `/dramas/:id`。
+- `server/test/133-drama-grid.test.ts`：+4 用例（日期键三态、普通集号、脏值兜底、13 个真实键格式），
+  17 → 21。
+
+**验证**（真实构建产物 + Fastify 进程 + `data/` 只读副本，playwright 逐格度量；1280×900 与 390×844 两档）：
+
+| 项 | 修复前 → 修复后 |
+| --- | --- |
+| 集格文案 | 13/13 机器键 → 13/13 `10-22 … 12-03下`（`^\d{2}-\d{2}[上下]?$`） |
+| 文字溢出药丸 | 13/13，单侧最多 9.4px → **0px** |
+| 相邻墨迹 | 重叠 12/12、最小间隙 **−12.47px** → 重叠 0、最小间隙 **28px**（元素盒间隙 6px） |
+| `title` / `aria-label` | 13/13 不可读 → `2026-10-29 上` 形态 |
+| `.media-files-title` | `第 202610220 集 · 3 个文件` → `2026-10-22 · 3 个文件` |
+| 普通集号剧（drama 12 / 14） | 0 溢出、0 重叠（不变） |
+| 移动端 390×844 | 13 格换 4 行，全部通过 |
+| `/dramas/11` 与 `/dramas/12` 回归 | 逐格 `maxRectDelta 0px`、`maxGapDelta 0px`、computed `white-space` 仍 `normal`、日期格仍两行（未被 `nowrap` 挤成一行） |
+
+**独立验收**：硬性项 **87/87**（渲染 84 + 验收方补跑的 S 级 3 条）；验收方自己复跑
+`npx tsc -p tsconfig.json --noEmit` exit 0、`node --test --test-concurrency=1 server/test/133-drama-grid.test.ts`
+**21 pass / 0 fail**（实现方与验收方各跑一次，符合 AGENTS.md §7.4）；`public/` 与源码在 `/tmp` 独立重建
+**54/54 文件名 hash + sha256 全等**；`git status -uall` 95 条无越界；`data/app.db` sha256 前后一致
+（全程只读副本）。
+
+**提交**：`0b53ee9 fix(web): 媒体库集格改用日期标签并消除文字溢出`（5 M + 45 D + 45 A；
+`public/**` 为 `npm run build:web` 产物，旧 hash 资产随之删除）。
+
+**证据**：`artifacts/e2e/media-chips/20261206T224051/after/`（验收：`verdict-after.json`、
+`diff-table.md`、截图）；`artifacts/e2e/media-chips/20261206T222730/`（实现三态 ink 表：
+HEAD / 被驳回的全局 nowrap / 最终版）。
+
+**已知边界 / 未闭环**：
+
+- 一次被打回的中间版本把 `white-space: nowrap` 加到**全局** `.episode-cell`：`/dramas/:id` 的日期格
+  从两行（`10-` / `29上`）变成一行、相邻墨迹间隙 25.33px → 6.55px。harness 起初只量元素盒与
+  `scrollWidth`，测不到墨迹，把它们判成「无回归」；后改 ink 口径（`Range.selectNodeContents` +
+  `getClientRects()` 并集）并把 `nowrap` 收窄到 `.media-detail` 作用域。
+  **方法论教训：盒几何（`getBoundingClientRect`）与 `scrollWidth` 不足以判文字拥挤，必须量墨迹。**
+- `/dramas/:id` 的日期格仍是两行（`10-` / `22`）：46px 列装不下 `10-29上`。是否放宽容器的决定未做。
+- 媒体库「13 集」按 episode 行计数，实际是 **7 期**（`2026-10-22` 整期 + `10-29…12-03` 六期上/下各 2 条）；
+  `/api/library` 的 DTO 没有 `air_date` / `part`，按期聚合属 wire 契约变更，未实施；
+  另 `totalEpisodes=12` 与覆盖统计「已知期数 13」的既有口径不一致，待定。
+- `mediaEpisodeLabel` 的非法 9 位兜底分支只有单测覆盖，浏览器侧没有真实脏数据可验（**未验证**，不是通过）。
+- 亚像素：本机同浏览器同字体下偏差为 0；跨机重跑允许 ±1px 漂移。
