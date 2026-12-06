@@ -281,8 +281,8 @@ e2e 不读该字段。属用户已授权的对外契约变更。
 **S6.5 验收结果（20261206T1009-s65）**：PASS。全量 1550 tests / 1547 pass / 3 fail（预存在）；
 tsc 0；定向 63/63；build:web 三次数一致且产物里 `seasonNumber` 出现次数 1 → 0；e2e 9/9（221 断言）。
 
-**验收附带发现（待决策）**：`shared/wire.ts` 的 `_xKeyGaps` 一族常量是装饰性的——`const _g: Gaps[] = []`
-的空数组对任意 `Gaps` 均可赋值，缺字段时 `tsc` 不报。真正生效的是 `server/test/93-wire-contract.test.ts`
-里的 `Assert<Equal<keyof X, (typeof KEYS)[number]>>`（tsconfig 覆盖 server/**）。若要恢复「漏字段 = tsc 报错」，
-需要把该惯用法换成会产生类型错误的形态（例如 `type Check = Gaps extends never ? true : never; const c: Check = true;`），
-属一次独立的、跨所有 key 列表的小改。
+**验收附带发现（已修）**：`shared/wire.ts` 的 `_xKeyGaps` 族常量原是装饰性的——`const _g: Gaps[] = []`
+对任意 `Gaps` 均可赋值，缺字段 `tsc` 不报（2026-12-06 已实测：同一改动换回旧写法 tsc exit 0）。
+现在改为 `type AssertNoGaps<G extends never> = G` + 24 条 `type _x = AssertNoGaps<XKeyGaps>`，
+未登记字段会在 `shared/wire.ts` 自身报 TS2344（两次负控制：加字段 / 删 key 列表项）。
+取舍：tsconfig 无 `noUnusedLocals` 时干净；若开启该选项，改写成 `void (0 as unknown as AssertNoGaps<X>)`。
