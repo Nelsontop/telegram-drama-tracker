@@ -2294,7 +2294,7 @@ a.stat:hover {
 
 .episode-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(46px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(64px, 1fr));
   gap: 6px;
 }
 
@@ -2303,6 +2303,7 @@ a.stat:hover {
   align-items: center;
   justify-content: center;
   min-height: 44px;
+  padding: 1px 4px;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
   background: var(--surface-2);
@@ -2918,9 +2919,10 @@ button.episode-cell:disabled {
   max-width: 100%;
   min-width: 46px;
   padding-inline: 10px;
-  /* Content-sized + single-line here; the drama grid keeps its own wrapping
-     (`white-space: nowrap` is deliberately NOT global: inside a fixed 46px
-     column it pushes a 6-character date label out of the pill). */
+  /* Content-sized + single-line here; the drama grid keeps its own wrapping.
+     `white-space: nowrap` stays scoped on purpose: the 64px minimum column fits
+     date labels on this font stack, but a wider client font must degrade to
+     wrapping instead of spilling into the 6px gutter. */
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
