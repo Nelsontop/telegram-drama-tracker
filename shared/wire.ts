@@ -1137,9 +1137,22 @@ export const WIRE_SIZE_BLOCKED_KEYS = [
 ] as const satisfies readonly (keyof WireSizeBlockedResource)[];
 
 /*
- * Compile-time completeness guards: a field added to the interface without the
- * key list (or a key that is not a field) stops `tsc`.
+ * Compile-time completeness guards.
+ *
+ * Each `*KeyGaps` is the set of interface fields the matching key list does not
+ * name, so a registered shape is complete exactly when its gaps are `never`.
+ * `AssertNoGaps` *constrains its type argument to `never`*: the moment a gap
+ * appears (a field added to the interface, or an entry removed from the key
+ * list) the alias below fails to instantiate and `tsc` reports an error right
+ * here — in this file, not only in the contract test.
+ *
+ * The previous form (`const _x: XKeyGaps[] = []`) did not do that: an empty
+ * array literal is assignable to any element type, including a non-`never` gap
+ * union, so the guard only held because `server/test/93-wire-contract.test.ts`
+ * independently compared the key sets.
  */
+type AssertNoGaps<G extends never> = G;
+
 type TaskKeyGaps = Exclude<keyof WireTask, (typeof WIRE_TASK_KEYS)[number]>;
 type TaskAttemptKeyGaps = Exclude<keyof WireTaskAttempt, (typeof WIRE_TASK_ATTEMPT_KEYS)[number]>;
 type DramaKeyGaps = Exclude<keyof WireDrama, (typeof WIRE_DRAMA_KEYS)[number]>;
@@ -1185,51 +1198,27 @@ type SizeBlockedKeyGaps = Exclude<
   keyof WireSizeBlockedResource,
   (typeof WIRE_SIZE_BLOCKED_KEYS)[number]
 >;
-const _taskKeyGaps: TaskKeyGaps[] = [];
-const _taskAttemptKeyGaps: TaskAttemptKeyGaps[] = [];
-const _dramaKeyGaps: DramaKeyGaps[] = [];
-const _coverageKeyGaps: CoverageKeyGaps[] = [];
-const _devJobKeyGaps: DevJobKeyGaps[] = [];
-const _devJobQuestionKeyGaps: DevJobQuestionKeyGaps[] = [];
-const _devJobEventKeyGaps: DevJobEventKeyGaps[] = [];
-const _qqCommandKeyGaps: QqCommandKeyGaps[] = [];
-void _taskKeyGaps;
-void _taskAttemptKeyGaps;
-void _dramaKeyGaps;
-void _coverageKeyGaps;
-void _devJobKeyGaps;
-void _devJobQuestionKeyGaps;
-void _devJobEventKeyGaps;
-void _qqCommandKeyGaps;
-const _qqStatusKeyGaps: QqStatusKeyGaps[] = [];
-const _qqConfigKeyGaps: QqConfigKeyGaps[] = [];
-const _qqGroupKeyGaps: QqGroupKeyGaps[] = [];
-const _qqStatusPayloadKeyGaps: QqStatusPayloadKeyGaps[] = [];
-const _candidateKeyGaps: CandidateKeyGaps[] = [];
-const _subscriptionKeyGaps: SubscriptionKeyGaps[] = [];
-const _mediaFileKeyGaps: MediaFileKeyGaps[] = [];
-const _libraryEpisodeKeyGaps: LibraryEpisodeKeyGaps[] = [];
-const _libraryGroupKeyGaps: LibraryGroupKeyGaps[] = [];
-const _sourceKeyGaps: SourceKeyGaps[] = [];
-const _taskItemKeyGaps: TaskItemKeyGaps[] = [];
-const _taskPageKeyGaps: TaskPageKeyGaps[] = [];
-const _taskDetailKeyGaps: TaskDetailKeyGaps[] = [];
-const _taskDetailEpisodeKeyGaps: TaskDetailEpisodeKeyGaps[] = [];
-const _homeSummaryKeyGaps: HomeSummaryKeyGaps[] = [];
-const _sizeBlockedKeyGaps: SizeBlockedKeyGaps[] = [];
-void _qqStatusKeyGaps;
-void _qqConfigKeyGaps;
-void _qqGroupKeyGaps;
-void _qqStatusPayloadKeyGaps;
-void _candidateKeyGaps;
-void _subscriptionKeyGaps;
-void _mediaFileKeyGaps;
-void _libraryEpisodeKeyGaps;
-void _libraryGroupKeyGaps;
-void _sourceKeyGaps;
-void _taskItemKeyGaps;
-void _taskPageKeyGaps;
-void _taskDetailKeyGaps;
-void _taskDetailEpisodeKeyGaps;
-void _homeSummaryKeyGaps;
-void _sizeBlockedKeyGaps;
+type _taskKeyGaps = AssertNoGaps<TaskKeyGaps>;
+type _taskAttemptKeyGaps = AssertNoGaps<TaskAttemptKeyGaps>;
+type _dramaKeyGaps = AssertNoGaps<DramaKeyGaps>;
+type _coverageKeyGaps = AssertNoGaps<CoverageKeyGaps>;
+type _devJobKeyGaps = AssertNoGaps<DevJobKeyGaps>;
+type _devJobQuestionKeyGaps = AssertNoGaps<DevJobQuestionKeyGaps>;
+type _devJobEventKeyGaps = AssertNoGaps<DevJobEventKeyGaps>;
+type _qqCommandKeyGaps = AssertNoGaps<QqCommandKeyGaps>;
+type _qqStatusKeyGaps = AssertNoGaps<QqStatusKeyGaps>;
+type _qqConfigKeyGaps = AssertNoGaps<QqConfigKeyGaps>;
+type _qqGroupKeyGaps = AssertNoGaps<QqGroupKeyGaps>;
+type _qqStatusPayloadKeyGaps = AssertNoGaps<QqStatusPayloadKeyGaps>;
+type _candidateKeyGaps = AssertNoGaps<CandidateKeyGaps>;
+type _subscriptionKeyGaps = AssertNoGaps<SubscriptionKeyGaps>;
+type _mediaFileKeyGaps = AssertNoGaps<MediaFileKeyGaps>;
+type _libraryEpisodeKeyGaps = AssertNoGaps<LibraryEpisodeKeyGaps>;
+type _libraryGroupKeyGaps = AssertNoGaps<LibraryGroupKeyGaps>;
+type _sourceKeyGaps = AssertNoGaps<SourceKeyGaps>;
+type _taskItemKeyGaps = AssertNoGaps<TaskItemKeyGaps>;
+type _taskPageKeyGaps = AssertNoGaps<TaskPageKeyGaps>;
+type _taskDetailKeyGaps = AssertNoGaps<TaskDetailKeyGaps>;
+type _taskDetailEpisodeKeyGaps = AssertNoGaps<TaskDetailEpisodeKeyGaps>;
+type _homeSummaryKeyGaps = AssertNoGaps<HomeSummaryKeyGaps>;
+type _sizeBlockedKeyGaps = AssertNoGaps<SizeBlockedKeyGaps>;
