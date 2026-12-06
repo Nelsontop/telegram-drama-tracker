@@ -4,7 +4,7 @@ import { formatBytes, formatDate, qualityLabel } from '../format.ts';
 import { verifyStateMeta } from '../labels.ts';
 import { useAsyncData } from '../hooks.ts';
 import { libraryFileCount, libraryTotalBytes } from '../dto.ts';
-import { episodeHasMedia } from '../drama-grid.ts';
+import { episodeHasMedia, mediaEpisodeLabel } from '../drama-grid.ts';
 import { Link, useEnumSearchParam, useRouter, useSearchParam } from '../router.tsx';
 import type { LibraryGroupDTO, LibrarySeasonDTO, MediaFileDTO } from '../types.ts';
 import {
@@ -231,6 +231,7 @@ export function InventoryPage() {
   const selectedEpisode = findEpisode(selectedSeason, episodeParam);
   const selectedEpisodeFiles =
     selectedSeason?.episodes?.find((episode) => episode.episodeNumber === selectedEpisode)?.mediaFiles ?? [];
+  const selectedEpisodeLabel = mediaEpisodeLabel(selectedEpisode);
 
   const openSelection = (dramaId?: number) => {
     const params = new URLSearchParams(search);
@@ -435,6 +436,9 @@ export function InventoryPage() {
                   >
                     {(selectedSeason.episodes ?? []).map((episode) => {
                       const active = episode.episodeNumber === selectedEpisode;
+                      // Date-driven shows arrive as `YYYYMMDD * 10 + part` keys;
+                      // the chip shows the same compact date the drama grid does.
+                      const cellLabel = mediaEpisodeLabel(episode.episodeNumber);
                       return (
                         <button
                           key={episode.episodeNumber}
@@ -442,10 +446,11 @@ export function InventoryPage() {
                           className="episode-cell have"
                           data-selected={active || undefined}
                           aria-pressed={active}
-                          aria-label={`第 ${episode.episodeNumber} 集`}
+                          aria-label={cellLabel.label}
+                          title={cellLabel.label}
                           onClick={() => setEpisodeParam(String(episode.episodeNumber))}
                         >
-                          {episode.episodeNumber}
+                          {cellLabel.display}
                         </button>
                       );
                     })}
@@ -455,7 +460,7 @@ export function InventoryPage() {
                 {selectedSeason && selectedEpisode !== null ? (
                   <div className="media-files">
                     <p className="media-files-title">
-                      第 {selectedEpisode} 集 · {selectedEpisodeFiles.length} 个文件
+                      {selectedEpisodeLabel.label} · {selectedEpisodeFiles.length} 个文件
                     </p>
                     {selectedEpisodeFiles.map((file, index) => {
                       const sha = file.sha256 ?? '';

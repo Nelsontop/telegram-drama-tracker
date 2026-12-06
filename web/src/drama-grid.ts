@@ -157,6 +157,42 @@ export function dateLabelFromEpisodeKey(episode?: number | null): string | null 
 }
 
 /* ------------------------------------------------------------------ */
+/* media library naming                                               */
+/* ------------------------------------------------------------------ */
+
+/** What one media-library chip says, in either naming mode. */
+export interface EpisodeCellLabel {
+  /** Chip text: `10-29上` in date mode, the plain number otherwise. */
+  display: string;
+  /** Full name for `title` / `aria-label`: `2026-10-29 上` or `第 12 集`. */
+  label: string;
+  /** True when the number is a synthetic `YYYYMMDD * 10 + part` date key. */
+  dateMode: boolean;
+}
+
+const UNKNOWN_EPISODE_LABEL: EpisodeCellLabel = { display: '—', label: '未知集', dateMode: false };
+
+/**
+ * `/api/library` hands the media library synthetic keys (`YYYYMMDD * 10 + part`
+ * for date-driven shows), so those rows must be named the same way the drama
+ * grid names them. This is the single owner of that mapping: the page renders
+ * `display` and never re-derives a date itself.
+ */
+export function mediaEpisodeLabel(episodeNumber?: number | null): EpisodeCellLabel {
+  if (typeof episodeNumber !== 'number' || !Number.isInteger(episodeNumber) || episodeNumber <= 0) {
+    return { ...UNKNOWN_EPISODE_LABEL };
+  }
+  const dateLabel = dateLabelFromEpisodeKey(episodeNumber);
+  if (dateLabel) {
+    return { display: dateCellDisplay(dateLabel), label: dateLabel, dateMode: true };
+  }
+  // Nine digits that are not a valid date key are machine data, not an episode
+  // number: printing `第 202610223 集` is exactly the bug this replaces.
+  if (episodeNumber >= 100000000) return { ...UNKNOWN_EPISODE_LABEL };
+  return { display: String(episodeNumber), label: `第 ${episodeNumber} 集`, dateMode: false };
+}
+
+/* ------------------------------------------------------------------ */
 /* coverage keys                                                      */
 /* ------------------------------------------------------------------ */
 

@@ -10,12 +10,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   dateCellDisplay,
+  dateLabelFromEpisodeKey,
   dramaGrid,
   episodeHasMedia,
   episodeKeyFromDateLabel,
   formatDateCellLabel,
   hasMediaFiles,
   hasUsableMedia,
+  mediaEpisodeLabel,
+  type EpisodeCellLabel,
   type Grid,
   type GridCell,
 } from '../../web/src/drama-grid.ts';
@@ -294,6 +297,70 @@ test('date mode: catch-up turns 未定位 into 待回补, and a label without a 
   assert.equal(special.episode, null);
   assert.equal(special.disabled, true);
   assert.equal(special.queue, null);
+});
+
+/* --------------------------------------------------- media library naming */
+
+test('media library: synthetic date keys become the same labels the drama grid uses', () => {
+  const whole: EpisodeCellLabel = mediaEpisodeLabel(202610220);
+  assert.deepEqual(whole, { display: '10-22', label: '2026-10-22', dateMode: true });
+  assert.deepEqual(mediaEpisodeLabel(202610291), {
+    display: '10-29上',
+    label: '2026-10-29 上',
+    dateMode: true,
+  });
+  assert.deepEqual(mediaEpisodeLabel(202610292), {
+    display: '10-29下',
+    label: '2026-10-29 下',
+    dateMode: true,
+  });
+  // One owner: the chip text is exactly `dateCellDisplay(full label)`.
+  for (const key of [202610220, 202610291, 202610292]) {
+    const label = mediaEpisodeLabel(key);
+    assert.equal(label.label, dateLabelFromEpisodeKey(key));
+    assert.equal(label.display, dateCellDisplay(label.label));
+  }
+});
+
+test('media library: ordinary episode numbers keep the number and 第 N 集', () => {
+  assert.deepEqual(mediaEpisodeLabel(12), { display: '12', label: '第 12 集', dateMode: false });
+  assert.deepEqual(mediaEpisodeLabel(3), { display: '3', label: '第 3 集', dateMode: false });
+  assert.deepEqual(mediaEpisodeLabel(1), { display: '1', label: '第 1 集', dateMode: false });
+});
+
+test('media library: missing or illegal keys fall back instead of throwing', () => {
+  for (const value of [null, undefined, 0, -3, 1.5, Number.NaN]) {
+    assert.deepEqual(
+      mediaEpisodeLabel(value),
+      { display: '—', label: '未知集', dateMode: false },
+      `value=${String(value)}`,
+    );
+  }
+  // Nine digits that are not a valid `YYYYMMDD * 10 + part` key are machine
+  // data, never a real episode number.
+  assert.deepEqual(mediaEpisodeLabel(202610223), {
+    display: '—',
+    label: '未知集',
+    dateMode: false,
+  });
+});
+
+test('media library: 后会友期 的 13 个真实键都收敛成不超过 6 字的标签', () => {
+  // Keys read from a read-only copy of data/app.db (drama id 11, 13 episodes).
+  const keys = [
+    202610220, 202610291, 202610292, 202611051, 202611052, 202611121, 202611122, 202611191,
+    202611192, 202611261, 202611262, 202612031, 202612032,
+  ];
+  assert.equal(keys.length, 13);
+  for (const key of keys) {
+    const label = mediaEpisodeLabel(key);
+    assert.equal(label.dateMode, true, `key ${key}`);
+    assert.notEqual(label.display, String(key), `key ${key} leaked its raw number`);
+    assert.match(label.display, /^\d{2}-\d{2}[上下]?$/, `key ${key} → ${label.display}`);
+    // `10-22` (5 chars) or `10-29上` (6 with the 上/下 half marker).
+    assert.ok(label.display.length <= 6, `key ${key} → ${label.display}`);
+    assert.match(label.label, /^\d{4}-\d{2}-\d{2}( [上下])?$/, `key ${key} → ${label.label}`);
+  }
 });
 
 /* ------------------------------------------------------------- ownership */

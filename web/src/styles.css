@@ -2901,6 +2901,31 @@ button.episode-cell:disabled {
   align-self: flex-start;
 }
 
+/* Library chips size to their own text and wrap: the rows carry synthetic date
+   keys (`202610291` → `10-29上`), so fixed 46px columns used to push the text
+   over the neighbour. Scoped to the library detail: the drama grid keeps its
+   own uniform grid. */
+.media-detail .episode-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.media-detail .episode-cell {
+  /* `button.episode-cell { width: 100% }` would make every chip a full row. */
+  flex: 0 0 auto;
+  width: auto;
+  max-width: 100%;
+  min-width: 46px;
+  padding-inline: 10px;
+  /* Content-sized + single-line here; the drama grid keeps its own wrapping
+     (`white-space: nowrap` is deliberately NOT global: inside a fixed 46px
+     column it pushes a 6-character date label out of the pill). */
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .media-files {
   display: flex;
   flex-direction: column;
