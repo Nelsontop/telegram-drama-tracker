@@ -14,67 +14,26 @@ import type {
   BotResultEntry,
   CandidateDTO,
   CoverageDTO,
-  CoverageMissing,
   DramaDTO,
-  EpisodeDTO,
   LibraryGroupDTO,
   LibrarySeasonDTO,
   MediaFileDTO,
   SubscriptionDTO,
 } from './types.ts';
 
-export function seasonOfEpisode(episode: EpisodeDTO): number {
-  return episode.season ?? 1;
-}
-
-export function numberOfEpisode(episode: EpisodeDTO): number {
-  return episode.episode ?? 0;
-}
-
-export function episodeHasMedia(episode: EpisodeDTO): boolean {
-  if (typeof episode.hasMedia === 'boolean') return episode.hasMedia;
-  if (episode.mediaFileId != null) return true;
-  return (episode.mediaFiles?.length ?? 0) > 0;
-}
-
-/** Flattens `episodes[]` (or `seasons[].episodes[]`) into one list. */
-export function flattenEpisodes(drama: DramaDTO | null): EpisodeDTO[] {
-  if (!drama) return [];
-  if (Array.isArray(drama.episodes) && drama.episodes.length > 0) return drama.episodes;
-  const result: EpisodeDTO[] = [];
-  for (const season of drama.seasons ?? []) {
-    const seasonNumber = season.number ?? season.season ?? 1;
-    for (const episode of season.episodes ?? []) {
-      result.push({ ...episode, season: episode.season ?? seasonNumber });
-    }
-  }
-  return result;
-}
-
-function coverageEpisodeKeys(items?: Array<number | CoverageMissing>): Set<string> {
-  const result = new Set<string>();
-  for (const item of items ?? []) {
-    let season = 1;
-    let episode = 0;
-    if (typeof item === 'number') {
-      episode = item;
-    } else {
-      season = item.season ?? 1;
-      episode = item.episode ?? item.episodeNumber ?? 0;
-    }
-    if (episode > 0) result.add(`${season}:${episode}`);
-  }
-  return result;
-}
-
-export function missingEpisodeKeys(coverage?: CoverageDTO | null): Set<string> {
-  return coverageEpisodeKeys(coverage?.missing);
-}
-
-/** Episodes past the aired boundary; they must not be queued as downloads. */
-export function upcomingEpisodeKeys(coverage?: CoverageDTO | null): Set<string> {
-  return coverageEpisodeKeys(coverage?.upcoming);
-}
+/**
+ * The episode/coverage identity helpers moved to `drama-grid.ts` (the grid owns
+ * the `season:episode` keys and the ownership rule). Re-exported so existing
+ * call sites keep importing them from here.
+ */
+export {
+  episodeHasMedia,
+  flattenEpisodes,
+  missingEpisodeKeys,
+  numberOfEpisode,
+  seasonOfEpisode,
+  upcomingEpisodeKeys,
+} from './drama-grid.ts';
 
 export function missingCount(coverage?: CoverageDTO | null): number | null {
   if (!coverage) return null;

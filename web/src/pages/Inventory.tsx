@@ -4,6 +4,7 @@ import { formatBytes, formatDate, qualityLabel } from '../format.ts';
 import { verifyStateMeta } from '../labels.ts';
 import { useAsyncData } from '../hooks.ts';
 import { libraryFileCount, libraryTotalBytes } from '../dto.ts';
+import { episodeHasMedia } from '../drama-grid.ts';
 import { Link, useEnumSearchParam, useRouter, useSearchParam } from '../router.tsx';
 import type { LibraryGroupDTO, LibrarySeasonDTO, MediaFileDTO } from '../types.ts';
 import {
@@ -99,7 +100,9 @@ function filterGroup(
         if (keyword && !titleMatches && !file.path.toLowerCase().includes(keyword)) return false;
         return true;
       });
-      if (mediaFiles.length === 0) continue;
+      // "Owned" is one rule for the whole web app: the same predicate the drama
+      // grid and `dto.episodeHasMedia` use, applied to the *filtered* file list.
+      if (!episodeHasMedia({ mediaFiles })) continue;
 
       episodes.push({ episodeNumber: episode.episodeNumber, mediaFiles });
       episodeCount += 1;

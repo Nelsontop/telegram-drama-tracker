@@ -2,18 +2,18 @@ import { useEffect, useMemo, useState } from 'react';
 import { api, dramaPosterSrc, toApiError } from '../api.ts';
 import {
   coverageTotal,
-  episodeHasMedia,
-  flattenEpisodes,
   libraryFileRefs,
   missingCount,
-  missingEpisodeKeys,
-  numberOfEpisode,
-  seasonOfEpisode,
   subscriptionOf,
   airedBoundary,
   upcomingCount,
-  upcomingEpisodeKeys,
 } from '../dto.ts';
+import {
+  dateLabelFromEpisodeKey,
+  dramaGrid,
+  episodeKeyFromDateLabel,
+  formatDateCellLabel,
+} from '../drama-grid.ts';
 import {
   basename,
   episodeLabel,
@@ -32,7 +32,6 @@ import type {
   CoverageHint,
   DramaDTO,
   DramaPatchPayload,
-  EpisodeDTO,
   ScanHint,
   SizeBlockedResource,
   SubscriptionDTO,
@@ -215,58 +214,6 @@ function formatConfidence(value?: number | null): string | null {
   return value.toFixed(2);
 }
 
-/** Date-mode cell label: `YYYY-MM-DD`, plus ` 上` / ` 下` for a split part. */
-function formatDateCellLabel(airDate: string, part?: number | null): string {
-  const base = airDate.trim();
-  if (part === 1) return `${base} 上`;
-  if (part === 2) return `${base} 下`;
-  return base;
-}
-
-function splitDateCellLabel(label: string): { date: string; part: number | null } | null {
-  const match = /^(\d{4}-\d{2}-\d{2})(?:\s*(上|下))?$/.exec(label.trim());
-  if (!match) return null;
-  return {
-    date: match[1],
-    part: match[2] === '上' ? 1 : match[2] === '下' ? 2 : null,
-  };
-}
-
-/** Compact grid text; the full label stays in the title/aria name. */
-function dateCellDisplay(label: string): string {
-  const parsed = splitDateCellLabel(label);
-  if (!parsed) return label;
-  const suffix = parsed.part === 1 ? '上' : parsed.part === 2 ? '下' : '';
-  return `${parsed.date.slice(5)}${suffix}`;
-}
-
-/** Synthetic date-mode episode key: `YYYYMMDD * 10 + (part ?? 0)`. */
-function episodeKeyFromDateLabel(label: string): number | null {
-  const parsed = splitDateCellLabel(label);
-  if (!parsed) return null;
-  return Number(parsed.date.replace(/-/g, '')) * 10 + (parsed.part ?? 0);
-}
-
-/** Inverse of {@link episodeKeyFromDateLabel}; tolerates legacy 8-digit date keys. */
-function dateLabelFromEpisodeKey(episode?: number | null): string | null {
-  if (typeof episode !== 'number' || !Number.isInteger(episode) || episode <= 0) return null;
-  if (episode >= 100000000) {
-    const part = episode % 10;
-    const base = Math.floor(episode / 10);
-    if (base < 20000101 || base > 20991231 || part > 2) return null;
-    const text = String(base);
-    return formatDateCellLabel(
-      `${text.slice(0, 4)}-${text.slice(4, 6)}-${text.slice(6, 8)}`,
-      part === 0 ? null : part,
-    );
-  }
-  if (episode >= 20000101 && episode <= 20991231) {
-    const text = String(episode);
-    return `${text.slice(0, 4)}-${text.slice(4, 6)}-${text.slice(6, 8)}`;
-  }
-  return null;
-}
-
 function resourceDateLabel(item: SizeBlockedResource): string | null {
   const value = item.airDate?.trim();
   if (value) return formatDateCellLabel(value, item.part);
@@ -341,52 +288,6 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
     setPosterFailed(false);
   }, [drama?.posterUrl]);
 
-  const episodes = useMemo(() => flattenEpisodes(drama), [drama]);
-  const seasonGroups = useMemo(() => {
-    const map = new Map<number, Map<number, EpisodeDTO>>();
-    const ensure = (season: number, episode: number): Map<number, EpisodeDTO> => {
-      let list = map.get(season);
-      if (!list) {
-        list = new Map<number, EpisodeDTO>();
-        map.set(season, list);
-      }
-      if (!list.has(episode)) list.set(episode, { season, episode });
-      return list;
-    };
-    for (const episode of episodes) {
-      const season = seasonOfEpisode(episode);
-      ensure(season, numberOfEpisode(episode)).set(numberOfEpisode(episode), episode);
-    }
-    // Coverage lists episodes that do not exist yet; render them as "缺集" cells
-    // so the grid shows the real gap instead of hiding it.
-    for (const item of drama?.coverage?.missing ?? []) {
-      if (typeof item === 'number') {
-        ensure(1, item);
-        continue;
-      }
-      const season = item.season ?? 1;
-      const episode = item.episode ?? item.episodeNumber ?? 0;
-      if (episode > 0) ensure(season, episode);
-    }
-    // Upcoming (not-aired) episodes must also be visible, but render as locked cells.
-    for (const item of drama?.coverage?.upcoming ?? []) {
-      if (typeof item === 'number') {
-        ensure(1, item);
-        continue;
-      }
-      const season = item.season ?? 1;
-      const episode = item.episode ?? item.episodeNumber ?? 0;
-      if (episode > 0) ensure(season, episode);
-    }
-    return Array.from(map.entries())
-      .sort((a, b) => a[0] - b[0])
-      .map(([season, list]) => ({
-        season,
-        episodes: Array.from(list.values()).sort((a, b) => numberOfEpisode(a) - numberOfEpisode(b)),
-      }));
-  }, [episodes, drama]);
-  const missingKeys = useMemo(() => missingEpisodeKeys(drama?.coverage), [drama]);
-  const upcomingKeys = useMemo(() => upcomingEpisodeKeys(drama?.coverage), [drama]);
   const fileRefs = useMemo(() => libraryFileRefs(library.data), [library.data]);
 
   // Date-named variety: the grid renders dates, and every count speaks in 期.
@@ -394,41 +295,7 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
   const missingDates = drama?.coverage?.missingDates ?? [];
   const downloadableDates = drama?.coverage?.downloadableMissingDates ?? [];
   const observedDates = drama?.coverage?.observedDates ?? [];
-  const downloadableDateSet = new Set(downloadableDates);
-  const missingDateSet = new Set(missingDates);
-  const observedDateSet = new Set(observedDates);
   const hasDateDownloadableInfo = Array.isArray(drama?.coverage?.downloadableMissingDates);
-  const dateCells = useMemo(() => {
-    const cells = new Map<string, { label: string; have: boolean; episodeNumber: number | null }>();
-    const ensure = (value?: string | null) => {
-      const label = value?.trim();
-      if (!label) return null;
-      let cell = cells.get(label);
-      if (!cell) {
-        cell = { label, have: false, episodeNumber: null };
-        cells.set(label, cell);
-      }
-      return cell;
-    };
-    for (const episode of episodes) {
-      const airDate = episode.airDate?.trim();
-      if (!airDate) continue;
-      const cell = ensure(formatDateCellLabel(airDate, episode.part));
-      if (!cell) continue;
-      if (episodeHasMedia(episode)) cell.have = true;
-      const number = numberOfEpisode(episode);
-      if (number > 0) cell.episodeNumber = number;
-    }
-    for (const label of drama?.coverage?.archivedDates ?? []) {
-      const cell = ensure(label);
-      if (cell) cell.have = true;
-    }
-    for (const label of drama?.coverage?.observedDates ?? []) ensure(label);
-    for (const label of drama?.coverage?.missingDates ?? []) ensure(label);
-    for (const label of drama?.coverage?.downloadableMissingDates ?? []) ensure(label);
-    return Array.from(cells.values()).sort((left, right) => left.label.localeCompare(right.label));
-  }, [episodes, drama]);
-
   const handleSaveRule = async (patch?: Partial<RuleFormState>) => {
     if (!ruleForm || ruleSaving) return;
     const form = patch ? { ...ruleForm, ...patch } : ruleForm;
@@ -790,15 +657,12 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
   // omit the counts, so every missing cell keeps the orange "缺集" look.
   const downloadableMissingCount = coverage?.downloadableMissingCount;
   const hasDownloadableInfo = typeof downloadableMissingCount === 'number';
-  const downloadableMissingKeys = new Set<string>();
-  if (coverage) {
-    for (const item of coverage.downloadableMissing ?? []) {
-      const season = item.season ?? 1;
-      const episode = item.episode ?? item.episodeNumber ?? 0;
-      if (episode > 0) downloadableMissingKeys.add(`${season}:${episode}`);
-    }
-  }
-  const boundary = airedBoundary(drama);
+  const boundary = useMemo(() => airedBoundary(drama), [drama]);
+  // One view model for "what does this cell mean"; the page only renders it.
+  const grid = useMemo(
+    () => dramaGrid({ drama, boundary, catchupActive }),
+    [drama, boundary, catchupActive],
+  );
   const posterSrc = dramaPosterSrc(drama ?? { id: dramaId });
   const hasMetadataSupport = Boolean(
     drama &&
@@ -1161,61 +1025,30 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
               ) : null}
 
               {dateMode ? (
-                dateCells.length > 0 ? (
+                grid.dateCells.length > 0 ? (
                   <>
                     <div className="episode-grid">
-                      {dateCells.map((cell) => {
-                        const episodeNumber =
-                          cell.episodeNumber ?? episodeKeyFromDateLabel(cell.label);
-                        const cellKey = `1:${episodeNumber ?? cell.label}`;
-                        const isDownloadable = !cell.have && downloadableDateSet.has(cell.label);
-                        const isMissing = !cell.have && missingDateSet.has(cell.label);
-                        const isObserved = !cell.have && observedDateSet.has(cell.label);
-                        const isUnlocated = isMissing && hasDateDownloadableInfo && !isDownloadable;
-                        const isCatchupPending = isUnlocated && catchupActive;
-                        const state = cell.have
-                          ? '已入库'
-                          : isDownloadable
-                            ? '可补'
-                            : isCatchupPending
-                              ? '待回补'
-                              : isUnlocated
-                                ? '未定位'
-                                : isMissing
-                                  ? '缺期'
-                                  : isObserved
-                                    ? '已观测未入库'
-                                    : '未入库';
-                        const queuing = queueingEpisode === cellKey;
+                      {grid.dateCells.map((cell) => {
+                        const queuing = queueingEpisode === cell.key;
                         return (
                           <button
                             type="button"
-                            key={cell.label}
-                            className={[
-                              'episode-cell',
-                              cell.have ? 'have' : '',
-                              isMissing && !isUnlocated ? 'missing' : '',
-                            ]
-                              .filter(Boolean)
-                              .join(' ')}
-                            title={
-                              cell.have
-                                ? `${cell.label} · 已入库，不可重复下载`
-                                : isCatchupPending
-                                  ? `${cell.label} · 正在回补历史，稍后自动检查；点击立即尝试`
-                                  : isUnlocated
-                                    ? `${cell.label} · 来源暂未找到可下载资源，点击尝试刷新来源`
-                                    : `${cell.label} · ${state}，点击立即创建下载任务`
-                            }
-                            aria-label={`${cell.label} · ${state}`}
-                            disabled={cell.have || queuing || episodeNumber === null}
+                            key={cell.key}
+                            className={['episode-cell', cell.tone].filter(Boolean).join(' ')}
+                            title={cell.title}
+                            aria-label={cell.ariaLabel}
+                            disabled={cell.disabled || queuing}
                             onClick={() => {
-                              if (!cell.have && episodeNumber !== null) {
-                                void handleQueueEpisode(1, episodeNumber, cell.label);
+                              if (cell.queue) {
+                                void handleQueueEpisode(
+                                  cell.queue.season,
+                                  cell.queue.episode,
+                                  cell.queue.label,
+                                );
                               }
                             }}
                           >
-                            {queuing ? <Spinner size="sm" /> : dateCellDisplay(cell.label)}
+                            {queuing ? <Spinner size="sm" /> : cell.display}
                           </button>
                         );
                       })}
@@ -1233,90 +1066,39 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                     description="重新扫描或「重算缺期」后会生成期数记录。"
                   />
                 )
-              ) : seasonGroups.length > 0 ? (
+              ) : grid.seasonGroups.length > 0 ? (
                 <>
                   <div className="episode-seasons">
-                    {seasonGroups.map((group) => (
+                    {grid.seasonGroups.map((group) => (
                       <div className="episode-season" key={group.season}>
                         <p className="episode-season-title">第 {group.season} 季</p>
                         <div className="episode-grid">
-                          {group.episodes.map((episode) => {
-                            const number = numberOfEpisode(episode);
-                            const have = episodeHasMedia(episode);
-                            const airDate = episode.airDate?.trim()
-                              ? formatDateCellLabel(episode.airDate, episode.part)
-                              : null;
-                            const label = airDate ?? `第 ${number} 集`;
-                            const cellKey = `${group.season}:${number}`;
-                            const isUpcoming = upcomingKeys.has(cellKey);
-                            const isMissing = !isUpcoming && missingKeys.has(cellKey);
-                            const isUnlocated =
-                              isMissing &&
-                              hasDownloadableInfo &&
-                              !downloadableMissingKeys.has(cellKey);
-                            const isCatchupPending = isUnlocated && catchupActive;
-                            const state = have
-                              ? '已入库'
-                              : isUpcoming
-                                ? '未播出'
-                                : isCatchupPending
-                                  ? '待回补'
-                                  : isUnlocated
-                                    ? '未定位'
-                                    : isMissing
-                                      ? '缺集'
-                                      : '未入库';
-                            const queuing = queueingEpisode === cellKey;
+                          {group.cells.map((cell) => {
+                            const queuing = queueingEpisode === cell.key;
                             return (
                               <button
                                 type="button"
-                                key={episode.id ?? `${group.season}-${number}`}
-                                className={[
-                                  'episode-cell',
-                                  have ? 'have' : '',
-                                  isUpcoming ? 'upcoming' : '',
-                                  isMissing && !isUnlocated ? 'missing' : '',
-                                ]
-                                  .filter(Boolean)
-                                  .join(' ')}
-                                title={
-                                  have
-                                    ? `${label} · 已入库，不可重复下载`
-                                    : isUpcoming
-                                      ? `${label} · 暂未观察到更新${
-                                          boundary ? `（已播到第 ${boundary.episode} 集）` : ''
-                                        }，点击查看说明`
-                                      : isCatchupPending
-                                        ? `${label} · 正在回补历史，稍后自动检查；点击立即尝试`
-                                        : isUnlocated
-                                          ? `${label} · 来源暂未找到可下载资源，点击尝试刷新来源`
-                                          : `${label} · ${state}，点击立即创建下载任务`
-                                }
-                                disabled={have || queuing}
+                                key={cell.key}
+                                className={['episode-cell', cell.tone].filter(Boolean).join(' ')}
+                                title={cell.title}
+                                aria-label={cell.ariaLabel}
+                                disabled={cell.disabled || queuing}
                                 onClick={() => {
-                                  if (isUpcoming) {
-                                    setUpcomingInfo(
-                                      airDate
-                                        ? `暂未观察到更新（${airDate}），暂不创建任务。`
-                                        : boundary
-                                          ? `暂未观察到更新（已播到第 ${boundary.episode} 集），暂不创建任务。`
-                                          : '暂未观察到更新，暂不创建任务。',
-                                    );
+                                  if (cell.upcomingInfo !== null) {
+                                    setUpcomingInfo(cell.upcomingInfo);
                                     return;
                                   }
-                                  if (!have) {
-                                    void handleQueueEpisode(group.season, number, airDate ?? undefined);
+                                  if (cell.queue) {
+                                    void handleQueueEpisode(
+                                      cell.queue.season,
+                                      cell.queue.episode,
+                                      cell.queue.label,
+                                    );
                                   }
                                 }}
                               >
-                                {isUpcoming ? <LockGlyph /> : null}
-                                {queuing ? (
-                                  <Spinner size="sm" />
-                                ) : airDate ? (
-                                  dateCellDisplay(airDate)
-                                ) : (
-                                  number
-                                )}
+                                {cell.upcoming ? <LockGlyph /> : null}
+                                {queuing ? <Spinner size="sm" /> : cell.display}
                               </button>
                             );
                           })}
