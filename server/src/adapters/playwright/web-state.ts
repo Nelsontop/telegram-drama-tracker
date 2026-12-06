@@ -22,6 +22,10 @@
  * as `web_changed` instead of a fake success.
  */
 
+import type { PageRuntime, PageStreamState } from './page-runtime.ts';
+
+export { installPageRuntime } from './page-runtime.ts';
+
 export type AuthSurfaceKind = 'ready' | 'qr' | 'password' | 'loading' | 'unknown';
 
 export interface AuthStateSnapshot {
@@ -209,10 +213,10 @@ export interface AuthErrorProbe {
 }
 
 /** Detect the current authorization surface and the account identity. */
-export async function snapshotAuthState(): Promise<AuthStateSnapshot> {
-  const isObj = (value: unknown): value is Record<string, unknown> =>
-    typeof value === 'object' && value !== null;
-  const asText = (value: unknown): string => (typeof value === 'string' ? value : '');
+async function snapshotAuthState(): Promise<AuthStateSnapshot> {
+  const rt = (globalThis as unknown as { __dramaPageRuntime?: PageRuntime }).__dramaPageRuntime;
+  if (!rt) throw new Error('页面 runtime 未预置（page-runtime.installPageRuntime 未执行）');
+  const { isObj, asText } = rt;
 
   const w = window as unknown as {
     appImManager?: { managers?: Record<string, unknown> };
@@ -348,7 +352,7 @@ export async function snapshotAuthState(): Promise<AuthStateSnapshot> {
 }
 
 /** Extract the currently rendered login QR as a data URL (canvas, image or SVG). */
-export function extractQrDataUrl(): QrExtracted | null {
+function extractQrDataUrl(): QrExtracted | null {
   const doc = document;
   const canvases = Array.from(
     doc.querySelectorAll(
@@ -404,7 +408,7 @@ export function extractQrDataUrl(): QrExtracted | null {
 }
 
 /** Observable build assets; hashed bundle names form the adapter build fingerprint. */
-export function readBuildAssets(): BuildAssets {
+function readBuildAssets(): BuildAssets {
   const scripts = Array.from(document.querySelectorAll('script[src]'))
     .map((element) => element.getAttribute('src') || '')
     .filter((src) => src.length > 0)
@@ -418,9 +422,10 @@ export function readBuildAssets(): BuildAssets {
 }
 
 /** Full capability probe of the page-internal Telegram Web objects. */
-export function readWebCapabilities(): WebCapabilities {
-  const isObj = (value: unknown): value is Record<string, unknown> =>
-    typeof value === 'object' && value !== null;
+function readWebCapabilities(): WebCapabilities {
+  const rt = (globalThis as unknown as { __dramaPageRuntime?: PageRuntime }).__dramaPageRuntime;
+  if (!rt) throw new Error('页面 runtime 未预置（page-runtime.installPageRuntime 未执行）');
+  const { isObj } = rt;
   const w = window as unknown as {
     appImManager?: { managers?: Record<string, unknown> };
     appDownloadManager?: Record<string, unknown>;
@@ -469,11 +474,10 @@ export function readWebCapabilities(): WebCapabilities {
 }
 
 /** Resolve a username or numeric channel id through the page's manager objects. */
-export async function resolveChannelInPage(arg: ResolveChannelArg): Promise<ResolveChannelResult> {
-  const isObj = (value: unknown): value is Record<string, unknown> =>
-    typeof value === 'object' && value !== null;
-  const asText = (value: unknown): string => (typeof value === 'string' ? value : '');
-  const fail = (code: PageFailureCode, reason: string): PageFailure => ({ ok: false, code, reason });
+async function resolveChannelInPage(arg: ResolveChannelArg): Promise<ResolveChannelResult> {
+  const rt = (globalThis as unknown as { __dramaPageRuntime?: PageRuntime }).__dramaPageRuntime;
+  if (!rt) throw new Error('页面 runtime 未预置（page-runtime.installPageRuntime 未执行）');
+  const { isObj, asText, fail } = rt;
 
   const w = window as unknown as {
     appImManager?: { managers?: Record<string, unknown> };
@@ -578,11 +582,10 @@ export async function resolveChannelInPage(arg: ResolveChannelArg): Promise<Reso
  * through the awaited manager lookups. When neither source yields a channel the
  * caller must surface `web_changed` — never an empty "success".
  */
-export async function listChannelsInPage(): Promise<ListChannelsResult> {
-  const isObj = (value: unknown): value is Record<string, unknown> =>
-    typeof value === 'object' && value !== null;
-  const asText = (value: unknown): string => (typeof value === 'string' ? value : '');
-  const fail = (code: PageFailureCode, reason: string): PageFailure => ({ ok: false, code, reason });
+async function listChannelsInPage(): Promise<ListChannelsResult> {
+  const rt = (globalThis as unknown as { __dramaPageRuntime?: PageRuntime }).__dramaPageRuntime;
+  if (!rt) throw new Error('页面 runtime 未预置（page-runtime.installPageRuntime 未执行）');
+  const { isObj, asText, fail } = rt;
 
   const w = window as unknown as {
     appImManager?: { managers?: Record<string, unknown> };
@@ -749,9 +752,10 @@ export async function listChannelsInPage(): Promise<ListChannelsResult> {
  *
  * Never throws: any missing capability, timeout or unrecognised shape is `ok:false`.
  */
-export async function readPeerHeadInPage(arg: PeerHeadArg): Promise<PeerHeadResult> {
-  const isObj = (value: unknown): value is Record<string, unknown> =>
-    typeof value === 'object' && value !== null;
+async function readPeerHeadInPage(arg: PeerHeadArg): Promise<PeerHeadResult> {
+  const rt = (globalThis as unknown as { __dramaPageRuntime?: PageRuntime }).__dramaPageRuntime;
+  if (!rt) throw new Error('页面 runtime 未预置（page-runtime.installPageRuntime 未执行）');
+  const { isObj } = rt;
   const fail = (reason: string): PeerHeadResult => ({ ok: false, reason });
   const callWithTimeout = (run: () => Promise<unknown>, ms: number): Promise<unknown> =>
     new Promise((resolve, reject) => {
@@ -873,14 +877,13 @@ export async function readPeerHeadInPage(arg: PeerHeadArg): Promise<PeerHeadResu
 }
 
 /** Page one screen of channel history and cache the raw messages for downloads. */
-export async function scanMessagesInPage(arg: ScanArg): Promise<ScanResult> {
-  const isObj = (value: unknown): value is Record<string, unknown> =>
-    typeof value === 'object' && value !== null;
-  const fail = (code: PageFailureCode, reason: string): PageFailure => ({ ok: false, code, reason });
+async function scanMessagesInPage(arg: ScanArg): Promise<ScanResult> {
+  const rt = (globalThis as unknown as { __dramaPageRuntime?: PageRuntime }).__dramaPageRuntime;
+  if (!rt) throw new Error('页面 runtime 未预置（page-runtime.installPageRuntime 未执行）');
+  const { isObj, fail } = rt;
 
   const w = window as unknown as {
     appImManager?: { managers?: Record<string, unknown> };
-    __dramaAdapterMessages?: Map<string, unknown>;
   };
   const managers = w.appImManager?.managers;
   if (!isObj(managers)) {
@@ -911,17 +914,11 @@ export async function scanMessagesInPage(arg: ScanArg): Promise<ScanResult> {
   }
   if (!isObj(result)) return fail('unknown', '读取频道历史返回了无法识别的结果');
 
-  if (isObj(result.flood)) {
-    const flood = result.flood;
-    const seconds =
-      Number(flood.seconds) ||
-      Number(flood.wait) ||
-      Number(flood.remaining) ||
-      Number(flood.next_rate) ||
-      0;
+  const floodSeconds = rt.floodSeconds(result);
+  if (floodSeconds !== null) {
     return {
       ...fail('flood_wait', 'Telegram 限制搜索频率，请稍后重试'),
-      floodWaitSeconds: seconds || 60,
+      floodWaitSeconds: floodSeconds || 60,
     };
   }
 
@@ -1030,90 +1027,12 @@ export async function scanMessagesInPage(arg: ScanArg): Promise<ScanResult> {
     pageMids = mids;
   }
 
-  if (!w.__dramaAdapterMessages) w.__dramaAdapterMessages = new Map<string, unknown>();
-  const cache = w.__dramaAdapterMessages;
-
-  /*
-   * 实测媒体元数据（分辨率/时长/编码）。必须定义在本函数体内：Playwright 只序列化
-   * 这个函数，模块作用域的符号在页面里是 undefined（同 `isObj`/`fail`）。
-   *
-   * 规则（对应 `document.attributes` 的一手事实）：
-   *  - `documentAttributeVideo` 且不是圆视频 → w/h/duration/video_codec；
-   *  - `documentAttributeImageSize`（图片）→ 只有 w/h；
-   *  - `documentAttributeAnimated`（动图/无声 webm）或圆视频 → 四字段全 null：它们不是
-   *    剧集画质的依据，但附件本身照常返回（不许因此丢消息）；
-   *  - 纯文件名文档（.mkv/.ts 这类）→ 四字段全 null，不报错。
-   * 数值只接受有限正数并取整：Telegram 对未知尺寸会填 0，0 必须输出 null。
-   */
-  const mediaMetaOfDocument = (
-    doc: Record<string, unknown>,
-  ): {
-    width: number | null;
-    height: number | null;
-    durationSeconds: number | null;
-    videoCodec: string | null;
-  } => {
-    const positiveInt = (value: unknown): number | null => {
-      if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null;
-      const truncated = Math.trunc(value);
-      return truncated > 0 ? truncated : null;
-    };
-    const empty = {
-      width: null as number | null,
-      height: null as number | null,
-      durationSeconds: null as number | null,
-      videoCodec: null as string | null,
-    };
-    const attributes = Array.isArray(doc.attributes) ? doc.attributes : [];
-    let video: Record<string, unknown> | null = null;
-    let imageSize: Record<string, unknown> | null = null;
-    let animated = false;
-    let round = false;
-    for (const attribute of attributes) {
-      if (!isObj(attribute)) continue;
-      if (attribute._ === 'documentAttributeVideo') {
-        if (video === null) video = attribute;
-        if (attribute.round_message === true) round = true;
-      } else if (attribute._ === 'documentAttributeImageSize') {
-        if (imageSize === null) imageSize = attribute;
-      } else if (attribute._ === 'documentAttributeAnimated') {
-        animated = true;
-      }
-    }
-    // `appDocsManager.saveDoc()` 把这些属性提升成了 `document.type`。
-    if (doc.type === 'round') round = true;
-    if (doc.type === 'gif') animated = true;
-    if (round || animated) return empty;
-    if (video !== null) {
-      const codec = video.video_codec;
-      return {
-        width: positiveInt(video.w),
-        height: positiveInt(video.h),
-        durationSeconds: positiveInt(video.duration),
-        videoCodec: typeof codec === 'string' && codec.trim() !== '' ? codec.trim() : null,
-      };
-    }
-    if (imageSize !== null) {
-      return {
-        width: positiveInt(imageSize.w),
-        height: positiveInt(imageSize.h),
-        durationSeconds: null,
-        videoCodec: null,
-      };
-    }
-    return empty;
-  };
-
   const rows: ScanMessageRow[] = [];
   for (const raw of rawMessages) {
     if (!isObj(raw)) continue;
     const mid = Number(raw.mid);
     if (!Number.isFinite(mid)) continue;
-    cache.set(`${arg.cachePrefix}:${mid}`, raw);
-    for (const key of cache.keys()) {
-      if (cache.size <= 4000) break;
-      cache.delete(key);
-    }
+    rt.remember(`${arg.cachePrefix}:${mid}`, raw);
 
     const media = isObj(raw.media) ? raw.media : null;
     const documentMedia = media && isObj(media.document) ? media.document : null;
@@ -1153,7 +1072,7 @@ export async function scanMessagesInPage(arg: ScanArg): Promise<ScanResult> {
         fileName,
         sizeBytes,
         mimeType,
-        ...mediaMetaOfDocument(documentMedia),
+        ...rt.mediaMetaOf(documentMedia),
       });
     }
 
@@ -1200,14 +1119,13 @@ export async function scanMessagesInPage(arg: ScanArg): Promise<ScanResult> {
  * (`count > 0`) but yields no message objects, this fails closed instead of
  * reporting a successful empty page.
  */
-export async function searchMessagesInPage(arg: SearchArg): Promise<ScanResult> {
-  const isObj = (value: unknown): value is Record<string, unknown> =>
-    typeof value === 'object' && value !== null;
-  const fail = (code: PageFailureCode, reason: string): PageFailure => ({ ok: false, code, reason });
+async function searchMessagesInPage(arg: SearchArg): Promise<ScanResult> {
+  const rt = (globalThis as unknown as { __dramaPageRuntime?: PageRuntime }).__dramaPageRuntime;
+  if (!rt) throw new Error('页面 runtime 未预置（page-runtime.installPageRuntime 未执行）');
+  const { isObj, fail } = rt;
 
   const w = window as unknown as {
     appImManager?: { managers?: Record<string, unknown> };
-    __dramaAdapterMessages?: Map<string, unknown>;
   };
   const managers = w.appImManager?.managers;
   if (!isObj(managers)) {
@@ -1247,17 +1165,11 @@ export async function searchMessagesInPage(arg: SearchArg): Promise<ScanResult> 
   }
   if (!isObj(result)) return fail('unknown', '搜索频道消息返回了无法识别的结果');
 
-  if (isObj(result.flood)) {
-    const flood = result.flood;
-    const seconds =
-      Number(flood.seconds) ||
-      Number(flood.wait) ||
-      Number(flood.remaining) ||
-      Number(flood.next_rate) ||
-      0;
+  const floodSeconds = rt.floodSeconds(result);
+  if (floodSeconds !== null) {
     return {
       ...fail('flood_wait', 'Telegram 限制搜索频率，请稍后重试'),
-      floodWaitSeconds: seconds || 60,
+      floodWaitSeconds: floodSeconds || 60,
     };
   }
 
@@ -1266,80 +1178,6 @@ export async function searchMessagesInPage(arg: SearchArg): Promise<ScanResult> 
   const countKnown = Number.isFinite(rawCount);
   const rawMessages = Array.isArray(result.messages) ? (result.messages as unknown[]) : [];
 
-  if (!w.__dramaAdapterMessages) w.__dramaAdapterMessages = new Map<string, unknown>();
-  const cache = w.__dramaAdapterMessages;
-
-  /*
-   * 实测媒体元数据（分辨率/时长/编码）。必须定义在本函数体内：Playwright 只序列化
-   * 这个函数，模块作用域的符号在页面里是 undefined（同 `isObj`/`fail`）。
-   *
-   * 规则（对应 `document.attributes` 的一手事实）：
-   *  - `documentAttributeVideo` 且不是圆视频 → w/h/duration/video_codec；
-   *  - `documentAttributeImageSize`（图片）→ 只有 w/h；
-   *  - `documentAttributeAnimated`（动图/无声 webm）或圆视频 → 四字段全 null：它们不是
-   *    剧集画质的依据，但附件本身照常返回（不许因此丢消息）；
-   *  - 纯文件名文档（.mkv/.ts 这类）→ 四字段全 null，不报错。
-   * 数值只接受有限正数并取整：Telegram 对未知尺寸会填 0，0 必须输出 null。
-   */
-  const mediaMetaOfDocument = (
-    doc: Record<string, unknown>,
-  ): {
-    width: number | null;
-    height: number | null;
-    durationSeconds: number | null;
-    videoCodec: string | null;
-  } => {
-    const positiveInt = (value: unknown): number | null => {
-      if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null;
-      const truncated = Math.trunc(value);
-      return truncated > 0 ? truncated : null;
-    };
-    const empty = {
-      width: null as number | null,
-      height: null as number | null,
-      durationSeconds: null as number | null,
-      videoCodec: null as string | null,
-    };
-    const attributes = Array.isArray(doc.attributes) ? doc.attributes : [];
-    let video: Record<string, unknown> | null = null;
-    let imageSize: Record<string, unknown> | null = null;
-    let animated = false;
-    let round = false;
-    for (const attribute of attributes) {
-      if (!isObj(attribute)) continue;
-      if (attribute._ === 'documentAttributeVideo') {
-        if (video === null) video = attribute;
-        if (attribute.round_message === true) round = true;
-      } else if (attribute._ === 'documentAttributeImageSize') {
-        if (imageSize === null) imageSize = attribute;
-      } else if (attribute._ === 'documentAttributeAnimated') {
-        animated = true;
-      }
-    }
-    // `appDocsManager.saveDoc()` 把这些属性提升成了 `document.type`。
-    if (doc.type === 'round') round = true;
-    if (doc.type === 'gif') animated = true;
-    if (round || animated) return empty;
-    if (video !== null) {
-      const codec = video.video_codec;
-      return {
-        width: positiveInt(video.w),
-        height: positiveInt(video.h),
-        durationSeconds: positiveInt(video.duration),
-        videoCodec: typeof codec === 'string' && codec.trim() !== '' ? codec.trim() : null,
-      };
-    }
-    if (imageSize !== null) {
-      return {
-        width: positiveInt(imageSize.w),
-        height: positiveInt(imageSize.h),
-        durationSeconds: null,
-        videoCodec: null,
-      };
-    }
-    return empty;
-  };
-
   const rows: ScanMessageRow[] = [];
   const pageMids: number[] = [];
   for (const raw of rawMessages) {
@@ -1347,11 +1185,7 @@ export async function searchMessagesInPage(arg: SearchArg): Promise<ScanResult> 
     const mid = Number(raw.mid);
     if (!Number.isFinite(mid)) continue;
     pageMids.push(mid);
-    cache.set(`${arg.cachePrefix}:${mid}`, raw);
-    for (const key of cache.keys()) {
-      if (cache.size <= 4000) break;
-      cache.delete(key);
-    }
+    rt.remember(`${arg.cachePrefix}:${mid}`, raw);
 
     const media = isObj(raw.media) ? raw.media : null;
     const documentMedia = media && isObj(media.document) ? media.document : null;
@@ -1391,7 +1225,7 @@ export async function searchMessagesInPage(arg: SearchArg): Promise<ScanResult> 
         fileName,
         sizeBytes,
         mimeType,
-        ...mediaMetaOfDocument(documentMedia),
+        ...rt.mediaMetaOf(documentMedia),
       });
     }
 
@@ -1469,16 +1303,12 @@ export function messageHashForChannel(channelKey: string, mid: number): string |
 
 /** Start the Service-Worker backed download and open the response stream. */
 export async function startDownloadInPage(arg: StartDownloadArg): Promise<StartDownloadResult> {
-  const isObj = (value: unknown): value is Record<string, unknown> =>
-    typeof value === 'object' && value !== null;
-  const asText = (value: unknown): string => (typeof value === 'string' ? value : '');
-  const fail = (code: PageFailureCode, reason: string): PageFailure => ({ ok: false, code, reason });
-
+  const rt = (globalThis as unknown as { __dramaPageRuntime?: PageRuntime }).__dramaPageRuntime;
+  if (!rt) throw new Error('页面 runtime 未预置（page-runtime.installPageRuntime 未执行）');
+  const { isObj, fail } = rt;
   const w = window as unknown as {
     appImManager?: { managers?: Record<string, unknown> };
     appDownloadManager?: Record<string, unknown>;
-    __dramaAdapterMessages?: Map<string, unknown>;
-    __dramaAdapterStream?: Record<string, unknown>;
   };
   const managers = w.appImManager?.managers;
   if (!isObj(managers)) {
@@ -1490,9 +1320,8 @@ export async function startDownloadInPage(arg: StartDownloadArg): Promise<StartD
   const peerId = Number(arg.peerId);
   if (!Number.isFinite(peerId)) return fail('no_capability', `无效的频道 peerId：${arg.peerId}`);
 
-  const cache = w.__dramaAdapterMessages;
-  const cached = cache ? cache.get(`${arg.cachePrefix}:${arg.mid}`) : null;
-  let message: unknown = cached;
+  const cached = rt.cached(`${arg.cachePrefix}:${arg.mid}`);
+  let message: unknown = cached ?? null;
   const getMessageByPeer =
     messagesManager && typeof messagesManager.getMessageByPeer === 'function'
       ? (messagesManager.getMessageByPeer as unknown as (
@@ -1514,17 +1343,11 @@ export async function startDownloadInPage(arg: StartDownloadArg): Promise<StartD
   // `getMessageByPeer` can see them, so a retry of an old task must force-load
   // a history page around the target mid before declaring it unavailable.
   if (!isObj(message)) {
-    const store =
-      w.__dramaAdapterMessages ?? (w.__dramaAdapterMessages = new Map<string, unknown>());
     const remember = (raw: unknown): void => {
       if (!isObj(raw)) return;
       const mid = Number(raw.mid);
       if (!Number.isFinite(mid)) return;
-      store.set(`${arg.cachePrefix}:${mid}`, raw);
-      for (const key of store.keys()) {
-        if (store.size <= 4000) break;
-        store.delete(key);
-      }
+      rt.remember(`${arg.cachePrefix}:${mid}`, raw);
     };
 
     const getHistory =
@@ -1558,15 +1381,10 @@ export async function startDownloadInPage(arg: StartDownloadArg): Promise<StartD
           attempts.push(`offsetId=${offsetId} 返回无法识别的结果`);
           continue;
         }
-        if (isObj(result.flood)) {
-          const flood = result.flood;
+        const flood = rt.floodSeconds(result);
+        if (flood !== null) {
           floodSeen = true;
-          floodSeconds =
-            Number(flood.seconds) ||
-            Number(flood.wait) ||
-            Number(flood.remaining) ||
-            Number(flood.next_rate) ||
-            0;
+          floodSeconds = flood;
           break;
         }
 
@@ -1618,7 +1436,7 @@ export async function startDownloadInPage(arg: StartDownloadArg): Promise<StartD
           `offsetId=${offsetId} 返回 ${legacyMessages.length} 条消息/${mids.length} 个 mid`,
         );
 
-        const found = store.get(`${arg.cachePrefix}:${arg.mid}`);
+        const found = rt.cached(`${arg.cachePrefix}:${arg.mid}`);
         if (isObj(found)) {
           message = found;
           break;
@@ -1670,32 +1488,21 @@ export async function startDownloadInPage(arg: StartDownloadArg): Promise<StartD
     typeof documentMedia.size === 'number' && Number.isFinite(documentMedia.size)
       ? documentMedia.size
       : null;
-  const attributes = Array.isArray(documentMedia.attributes) ? documentMedia.attributes : [];
-  let fileName = arg.preferredFileName || '';
-  if (!fileName) {
-    for (const attribute of attributes) {
-      if (isObj(attribute) && attribute._ === 'documentAttributeFilename') {
-        fileName = asText(attribute.file_name);
-        if (fileName) break;
-      }
-    }
-  }
-  if (!fileName) fileName = `telegram-${String(documentMedia.id ?? arg.mid)}`;
+  const fileName = rt.attachmentName(documentMedia, arg.mid, {
+    withMimeExtension: false,
+    preferred: arg.preferredFileName,
+  });
 
-  const previous = w.__dramaAdapterStream;
+  const previous = rt.stream();
   if (previous) {
     try {
-      const previousReader = previous.reader as
-        | { cancel?: () => Promise<void> }
-        | null
-        | undefined;
-      if (previousReader && typeof previousReader.cancel === 'function') {
-        await previousReader.cancel();
+      if (previous.reader && typeof previous.reader.cancel === 'function') {
+        await previous.reader.cancel();
       }
     } catch {
       /* ignore previous stream cleanup */
     }
-    delete w.__dramaAdapterStream;
+    rt.setStream(null);
   }
 
   const options: Record<string, unknown> = { media: documentMedia, fileName };
@@ -1712,9 +1519,9 @@ export async function startDownloadInPage(arg: StartDownloadArg): Promise<StartD
         '浏览器服务工作线程下载通道不可用：downloadToDisc 未返回 downloadId（请确认 Chromium 允许 Service Worker）',
       );
     }
-    const state: Record<string, unknown> = {
+    const state: PageStreamState = {
       options,
-      download,
+      download: download as { cancel?: () => void } | null,
       reader: null,
       error: null,
       cancelled: false,
@@ -1725,7 +1532,7 @@ export async function startDownloadInPage(arg: StartDownloadArg): Promise<StartD
         state.error = String((error as Error)?.message ?? error);
       });
     }
-    w.__dramaAdapterStream = state;
+    rt.setStream(state);
     const response = await fetch(`d/${String(downloadId)}`);
     if (!response.ok) return fail('network', `下载流 HTTP ${response.status}`);
     if (!response.body) {
@@ -1767,20 +1574,19 @@ export interface ForceLoadMessageArg {
  * 本函数**不得抛异常**：所有页面 manager 访问都包 try/catch，超时返回
  * `{ok:false}` 由适配器回退到原有失败映射。
  */
-export async function forceLoadMessageByLinkInPage(arg: ForceLoadMessageArg): Promise<{
+async function forceLoadMessageByLinkInPage(arg: ForceLoadMessageArg): Promise<{
   ok: boolean;
   via: 'cache' | 'hash' | null;
   reason: string | null;
 }> {
-  const isObj = (value: unknown): value is Record<string, unknown> =>
-    typeof value === 'object' && value !== null;
-  const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+  const rt = (globalThis as unknown as { __dramaPageRuntime?: PageRuntime }).__dramaPageRuntime;
+  if (!rt) throw new Error('页面 runtime 未预置（page-runtime.installPageRuntime 未执行）');
+  const { isObj, sleep } = rt;
   const isThenable = (value: unknown): value is Promise<unknown> =>
     isObj(value) && typeof (value as { then?: unknown }).then === 'function';
 
   const w = window as unknown as {
     appImManager?: { managers?: Record<string, unknown> };
-    __dramaAdapterMessages?: Map<string, unknown>;
   };
   const cacheKey = `${String(arg.cachePrefix)}:${String(arg.mid)}`;
 
@@ -1804,8 +1610,7 @@ export async function forceLoadMessageByLinkInPage(arg: ForceLoadMessageArg): Pr
 
   const readable = async (): Promise<boolean> => {
     try {
-      const cache = w.__dramaAdapterMessages;
-      const cached = cache ? cache.get(cacheKey) : undefined;
+      const cached = rt.cached(cacheKey);
       if (isObj(cached) && !isThenable(cached)) return true;
     } catch {
       /* 页面缓存读不到时继续走 manager 与 DOM 判据 */
@@ -1863,7 +1668,7 @@ export async function forceLoadMessageByLinkInPage(arg: ForceLoadMessageArg): Pr
 }
 
 /** Read up to ~1 MiB of the active download stream; caller writes it to disk. */
-export async function readDownloadBatchInPage(
+async function readDownloadBatchInPage(
   arg: { idleTimeoutMs?: number } = {},
 ): Promise<DownloadBatchResult> {
   // task-14: default 60s (was 15s); the server passes its env-configured value.
@@ -1871,15 +1676,10 @@ export async function readDownloadBatchInPage(
   const idleTimeoutMs = Number.isFinite(requested) && requested > 0
     ? Math.min(300_000, Math.max(15_000, Math.trunc(requested)))
     : 60_000;
-  const fail = (code: PageFailureCode, reason: string): PageFailure => ({ ok: false, code, reason });
-  const w = window as unknown as {
-    __dramaAdapterStream?: {
-      reader?: { read: () => Promise<{ done: boolean; value?: Uint8Array }> } | null;
-      error?: string | null;
-      cancelled?: boolean;
-    };
-  };
-  const state = w.__dramaAdapterStream;
+  const rt = (globalThis as unknown as { __dramaPageRuntime?: PageRuntime }).__dramaPageRuntime;
+  if (!rt) throw new Error('页面 runtime 未预置（page-runtime.installPageRuntime 未执行）');
+  const { fail } = rt;
+  const state = rt.stream();
   if (!state || !state.reader) {
     return fail('no_capability', '浏览器下载会话不存在（可能已被取消或页面已刷新）');
   }
@@ -1928,15 +1728,10 @@ export async function readDownloadBatchInPage(
 }
 
 /** Cancel and drop the active page-side download stream. */
-export async function stopDownloadInPage(): Promise<{ ok: true }> {
-  const w = window as unknown as {
-    __dramaAdapterStream?: {
-      reader?: { cancel?: () => Promise<void> } | null;
-      download?: { cancel?: () => void } | null;
-      cancelled?: boolean;
-    };
-  };
-  const state = w.__dramaAdapterStream;
+async function stopDownloadInPage(): Promise<{ ok: true }> {
+  const rt = (globalThis as unknown as { __dramaPageRuntime?: PageRuntime }).__dramaPageRuntime;
+  if (!rt) throw new Error('页面 runtime 未预置（page-runtime.installPageRuntime 未执行）');
+  const state = rt.stream();
   if (state) {
     state.cancelled = true;
     try {
@@ -1949,14 +1744,16 @@ export async function stopDownloadInPage(): Promise<{ ok: true }> {
     } catch {
       /* ignore */
     }
-    delete w.__dramaAdapterStream;
+    rt.setStream(null);
   }
   return { ok: true };
 }
 
 /** Type the two-step-verification password into the official password card. */
-export function submitPasswordInPage(password: string): PasswordSubmitResult {
-  const fail = (code: PageFailureCode, reason: string): PageFailure => ({ ok: false, code, reason });
+function submitPasswordInPage(password: string): PasswordSubmitResult {
+  const rt = (globalThis as unknown as { __dramaPageRuntime?: PageRuntime }).__dramaPageRuntime;
+  if (!rt) throw new Error('页面 runtime 未预置（page-runtime.installPageRuntime 未执行）');
+  const { fail } = rt;
   const candidates = [
     'input[type="password"]',
     '.card-password input',
@@ -2016,7 +1813,7 @@ export function submitPasswordInPage(password: string): PasswordSubmitResult {
 }
 
 /** Read a visible password error, if the page currently shows one. */
-export function readAuthErrorInPage(): AuthErrorProbe {
+function readAuthErrorInPage(): AuthErrorProbe {
   const errorNodes = Array.from(
     document.querySelectorAll(
       '.card-password .error, .input-field-error, .error-text, .auth-error, .popup-error',
@@ -2183,11 +1980,10 @@ export type PeerReplyPageResult = { ok: true; message: PeerMessageRow | null } |
  * identifier in the page. The channel-only rejection lives in the adapter
  * (`resolveChannel`), not here — this probe is the bot-capable variant.
  */
-export async function resolvePeerInPage(arg: PeerResolveArg): Promise<ResolvePeerResult> {
-  const isObj = (value: unknown): value is Record<string, unknown> =>
-    typeof value === 'object' && value !== null;
-  const asText = (value: unknown): string => (typeof value === 'string' ? value : '');
-  const fail = (code: PageFailureCode, reason: string): PageFailure => ({ ok: false, code, reason });
+async function resolvePeerInPage(arg: PeerResolveArg): Promise<ResolvePeerResult> {
+  const rt = (globalThis as unknown as { __dramaPageRuntime?: PageRuntime }).__dramaPageRuntime;
+  if (!rt) throw new Error('页面 runtime 未预置（page-runtime.installPageRuntime 未执行）');
+  const { isObj, asText, fail } = rt;
   const signedPeerId = (kind: string, rawId: unknown): string | null => {
     const numeric =
       typeof rawId === 'number' ? rawId : Number.parseInt(String(rawId ?? ''), 10);
@@ -2297,11 +2093,10 @@ export async function resolvePeerInPage(arg: PeerResolveArg): Promise<ResolvePee
  * 时接受输入框（否则永远打不开）。三条都失败返回 `web_changed`——这是页面/会话
  * 打开问题，**不是**授权失效，不能映射成 `unauthorized`/`reauth_required`。
  */
-export async function preparePeerChatInPage(arg: PeerChatArg): Promise<PeerChatPageResult> {
-  const isObj = (value: unknown): value is Record<string, unknown> =>
-    typeof value === 'object' && value !== null;
-  const fail = (code: PageFailureCode, reason: string): PageFailure => ({ ok: false, code, reason });
-  const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+async function preparePeerChatInPage(arg: PeerChatArg): Promise<PeerChatPageResult> {
+  const rt = (globalThis as unknown as { __dramaPageRuntime?: PageRuntime }).__dramaPageRuntime;
+  if (!rt) throw new Error('页面 runtime 未预置（page-runtime.installPageRuntime 未执行）');
+  const { isObj, fail, sleep } = rt;
 
   const w = window as unknown as {
     appImManager?: {
@@ -2513,10 +2308,10 @@ export async function preparePeerChatInPage(arg: PeerChatArg): Promise<PeerChatP
 }
 
 /** Read the newest messages of a peer (bot/user), mapped for the service layer. */
-export async function readPeerMessagesInPage(arg: PeerReadArg): Promise<PeerReadResult> {
-  const isObj = (value: unknown): value is Record<string, unknown> =>
-    typeof value === 'object' && value !== null;
-  const fail = (code: PageFailureCode, reason: string): PageFailure => ({ ok: false, code, reason });
+async function readPeerMessagesInPage(arg: PeerReadArg): Promise<PeerReadResult> {
+  const rt = (globalThis as unknown as { __dramaPageRuntime?: PageRuntime }).__dramaPageRuntime;
+  if (!rt) throw new Error('页面 runtime 未预置（page-runtime.installPageRuntime 未执行）');
+  const { isObj, fail } = rt;
 
   const w = window as unknown as {
     appImManager?: { managers?: Record<string, unknown> };
@@ -2537,77 +2332,6 @@ export async function readPeerMessagesInPage(arg: PeerReadArg): Promise<PeerRead
   }
   const limit = Math.min(Math.max(Math.trunc(Number(arg.limit) || 20), 1), 100);
   const offsetId = Number.isFinite(Number(arg.offsetId)) ? Math.trunc(Number(arg.offsetId)) : 0;
-
-  /*
-   * 实测媒体元数据（分辨率/时长/编码）。必须定义在本函数体内：Playwright 只序列化
-   * 这个函数，模块作用域的符号在页面里是 undefined（同 `isObj`/`fail`）。
-   *
-   * 规则（对应 `document.attributes` 的一手事实）：
-   *  - `documentAttributeVideo` 且不是圆视频 → w/h/duration/video_codec；
-   *  - `documentAttributeImageSize`（图片）→ 只有 w/h；
-   *  - `documentAttributeAnimated`（动图/无声 webm）或圆视频 → 四字段全 null：它们不是
-   *    剧集画质的依据，但附件本身照常返回（不许因此丢消息）；
-   *  - 纯文件名文档（.mkv/.ts 这类）→ 四字段全 null，不报错。
-   * 数值只接受有限正数并取整：Telegram 对未知尺寸会填 0，0 必须输出 null。
-   */
-  const mediaMetaOfDocument = (
-    doc: Record<string, unknown>,
-  ): {
-    width: number | null;
-    height: number | null;
-    durationSeconds: number | null;
-    videoCodec: string | null;
-  } => {
-    const positiveInt = (value: unknown): number | null => {
-      if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null;
-      const truncated = Math.trunc(value);
-      return truncated > 0 ? truncated : null;
-    };
-    const empty = {
-      width: null as number | null,
-      height: null as number | null,
-      durationSeconds: null as number | null,
-      videoCodec: null as string | null,
-    };
-    const attributes = Array.isArray(doc.attributes) ? doc.attributes : [];
-    let video: Record<string, unknown> | null = null;
-    let imageSize: Record<string, unknown> | null = null;
-    let animated = false;
-    let round = false;
-    for (const attribute of attributes) {
-      if (!isObj(attribute)) continue;
-      if (attribute._ === 'documentAttributeVideo') {
-        if (video === null) video = attribute;
-        if (attribute.round_message === true) round = true;
-      } else if (attribute._ === 'documentAttributeImageSize') {
-        if (imageSize === null) imageSize = attribute;
-      } else if (attribute._ === 'documentAttributeAnimated') {
-        animated = true;
-      }
-    }
-    // `appDocsManager.saveDoc()` 把这些属性提升成了 `document.type`。
-    if (doc.type === 'round') round = true;
-    if (doc.type === 'gif') animated = true;
-    if (round || animated) return empty;
-    if (video !== null) {
-      const codec = video.video_codec;
-      return {
-        width: positiveInt(video.w),
-        height: positiveInt(video.h),
-        durationSeconds: positiveInt(video.duration),
-        videoCodec: typeof codec === 'string' && codec.trim() !== '' ? codec.trim() : null,
-      };
-    }
-    if (imageSize !== null) {
-      return {
-        width: positiveInt(imageSize.w),
-        height: positiveInt(imageSize.h),
-        durationSeconds: null,
-        videoCodec: null,
-      };
-    }
-    return empty;
-  };
 
   const mapMessage = (raw: Record<string, unknown>): PeerMessageRow | null => {
     const mid = Number(raw.mid);
@@ -2671,19 +2395,8 @@ export async function readPeerMessagesInPage(arg: PeerReadArg): Promise<PeerRead
     const mediaObject = isObj(raw.media) ? raw.media : null;
     const document = mediaObject && isObj(mediaObject.document) ? mediaObject.document : null;
     if (document) {
-      const attributes = Array.isArray(document.attributes) ? document.attributes : [];
-      let fileName = '';
-      for (const attribute of attributes) {
-        if (
-          isObj(attribute) &&
-          attribute._ === 'documentAttributeFilename' &&
-          typeof attribute.file_name === 'string'
-        ) {
-          fileName = attribute.file_name;
-        }
-      }
       const documentId = String(document.id ?? mid);
-      if (!fileName) fileName = `telegram-${documentId}`;
+      const fileName = rt.attachmentName(document, mid, { withMimeExtension: false });
       media = {
         documentId,
         fileName,
@@ -2692,7 +2405,7 @@ export async function readPeerMessagesInPage(arg: PeerReadArg): Promise<PeerRead
           typeof document.size === 'number' && Number.isFinite(document.size)
             ? document.size
             : null,
-        ...mediaMetaOfDocument(document),
+        ...rt.mediaMetaOf(document),
       };
     }
     return {
@@ -2716,17 +2429,11 @@ export async function readPeerMessagesInPage(arg: PeerReadArg): Promise<PeerRead
     return fail('unknown', `读取会话历史失败：${String((error as Error)?.message ?? error)}`);
   }
   if (!isObj(result)) return fail('unknown', '读取会话历史返回了无法识别的结果');
-  if (isObj(result.flood)) {
-    const flood = result.flood;
-    const seconds =
-      Number(flood.seconds) ||
-      Number(flood.wait) ||
-      Number(flood.remaining) ||
-      Number(flood.next_rate) ||
-      0;
+  const floodSeconds = rt.floodSeconds(result);
+  if (floodSeconds !== null) {
     return {
       ...fail('flood_wait', 'Telegram 限制读取频率，请稍后重试'),
-      floodWaitSeconds: seconds || 60,
+      floodWaitSeconds: floodSeconds || 60,
     };
   }
 
@@ -2790,11 +2497,10 @@ export async function readPeerMessagesInPage(arg: PeerReadArg): Promise<PeerRead
  * 键盘事件由适配器发出（见 `preparePeerChatInPage`），这里只读，不合成任何事件。
  * `baselineMid` 是发送前的最高 mid：没有它会把上一次查询的己方消息当成这次的回显。
  */
-export async function awaitPeerOwnMessageInPage(arg: PeerEchoArg): Promise<PeerEchoPageResult> {
-  const isObj = (value: unknown): value is Record<string, unknown> =>
-    typeof value === 'object' && value !== null;
-  const fail = (code: PageFailureCode, reason: string): PageFailure => ({ ok: false, code, reason });
-  const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+async function awaitPeerOwnMessageInPage(arg: PeerEchoArg): Promise<PeerEchoPageResult> {
+  const rt = (globalThis as unknown as { __dramaPageRuntime?: PageRuntime }).__dramaPageRuntime;
+  if (!rt) throw new Error('页面 runtime 未预置（page-runtime.installPageRuntime 未执行）');
+  const { isObj, fail, sleep } = rt;
 
   const w = window as unknown as {
     appImManager?: { managers?: Record<string, unknown> };
@@ -2889,11 +2595,10 @@ export async function awaitPeerOwnMessageInPage(arg: PeerEchoArg): Promise<PeerE
  * 门槛消息同样是「一条新消息」。翻页是原地编辑，所以另外认「baseline mid 的文本变了」。
  * 返回的消息可能没有 media（门槛/异常文案），由服务层决定 409 的具体码。
  */
-export async function awaitPeerNewMessageInPage(arg: PeerReplyArg): Promise<PeerReplyPageResult> {
-  const isObj = (value: unknown): value is Record<string, unknown> =>
-    typeof value === 'object' && value !== null;
-  const fail = (code: PageFailureCode, reason: string): PageFailure => ({ ok: false, code, reason });
-  const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+async function awaitPeerNewMessageInPage(arg: PeerReplyArg): Promise<PeerReplyPageResult> {
+  const rt = (globalThis as unknown as { __dramaPageRuntime?: PageRuntime }).__dramaPageRuntime;
+  if (!rt) throw new Error('页面 runtime 未预置（page-runtime.installPageRuntime 未执行）');
+  const { isObj, fail, sleep } = rt;
 
   const w = window as unknown as {
     appImManager?: { managers?: Record<string, unknown> };
@@ -2915,77 +2620,6 @@ export async function awaitPeerNewMessageInPage(arg: PeerReplyArg): Promise<Peer
   const baselineMid = typeof arg.baselineMid === 'number' ? arg.baselineMid : null;
   const baselineText = typeof arg.baselineText === 'string' ? arg.baselineText : null;
   const timeoutMs = Math.max(500, Number(arg.timeoutMs) || 20000);
-
-  /*
-   * 实测媒体元数据（分辨率/时长/编码）。必须定义在本函数体内：Playwright 只序列化
-   * 这个函数，模块作用域的符号在页面里是 undefined（同 `isObj`/`fail`）。
-   *
-   * 规则（对应 `document.attributes` 的一手事实）：
-   *  - `documentAttributeVideo` 且不是圆视频 → w/h/duration/video_codec；
-   *  - `documentAttributeImageSize`（图片）→ 只有 w/h；
-   *  - `documentAttributeAnimated`（动图/无声 webm）或圆视频 → 四字段全 null：它们不是
-   *    剧集画质的依据，但附件本身照常返回（不许因此丢消息）；
-   *  - 纯文件名文档（.mkv/.ts 这类）→ 四字段全 null，不报错。
-   * 数值只接受有限正数并取整：Telegram 对未知尺寸会填 0，0 必须输出 null。
-   */
-  const mediaMetaOfDocument = (
-    doc: Record<string, unknown>,
-  ): {
-    width: number | null;
-    height: number | null;
-    durationSeconds: number | null;
-    videoCodec: string | null;
-  } => {
-    const positiveInt = (value: unknown): number | null => {
-      if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null;
-      const truncated = Math.trunc(value);
-      return truncated > 0 ? truncated : null;
-    };
-    const empty = {
-      width: null as number | null,
-      height: null as number | null,
-      durationSeconds: null as number | null,
-      videoCodec: null as string | null,
-    };
-    const attributes = Array.isArray(doc.attributes) ? doc.attributes : [];
-    let video: Record<string, unknown> | null = null;
-    let imageSize: Record<string, unknown> | null = null;
-    let animated = false;
-    let round = false;
-    for (const attribute of attributes) {
-      if (!isObj(attribute)) continue;
-      if (attribute._ === 'documentAttributeVideo') {
-        if (video === null) video = attribute;
-        if (attribute.round_message === true) round = true;
-      } else if (attribute._ === 'documentAttributeImageSize') {
-        if (imageSize === null) imageSize = attribute;
-      } else if (attribute._ === 'documentAttributeAnimated') {
-        animated = true;
-      }
-    }
-    // `appDocsManager.saveDoc()` 把这些属性提升成了 `document.type`。
-    if (doc.type === 'round') round = true;
-    if (doc.type === 'gif') animated = true;
-    if (round || animated) return empty;
-    if (video !== null) {
-      const codec = video.video_codec;
-      return {
-        width: positiveInt(video.w),
-        height: positiveInt(video.h),
-        durationSeconds: positiveInt(video.duration),
-        videoCodec: typeof codec === 'string' && codec.trim() !== '' ? codec.trim() : null,
-      };
-    }
-    if (imageSize !== null) {
-      return {
-        width: positiveInt(imageSize.w),
-        height: positiveInt(imageSize.h),
-        durationSeconds: null,
-        videoCodec: null,
-      };
-    }
-    return empty;
-  };
 
   const mapMessage = (raw: Record<string, unknown>): PeerMessageRow | null => {
     const mid = Number(raw.mid);
@@ -3049,26 +2683,15 @@ export async function awaitPeerNewMessageInPage(arg: PeerReplyArg): Promise<Peer
     const mediaObject = isObj(raw.media) ? raw.media : null;
     const document = mediaObject && isObj(mediaObject.document) ? mediaObject.document : null;
     if (document) {
-      const attributes = Array.isArray(document.attributes) ? document.attributes : [];
-      let fileName = '';
-      for (const attribute of attributes) {
-        if (
-          isObj(attribute) &&
-          attribute._ === 'documentAttributeFilename' &&
-          typeof attribute.file_name === 'string'
-        ) {
-          fileName = attribute.file_name;
-        }
-      }
       const documentId = String(document.id ?? mid);
-      if (!fileName) fileName = `telegram-${documentId}`;
+      const fileName = rt.attachmentName(document, mid, { withMimeExtension: false });
       media = {
         documentId,
         fileName,
         mimeType: typeof document.mime_type === 'string' ? document.mime_type : null,
         sizeBytes:
           typeof document.size === 'number' && Number.isFinite(document.size) ? document.size : null,
-        ...mediaMetaOfDocument(document),
+        ...rt.mediaMetaOf(document),
       };
     }
     return {
@@ -3148,3 +2771,53 @@ export async function awaitPeerNewMessageInPage(arg: PeerReplyArg): Promise<Peer
   }
   return { ok: true, message: null };
 }
+
+
+/* ---------------------------------------------------------------- 能力组 */
+
+/**
+ * 四个能力组：页面入口的**公开形状**。
+ *
+ * 组内的函数共享同一个 runtime 前置条件（`installPageRuntime` 已装好）与同一份页面
+ * 状态（`window.__dramaAdapterMessages` / `__dramaAdapterStream`），所以按组暴露而不是
+ * 21 个平铺的名字：调用方先选「问页面哪一类事」，再选具体的探针。
+ *
+ * **外部消费者必须走组，不要再加平铺导出。** 19 个入口已从 `export function` 降回
+ * 模块内函数：仓库内的 `tsc` 能证明没有漏掉的消费者，但树外按名字直取（运维脚本、
+ * 一次性排查代码、别的仓库）会在这里断掉。新增能力请挂进对应的组；确实需要平铺名字
+ * 时，先确认没有测试/脚本按名依赖，并在本注释里写明理由。
+ *
+ * `startDownloadInPage` 仍以平铺名字导出：`test/69`（直接调用）与 `test/116`
+ * （源码级正则锁）在 c9 的写域之外，等它们迁到组上之后即可删除。
+ */
+export const authProbes = {
+  snapshotAuthState,
+  extractQrDataUrl,
+  readBuildAssets,
+  readWebCapabilities,
+  submitPasswordInPage,
+  readAuthErrorInPage,
+} as const;
+
+export const historyProbes = {
+  resolveChannelInPage,
+  listChannelsInPage,
+  readPeerHeadInPage,
+  scanMessagesInPage,
+  searchMessagesInPage,
+} as const;
+
+export const mediaProbes = {
+  startDownloadInPage,
+  forceLoadMessageByLinkInPage,
+  readDownloadBatchInPage,
+  stopDownloadInPage,
+} as const;
+
+export const peerProbes = {
+  resolvePeerInPage,
+  preparePeerChatInPage,
+  readPeerMessagesInPage,
+  awaitPeerOwnMessageInPage,
+  awaitPeerNewMessageInPage,
+} as const;

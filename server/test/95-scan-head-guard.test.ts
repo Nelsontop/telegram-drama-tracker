@@ -20,11 +20,12 @@ import { PlaywrightTelegramAdapter } from '../src/adapters/playwright.ts';
 import { HEAD_RELOAD_COOLDOWN_MS, decideHeadAction } from '../src/adapters/playwright/head-guard.ts';
 import { AdapterError, STALE_HISTORY_RETRY_AFTER_SECONDS } from '../src/adapters/types.ts';
 import {
-  readPeerHeadInPage,
-  resolveChannelInPage,
-  scanMessagesInPage,
-  snapshotAuthState,
+  authProbes,
+  historyProbes,
 } from '../src/adapters/playwright/web-state.ts';
+
+const { readPeerHeadInPage, resolveChannelInPage, scanMessagesInPage } = historyProbes;
+const { snapshotAuthState } = authProbes;
 import { closeDb, getDb, initDb } from '../src/db/index.ts';
 
 /* --------------------------------------------------- 1. 纯判定 decideHeadAction */

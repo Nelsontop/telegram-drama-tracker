@@ -23,11 +23,12 @@ import {
 } from '../src/adapters/playwright/head-guard.ts';
 import { AdapterError } from '../src/adapters/types.ts';
 import {
-  readPeerHeadInPage,
-  resolveChannelInPage,
-  scanMessagesInPage,
-  snapshotAuthState,
+  authProbes,
+  historyProbes,
 } from '../src/adapters/playwright/web-state.ts';
+
+const { readPeerHeadInPage, resolveChannelInPage, scanMessagesInPage } = historyProbes;
+const { snapshotAuthState } = authProbes;
 import { closeDb, getDb, initDb } from '../src/db/index.ts';
 
 /* ------------------------------------------- 1. 纯函数 throttleHeadGuardEvent */

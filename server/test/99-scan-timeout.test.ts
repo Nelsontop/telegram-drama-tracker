@@ -20,11 +20,10 @@ import { classifyFailure } from '../src/adapters/playwright/failure.ts';
 import { AdapterError } from '../src/adapters/types.ts';
 import type { TimeoutPhase } from '../src/adapters/playwright/failure.ts';
 import {
-  readPeerHeadInPage,
-  resolveChannelInPage,
-  scanMessagesInPage,
-  searchMessagesInPage,
+  historyProbes,
 } from '../src/adapters/playwright/web-state.ts';
+
+const { readPeerHeadInPage, resolveChannelInPage, scanMessagesInPage, searchMessagesInPage } = historyProbes;
 
 /* ------------------------------------------------------------- 1. classify */
 

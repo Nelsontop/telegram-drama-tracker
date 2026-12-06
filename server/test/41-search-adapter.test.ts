@@ -8,9 +8,10 @@ import { MockTelegramAdapter } from '../src/adapters/mock.ts';
 import { PlaywrightTelegramAdapter } from '../src/adapters/playwright.ts';
 import { AdapterError } from '../src/adapters/types.ts';
 import {
-  resolveChannelInPage,
-  searchMessagesInPage,
+  historyProbes,
 } from '../src/adapters/playwright/web-state.ts';
+
+const { resolveChannelInPage, searchMessagesInPage } = historyProbes;
 
 /**
  * Keyword-search slice of the Telegram adapter.

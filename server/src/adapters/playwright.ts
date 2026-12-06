@@ -42,27 +42,11 @@ import {
 } from './playwright/browser.ts';
 import { resolveEffectiveProxy } from '../services/network.ts';
 import {
-  awaitPeerNewMessageInPage,
-  awaitPeerOwnMessageInPage,
-  extractQrDataUrl,
-  forceLoadMessageByLinkInPage,
-  listChannelsInPage,
+  authProbes,
+  historyProbes,
+  mediaProbes,
   messageHashForChannel,
-  preparePeerChatInPage,
-  readAuthErrorInPage,
-  readBuildAssets,
-  readDownloadBatchInPage,
-  readPeerHeadInPage,
-  readPeerMessagesInPage,
-  readWebCapabilities,
-  resolveChannelInPage,
-  resolvePeerInPage,
-  scanMessagesInPage,
-  searchMessagesInPage,
-  snapshotAuthState,
-  startDownloadInPage,
-  stopDownloadInPage,
-  submitPasswordInPage,
+  peerProbes,
   type AuthErrorProbe,
   type AuthStateSnapshot,
   type BuildAssets,
@@ -87,6 +71,15 @@ import {
   timeoutCodeForPhase,
   type TimeoutPhase,
 } from './playwright/failure.ts';
+import { installPageRuntime } from './playwright/page-runtime.ts';
+
+/*
+ * 三个平铺名字：`test/116`、`test/117` 用源码正则钉住 `page.evaluate(<名字>, …)` 的
+ * 接线形状，而这两个用例不在 c9 的写域内。别名与组里的成员是同一个函数，等它们迁到
+ * `mediaProbes.*` / `authProbes.*` 上即可删除整块。
+ */
+const { readWebCapabilities } = authProbes;
+const { startDownloadInPage, forceLoadMessageByLinkInPage } = mediaProbes;
 import {
   HEAD_GUARD_EVENT_INTERVAL_MS,
   HEAD_RELOAD_COOLDOWN_MS,
@@ -512,8 +505,9 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     executable: string,
     proxy: ProxySettings | null,
   ): Promise<BrowserContext> {
+    let context: BrowserContext;
     try {
-      return await chromium.launchPersistentContext(this.profileDir, {
+      context = await chromium.launchPersistentContext(this.profileDir, {
         headless: true,
         executablePath: executable,
         // 代理下域名由代理解析，埋点黑洞规则既无效又会作为最后一个同名开关覆盖
@@ -532,6 +526,29 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
       // 自检自身出错时 probe 记 null：自检错误不得覆盖真正导致失败的原因。
       const probe = await probeBrowser(executable).catch(() => null);
       throw classifyFailure(error, { phase: 'launch', surface: 'driver', probe });
+    }
+    // 页面探针的 runtime 预置：先装 init script（覆盖后续每次导航与新建页面），
+    // 再补一次当前页——`launchPersistentContext` 已经打开的那一页不会追溯执行
+    // init script。
+    await this.installPageRuntime(context);
+    return context;
+  }
+
+  /**
+   * 把 `page-runtime` 装进页面全局。
+   *
+   * 探针函数只序列化函数体，模块作用域的 helper 在页面里是 undefined；runtime 是
+   * 它们唯一的前置条件。注入失败不在这里抛：真正的失败会在探针调用处显式爆出来
+   * （`页面 runtime 未预置`），并带上当时的阶段分类。
+   */
+  private async installPageRuntime(context: BrowserContext): Promise<void> {
+    await context.addInitScript(installPageRuntime);
+    for (const page of context.pages()) {
+      try {
+        await page.evaluate(installPageRuntime);
+      } catch {
+        /* about:blank 上的注入可能因页面正在导航而失败：下一次导航由 init script 补 */
+      }
     }
   }
 
@@ -747,7 +764,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
 
     let submitted: PasswordSubmitResult;
     try {
-      submitted = await page.evaluate(submitPasswordInPage, password);
+      submitted = await page.evaluate(authProbes.submitPasswordInPage, password);
     } catch (error) {
       throw classifyFailure(error, { phase: 'page', surface: 'driver' });
     }
@@ -769,7 +786,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
       }
       let snapshot: AuthStateSnapshot;
       try {
-        snapshot = await currentPage.evaluate(snapshotAuthState);
+        snapshot = await currentPage.evaluate(authProbes.snapshotAuthState);
       } catch (error) {
         throw classifyFailure(error, { phase: 'page', surface: 'driver' });
       }
@@ -780,7 +797,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
       }
       let errorProbe: AuthErrorProbe = { text: null };
       try {
-        errorProbe = await currentPage.evaluate(readAuthErrorInPage);
+        errorProbe = await currentPage.evaluate(authProbes.readAuthErrorInPage);
       } catch {
         /* keep polling; transient evaluate failure is not fatal */
       }
@@ -806,7 +823,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     const page = this.requireReadyPage();
     let result: ListChannelsResult;
     try {
-      result = await page.evaluate(listChannelsInPage);
+      result = await page.evaluate(historyProbes.listChannelsInPage);
     } catch (error) {
       throw classifyFailure(error, { phase: 'page', surface: 'driver' });
     }
@@ -841,7 +858,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
 
     let result: ResolveChannelResult;
     try {
-      result = await page.evaluate(resolveChannelInPage, target);
+      result = await page.evaluate(historyProbes.resolveChannelInPage, target);
     } catch (error) {
       throw classifyFailure(error, { phase: 'page', surface: 'driver' });
     }
@@ -947,7 +964,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
 
     let result: ResolvePeerResult;
     try {
-      result = await page.evaluate(resolvePeerInPage, target);
+      result = await page.evaluate(peerProbes.resolvePeerInPage, target);
     } catch (error) {
       throw classifyFailure(error, { phase: 'page', surface: 'driver' });
     }
@@ -988,7 +1005,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
   ): Promise<{ mid: number; text: string; out: boolean } | null> {
     try {
       const result = await this.withTimeout(
-        page.evaluate(readPeerMessagesInPage, { peerId, limit: 1, offsetId: 0 }),
+        page.evaluate(peerProbes.readPeerMessagesInPage, { peerId, limit: 1, offsetId: 0 }),
         15_000,
         '读取机器人会话最新消息超时',
       );
@@ -1018,7 +1035,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     context: string,
   ): Promise<void> {
     const result = await this.withTimeout(
-      page.evaluate(preparePeerChatInPage, {
+      page.evaluate(peerProbes.preparePeerChatInPage, {
         peerId: peer.peerId,
         expectedTitle: peer.title,
       }),
@@ -1191,10 +1208,10 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
       await this.preparePeerChat(page, peer, '向机器人发送消息');
       // 可信键盘事件（合成 KeyboardEvent 在 Web K 的 tiptap 上没有实证）。
       await this.typePeerMessage(page, text, '向机器人发送消息');
-      let echo: Awaited<ReturnType<typeof awaitPeerOwnMessageInPage>>;
+      let echo: Awaited<ReturnType<typeof peerProbes.awaitPeerOwnMessageInPage>>;
       try {
         echo = await this.withTimeout(
-          page.evaluate(awaitPeerOwnMessageInPage, {
+          page.evaluate(peerProbes.awaitPeerOwnMessageInPage, {
             peerId: peer.peerId,
             text,
             baselineMid: tail?.mid ?? null,
@@ -1242,7 +1259,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     try {
       const peer = await this.resolvePeerRecord(request.peerKey);
       const result = await this.withTimeout(
-        page.evaluate(readPeerMessagesInPage, { peerId: peer.peerId, limit, offsetId }),
+        page.evaluate(peerProbes.readPeerMessagesInPage, { peerId: peer.peerId, limit, offsetId }),
         30_000,
         '读取机器人会话消息超时',
       );
@@ -1288,7 +1305,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
       let result: PeerReplyPageResult;
       try {
         result = await this.withTimeout(
-          page.evaluate(awaitPeerNewMessageInPage, {
+          page.evaluate(peerProbes.awaitPeerNewMessageInPage, {
             peerId: peer.peerId,
             baselineMid: tail?.mid ?? null,
             baselineText: tail && !tail.out ? tail.text : null,
@@ -1372,7 +1389,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     let result: ScanResult;
     try {
       result = await this.withTimeout(
-        page.evaluate(scanMessagesInPage, { peerId, limit, offsetId, cachePrefix }),
+        page.evaluate(historyProbes.scanMessagesInPage, { peerId, limit, offsetId, cachePrefix }),
         45_000,
         '读取频道消息超时',
         // 扫描期超时多为页面繁忙/网络抖动（重试即恢复），阶段语义归可重试的网络错误。
@@ -1486,7 +1503,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
   private async readPeerHead(page: Page, peerId: string): Promise<{ topMessage: number | null } | null> {
     try {
       const head = await this.withTimeout(
-        page.evaluate(readPeerHeadInPage, { peerId: Number(peerId) }),
+        page.evaluate(historyProbes.readPeerHeadInPage, { peerId: Number(peerId) }),
         20_000,
         '读取频道服务端头部超时',
       );
@@ -1600,7 +1617,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     let result: ScanResult;
     try {
       result = await this.withTimeout(
-        page.evaluate(searchMessagesInPage, { peerId, query, limit, offsetId, cachePrefix }),
+        page.evaluate(historyProbes.searchMessagesInPage, { peerId, query, limit, offsetId, cachePrefix }),
         45_000,
         '搜索频道消息超时',
         'search',
@@ -1816,7 +1833,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     let stopRequested = false;
     const onAbort = (): void => {
       stopRequested = true;
-      void page.evaluate(stopDownloadInPage).catch(() => undefined);
+      void page.evaluate(mediaProbes.stopDownloadInPage).catch(() => undefined);
     };
     request.signal?.addEventListener('abort', onAbort, { once: true });
 
@@ -2014,7 +2031,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
         try {
           const idleMs = downloadStreamIdleTimeoutMs();
           batch = await this.withTimeout(
-            page.evaluate(readDownloadBatchInPage, { idleTimeoutMs: idleMs }),
+            page.evaluate(mediaProbes.readDownloadBatchInPage, { idleTimeoutMs: idleMs }),
             idleMs + 5_000,
             '读取浏览器下载流超时',
             // 大文件读取在重 IO 期间会短暂不产字节：归网络重试，不进人工核对。
@@ -2089,7 +2106,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
       this.activeDownload = false;
       if (!page.isClosed()) {
         try {
-          await page.evaluate(stopDownloadInPage);
+          await page.evaluate(mediaProbes.stopDownloadInPage);
         } catch {
           /* stream already gone */
         }
@@ -2341,7 +2358,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     const page = this.page;
     if (!page || page.isClosed()) return null;
     return this.withTimeout(
-      page.evaluate(snapshotAuthState),
+      page.evaluate(authProbes.snapshotAuthState),
       10_000,
       '读取 Telegram Web 页面状态超时',
     );
@@ -2357,7 +2374,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
         throw new AdapterError('network', '浏览器页面在等待登录界面时被关闭，请重新连接');
       }
       try {
-        last = await page.evaluate(snapshotAuthState);
+        last = await page.evaluate(authProbes.snapshotAuthState);
         lastError = null;
       } catch (error) {
         lastError = classifyFailure(error, { phase: 'page', surface: 'driver' }).message;
@@ -2382,7 +2399,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
       const page = this.page;
       if (!page || page.isClosed()) return null;
       try {
-        const qr = await page.evaluate(extractQrDataUrl);
+        const qr = await page.evaluate(authProbes.extractQrDataUrl);
         if (qr) return qr;
       } catch {
         /* keep polling within the deadline */
@@ -2439,7 +2456,7 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     let assets: BuildAssets;
     try {
       assets = await this.withTimeout(
-        page.evaluate(readBuildAssets),
+        page.evaluate(authProbes.readBuildAssets),
         8000,
         '读取页面构建资源超时',
       );

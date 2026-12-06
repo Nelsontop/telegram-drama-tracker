@@ -6,11 +6,12 @@ import type { AppConfig } from '../src/config.ts';
 import { PlaywrightTelegramAdapter } from '../src/adapters/playwright.ts';
 import { AdapterError } from '../src/adapters/types.ts';
 import {
-  listChannelsInPage,
-  resolveChannelInPage,
-  scanMessagesInPage,
-  startDownloadInPage,
+  historyProbes,
+  mediaProbes,
 } from '../src/adapters/playwright/web-state.ts';
+
+const { listChannelsInPage, resolveChannelInPage, scanMessagesInPage } = historyProbes;
+const { startDownloadInPage } = mediaProbes;
 
 /**
  * Regression tests for the silent "scanned 0 messages" bug (task-11).

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -6,12 +7,14 @@ import type { AppConfig } from '../src/config.ts';
 import { PlaywrightTelegramAdapter } from '../src/adapters/playwright.ts';
 import type { AttachmentInfo } from '../src/adapters/types.ts';
 import {
-  awaitPeerNewMessageInPage,
-  readPeerMessagesInPage,
-  resolveChannelInPage,
-  scanMessagesInPage,
+  historyProbes,
+  peerProbes,
 } from '../src/adapters/playwright/web-state.ts';
+
+const { awaitPeerNewMessageInPage, readPeerMessagesInPage } = peerProbes;
+const { resolveChannelInPage, scanMessagesInPage } = historyProbes;
 import { mediaMetaOf } from '../src/services/resolution.ts';
+import { installPageRuntime, PAGE_RUNTIME_KEY } from '../src/adapters/playwright/page-runtime.ts';
 
 /**
  * 120: 页面侧实测分辨率映射（上游分辨率落库切片的适配器半边）。
@@ -589,4 +592,213 @@ test('120: adapter.scan 对没有实测字段的旧页面结果不填假值', as
   assert.equal(attachment.height, null);
   assert.equal(attachment.durationSeconds, null);
   assert.equal(attachment.videoCodec, null);
+});
+
+/* ------------------------------------------------------- 页面 runtime 预置 */
+
+/**
+ * c9：prelude 收成 page runtime 之后，这些能力第一次有了**唯一实现**，所以直接钉住
+ * 它自己的语义（过去 4 份 `mediaMetaOfDocument`、4 份 flood 归一、5 处文件名兜底各自
+ * 为战，只能通过探针间接观察）。
+ */
+test('installPageRuntime: 装上页面全局并返回同一份能力', async () => {
+  await withFakeGlobals({ window: {} }, async () => {
+    const runtime = installPageRuntime();
+    const bag = globalThis as unknown as Record<string, unknown>;
+    assert.equal(bag[PAGE_RUNTIME_KEY], runtime, 'Node 侧回退实例挂在 globalThis');
+    assert.equal(runtime.isObj({}), true);
+    assert.equal(runtime.isObj(null), false);
+    assert.deepEqual(runtime.fail('no_capability', '原因'), {
+      ok: false,
+      code: 'no_capability',
+      reason: '原因',
+    });
+  });
+});
+
+test('runtime.mediaMetaOf: 视频/图片/圆视频/纯文件四条规则与 0 值收敛', () => {
+  const runtime = installPageRuntime();
+  assert.deepEqual(
+    runtime.mediaMetaOf({
+      attributes: [{ _: 'documentAttributeVideo', w: 1920, h: 1080, duration: 142.6, video_codec: ' h264 ' }],
+    }),
+    { width: 1920, height: 1080, durationSeconds: 142, videoCodec: 'h264' },
+  );
+  assert.deepEqual(
+    runtime.mediaMetaOf({ attributes: [{ _: 'documentAttributeImageSize', w: 800, h: 600 }] }),
+    { width: 800, height: 600, durationSeconds: null, videoCodec: null },
+  );
+  assert.deepEqual(
+    runtime.mediaMetaOf({
+      attributes: [{ _: 'documentAttributeVideo', w: 640, h: 640, duration: 9, round_message: true }],
+    }),
+    { width: null, height: null, durationSeconds: null, videoCodec: null },
+  );
+  assert.deepEqual(
+    runtime.mediaMetaOf({ attributes: [{ _: 'documentAttributeAnimated' }] }),
+    { width: null, height: null, durationSeconds: null, videoCodec: null },
+  );
+  assert.deepEqual(
+    runtime.mediaMetaOf({ attributes: [] }),
+    { width: null, height: null, durationSeconds: null, videoCodec: null },
+  );
+  // 0 / 负数 / 非数字都不是可信尺寸。
+  assert.deepEqual(
+    runtime.mediaMetaOf({ attributes: [{ _: 'documentAttributeVideo', w: 0, h: -1, duration: '9' }] }),
+    { width: null, height: null, durationSeconds: null, videoCodec: null },
+  );
+});
+
+test('runtime.attachmentName: 首选名 > 文件名属性 > telegram-<id>[.ext]', () => {
+  const runtime = installPageRuntime();
+  const doc = {
+    id: 42,
+    mime_type: 'video/x-matroska',
+    attributes: [{ _: 'documentAttributeFilename', file_name: 'ep12.mkv' }],
+  };
+
+  assert.equal(runtime.attachmentName(doc, 42, { withMimeExtension: true }), 'ep12.mkv');
+  assert.equal(
+    runtime.attachmentName(
+      { id: 42, mime_type: 'video/x-matroska', attributes: [] },
+      7,
+      { withMimeExtension: true },
+    ),
+    'telegram-42.mkv',
+  );
+  // 下载/机器人路径不补扩展名：那会改变已归档文件的命名。
+  assert.equal(
+    runtime.attachmentName(
+      { id: 42, mime_type: 'video/x-matroska', attributes: [] },
+      7,
+      { withMimeExtension: false },
+    ),
+    'telegram-42',
+  );
+  assert.equal(
+    runtime.attachmentName({ id: 42, attributes: [] }, 7, {
+      withMimeExtension: false,
+      preferred: 'preferred.mp4',
+    }),
+    'preferred.mp4',
+  );
+  assert.equal(
+    runtime.attachmentName({ id: 42, mime_type: 'video/mp4', attributes: [] }, 7, {
+      withMimeExtension: true,
+    }),
+    'telegram-42.mp4',
+  );
+  assert.equal(
+    runtime.attachmentName({ attributes: [] }, 7, { withMimeExtension: true }),
+    'telegram-7',
+  );
+});
+
+test('runtime.floodSeconds: 四个字段轮流取，非 flood 返回 null', () => {
+  const runtime = installPageRuntime();
+  assert.equal(runtime.floodSeconds({ flood: { seconds: 30 } }), 30);
+  assert.equal(runtime.floodSeconds({ flood: { wait: 12 } }), 12);
+  assert.equal(runtime.floodSeconds({ flood: { remaining: 5 } }), 5);
+  assert.equal(runtime.floodSeconds({ flood: { next_rate: 2 } }), 2);
+  // 有 flood 但没数字 → 0：调用方按 `|| 60` 兜底，语义与改造前一致。
+  assert.equal(runtime.floodSeconds({ flood: {} }), 0);
+  assert.equal(runtime.floodSeconds({}), null);
+  assert.equal(runtime.floodSeconds(null), null);
+});
+
+test('runtime.messages/remember: 一个 owner 管缓存，超过 4000 丢最早写入的', async () => {
+  await withFakeGlobals({ window: {} }, async () => {
+    const runtime = installPageRuntime();
+    const cache = runtime.messages();
+    assert.ok(cache instanceof Map);
+    assert.equal(runtime.messages(), cache, '同一个 window 只有一份缓存');
+
+    runtime.remember('k1', { mid: 1 });
+    assert.deepEqual(runtime.cached('k1'), { mid: 1 });
+    assert.equal(runtime.cached('missing'), undefined);
+
+    for (let index = 0; index < 4001; index += 1) runtime.remember(`k${index}`, { mid: index });
+    assert.equal(runtime.messages().size, 4000);
+    assert.equal(runtime.cached('k1'), undefined, '最早写入的应被淘汰');
+    assert.deepEqual(runtime.cached('k4000'), { mid: 4000 });
+  });
+});
+
+test('序列化契约：runtime 与探针的函数体在空 vm 上下文里自包含', async () => {
+  // Playwright 只把函数源码送进页面。这里用一个没有任何模块作用域的空上下文重放：
+  // runtime 必须能装出来，探针必须只靠它就能跑（缺 managers 时按原样返回 no_capability）。
+  const context = vm.createContext({});
+  // 页面里 window === globalThis；空上下文里补上这一条就是浏览器的最小形状。
+  vm.runInContext('globalThis.window = globalThis;', context);
+  const runtime = new vm.Script(`(${installPageRuntime.toString()})()`).runInContext(context);
+  assert.equal(typeof runtime.isObj, 'function');
+  assert.equal(typeof runtime.mediaMetaOf, 'function');
+
+  const probe = new vm.Script(`(${scanMessagesInPage.toString()})`).runInContext(context);
+  const result = await probe({ peerId: '-100', limit: 20, offsetId: 0, cachePrefix: 'ch' });
+  // 跨 realm 的对象原型不同，逐字段断言。
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'no_capability');
+  assert.equal(result.reason, '页面管理器 appImManager.managers 尚未就绪，无法扫描消息');
+});
+
+test('探针在 runtime 缺失时 fail-closed（不伪造 no_capability）', async () => {
+  const context = vm.createContext({});
+  const probe = new vm.Script(`(${scanMessagesInPage.toString()})`).runInContext(context);
+  await assert.rejects(
+    () => probe({ peerId: '-100', limit: 20, offsetId: 0, cachePrefix: 'ch' }),
+    /页面 runtime 未预置/,
+  );
+});
+
+/* -------------------------------------- attachmentName：与 HEAD 的细节对照 */
+
+test('runtime.attachmentName: 单条文件名属性在两种模式下都生效', () => {
+  const runtime = installPageRuntime();
+  const doc = {
+    id: 42,
+    mime_type: 'video/x-matroska',
+    attributes: [{ _: 'documentAttributeFilename', file_name: 'ep12.mkv' }],
+  };
+  // 有文件名属性时，补不补扩展名都一样：属性值原样返回（扩展名只在兜底名上生效）。
+  assert.equal(runtime.attachmentName(doc, 42, { withMimeExtension: true }), 'ep12.mkv');
+  assert.equal(runtime.attachmentName(doc, 42, { withMimeExtension: false }), 'ep12.mkv');
+});
+
+test('runtime.attachmentName: 多条文件名属性取最后一个（**有意收敛**）', () => {
+  const runtime = installPageRuntime();
+  const doc = {
+    id: 7,
+    attributes: [
+      { _: 'documentAttributeFilename', file_name: 'first.mp4' },
+      { _: 'documentAttributeFilename', file_name: 'second.mkv' },
+    ],
+  };
+  // HEAD 的四处实现并不统一（a22f461）：
+  //  - scanMessagesInPage / searchMessagesInPage / readPeerMessagesInPage /
+  //    awaitPeerNewMessageInPage：循环不 break → 最后一个非空字符串生效；
+  //  - startDownloadInPage：`if (fileName) break` → 第一个非空字符串生效。
+  // runtime 统一成「最后一个生效」。Telegram 一份文档只有一条
+  // `documentAttributeFilename`，线上零差异；这里把收敛结果钉住，避免以后被当成
+  // 回归"修"回两套。
+  assert.equal(runtime.attachmentName(doc, 7, { withMimeExtension: true }), 'second.mkv');
+  assert.equal(runtime.attachmentName(doc, 7, { withMimeExtension: false }), 'second.mkv');
+});
+
+test('runtime.attachmentName: 非字符串 file_name 被忽略（与 HEAD 同规则，不是差异）', () => {
+  const runtime = installPageRuntime();
+  // a22f461 的五处取值都只接受字符串：四处带 `typeof attribute.file_name === 'string'`
+  // 判据（scan:1135 / search:1373 / readPeer:2680 / awaitPeerNew:3058），
+  // startDownload:1678 用 `asText()`（非字符串同样得 ''）。所以 runtime 这里不是收紧，
+  // 而是同一条规则；钉住它，防止以后有人把 `typeof` 判据去掉。
+  const doc = {
+    id: 42,
+    mime_type: 'video/mp4',
+    attributes: [
+      { _: 'documentAttributeFilename', file_name: 123 },
+      { _: 'documentAttributeFilename', file_name: null },
+    ],
+  };
+  assert.equal(runtime.attachmentName(doc, 42, { withMimeExtension: true }), 'telegram-42.mp4');
+  assert.equal(runtime.attachmentName(doc, 42, { withMimeExtension: false }), 'telegram-42');
 });
