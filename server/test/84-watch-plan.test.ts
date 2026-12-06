@@ -31,6 +31,7 @@ import type {
   SizeBlockedMatch,
 } from '../src/services/qq/bind.ts';
 import type { ManualScanResult } from '../src/services/scheduler.ts';
+import type { CommandOutcome } from '../src/services/qq/command-lifecycle.ts';
 import { buildQqUserReplyTemplate } from '../src/services/qq/llm.ts';
 import {
   acceptedSizePlan,
@@ -41,7 +42,6 @@ import {
   type DecideInput,
   type DramaMediaType,
   type DramaTaskSummary,
-  type WatchCommandPatch,
   type WatchExecutionContext,
   type WatchExecuteDeps,
   type WatchFactsReader,
@@ -364,8 +364,8 @@ interface ExecutionOptions {
 
 interface Execution {
   ctx: WatchExecutionContext;
-  patches: WatchCommandPatch[];
-  pendingPatches: WatchCommandPatch[];
+  patches: CommandOutcome[];
+  pendingPatches: CommandOutcome[];
   calls: WriteCalls;
   factsCalls: FactsCalls;
   retried: number[];
@@ -379,8 +379,8 @@ interface Execution {
  * never — the recorder is the assertion).
  */
 function execution(options: ExecutionOptions = {}): Execution {
-  const patches: WatchCommandPatch[] = [];
-  const pendingPatches: WatchCommandPatch[] = [];
+  const patches: CommandOutcome[] = [];
+  const pendingPatches: CommandOutcome[] = [];
   const retried: number[] = [];
   const scans: Array<Record<string, unknown>> = [];
   const composed: string[] = [];
@@ -407,10 +407,10 @@ function execution(options: ExecutionOptions = {}): Execution {
   const ctx: WatchExecutionContext = {
     commandId: options.commandId ?? 11,
     settings: SETTINGS,
-    updateCommand: (patch) => patches.push(patch),
+    answer: (outcome) => patches.push(outcome),
     ...(options.updatePendingCommand === false
       ? {}
-      : { updatePendingCommand: (patch: WatchCommandPatch) => pendingPatches.push(patch) }),
+      : { answerQuestion: (outcome: CommandOutcome) => pendingPatches.push(outcome) }),
     replyContext: { text: '想看 测试剧', groupOpenId: 'group-1' },
     deps: {
       facts: reader,
@@ -443,13 +443,13 @@ function execution(options: ExecutionOptions = {}): Execution {
   };
 }
 
-function lastPatch(patches: WatchCommandPatch[]): WatchCommandPatch {
+function lastPatch(patches: CommandOutcome[]): CommandOutcome {
   const patch = patches[patches.length - 1];
   assert.ok(patch, 'the execution must book the command');
   return patch;
 }
 
-function patchFacts(patch: WatchCommandPatch): Record<string, unknown> {
+function patchFacts(patch: CommandOutcome): Record<string, unknown> {
   return JSON.parse(patch.factsJson ?? '{}') as Record<string, unknown>;
 }
 
@@ -850,7 +850,7 @@ test('planWatch: 无来源 → no_sources（同一句「还没有可用的频道
   const outcome = await executeWatchPlan(scene.ctx, plan);
   assert.equal(outcome.kind, 'no_source');
   assert.equal('reason' in outcome, false, 'no_source is not a no_match');
-  assert.deepEqual(scene.patches, [{ state: 'no_source', error: 'no_sources' }]);
+  assert.deepEqual(scene.patches, [{ kind: 'terminal', reason: 'no-source', error: 'no_sources' }]);
   assert.deepEqual(scene.calls.writes, [], 'a zero-hit reply writes no business row');
 });
 
@@ -901,7 +901,7 @@ test('executeWatchPlan: 0 命中只写命令状态，不触发任何业务写入
   assert.equal(outcome.reason, 'bind', 'the plan stage proved 0 hits: nothing was created');
   assert.equal(outcome.dramaId, null);
   assert.match(outcome.reply.join('\n'), /没找到《不存在的剧》/);
-  assert.deepEqual(scene.patches, [{ state: 'no_match', error: 'no_match' }]);
+  assert.deepEqual(scene.patches, [{ kind: 'terminal', reason: 'no-match', error: 'no_match' }]);
   assert.deepEqual(scene.calls.writes, []);
   assert.equal(scene.scans.length, 0, 'a zero-hit plan never scans');
   assert.equal(scene.factsCalls.snapshots.length, 0, 'a zero-hit plan needs no facts');
@@ -976,7 +976,8 @@ test('executeWatchPlan: 首次扫描 0 匹配 → 去掉 4K 过滤重扫并说�
   assert.equal(scene.calls.subscriptions[1]?.input.enabled, true);
 
   const last = lastPatch(scene.patches);
-  assert.equal(last.state, 'done');
+  assert.equal(last.kind, 'terminal');
+  assert.equal(last.kind === 'terminal' ? last.reason : null, 'handled');
   assert.equal(last.subscriptionId, 102);
   assert.deepEqual(last.taskIds, [5]);
   const facts = patchFacts(last);
@@ -1123,7 +1124,8 @@ test('resume: 已全部入库 → already_done，且不新建剧/任务', async 
   assert.equal(scene.calls.requests.length, 1, 'the next tick must continue the catch-up');
   assert.match(outcome.reply[0] ?? '', /《测试剧》已经全部入库了，不用再下啦。/);
   const patch = lastPatch(scene.patches);
-  assert.equal(patch.state, 'done');
+  assert.equal(patch.kind, 'terminal');
+  assert.equal(patch.kind === 'terminal' ? patch.reason : null, 'handled');
   assert.equal(patch.subscriptionId, 101, 'the command row is the only carrier of that id');
   assert.deepEqual(patch.taskIds, []);
   assert.equal(patch.error, null);
@@ -1290,10 +1292,10 @@ test('executeWatchPlan: 接受体积 → 体积豁免订阅 + 重放发现消息
   assert.equal(scene.calls.requests.length, 1);
 
   assert.deepEqual(scene.pendingPatches, [
-    { state: 'done', dramaId: 7, subscriptionId: 101, pendingAction: 'accept' },
+    { kind: 'terminal', reason: 'handled', dramaId: 7, subscriptionId: 101, pendingAction: 'accept' },
   ]);
   assert.deepEqual(scene.patches, [
-    { command: 'accept', state: 'done', dramaId: 7, subscriptionId: 101 },
+    { kind: 'terminal', reason: 'handled', command: 'accept', dramaId: 7, subscriptionId: 101 },
   ]);
 });
 
@@ -1339,11 +1341,12 @@ test('executeWatchPlan: 小体积问句的 pending 与 state 落在同一个 pat
   assert.equal(scene.patches.length, 1, 'pending + state must not be two writes');
   const patch = scene.patches[0];
   assert.ok(patch);
-  assert.equal(patch.state, 'awaiting_size_accept');
-  assert.equal(patch.pending?.kind, 'size_accept');
-  if (patch.pending?.kind !== 'size_accept') return;
-  assert.equal(patch.pending.sourceId, 3);
-  assert.deepEqual(patch.pending.messages.map((item) => item.messageKey), ['ice-46']);
+  assert.equal(patch.kind, 'awaiting');
+  if (patch.kind !== 'awaiting') return;
+  assert.equal(patch.question.kind, 'size_accept');
+  if (patch.question.kind !== 'size_accept') return;
+  assert.equal(patch.question.sourceId, 3);
+  assert.deepEqual(patch.question.messages.map((item) => item.messageKey), ['ice-46']);
   assert.deepEqual(scene.calls.writes, [], 'a question writes no business row');
 });
 
@@ -1388,7 +1391,10 @@ test('executeWatchPlan: 元数据重绑 0 命中 → no_match/reason=rebind，�
   assert.equal(outcome.reason, 'rebind', 'a subscribe plan that ends as no_match is a rebind');
   assert.equal(outcome.dramaId, 7, 'the drama was created before the re-bind failed');
   assert.match(outcome.reply.join('\n'), /没找到《测试剧》。我看了现有的 1 个频道/);
-  assert.deepEqual(scene.patches, [{ dramaId: 7 }, { state: 'no_match', error: 'no_match' }]);
+  assert.deepEqual(scene.patches, [
+    { kind: 'unchanged', dramaId: 7 },
+    { kind: 'terminal', reason: 'no-match', error: 'no_match' },
+  ]);
   assert.deepEqual(scene.calls.writes, ['createDrama', 'refreshMetadata'], 'no subscription after a failed rebind');
   assert.equal(binds.length, 1, 'exactly one metadata re-bind');
   assert.equal(scene.scans.length, 0, 'a failed rebind never scans');
@@ -1406,7 +1412,7 @@ test('executeWatchPlan: 选来源的计划无资源 → no_match/reason=rebind�
   assert.equal(outcome.reason, 'rebind');
   assert.equal(outcome.dramaId, 7);
   assert.match(outcome.reply[0] ?? '', /没找到《测试剧》可以下载的资源，暂时不建追剧。/);
-  assert.deepEqual(scene.patches, [{ state: 'no_match', error: 'no_match' }]);
+  assert.deepEqual(scene.patches, [{ kind: 'terminal', reason: 'no-match', error: 'no_match' }]);
   assert.deepEqual(scene.calls.writes, []);
   assert.equal(scene.scans.length, 0);
 });

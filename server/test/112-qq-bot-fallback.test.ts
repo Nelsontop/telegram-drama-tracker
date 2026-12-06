@@ -7,7 +7,7 @@
  *     相等 ≥2 字 / 包含且短边 ≥4 字且比值 ≥0.5、近失配 ⇒ ambiguous、
  *     多组 ⇒ ambiguous）；
  *  2. plan 层：`executeWatchPlan` 注入假 `botFallback`，六种结论的 outcome、
- *     群可见文案与 `updateCommand`（state / dramaId / subscriptionId / taskIds）
+ *     群可见文案与 `answer`（terminal reason / dramaId / subscriptionId / taskIds）
  *     全量断言；关闭开关时原回复逐字不变；假实现抛错也只降级成 failed；
  *  3. 服务层：mock 适配器（`<dataDir>/mock/telegram/bot.json`）+ 真 `queueUnit`，
  *     跑通建剧/候选/任务、重复触发不重复建任务、标题不匹配不落库、
@@ -46,10 +46,10 @@ import {
   type BotFallbackOutcome,
 } from '../src/services/qq/bot-fallback.ts';
 import type { BindResult } from '../src/services/qq/bind.ts';
+import type { CommandOutcome } from '../src/services/qq/command-lifecycle.ts';
 import {
   executeWatchPlan,
   planWatch,
-  type WatchCommandPatch,
   type WatchExecutionContext,
   type WatchSettings,
 } from '../src/services/qq/watch-plan.ts';
@@ -453,7 +453,7 @@ test('pickBotFallbackMatch: 两个不同标题都过阈值 ⇒ ambiguous（带�
 
 interface PlanScene {
   ctx: WatchExecutionContext;
-  patches: WatchCommandPatch[];
+  patches: CommandOutcome[];
   calls: Array<{ title: string; groupOpenId?: string }>;
 }
 
@@ -461,7 +461,7 @@ function planScene(
   outcome: BotFallbackOutcome | (() => Promise<BotFallbackOutcome>),
   overrides: Partial<WatchSettings> = {},
 ): PlanScene {
-  const patches: WatchCommandPatch[] = [];
+  const patches: CommandOutcome[] = [];
   const calls: PlanScene['calls'] = [];
   return {
     patches,
@@ -470,7 +470,7 @@ function planScene(
       commandId: 501,
       settings: { ...SETTINGS, ...overrides },
       groupOpenId: 'group-fallback',
-      updateCommand: (patch) => patches.push(patch),
+      answer: (outcome) => patches.push(outcome),
       deps: {
         botFallback: async (input) => {
           calls.push(input);
@@ -527,7 +527,8 @@ test('plan 层 started：命令改 done + drama/subscription/task，回复只一
   });
   assert.deepEqual(scene.patches, [
     {
-      state: 'done',
+      kind: 'terminal',
+      reason: 'handled',
       error: null,
       dramaId: 71,
       subscriptionId: 12,
@@ -573,7 +574,7 @@ test('plan 层 no_result：原 zero-hit 回复逐字保留，只追加一行，�
     ...plan.reply,
     '机器人里也没找到《不存在的片名》。',
   ]);
-  assert.deepEqual(scene.patches, [{ state: 'no_match', error: 'no_match' }]);
+  assert.deepEqual(scene.patches, [{ kind: 'terminal', reason: 'no-match', error: 'no_match' }]);
   assert.equal(scene.calls.length, 1);
 });
 
@@ -591,7 +592,7 @@ test('plan 层 ambiguous：列出前几个标题要求更精确片名，不落�
     ...plan.reply,
     '机器人里有多个相近结果（白色黑手党时代 / 白色黑手党时代 特别篇 / 白色黑手党时代2），请回复更完整的片名。',
   ]);
-  assert.deepEqual(scene.patches, [{ state: 'no_match', error: 'no_match' }]);
+  assert.deepEqual(scene.patches, [{ kind: 'terminal', reason: 'no-match', error: 'no_match' }]);
 });
 
 test('plan 层 ambiguous 单条近失配（真实链路）：回复用单数「有相近结果」', async () => {
@@ -600,12 +601,12 @@ test('plan 层 ambiguous 单条近失配（真实链路）：回复用单数「�
   const scene = await createScene();
   try {
     const plan = await noMatchPlan(NEAR_QUERY);
-    const patches: WatchCommandPatch[] = [];
+    const patches: CommandOutcome[] = [];
     const ctx: WatchExecutionContext = {
       commandId: 601,
       settings: SETTINGS,
       groupOpenId: 'group-near',
-      updateCommand: (patch) => patches.push(patch),
+      answer: (outcome) => patches.push(outcome),
       deps: {},
     };
 
@@ -616,7 +617,7 @@ test('plan 层 ambiguous 单条近失配（真实链路）：回复用单数「�
       ...plan.reply,
       '机器人里有相近结果（黑手党时代），请回复更完整的片名。',
     ]);
-    assert.deepEqual(patches, [{ state: 'no_match', error: 'no_match' }]);
+    assert.deepEqual(patches, [{ kind: 'terminal', reason: 'no-match', error: 'no_match' }]);
     // 近失配仍然零业务写入（ADR-0008）
     assert.equal(count('SELECT COUNT(*) AS n FROM dramas'), 0);
     assert.equal(count('SELECT COUNT(*) AS n FROM download_tasks'), 0);
@@ -654,7 +655,7 @@ test('plan 层 subscription_required / not_connected / busy / failed：各自一
     assert.equal(outcome.kind, 'no_match', item.line);
     if (outcome.kind !== 'no_match') return;
     assert.deepEqual(outcome.reply, [...plan.reply, item.line]);
-    assert.deepEqual(scene.patches, [{ state: 'no_match', error: 'no_match' }]);
+    assert.deepEqual(scene.patches, [{ kind: 'terminal', reason: 'no-match', error: 'no_match' }]);
   }
 });
 
@@ -665,7 +666,7 @@ test('plan 层 no_sources：同样只问一次；未命中保持 no_source，命
   assert.equal(missOutcome.kind, 'no_source');
   if (missOutcome.kind !== 'no_source') return;
   assert.deepEqual(missOutcome.reply, [...missPlan.reply, '机器人里也没找到《白色黑手党时代》。']);
-  assert.deepEqual(missScene.patches, [{ state: 'no_source', error: 'no_sources' }]);
+  assert.deepEqual(missScene.patches, [{ kind: 'terminal', reason: 'no-source', error: 'no_sources' }]);
 
   const hitPlan = await noSourcesPlan('白色黑手党时代');
   const hitScene = planScene({
@@ -680,7 +681,7 @@ test('plan 层 no_sources：同样只问一次；未命中保持 no_source，命
   const hitOutcome = await executeWatchPlan(hitScene.ctx, hitPlan);
   assert.equal(hitOutcome.kind, 'bot_started');
   assert.deepEqual(hitScene.patches, [
-    { state: 'done', error: null, dramaId: 72, subscriptionId: 13, taskIds: [901] },
+    { kind: 'terminal', reason: 'handled', error: null, dramaId: 72, subscriptionId: 13, taskIds: [901] },
   ]);
 });
 
@@ -701,8 +702,8 @@ test('plan 层 allowBotFallback=false（选 N / 继续追）：零调用、零�
       scene.patches,
       [
         plan.kind === 'no_match'
-          ? { state: 'no_match', error: 'no_match' }
-          : { state: 'no_source', error: 'no_sources' },
+          ? { kind: 'terminal', reason: 'no-match', error: 'no_match' }
+          : { kind: 'terminal', reason: 'no-source', error: 'no_sources' },
       ],
     );
   }
@@ -716,7 +717,7 @@ test('plan 层开关关闭：不调用兜底，回复与命令补丁与改造前
   assert.equal(outcome.kind, 'no_match');
   if (outcome.kind !== 'no_match') return;
   assert.deepEqual(outcome.reply, plan.reply);
-  assert.deepEqual(scene.patches, [{ state: 'no_match', error: 'no_match' }]);
+  assert.deepEqual(scene.patches, [{ kind: 'terminal', reason: 'no-match', error: 'no_match' }]);
   assert.equal(scene.calls.length, 0, '关闭后不得再询问机器人');
 });
 
@@ -730,7 +731,7 @@ test('plan 层兜底自身抛错：降级为 failed 文案，watch 流程不崩'
   assert.equal(outcome.kind, 'no_match');
   if (outcome.kind !== 'no_match') return;
   assert.deepEqual(outcome.reply, [...plan.reply, '机器人查询失败，稍后再试。']);
-  assert.deepEqual(scene.patches, [{ state: 'no_match', error: 'no_match' }]);
+  assert.deepEqual(scene.patches, [{ kind: 'terminal', reason: 'no-match', error: 'no_match' }]);
 });
 
 /* ------------------------------------------------------------------ */

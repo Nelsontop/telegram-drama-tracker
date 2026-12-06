@@ -91,10 +91,8 @@ import {
 } from './bind.ts';
 import { uniqueKeywords } from './commands.ts';
 import { composeQqUserReply, type QqReplyActionTaken, type QqReplyFacts } from './llm.ts';
-import {
-  type PendingQuestion,
-  type SizeAcceptArgs,
-} from './pending.ts';
+import { type SizeAcceptArgs } from './pending.ts';
+import type { CommandOutcome } from './command-lifecycle.ts';
 import { createDramaForTitle, getDramaById, normalizeDramaTitle } from './resolve.ts';
 import {
   ambiguousHint,
@@ -980,26 +978,6 @@ export async function bindChosenSource(
 
 /* --------------------------------------------------------- plan: execute */
 
-/** Command columns the execution owns (applied through the caller's writer). */
-export interface WatchCommandPatch {
-  /** Command kind (the `accept` answer owns its own kind). */
-  command?: string;
-  state?: string;
-  error?: string | null;
-  dramaId?: number | null;
-  subscriptionId?: number | null;
-  taskIds?: number[];
-  factsJson?: string;
-  /**
-   * The pending question itself. Carried by the patch (never written directly)
-   * so the question's scalars/child rows and the command state land in one
-   * transaction.
-   */
-  pending?: PendingQuestion | null;
-  /** Pending answer bookkeeping (`accept`), independent of `pending`. */
-  pendingAction?: string | null;
-}
-
 export interface WatchSubscription {
   id: number;
   sourceId: number;
@@ -1094,12 +1072,13 @@ export interface WatchExecutionContext {
   commandId: number;
   settings: WatchSettings;
   /** Command writer owned by the workflow (state/pending/facts/task ids). */
-  updateCommand: (patch: WatchCommandPatch) => void;
+  /** Where this command stands: one lifecycle outcome per state change. */
+  answer: (outcome: CommandOutcome) => void;
   /**
    * Writer of the command that owns the pending question (size acceptance).
    * Omitted only when the execution has no earlier command to book.
    */
-  updatePendingCommand?: (patch: WatchCommandPatch) => void;
+  answerQuestion?: (outcome: CommandOutcome) => void;
   /** QQ group the command came from (bot-fallback cooldown key). */
   groupOpenId?: string;
   /** Original message context for reply wording (LLM prompt only). */
@@ -1385,9 +1364,8 @@ export function decideWatchStep(input: DecideInput): WatchDecision {
 
 /**
  * Every business row the execution writes. Grouped into one seam so a test can
- * record the writes instead of stubbing eight unrelated functions, and so the
- * command row writer (`WatchExecutionContext.updateCommand`) stays the only
- * other write path.
+ * record the writes instead of stubbing eight unrelated functions; the command
+ * row has its own writer (`WatchExecutionContext.answer`).
  */
 export interface WatchWriter {
   createDrama(title: string): DramaDTO;
@@ -1548,7 +1526,7 @@ async function executeZeroHit(
   if (fallback !== null && fallback.kind === 'queued') {
     // design §4：排队没有业务行可记账，命令直接 done；群里先回「已排队」，
     // 结果由下载 worker 的空闲 tick 主动发回。
-    ctx.updateCommand({ state: 'done', error: null });
+    ctx.answer({ kind: 'terminal', reason: 'handled', error: null });
     return {
       kind: 'bot_queued',
       pending: fallback.pending,
@@ -1556,8 +1534,9 @@ async function executeZeroHit(
     };
   }
   if (fallback !== null && fallback.kind === 'started') {
-    ctx.updateCommand({
-      state: 'done',
+    ctx.answer({
+      kind: 'terminal',
+      reason: 'handled',
       error: null,
       dramaId: fallback.dramaId,
       subscriptionId: fallback.subscriptionId,
@@ -1575,10 +1554,10 @@ async function executeZeroHit(
   const note = buildBotFallbackNote(plan.title, fallback);
   const reply = note === null ? plan.reply : [...plan.reply, note];
   if (plan.kind === 'no_sources') {
-    ctx.updateCommand({ state: 'no_source', error: 'no_sources' });
+    ctx.answer({ kind: 'terminal', reason: 'no-source', error: 'no_sources' });
     return { kind: 'no_source', reply };
   }
-  ctx.updateCommand({ state: 'no_match', error: 'no_match' });
+  ctx.answer({ kind: 'terminal', reason: 'no-match', error: 'no_match' });
   return { kind: 'no_match', reason: 'bind', dramaId: null, reply };
 }
 
@@ -1606,10 +1585,10 @@ async function executeAskSize(
     episodes: candidate.sizeBlocked.map((episode) => ({ ...episode })),
     messages: serializeSizeBlockedMessages(candidate.sizeBlockedMessages),
   };
-  ctx.updateCommand({
-    state: 'awaiting_size_accept',
+  ctx.answer({
+    kind: 'awaiting',
+    question: pending,
     ...(plan.dramaId === null ? {} : { dramaId: plan.dramaId }),
-    pending,
   });
   return {
     kind: 'asked_size',
@@ -1633,13 +1612,13 @@ async function executeSubscribe(
     // ADR 0004: creating the drama is only reachable from a plan that already
     // proved hits exist, so a zero-hit watch never gets here.
     drama = writer.createDrama(plan.title);
-    ctx.updateCommand({ dramaId: drama.id });
+    ctx.answer({ kind: 'unchanged', dramaId: drama.id });
     await writer.refreshMetadata(drama.id);
 
     if (origin.kind === 'accepted_size') {
       // The size question came from a new title: the question row learns the
       // drama id (the old answer flow wrote it right after creating the drama).
-      ctx.updatePendingCommand?.({ dramaId: drama.id });
+      ctx.answerQuestion?.({ kind: 'unchanged', dramaId: drama.id });
       return runAcceptedSize(ctx, exec, plan, origin.messages, drama);
     }
 
@@ -1657,7 +1636,7 @@ async function executeSubscribe(
           (candidate) => typeof candidate.scanError === 'string' && candidate.scanError !== '',
         ).length;
         const lines = buildNoMatchLines(drama.title, bind.candidates.length, failedCount, 0);
-        ctx.updateCommand({ state: 'no_match', error: 'no_match' });
+        ctx.answer({ kind: 'terminal', reason: 'no-match', error: 'no_match' });
         // The plan said subscribe, the execution ended as no_match: say so, and
         // say which failure it was.
         return { kind: 'no_match', reason: 'rebind', dramaId: drama.id, reply: lines };
@@ -1723,7 +1702,7 @@ async function runSubscription(
   if (bind.status !== 'bound' || typeof bind.sourceId !== 'number') {
     // ADR 0004: no matched resources means no subscription. A `subscribe` plan
     // that ends here is a rebind failure, not the zero-hit plan outcome.
-    ctx.updateCommand({ state: 'no_match', error: 'no_match' });
+    ctx.answer({ kind: 'terminal', reason: 'no-match', error: 'no_match' });
     return {
       kind: 'no_match',
       reason: 'rebind',
@@ -1823,8 +1802,9 @@ async function runSubscription(
     inferredMediaType: run.inferredMediaType,
   });
 
-  ctx.updateCommand({
-    state: error ? 'scan_failed' : 'done',
+  ctx.answer({
+    kind: 'terminal',
+    reason: error ? 'scan-failed' : 'handled',
     subscriptionId: sub.id,
     taskIds: scan?.taskIds ?? [],
     error: error ?? null,
@@ -1890,15 +1870,17 @@ async function runAcceptedSize(
   writer.requestScan(sub.id);
 
   // The question row keeps its payload and records the answer (`accept`).
-  ctx.updatePendingCommand?.({
-    state: 'done',
+  ctx.answerQuestion?.({
+    kind: 'terminal',
+    reason: 'handled',
     dramaId: drama.id,
     subscriptionId: sub.id,
     pendingAction: 'accept',
   });
-  ctx.updateCommand({
+  ctx.answer({
+    kind: 'terminal',
+    reason: 'handled',
     command: 'accept',
-    state: 'done',
     dramaId: drama.id,
     subscriptionId: sub.id,
   });
@@ -2094,7 +2076,7 @@ async function executeResume(
   const { facts: readers, writer } = exec;
   const drama = readers.drama(plan.dramaId);
   const settings = ctx.settings;
-  ctx.updateCommand({ dramaId: drama.id });
+  ctx.answer({ kind: 'unchanged', dramaId: drama.id });
   const mediaType = readers.mediaType(drama.id);
 
   const sub = writer.saveSubscription(
@@ -2161,8 +2143,9 @@ async function executeResume(
   if (error) {
     // The sanitized error stays in the command audit; the group sees plain text.
     const composed = await composeResumeReply(ctx, exec, drama, sub, facts, 'scan_failed');
-    ctx.updateCommand({
-      state: 'scan_failed',
+    ctx.answer({
+      kind: 'terminal',
+      reason: 'scan-failed',
       subscriptionId: sub.id,
       error,
       factsJson: JSON.stringify({ source: composed.source, action: 'scan_failed' }),
@@ -2189,8 +2172,9 @@ async function executeResume(
     reply.push(`还有 ${facts.candidateStats.needsReview} 条我不太确定，之后可以在网页端确认。`);
   }
   const retriedTaskId = decision.retryTaskId;
-  ctx.updateCommand({
-    state: 'done',
+  ctx.answer({
+    kind: 'terminal',
+    reason: 'handled',
     subscriptionId: sub.id,
     taskIds: retriedTaskId !== null ? [retriedTaskId] : (scan?.taskIds ?? []),
     error: null,

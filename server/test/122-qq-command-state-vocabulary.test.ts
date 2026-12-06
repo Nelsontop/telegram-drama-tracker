@@ -1,10 +1,10 @@
 /**
  * Slice S8 — the QQ command state vocabulary is gated against its producer.
  *
- * `services/qq/**` writes `qq_commands.state` in 20 places through
- * `updateCommand({ state: '<literal>' })` plus the `INSERT … 'received'` default,
- * and `shared/taxonomy.ts` is the only declaration of those values on the
- * consumer side. Before S8 nothing compared the two: the web log guessed 15
+ * `services/qq/command-lifecycle.ts` is the only writer of `qq_commands.state`:
+ * its vocabulary tables (terminal reasons, processing steps, awaiting kinds) and
+ * the `INSERT … 'received'` default name 20 values, and `shared/taxonomy.ts` is
+ * the only declaration of those values on the consumer side. Before S8 nothing compared the two: the web log guessed 15
  * labels, 8 of which (`parsing`, `matching`, `binding`, `queued`, `running`,
  * `downloading`, `completed`, `failed`, `ignored`) the backend never writes,
  * while the real values were rendered as bare English tokens.
@@ -15,7 +15,7 @@
  *
  *   grep -rhoP "state: '\K[a-z_]+(?=')" \
  *     $(grep -rl "updateCommand" server/src/services/qq/*.ts) | sort -u
- *   grep -n "'received'" server/src/services/qq/workflow.ts   # INSERT default
+ *   grep -n "'received'" server/src/services/qq/command-lifecycle.ts  # INSERT default
  *   grep -rhoE "'(drama|source|size_accept)'" \
  *     server/src/services/qq/pending.ts | sort -u
  */
@@ -60,11 +60,15 @@ function sourceNamed(name: string): QqSource {
 }
 
 /**
- * Command states the producer writes: files that call `updateCommand` are the
- * only writers of `qq_commands.state`, so their `state: '<literal>'` strings are
- * command states (the transport/connection rows in `official.ts`,
- * `runtime.ts` and `transport.ts` write different tables and are excluded by
- * that rule, not by a filename allowlist).
+ * Command states the producer writes: the file that writes command rows (it is
+ * the one holding `updateCommand`) is the only writer of `qq_commands.state`, so
+ * its `state: '<literal>'` strings are command states (the transport/connection
+ * rows in `official.ts`, `runtime.ts` and `transport.ts` write different tables
+ * and are excluded by that rule, not by a filename allowlist).
+ *
+ * The lifecycle module moved these literals out of `workflow.ts` into its three
+ * vocabulary tables — the gate is unchanged in strength: every value the
+ * producer can write is still re-derived here and compared with the taxonomy.
  */
 function writtenCommandStates(): Map<string, string[]> {
   const found = new Map<string, string[]>();
@@ -80,12 +84,12 @@ function writtenCommandStates(): Map<string, string[]> {
   // The row is born `received` (INSERT default), so that value never appears as
   // a `state:` property.
   const insert = /INSERT INTO qq_commands[\s\S]{0,800}?ON CONFLICT/.exec(
-    sourceNamed('workflow.ts').text,
+    sourceNamed('command-lifecycle.ts').text,
   );
-  assert.ok(insert, 'workflow.ts 里找不到 INSERT INTO qq_commands');
+  assert.ok(insert, 'command-lifecycle.ts 里找不到 INSERT INTO qq_commands');
   const defaults = [...insert[0].matchAll(/'([a-z_]+)'/g)].map((match) => match[1]);
   assert.ok(defaults.includes('received'), 'INSERT 默认值应为 received');
-  add('received', 'workflow.ts');
+  add('received', 'command-lifecycle.ts');
   return found;
 }
 
@@ -118,12 +122,15 @@ test('taxonomy 的写入值就是 grep 出来的写入值（不多不少）', ()
   for (const state of written.keys()) assert.ok(isQqCommandState(state), state);
 });
 
-test('旧值只读：只在 workflow 的读路径出现，没有写入点', () => {
+test('旧值只读：只在生命周期 module 的读路径出现，没有写入点', () => {
   const written = writtenCommandStates();
-  const workflow = sourceNamed('workflow.ts').text;
+  const lifecycle = sourceNamed('command-lifecycle.ts').text;
   for (const state of QQ_COMMAND_LEGACY_STATES) {
     assert.equal(written.has(state), false, `${state} 不应再有写入点`);
-    assert.ok(workflow.includes(`'${state}'`), `${state} 仍被读，必须留在 workflow.ts`);
+    assert.ok(
+      lifecycle.includes(`'${state}'`),
+      `${state} 仍被读，必须留在 command-lifecycle.ts 的读路径`,
+    );
   }
 });
 

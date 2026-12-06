@@ -9,7 +9,7 @@
  * replies are capped at the platform's 5-per-message limit.
  */
 
-import { all, get, getDb, isDbInitialized, run, transaction } from '../../db/index.ts';
+import { all, get, isDbInitialized, run } from '../../db/index.ts';
 import { recordEvent } from '../../events.ts';
 import { formatAirDateUnitLabel } from '../../lib/dates.ts';
 import { nowIso } from '../../lib/util.ts';
@@ -19,21 +19,15 @@ import { getSettings } from '../settings.ts';
 import { IN_FLIGHT_TASK_STATES } from '../task-queue.ts';
 import { computeDramaCoverage, getSubscriptionForDrama } from '../catalog.ts';
 import { getDramaById, resolveDramaTitle } from './resolve.ts';
-import {
-  loadPendingQuestion,
-  savePendingQuestion,
-  type ChoiceArgs,
-  type ChoiceCandidate,
-  type PendingQuestion,
-  type SizeAcceptArgs,
-} from './pending.ts';
+import type { ChoiceArgs, ChoiceCandidate, SizeAcceptArgs } from './pending.ts';
+import { answer, beginCommand, commandState } from './command-lifecycle.ts';
+import type { CommandOutcome, QqCommandRow } from './command-lifecycle.ts';
 import {
   acceptedSizePlan,
   bindChosenSource,
   executeWatchPlan,
   planWatch,
   sourceChoicePlan,
-  type WatchCommandPatch,
   type WatchExecutionContext,
   type WatchOutcome,
   type WatchPlan,
@@ -84,12 +78,16 @@ import {
   type FinalReplyDeliveryStats,
 } from './final-reply.ts';
 
+/**
+ * Pending-question and command-row types live in their owning modules
+ * (`pending.ts`, `command-lifecycle.ts`); re-exported so existing importers keep
+ * working.
+ */
+export type { QqCommandRow } from './command-lifecycle.ts';
+
 const PASSIVE_REPLY_LIMIT = 5;
 const COMMAND_WINDOW_MS = 60_000;
 const FINAL_REPLY_FLUSH_MS_DEFAULT = 30_000;
-const PENDING_CHOICE_STATES = ['awaiting_choice', 'awaiting_source_choice'];
-/** A size-floor question stays answerable for 30 minutes (plan §4.1). */
-const SIZE_ACCEPT_WINDOW_MS = 30 * 60 * 1000;
 /**
  * Bare accept/decline replies only. Checked before normal parsing/LLM while a
  * `awaiting_size_accept` command exists for the group; anything else falls
@@ -203,47 +201,6 @@ const UNSUPPORTED_REPLY =
 const REJECT_REPLY =
   '我只处理追剧相关的操作，不做其它事情。\n可以发「想看 <剧名>」「状态 [剧名]」「选 N」或「帮助」。';
 
-export interface QqCommandRow {
-  id: number;
-  provider: string;
-  group_openid: string;
-  message_id: string;
-  member_openid: string | null;
-  member_role: string | null;
-  raw_text: string;
-  command: string | null;
-  /**
-   * Answer bookkeeping of a pending question (migration 021). The question
-   * payload itself is owned by `services/qq/pending.ts`; reply facts are
-   * audited in `args_json`, which no longer carries pending state.
-   */
-  pending_action: string | null;
-  state: string;
-  drama_id: number | null;
-  subscription_id: number | null;
-  error: string | null;
-  reply_count: number;
-  /** Typed LLM intent audit (migration 018); `intent_source` is authoritative. */
-  intent_source: string | null;
-  intent_kind: string | null;
-  intent_title: string | null;
-  intent_choice_index: number | null;
-  intent_reason: string | null;
-  intent_model: string | null;
-  intent_latency_ms: number | null;
-  intent_error: string | null;
-  /** Package 3: exactly-one final reply bookkeeping (migration 012). */
-  final_reply_sent: number;
-  final_reply_text: string | null;
-  final_reply_state: string;
-  final_reply_attempts: number;
-  final_reply_error: string | null;
-  final_reply_at: string | null;
-  final_reply_next_at: string | null;
-  created_at: string;
-  updated_at: string;
-}
-
 /**
  * Dev-agent triggers are a separate command family (Slice 1). They are NOT an
  * LLM intent and never flow through `dispatchIntent`; this alias only widens the
@@ -316,163 +273,12 @@ function upsertGroup(message: QqIncomingMessage): { allowed: boolean } {
   return { allowed: row?.allowed !== 0 };
 }
 
-function insertCommand(message: QqIncomingMessage): { command: QqCommandRow | null; duplicate: boolean } {
-  const now = nowIso();
-  const result = run(
-    `INSERT INTO qq_commands
-       (provider, group_openid, message_id, member_openid, member_role, raw_text, command,
-        args_json, state, reply_count, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, NULL, '{}', 'received', 0, ?, ?)
-     ON CONFLICT(provider, message_id) DO NOTHING`,
-    message.provider,
-    message.groupOpenId,
-    message.messageId,
-    message.memberOpenId,
-    message.memberRole,
-    String(message.text ?? ''),
-    now,
-    now,
-  );
-  const row = get<QqCommandRow>(
-    'SELECT * FROM qq_commands WHERE provider = ? AND message_id = ?',
-    message.provider,
-    message.messageId,
-  );
-  return { command: row ?? null, duplicate: result.changes === 0 };
-}
-
-function updateCommand(
-  commandId: number,
-  patch: {
-    command?: string;
-    /** Reply facts audit only (`args_json`). Pending state uses `pending`. */
-    factsJson?: string;
-    /** Replaces the whole pending question (scalars + child rows) atomically. */
-    pending?: PendingQuestion | null;
-    /** Pending answer bookkeeping (e.g. `accept`), independent of `pending`. */
-    pendingAction?: string | null;
-    state?: string;
-    dramaId?: number | null;
-    subscriptionId?: number | null;
-    taskIds?: number[];
-    error?: string | null;
-    replyCount?: number;
-    intentSource?: string | null;
-    /** Typed intent audit; written to the `intent_*` columns (no JSON). */
-    intent?: QqIntent | null;
-  },
-): void {
-  const apply = (): void => {
-    const sets: string[] = [];
-    const params: (string | number | null)[] = [];
-    if (patch.command !== undefined) {
-      sets.push('command = ?');
-      params.push(patch.command);
-    }
-    if (patch.factsJson !== undefined) {
-      sets.push('args_json = ?');
-      params.push(patch.factsJson);
-    }
-    if (patch.state !== undefined) {
-      sets.push('state = ?');
-      params.push(patch.state);
-    }
-    if (patch.dramaId !== undefined) {
-      sets.push('drama_id = ?');
-      params.push(patch.dramaId);
-    }
-    if (patch.subscriptionId !== undefined) {
-      sets.push('subscription_id = ?');
-      params.push(patch.subscriptionId);
-    }
-    if (patch.error !== undefined) {
-      sets.push('error = ?');
-      params.push(patch.error);
-    }
-    if (patch.replyCount !== undefined) {
-      sets.push('reply_count = ?');
-      params.push(patch.replyCount);
-    }
-    // A typed intent carries its own `source`, so it supersedes `intentSource`;
-    // never push the same column twice into one UPDATE.
-    if (patch.intent !== undefined) {
-      const intent = patch.intent;
-      sets.push(
-        'intent_source = ?',
-        'intent_kind = ?',
-        'intent_title = ?',
-        'intent_choice_index = ?',
-        'intent_reason = ?',
-        'intent_model = ?',
-        'intent_latency_ms = ?',
-        'intent_error = ?',
-      );
-      params.push(
-        intent?.source ?? null,
-        intent?.kind ?? null,
-        intent?.dramaTitle ?? null,
-        intent?.choiceIndex ?? null,
-        intent?.reason ?? null,
-        intent?.model ?? null,
-        intent?.latencyMs ?? null,
-        intent?.error ?? null,
-      );
-    } else if (patch.intentSource !== undefined) {
-      sets.push('intent_source = ?');
-      params.push(patch.intentSource);
-    }
-    if (patch.pendingAction !== undefined) {
-      sets.push('pending_action = ?');
-      params.push(patch.pendingAction);
-    }
-    sets.push('updated_at = ?');
-    params.push(nowIso());
-    params.push(commandId);
-    run(`UPDATE qq_commands SET ${sets.join(', ')} WHERE id = ?`, ...params);
-    // `qq_command_tasks` is the only storage for the command's task ids.
-    if (patch.taskIds !== undefined) replaceCommandTasks(commandId, patch.taskIds);
-    // Pending question = 7 scalar columns + 4 child tables, all inside this
-    // same transaction; `pendingAction` (bookkeeping) wins over the reset.
-    if (patch.pending !== undefined) {
-      savePendingQuestion(commandId, patch.pending, { action: patch.pendingAction });
-    }
-  };
-  // Scalars + child rows of a pending question must land together.
-  if (getDb().isTransaction) apply();
-  else transaction(apply);
-}
-
 /** Task ids of a command, in stored order (`qq_command_tasks`). */
 export function commandTaskIds(commandId: number): number[] {
   return all<{ task_id: number }>(
     'SELECT task_id FROM qq_command_tasks WHERE command_id = ? ORDER BY sort_order ASC, task_id ASC',
     commandId,
   ).map((row) => Number(row.task_id));
-}
-
-/** Replaces the command's task ids (`sort_order` = array index). */
-function replaceCommandTasks(commandId: number, taskIds: number[]): void {
-  const seen = new Set<number>();
-  const values: number[] = [];
-  for (const raw of taskIds) {
-    const taskId = Math.trunc(Number(raw));
-    if (!Number.isFinite(taskId) || seen.has(taskId)) continue;
-    seen.add(taskId);
-    values.push(taskId);
-  }
-  const apply = (): void => {
-    run('DELETE FROM qq_command_tasks WHERE command_id = ?', commandId);
-    values.forEach((taskId, index) => {
-      run(
-        'INSERT INTO qq_command_tasks (command_id, task_id, sort_order) VALUES (?, ?, ?)',
-        commandId,
-        taskId,
-        index,
-      );
-    });
-  };
-  if (getDb().isTransaction) apply();
-  else transaction(apply);
 }
 
 function countCommands(where: string, since: string, ...params: (string | number | null)[]): number {
@@ -534,7 +340,7 @@ function auditCommandFailure(commandId: number, message: string): void {
 /** Write the command row's failure state, unless the DB is already gone. */
 function markCommandError(commandId: number, error: unknown): void {
   if (!isDbInitialized()) return;
-  updateCommand(commandId, { state: 'error', error: errorSummary(error) });
+  answer(commandId, { kind: 'terminal', reason: 'failed', error: errorSummary(error) });
 }
 
 function errorSummary(error: unknown): string {
@@ -583,7 +389,7 @@ async function reply(ctx: CommandContext, text: string): Promise<boolean> {
     .reply({ groupOpenId: ctx.msg.groupOpenId, messageId: ctx.msg.messageId }, clean)
     .catch((error: unknown) => ({ ok: false, error: errorSummary(error) }));
   const seq = recordReply(ctx.command.id, 'passive', clean, result.ok === true, result.ok ? null : result.error ?? '发送失败');
-  updateCommand(ctx.command.id, { replyCount: seq });
+  answer(ctx.command.id, { kind: 'unchanged', replyCount: seq });
   if (result.ok) ctx.replies.push(clean);
   return result.ok === true;
 }
@@ -869,26 +675,12 @@ export function resetQqWorkflowStateForTests(): void {
  * the rows instead of appending stale ones.
  */
 export function setCommandTaskIdsForTests(commandId: number, taskIds: number[]): void {
-  updateCommand(commandId, { taskIds });
+  answer(commandId, { kind: 'unchanged', taskIds });
 }
 
 /* ------------------------------------------------------------ watch flow */
 
 /* ------------------------------------------- size-floor acceptance (slice C) */
-
-/** Latest size-floor question of the group, answerable for 30 minutes. */
-function findPendingSizeAccept(groupOpenId: string): QqCommandRow | null {
-  const cutoff = new Date(Date.now() - SIZE_ACCEPT_WINDOW_MS).toISOString();
-  return (
-    get<QqCommandRow>(
-      `SELECT * FROM qq_commands
-       WHERE group_openid = ? AND state = 'awaiting_size_accept' AND updated_at >= ?
-       ORDER BY id DESC LIMIT 1`,
-      groupOpenId,
-      cutoff,
-    ) ?? null
-  );
-}
 
 /** Bare-text accept/decline decision; anything else leaves the question open. */
 function sizeAcceptAction(raw: string): 'accept' | 'decline' | null {
@@ -915,8 +707,8 @@ async function handleSizeAcceptAnswer(
   action: 'accept' | 'decline',
 ): Promise<void> {
   if (action === 'decline') {
-    updateCommand(pending.id, { state: 'declined' });
-    updateCommand(ctx.command.id, { command: 'decline', state: 'done' });
+    answer(pending.id, { kind: 'terminal', reason: 'declined' });
+    answer(ctx.command.id, { kind: 'terminal', reason: 'handled', command: 'decline' });
     await reply(ctx, '好的，不下载了。');
     return;
   }
@@ -931,7 +723,7 @@ async function handleWatch(
   const title = (parsed.dramaTitle ?? '').trim();
   if (title === '') {
     await reply(ctx, '用法：想看 <剧名>，例如「想看 繁花」。回复「帮助」查看说明。');
-    updateCommand(ctx.command.id, { command: 'watch', state: 'invalid_args' });
+    answer(ctx.command.id, { kind: 'terminal', reason: 'missing-args', command: 'watch' });
     return;
   }
   // The async entry point already sent this ack before handing the work to the
@@ -939,7 +731,7 @@ async function handleWatch(
   if (ctx.ackSent !== true) {
     await reply(ctx, `收到：想看《${title}》，我去找一下。`);
   }
-  updateCommand(ctx.command.id, { command: 'watch', state: 'resolving' });
+  answer(ctx.command.id, { kind: 'processing', step: 'resolving', command: 'watch' });
 
   const resolved = resolveDramaTitle(title);
   if (resolved.kind === 'ambiguous') {
@@ -954,10 +746,10 @@ async function handleWatch(
       dramaId: drama.id,
       title: drama.title,
     }));
-    updateCommand(ctx.command.id, {
+    answer(ctx.command.id, {
+      kind: 'awaiting',
+      question: { kind: 'drama', candidates },
       command: 'watch',
-      state: 'awaiting_choice',
-      pending: { kind: 'drama', candidates } satisfies ChoiceArgs,
     });
     return;
   }
@@ -1013,15 +805,14 @@ async function runWatchExecution(
   const watchCtx: WatchExecutionContext = {
     commandId: ctx.command.id,
     settings: ctx.settings,
-    updateCommand: (patch) => updateCommand(ctx.command.id, patch),
+    answer: (outcome) => answer(ctx.command.id, outcome),
     // Bot-fallback cooldown key (ADR-0008): one query per group + title per 60s.
     groupOpenId: ctx.msg.groupOpenId,
     replyContext: { text: ctx.msg.text ?? '', groupOpenId: ctx.msg.groupOpenId },
     ...(pendingCommandId === undefined
       ? {}
       : {
-          updatePendingCommand: (patch: WatchCommandPatch) =>
-            updateCommand(pendingCommandId, patch),
+          answerQuestion: (outcome: CommandOutcome) => answer(pendingCommandId, outcome),
         }),
   };
   const outcome = await executeWatchPlan(watchCtx, plan);
@@ -1042,7 +833,7 @@ async function runWatchExecution(
  */
 async function continueWatch(ctx: CommandContext, dramaId: number): Promise<void> {
   const existing = getSubscriptionForDrama(dramaId);
-  updateCommand(ctx.command.id, { dramaId });
+  answer(ctx.command.id, { kind: 'unchanged', dramaId });
   // Never a bot fallback here: the drama already exists, and this path also serves
   // 选 N — ADR-0008 keeps the exception to a fresh `想看 X` only.
   await runWatchPlan(
@@ -1055,20 +846,11 @@ async function continueWatch(ctx: CommandContext, dramaId: number): Promise<void
 
 /* ----------------------------------------------------------- choice flow */
 
-function findPendingChoice(groupOpenId: string): QqCommandRow | null {
-  return (
-    get<QqCommandRow>(
-      `SELECT * FROM qq_commands
-       WHERE group_openid = ? AND state IN ('awaiting_choice', 'awaiting_source_choice')
-       ORDER BY id DESC LIMIT 1`,
-      groupOpenId,
-    ) ?? null
-  );
-}
-
-/** Pending drama/source choice of a command (the codec also stores size questions). */
-function pendingChoiceOf(commandId: number): ChoiceArgs | null {
-  const question = loadPendingQuestion(commandId);
+/** The group's open drama/source choice, decoded (a size question is not one). */
+function choiceOf(
+  view: ReturnType<typeof commandState>,
+): ChoiceArgs | null {
+  const question = view.choice?.question ?? null;
   return question !== null && question.kind !== 'size_accept' ? question : null;
 }
 
@@ -1077,11 +859,9 @@ function pendingChoiceOf(commandId: number): ChoiceArgs | null {
  * the pending drama/source choice. Labels mirror contract §5.1.3.
  */
 function pendingChoiceContext(
-  groupOpenId: string,
+  view: ReturnType<typeof commandState>,
 ): { kind: 'drama' | 'source'; labels: string[] } | null {
-  const pending = findPendingChoice(groupOpenId);
-  if (!pending) return null;
-  const choice = pendingChoiceOf(pending.id);
+  const choice = choiceOf(view);
   if (!choice || choice.candidates.length === 0) return null;
   const labels = choice.candidates.map((candidate, index) => {
     if (choice.kind === 'source') {
@@ -1098,32 +878,33 @@ async function handleChoose(
   _parsed: ParsedQqCommand,
   index: number,
 ): Promise<void> {
-  const pending = findPendingChoice(ctx.msg.groupOpenId);
-  if (!pending || !PENDING_CHOICE_STATES.includes(pending.state)) {
+  const view = commandState({ groupOpenId: ctx.msg.groupOpenId });
+  const questionRow = view.choice?.record ?? null;
+  if (questionRow === null) {
     await reply(ctx, '现在没有等待选择的内容。发「想看 <剧名>」开始追剧。');
-    updateCommand(ctx.command.id, { command: 'choose', state: 'nothing_pending' });
+    answer(ctx.command.id, { kind: 'terminal', reason: 'nothing-pending', command: 'choose' });
     return;
   }
-  const choice = pendingChoiceOf(pending.id);
+  const choice = choiceOf(view);
   if (!choice || choice.candidates.length === 0) {
-    updateCommand(pending.id, { state: 'done' });
+    answer(questionRow, { kind: 'terminal', reason: 'handled' });
     await reply(ctx, '刚才的选择失效了，请重新发「想看 <剧名>」。');
-    updateCommand(ctx.command.id, { command: 'choose', state: 'stale_choice' });
+    answer(ctx.command.id, { kind: 'terminal', reason: 'stale-choice', command: 'choose' });
     return;
   }
   const candidate = choice.candidates[index - 1];
   if (!candidate) {
     await reply(ctx, `没有第 ${index} 个，请回复 选 1 到 选 ${choice.candidates.length}。`);
-    updateCommand(ctx.command.id, { command: 'choose', state: 'invalid_choice' });
+    answer(ctx.command.id, { kind: 'terminal', reason: 'bad-choice', command: 'choose' });
     return;
   }
-  updateCommand(pending.id, { state: 'chosen' });
-  updateCommand(ctx.command.id, { command: 'choose', state: 'chosen' });
+  answer(questionRow, { kind: 'terminal', reason: 'picked' });
+  answer(ctx.command.id, { kind: 'terminal', reason: 'picked', command: 'choose' });
 
   if (choice.kind === 'drama') {
     if (typeof candidate.dramaId !== 'number') {
       await reply(ctx, '刚才的选择失效了，请重新发「想看 <剧名>」。');
-      updateCommand(ctx.command.id, { state: 'stale_choice' });
+      answer(ctx.command.id, { kind: 'terminal', reason: 'stale-choice' });
       return;
     }
     await continueWatch(ctx, candidate.dramaId);
@@ -1131,16 +912,16 @@ async function handleChoose(
   }
 
   // Source choice: bind the selected source and start the subscription.
-  const dramaId = pending.drama_id ?? null;
+  const dramaId = questionRow.drama_id ?? null;
   if (dramaId === null) {
     await reply(ctx, '刚才的选择失效了，请重新发「想看 <剧名>」。');
-    updateCommand(ctx.command.id, { state: 'stale_choice' });
+    answer(ctx.command.id, { kind: 'terminal', reason: 'stale-choice' });
     return;
   }
   const drama = getDramaById(dramaId);
   if (typeof candidate.sourceId !== 'number') {
     await reply(ctx, '刚才的选择失效了，请重新发「想看 <剧名>」。');
-    updateCommand(ctx.command.id, { state: 'stale_choice' });
+    answer(ctx.command.id, { kind: 'terminal', reason: 'stale-choice' });
     return;
   }
   const bind = await bindChosenSource(drama, ctx.settings, candidate.sourceId);
@@ -1151,16 +932,6 @@ async function handleChoose(
 }
 
 /* ----------------------------------------------------------- status/help */
-
-function latestGroupDramaId(groupOpenId: string): number | null {
-  const row = get<{ drama_id: number | null }>(
-    `SELECT drama_id FROM qq_commands
-     WHERE group_openid = ? AND drama_id IS NOT NULL AND state = 'done'
-     ORDER BY id DESC LIMIT 1`,
-    groupOpenId,
-  );
-  return row?.drama_id ?? null;
-}
 
 function buildStatusAllowedNumbers(
   facts: Omit<QqStatusFacts, 'allowedNumbers'>,
@@ -1184,7 +955,7 @@ function buildStatusAllowedNumbers(
 }
 
 async function handleStatus(ctx: CommandContext, parsed: ParsedQqCommand): Promise<void> {
-  updateCommand(ctx.command.id, { command: 'status', state: 'querying' });
+  answer(ctx.command.id, { kind: 'processing', step: 'querying', command: 'status' });
   let dramaId: number | null = null;
   const query = (parsed.dramaTitle ?? '').trim();
   if (query !== '') {
@@ -1193,21 +964,21 @@ async function handleStatus(ctx: CommandContext, parsed: ParsedQqCommand): Promi
       const lines = ['找到多部可能相关的剧，请说得更具体一点：'];
       resolved.candidates.forEach((drama, index) => lines.push(`${index + 1}) ${drama.title}`));
       await reply(ctx, lines.join('\n'));
-      updateCommand(ctx.command.id, { state: 'done' });
+      answer(ctx.command.id, { kind: 'terminal', reason: 'handled' });
       return;
     }
     if (resolved.kind === 'new') {
       await reply(ctx, `还没找到「${query}」这部剧。发「想看 ${query}」就能开始追。`);
-      updateCommand(ctx.command.id, { state: 'done' });
+      answer(ctx.command.id, { kind: 'terminal', reason: 'handled' });
       return;
     }
     dramaId = resolved.drama.id;
   } else {
-    dramaId = latestGroupDramaId(ctx.msg.groupOpenId);
+    dramaId = commandState({ groupOpenId: ctx.msg.groupOpenId }).lastDramaId;
   }
   if (dramaId === null) {
     await reply(ctx, '这个群还没有追剧记录。发「想看 <剧名>」开始追剧。');
-    updateCommand(ctx.command.id, { state: 'done' });
+    answer(ctx.command.id, { kind: 'terminal', reason: 'handled' });
     return;
   }
   const drama = getDramaById(dramaId);
@@ -1285,7 +1056,7 @@ async function handleStatus(ctx: CommandContext, parsed: ParsedQqCommand): Promi
     ...statusFacts,
     allowedNumbers: buildStatusAllowedNumbers(statusFacts, lines),
   });
-  updateCommand(ctx.command.id, { state: 'done', dramaId });
+  answer(ctx.command.id, { kind: 'terminal', reason: 'handled', dramaId });
 }
 
 /* --------------------------------------------------------------- entry */
@@ -1308,12 +1079,12 @@ async function dispatchIntent(
       await handleStatus(ctx, { ...parsed, kind: 'status', dramaTitle: intent.dramaTitle });
       return;
     case 'help':
-      updateCommand(ctx.command.id, { command: 'help', state: 'done' });
+      answer(ctx.command.id, { kind: 'terminal', reason: 'handled', command: 'help' });
       await replyWithChat(ctx, 'help', QQ_HELP_TEXT);
       return;
     case 'choose':
       if (intent.choiceIndex === null) {
-        updateCommand(ctx.command.id, { command: 'choose', state: 'invalid_args' });
+        answer(ctx.command.id, { kind: 'terminal', reason: 'missing-args', command: 'choose' });
         await reply(ctx, CHOOSE_FORMAT_REPLY);
         return;
       }
@@ -1324,15 +1095,15 @@ async function dispatchIntent(
       );
       return;
     case 'unsupported':
-      updateCommand(ctx.command.id, { command: 'unsupported', state: 'unsupported' });
+      answer(ctx.command.id, { kind: 'terminal', reason: 'unsupported', command: 'unsupported' });
       await replyWithChat(ctx, 'unsupported', UNSUPPORTED_REPLY);
       return;
     case 'reject':
-      updateCommand(ctx.command.id, { command: 'reject', state: 'rejected' });
+      answer(ctx.command.id, { kind: 'terminal', reason: 'rejected', command: 'reject' });
       await replyWithChat(ctx, 'reject', REJECT_REPLY);
       return;
     default: {
-      updateCommand(ctx.command.id, { command: 'unknown', state: 'done' });
+      answer(ctx.command.id, { kind: 'terminal', reason: 'handled', command: 'unknown' });
       if (intent.source === 'fallback' && intent.error !== null) {
         // Explain the real reason in plain words; never echo the raw error text.
         // System errors stay deterministic — they are not a chat-wording problem.
@@ -1358,7 +1129,6 @@ type PreparedCommand =
       command: QqCommandRow;
       parsed: ParsedQqCommand;
       ignored: NonNullable<QqWorkflowResult['ignored']>;
-      state: string;
     }
   | {
       kind: 'rate_limited';
@@ -1386,15 +1156,16 @@ function prepareCommand(message: QqIncomingMessage): PreparedCommand {
   if (!settings.qqBotEnabled) return { kind: 'disabled' };
 
   const group = upsertGroup(message);
-  const { command, duplicate } = insertCommand(message);
+  const { record: command, duplicate } = beginCommand(message);
   if (duplicate || !command) return { kind: 'duplicate' };
 
   const parsed = parseQqCommand(message.text ?? '');
   const allowlist = settings.qqBotGroupAllowlist ?? [];
   if (!group.allowed || (allowlist.length > 0 && !allowlist.includes(message.groupOpenId))) {
-    updateCommand(command.id, {
+    answer(command.id, {
+      kind: 'terminal',
+      reason: 'ignored-group',
       command: parsed.kind,
-      state: 'ignored_group',
       error: '群不在白名单',
     });
     return {
@@ -1402,7 +1173,6 @@ function prepareCommand(message: QqIncomingMessage): PreparedCommand {
       command,
       parsed,
       ignored: group.allowed ? 'group_not_allowed' : 'group_disallowed',
-      state: 'ignored_group',
     };
   }
 
@@ -1433,18 +1203,20 @@ async function processCommand(
     // A pending size-floor question owns bare accept/decline replies. This check
     // runs BEFORE normal parsing/LLM; any other text falls through and leaves the
     // question open (plan §4.1).
-    const pendingSize = findPendingSizeAccept(ctx.msg.groupOpenId);
-    if (pendingSize !== null) {
+    const view = commandState({ groupOpenId: ctx.msg.groupOpenId });
+    if (view.size !== null) {
       const action = sizeAcceptAction(ctx.msg.text ?? '');
       if (action !== null) {
-        const loaded = loadPendingQuestion(pendingSize.id);
-        const args = loaded !== null && loaded.kind === 'size_accept' ? loaded : null;
+        const args =
+          view.size.question !== null && view.size.question.kind === 'size_accept'
+            ? view.size.question
+            : null;
         if (args === null) {
-          updateCommand(pendingSize.id, { state: 'done' });
-          updateCommand(ctx.command.id, { command: 'unknown', state: 'done' });
+          answer(view.size.record.id, { kind: 'terminal', reason: 'handled' });
+          answer(ctx.command.id, { kind: 'terminal', reason: 'handled', command: 'unknown' });
           await reply(ctx, '刚才的小文件确认已经失效了，请重新发「想看 <剧名>」。');
         } else {
-          await handleSizeAcceptAnswer(ctx, pendingSize, args, action);
+          await handleSizeAcceptAnswer(ctx, view.size.record, args, action);
         }
         return 'unknown';
       }
@@ -1454,10 +1226,10 @@ async function processCommand(
     const intent = await analyzeQqText({
       text: ctx.msg.text ?? '',
       groupOpenId: ctx.msg.groupOpenId,
-      pendingChoice: pendingChoiceContext(ctx.msg.groupOpenId),
+      pendingChoice: pendingChoiceContext(view),
     });
     // Audit first: the typed intent never goes back to the group (§5.1.5).
-    updateCommand(ctx.command.id, { intent });
+    answer(ctx.command.id, { kind: 'unchanged', intent });
     kind = intent.kind;
     if (intent.source === 'fallback') {
       // Sanitized error only — never the raw model output (§5.2 note).
@@ -1473,7 +1245,7 @@ async function processCommand(
     await dispatchIntent(ctx, parsed, intent);
   } catch (error) {
     const summary = errorSummary(error);
-    updateCommand(ctx.command.id, { state: 'error', error: summary });
+    answer(ctx.command.id, { kind: 'terminal', reason: 'failed', error: summary });
     await reply(ctx, '刚才处理时出了点问题，请稍后再试或发「帮助」。').catch(() => undefined);
     recordEvent({
       severity: 'error',
@@ -1515,7 +1287,7 @@ async function sendImmediateReply(
     result.ok === true,
     result.ok ? null : (result.error ?? '发送失败'),
   );
-  updateCommand(commandId, { replyCount: seq });
+  answer(commandId, { kind: 'unchanged', replyCount: seq });
   return result.ok === true;
 }
 
@@ -1550,9 +1322,10 @@ export async function enqueueIncomingMessage(
       prepared.command.id,
       '操作太快了，请稍后再试。',
     );
-    updateCommand(prepared.command.id, {
+    answer(prepared.command.id, {
+      kind: 'terminal',
+      reason: 'throttled',
       command: prepared.parsed.kind,
-      state: 'rate_limited',
       error: 'rate_limited',
     });
     return {
@@ -1575,7 +1348,7 @@ export async function enqueueIncomingMessage(
       settings: prepared.settings,
     });
     const acked = await sendImmediateReply(message, prepared.command.id, intake.reply);
-    updateCommand(prepared.command.id, { command: 'dev', state: 'done', error: null });
+    answer(prepared.command.id, { kind: 'terminal', reason: 'handled', command: 'dev', error: null });
     return {
       kind: 'dev',
       commandId: prepared.command.id,
@@ -1602,7 +1375,7 @@ export async function enqueueIncomingMessage(
       collect: true,
       ackSent: ackText !== null,
     };
-    updateCommand(command.id, { command: parsed.kind, state: 'processing' });
+    answer(command.id, { kind: 'processing', command: parsed.kind });
     try {
       await processCommand(ctx, parsed);
     } catch (error) {

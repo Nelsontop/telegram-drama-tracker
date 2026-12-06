@@ -56,10 +56,10 @@ import {
   type QqTransport,
   type QqTransportStatus,
 } from '../src/services/qq/transport.ts';
+import type { CommandOutcome } from '../src/services/qq/command-lifecycle.ts';
 import {
   executeWatchPlan,
   planWatch,
-  type WatchCommandPatch,
   type WatchExecutionContext,
   type WatchSettings,
 } from '../src/services/qq/watch-plan.ts';
@@ -816,13 +816,13 @@ async function noMatchPlan(title: string, allowBotFallback = true) {
 
 test('plan 层 queued：命令 done、回复追加「已排队」，allowBotFallback=false 仍不询问', async () => {
   const plan = await noMatchPlan(QUERY);
-  const patches: WatchCommandPatch[] = [];
+  const patches: CommandOutcome[] = [];
   const calls: Array<{ title: string; groupOpenId?: string }> = [];
   const ctx: WatchExecutionContext = {
     commandId: 501,
     settings: WATCH_SETTINGS,
     groupOpenId: 'group-watch',
-    updateCommand: (patch) => patches.push(patch),
+    answer: (outcome) => patches.push(outcome),
     deps: {
       botFallback: async (input) => {
         calls.push(input);
@@ -839,7 +839,7 @@ test('plan 层 queued：命令 done、回复追加「已排队」，allowBotFall
     ...plan.reply,
     `当前机器人会话正忙，《${QUERY}》已排队，等空档自动查并回复。`,
   ]);
-  assert.deepEqual(patches, [{ state: 'done', error: null }]);
+  assert.deepEqual(patches, [{ kind: 'terminal', reason: 'handled', error: null }]);
   assert.deepEqual(calls, [{ title: QUERY, groupOpenId: 'group-watch' }]);
 
   // G1 闸门保持：不允许兜底的计划（选 N / 继续追）连队列都不能碰。
@@ -850,7 +850,7 @@ test('plan 层 queued：命令 done、回复追加「已排队」，allowBotFall
       commandId: 502,
       settings: WATCH_SETTINGS,
       groupOpenId: 'group-watch',
-      updateCommand: () => undefined,
+      answer: () => undefined,
       deps: {
         botFallback: async (input) => {
           blockedCalls.push(input);
@@ -1049,7 +1049,7 @@ test('近失配文案：规则只在 bot-fallback 里，排队侧与频道侧打
     deps: { bind: async () => bindResult({ status: 'no_match' }) },
   });
   assert.equal(plan.kind, 'no_match');
-  const patches: WatchCommandPatch[] = [];
+  const patches: CommandOutcome[] = [];
   const outcome = await executeWatchPlan(
     {
       commandId: 1,
@@ -1059,7 +1059,7 @@ test('近失配文案：规则只在 bot-fallback 里，排队侧与频道侧打
         schedulerIntervalSeconds: 3600,
         timezone: 'Asia/Shanghai',
       },
-      updateCommand: (patch) => patches.push(patch),
+      answer: (outcome) => patches.push(outcome),
       deps: {
         botFallback: async () => ({ kind: 'ambiguous', titles: ['黑手党时代'] }),
       },
