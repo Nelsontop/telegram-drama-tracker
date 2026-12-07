@@ -1,10 +1,8 @@
-import { useEffect, useState, type ReactNode } from 'react';
-import { api } from '../api.ts';
+import { Suspense, lazy, useEffect, useState, type ReactNode } from 'react';
 import { Link, useRouter } from '../router.tsx';
 import { useSession } from '../session.ts';
-import type { DramaDTO, TaskDTO } from '../types.ts';
 import { Icon, type IconName } from './Icons.tsx';
-import { Group, PageHeader, Row, RowIcon, Sheet, Spinner, TextInput } from './Ui.tsx';
+import { Group, PageHeader, Row, RowIcon, Sheet, Spinner } from './Ui.tsx';
 
 interface NavItem {
   to: string;
@@ -43,8 +41,9 @@ const MOBILE_NAV: readonly NavItem[] = [
   { to: '/more', label: '更多', icon: 'more' },
 ];
 
-const SEARCH_LIMIT = 6;
-const RECENT_TASK_LIMIT = 60;
+const GlobalSearch = lazy(() =>
+  import('./GlobalSearch.tsx').then((module) => ({ default: module.GlobalSearch })),
+);
 
 function isActive(path: string, to: string): boolean {
   if (to === '/library') return path === '/library' || path.startsWith('/dramas/');
@@ -91,106 +90,6 @@ export function MorePage() {
         </Group>
       ))}
     </>
-  );
-}
-
-function taskTitle(task: TaskDTO): string | null {
-  return task.dramaTitle ?? task.drama?.title ?? null;
-}
-
-function SearchResults({ close }: { close: () => void }) {
-  const { navigate } = useRouter();
-  const [query, setQuery] = useState('');
-  const [dramas, setDramas] = useState<DramaDTO[]>([]);
-  const [tasks, setTasks] = useState<TaskDTO[]>([]);
-  const [pending, setPending] = useState(false);
-  const [dramaFailed, setDramaFailed] = useState(false);
-  const [tasksFailed, setTasksFailed] = useState(false);
-  const keyword = query.trim();
-
-  useEffect(() => {
-    let current = true;
-    void api.listTasks({ limit: RECENT_TASK_LIMIT }).then(
-      (items) => { if (current) setTasks(items); },
-      () => { if (current) setTasksFailed(true); },
-    );
-    return () => { current = false; };
-  }, []);
-
-  useEffect(() => {
-    if (!keyword) return;
-    let current = true;
-    setPending(true);
-    setDramaFailed(false);
-    const timeout = window.setTimeout(() => {
-      void api.listDramas({ q: keyword }).then(
-        (items) => { if (current) setDramas(items.slice(0, SEARCH_LIMIT)); },
-        () => { if (current) { setDramas([]); setDramaFailed(true); } },
-      ).finally(() => { if (current) setPending(false); });
-    }, 250);
-    return () => {
-      current = false;
-      window.clearTimeout(timeout);
-    };
-  }, [keyword]);
-
-  const openResult = (to: string) => {
-    close();
-    navigate(to);
-  };
-  const taskMatches = keyword ? tasks.filter((task) => {
-    const groupTitle = taskTitle(task);
-    return groupTitle && (
-      groupTitle.toLocaleLowerCase().includes(keyword.toLocaleLowerCase()) ||
-      String(task.id) === keyword.replace(/^#/, '')
-    );
-  }).slice(0, SEARCH_LIMIT) : [];
-
-  return (
-    <div className="shell-search-results">
-      <TextInput
-        type="search"
-        value={query}
-        onChange={(event) => setQuery(event.target.value)}
-        aria-label="剧名、别名或近期任务编号"
-        placeholder="剧名、别名或近期任务编号"
-        autoFocus
-      />
-      {keyword ? (
-        <>
-          {pending ? <Spinner size="sm" /> : null}
-          {dramaFailed || tasksFailed ? <p className="muted" role="status">部分搜索结果暂不可用。</p> : null}
-          {!pending && dramas.length ? (
-            <Group header="剧集">
-              {dramas.map((drama) => (
-                <Row
-                  key={drama.id}
-                  title={drama.title}
-                  leading={<RowIcon name="film" />}
-                  onClick={() => openResult(`/dramas/${drama.id}`)}
-                />
-              ))}
-            </Group>
-          ) : null}
-          {taskMatches.length ? (
-            <Group header="近期下载任务">
-              {taskMatches.map((task) => (
-                <Row
-                  key={task.id}
-                  title={taskTitle(task)}
-                  subtitle={`任务 #${task.id}`}
-                  leading={<RowIcon name="tasks" />}
-                  onClick={() => openResult(`/tasks?q=${encodeURIComponent(taskTitle(task) ?? '')}`)}
-                />
-              ))}
-            </Group>
-          ) : null}
-          {!pending && !dramas.length && !taskMatches.length && !dramaFailed && !tasksFailed ? (
-            <p className="muted" role="status">没有匹配结果。</p>
-          ) : null}
-        </>
-      ) : null}
-    </div>
   );
 }
 
@@ -278,7 +177,11 @@ export function AppShell({ children }: { children: ReactNode }) {
         {MOBILE_NAV.map((item) => <NavLink key={item.to} item={item} path={path} compact />)}
       </nav>
       <Sheet open={searchOpen} title="全局搜索" onClose={() => setSearchOpen(false)}>
-        {searchOpen ? <SearchResults close={() => setSearchOpen(false)} /> : null}
+        {searchOpen ? (
+          <Suspense fallback={<div className="state" role="status"><Spinner size="sm" /></div>}>
+            <GlobalSearch close={() => setSearchOpen(false)} />
+          </Suspense>
+        ) : null}
       </Sheet>
     </div>
   );

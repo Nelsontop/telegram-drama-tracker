@@ -163,6 +163,23 @@ function useLiveEngine(plan: LivePlan, active: boolean): LiveEngine {
     return () => dispatchRef.current('stop');
   }, [active]);
 
+  /**
+   * 页面不可见时停掉事件流和所有计时器，回到前台再按计划重开并补一次读。
+   *
+   * 不加这一段，被切走的标签页会一直保持 SSE 连接；断流后的 3s 轮询也会
+   * 继续打接口。`stop` 会清掉计时器并关掉连接，`start` 会重新打开并按
+   * `loadOnMount` 补读一次，所以回前台看到的是当前数据，不是离开时的快照。
+   */
+  useEffect(() => {
+    if (!active) return;
+    const sync = () => {
+      dispatchRef.current(document.visibilityState === 'hidden' ? 'stop' : 'start');
+    };
+    document.addEventListener('visibilitychange', sync);
+    if (document.visibilityState === 'hidden') dispatchRef.current('stop');
+    return () => document.removeEventListener('visibilitychange', sync);
+  }, [active]);
+
   // 策略变化（例如「自动刷新」开关）只重排轮询，不触发重读。
   useEffect(() => {
     if (!active) return;
@@ -405,7 +422,9 @@ export function useNow(active: boolean, intervalMs = 1000): number {
   useEffect(() => {
     setNow(Date.now());
     if (!active) return;
-    const timer = window.setInterval(() => setNow(Date.now()), intervalMs);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) setNow(Date.now());
+    }, intervalMs);
     return () => window.clearInterval(timer);
   }, [active, intervalMs]);
   return now;

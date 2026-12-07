@@ -1,44 +1,91 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
-import { api, isUnauthorized, setUnauthorizedHandler, toApiError } from './api.ts';
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type ComponentType,
+} from 'react';
+import {
+  getMe,
+  getSetupStatus,
+  isUnauthorized,
+  logout,
+  setUnauthorizedHandler,
+  toApiError,
+} from './api.ts';
 import { AppShell, MorePage } from './components/AppShell.tsx';
 import { Button, EmptyState, PageHeader, Spinner } from './components/Ui.tsx';
 import { Icon } from './components/Icons.tsx';
 import { RouterProvider, useRouter } from './router.tsx';
 import { SessionContext, type SessionValue } from './session.ts';
 import type { AdminDTO, SetupStatus } from './types.ts';
-import { LoginPage } from './pages/Login.tsx';
-import { SetupPage } from './pages/Setup.tsx';
 
-// Authenticated pages are route-level chunks: the shell, login and setup stay
-// in the main bundle so first paint never waits for a page module.
-const HomePage = lazy(() => import('./pages/Home.tsx').then((module) => ({ default: module.HomePage })));
-const LibraryPage = lazy(() =>
-  import('./pages/Library.tsx').then((module) => ({ default: module.LibraryPage })),
+type PageModule<T> = { default: T };
+
+// Every page is loaded through one named loader so the router and the prefetch
+// table cannot drift; `React.lazy` and `prefetchRoute` share the same import.
+const loadHome = () => import('./pages/Home.tsx');
+const loadLibrary = () => import('./pages/Library.tsx');
+const loadDramaDetail = () => import('./pages/DramaDetail.tsx');
+const loadTasks = () => import('./pages/Tasks.tsx');
+const loadSources = () => import('./pages/Sources.tsx');
+const loadInventory = () => import('./pages/Inventory.tsx');
+const loadBackup = () => import('./pages/Backup.tsx');
+const loadSettings = () => import('./pages/Settings.tsx');
+const loadDevTasks = () => import('./pages/DevTasks.tsx');
+const loadWatchdog = () => import('./pages/Watchdog.tsx');
+
+function page<M, T extends ComponentType<any>>(loader: () => Promise<M>, pick: (module: M) => T) {
+  return lazy(() => loader().then((module): PageModule<T> => ({ default: pick(module) })));
+}
+
+// Every page is a route-level chunk: the entry keeps the shell, the router and
+// the boot reads, so first paint never waits for page code.
+const HomePage = page(loadHome, (module) => module.HomePage);
+const LibraryPage = page(loadLibrary, (module) => module.LibraryPage);
+const DramaDetailPage = page(loadDramaDetail, (module) => module.DramaDetailPage);
+const TasksPage = page(loadTasks, (module) => module.TasksPage);
+const SourcesPage = page(loadSources, (module) => module.SourcesPage);
+const InventoryPage = page(loadInventory, (module) => module.InventoryPage);
+const BackupPage = page(loadBackup, (module) => module.BackupPage);
+const SettingsPage = page(loadSettings, (module) => module.SettingsPage);
+const DevTasksPage = page(loadDevTasks, (module) => module.DevTasksPage);
+const WatchdogPage = page(loadWatchdog, (module) => module.WatchdogPage);
+
+// Login and setup only exist for a visitor who is not signed in yet; nobody
+// authenticated needs their bytes.
+const LoginPage = lazy(() =>
+  import('./pages/Login.tsx').then((module) => ({ default: module.LoginPage })),
 );
-const DramaDetailPage = lazy(() =>
-  import('./pages/DramaDetail.tsx').then((module) => ({ default: module.DramaDetailPage })),
+const SetupPage = lazy(() =>
+  import('./pages/Setup.tsx').then((module) => ({ default: module.SetupPage })),
 );
-const TasksPage = lazy(() =>
-  import('./pages/Tasks.tsx').then((module) => ({ default: module.TasksPage })),
-);
-const SourcesPage = lazy(() =>
-  import('./pages/Sources.tsx').then((module) => ({ default: module.SourcesPage })),
-);
-const InventoryPage = lazy(() =>
-  import('./pages/Inventory.tsx').then((module) => ({ default: module.InventoryPage })),
-);
-const BackupPage = lazy(() =>
-  import('./pages/Backup.tsx').then((module) => ({ default: module.BackupPage })),
-);
-const SettingsPage = lazy(() =>
-  import('./pages/Settings.tsx').then((module) => ({ default: module.SettingsPage })),
-);
-const DevTasksPage = lazy(() =>
-  import('./pages/DevTasks.tsx').then((module) => ({ default: module.DevTasksPage })),
-);
-const WatchdogPage = lazy(() =>
-  import('./pages/Watchdog.tsx').then((module) => ({ default: module.WatchdogPage })),
-);
+
+const ROUTE_LOADERS: Record<string, () => Promise<unknown>> = {
+  '/': loadHome,
+  '/library': loadLibrary,
+  '/tasks': loadTasks,
+  '/dev-tasks': loadDevTasks,
+  '/watchdog': loadWatchdog,
+  '/sources': loadSources,
+  '/inventory': loadInventory,
+  '/backup': loadBackup,
+  '/settings': loadSettings,
+};
+
+/**
+ * Start the current route's chunk download while `/api/auth/me` is in flight.
+ *
+ * Without this the first screen pays three serial round trips: entry script →
+ * boot reads → route chunk → route data. The chunk fetch overlaps the session
+ * probe, and `React.lazy` later finds the module already in the module map.
+ */
+function prefetchRoute(path: string): void {
+  const loader = path.startsWith('/dramas/') ? loadDramaDetail : ROUTE_LOADERS[path];
+  void loader?.().catch(() => undefined);
+}
 
 type BootState =
   | { phase: 'loading' }
@@ -153,9 +200,19 @@ export function App() {
 
   const bootstrap = useCallback(async () => {
     setBoot({ phase: 'loading' });
+    // Both reads are independent: the status decides setup-vs-app, the session
+    // probe decides login-vs-app. Firing them together removes one round trip
+    // from every cold load; the losing branch is simply ignored.
+    const statusRead = getSetupStatus();
+    // Settled, not awaited: the session probe must never surface as an
+    // unhandled rejection while the status read is still in flight.
+    const meRead = getMe().then(
+      (admin) => ({ ok: true as const, admin }),
+      (reason: unknown) => ({ ok: false as const, reason }),
+    );
     let status: SetupStatus;
     try {
-      status = await api.getSetupStatus();
+      status = await statusRead;
     } catch (reason) {
       setBoot({ phase: 'error', message: toApiError(reason).message });
       return;
@@ -164,16 +221,19 @@ export function App() {
       setBoot({ phase: 'setup', status });
       return;
     }
-    try {
-      const admin = await api.getMe();
-      setBoot({ phase: 'ready', admin, status });
-    } catch (reason) {
-      if (isUnauthorized(reason)) {
-        setBoot({ phase: 'login', status });
-        return;
-      }
-      setBoot({ phase: 'error', message: toApiError(reason).message });
+    // An initialized install almost always has a session: start the current
+    // route's chunk while /api/auth/me is still on the wire.
+    prefetchRoute(window.location.pathname);
+    const me = await meRead;
+    if (me.ok) {
+      setBoot({ phase: 'ready', admin: me.admin, status });
+      return;
     }
+    if (isUnauthorized(me.reason)) {
+      setBoot({ phase: 'login', status });
+      return;
+    }
+    setBoot({ phase: 'error', message: toApiError(me.reason).message });
   }, []);
 
   useEffect(() => {
@@ -192,7 +252,7 @@ export function App() {
 
   const handleLogout = useCallback(async () => {
     try {
-      await api.logout();
+      await logout();
     } catch {
       /* The cookie may already be gone; still return to the login screen. */
     }
@@ -237,15 +297,19 @@ export function App() {
   if (boot.phase === 'error') return <BootError message={boot.message} onRetry={() => void bootstrap()} />;
   if (boot.phase === 'setup') {
     return (
-      <SetupPage status={boot.status} onDone={handleSetupDone} onRefreshStatus={() => void bootstrap()} />
+      <Suspense fallback={<BootScreen />}>
+        <SetupPage status={boot.status} onDone={handleSetupDone} onRefreshStatus={() => void bootstrap()} />
+      </Suspense>
     );
   }
   if (boot.phase === 'login' || !session) {
     return (
-      <LoginPage
-        adminUsername={boot.phase === 'login' ? (boot.prefilled ?? boot.status.adminUsername) : null}
-        onAuthenticated={handleAuthenticated}
-      />
+      <Suspense fallback={<BootScreen />}>
+        <LoginPage
+          adminUsername={boot.phase === 'login' ? (boot.prefilled ?? boot.status.adminUsername) : null}
+          onAuthenticated={handleAuthenticated}
+        />
+      </Suspense>
     );
   }
 

@@ -180,10 +180,37 @@ const fetchAdapter: HttpAdapter = async (input) => {
 };
 
 /**
+ * Reads that are already on the wire, keyed by `METHOD path`.
+ *
+ * Two components that mount in the same tick — or one component that React
+ * StrictMode mounts twice — ask for the same read once and share the answer.
+ * Only overlapping requests merge: the entry is dropped as soon as the request
+ * settles, so a later reload still reaches the server.
+ */
+const inflightReads = new Map<string, Promise<unknown>>();
+
+/**
  * The web client's half of the HTTP contract: run the shared semantics, then map
  * their result onto this tree's failure type (`ApiError`) and the 401 hook.
+ *
+ * `GET` goes through the in-flight table above; mutations never do, because two
+ * POSTs are two writes and merging them would change what the server sees.
  */
 export async function request<T>(method: HttpMethod, path: string, body?: unknown): Promise<T> {
+  if (method !== 'GET') return performRequest<T>(method, path, body);
+  const key = `GET ${path}`;
+  const shared = inflightReads.get(key);
+  if (shared) return shared as Promise<T>;
+  const pending = performRequest<T>(method, path);
+  inflightReads.set(key, pending);
+  try {
+    return await pending;
+  } finally {
+    inflightReads.delete(key);
+  }
+}
+
+async function performRequest<T>(method: HttpMethod, path: string, body?: unknown): Promise<T> {
   let result: HttpCallResult;
   try {
     result = await callHttp(fetchAdapter, { method, path, body });
@@ -210,7 +237,7 @@ export async function request<T>(method: HttpMethod, path: string, body?: unknow
 /* §2 setup / auth / settings / diagnostics                            */
 /* ------------------------------------------------------------------ */
 
-async function getSetupStatus(): Promise<SetupStatus> {
+export async function getSetupStatus(): Promise<SetupStatus> {
   return readObject(await request<unknown>('GET', '/api/setup/status'), 'setupStatus');
 }
 
@@ -223,11 +250,11 @@ async function login(username: string, password: string): Promise<AdminDTO> {
   return readObject(data, 'admin');
 }
 
-async function logout(): Promise<void> {
+export async function logout(): Promise<void> {
   await request<unknown>('POST', '/api/auth/logout');
 }
 
-async function getMe(): Promise<AdminDTO> {
+export async function getMe(): Promise<AdminDTO> {
   return readObject(await request<unknown>('GET', '/api/auth/me'), 'me');
 }
 

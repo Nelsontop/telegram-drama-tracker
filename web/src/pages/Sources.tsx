@@ -89,6 +89,7 @@ export function SourcesPage() {
       return;
     }
     const timer = window.setInterval(() => {
+      if (document.hidden) return;
       void loadStatus();
     }, 3000);
     return () => window.clearInterval(timer);
@@ -112,6 +113,7 @@ export function SourcesPage() {
     };
     void loadQr();
     const timer = window.setInterval(() => {
+      if (document.hidden) return;
       void loadQr();
     }, 3000);
     return () => {
@@ -122,7 +124,9 @@ export function SourcesPage() {
 
   useEffect(() => {
     if (!qr) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) setNow(Date.now());
+    }, 1000);
     return () => window.clearInterval(timer);
   }, [qr]);
 
