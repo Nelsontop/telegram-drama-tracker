@@ -78,6 +78,14 @@ const CONFIRM_REVIEW_STATES = ['confirmed'] as const;
 /** task-36 frontend contract: only these review-state filters are accepted. */
 const CANDIDATE_FILTER_STATES = ['needs_review', 'confirmed', 'rejected'] as const;
 
+/**
+ * `GET /api/dramas/:id?include=` — what the detail payload must carry beyond the
+ * default. `candidates` and its alias `all` opt back into the full candidate
+ * list; the vocabulary is closed on purpose (an unknown value is a client error,
+ * like every other enumerated query parameter in this router).
+ */
+const DRAMA_DETAIL_INCLUDE = ['candidates', 'all'] as const;
+
 /** task-35: tv/variety/movie classification vocabulary (unknown = not classified yet). */
 const DRAMA_MEDIA_TYPES = ['unknown', 'tv', 'variety', 'movie'] as const;
 type DramaMediaType = (typeof DRAMA_MEDIA_TYPES)[number];
@@ -127,6 +135,12 @@ type DramaScanPayload = {
  * `GET /api/dramas/:id` — one copy of the drama (no nested `drama` duplicate:
  * the flat object *is* the drama), the flat metadata audit and the aggregates.
  * Composed from the owners' declarations instead of restating any of them.
+ *
+ * `candidates` is present but **empty by default**: the list is the whole
+ * subscription history (14 258 rows / 11.8 MB for the largest drama in the
+ * reference database) and no page reads it from here. `?include=candidates`
+ * (alias `?include=all`) opts back into the full list; see
+ * `catalog.getDramaDetail()`.
  */
 type DramaDetailPayload = WireDrama &
   MetadataAuditRecord & {
@@ -386,7 +400,15 @@ export function register(app: FastifyInstance): void {
 
   app.get('/api/dramas/:id', async (request): Promise<DramaDetailPayload> => {
     const dramaId = pathId(request.params);
-    const detail = getDramaDetail(dramaId);
+    // Absent/unknown handling follows the rest of this router: an enumerated
+    // query value outside the vocabulary is a 400, an absent one is the default.
+    const include = oneOf(
+      { include: readQuery(request).include },
+      'include',
+      DRAMA_DETAIL_INCLUDE,
+      '包含内容',
+    );
+    const detail = getDramaDetail(dramaId, { includeCandidates: include !== undefined });
     const metadata = metadataAuditRecord(dramaId);
     // task-36: movie details are single-resource — no seasons/episodes are exposed.
     const isMovie = metadata.mediaType === 'movie';

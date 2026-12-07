@@ -24,7 +24,7 @@
  */
 
 import assert from 'node:assert/strict';
-import { DatabaseSync } from 'node:sqlite';
+import { StatementSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { getDb } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
@@ -173,24 +173,45 @@ async function createScene(): Promise<Scene> {
 }
 
 /**
- * Count the `SELECT … FROM media_files` statements executed by `body`.
+ * Count the `SELECT … FROM media_files` statements **executed** by `body`.
  *
- * `db/index.ts` prepares a statement per call (no statement cache), so patching
- * `DatabaseSync.prototype.prepare` counts *executions*. Only reads are counted:
- * the fixtures' `INSERT INTO media_files` does not match `FROM media_files`.
+ * `db/index.ts` caches prepared statements, so `DatabaseSync.prototype.prepare`
+ * calls are no longer executions: the first batch prepares twice and every later
+ * batch reuses those statements, which would count as `2, 0, 0` for three
+ * batches. Patching `StatementSync.prototype.all` / `.get` counts executions,
+ * which is what this slice is about (one snapshot read per batch, independent of
+ * the unit count).
+ *
+ * `iterate()` is deliberately not patched: no code path in `server/src` uses it
+ * (`grep -rn "\.iterate(" server/src` is empty), so a future caller reading
+ * `media_files` through it would report 0 here and fail loudly instead of
+ * silently inflating the count.
+ *
+ * Only reads are counted: the fixtures' `INSERT INTO media_files` does not match
+ * `FROM media_files`.
  */
 function countMediaReads(body: () => void): number {
-  const proto = DatabaseSync.prototype as unknown as Record<string, unknown>;
-  const original = proto.prepare as (sql: string) => unknown;
+  const proto = StatementSync.prototype as unknown as Record<string, unknown>;
+  const originalAll = proto.all as (this: { sourceSQL: string }, ...args: unknown[]) => unknown[];
+  const originalGet = proto.get as (this: { sourceSQL: string }, ...args: unknown[]) => unknown;
   let reads = 0;
-  proto.prepare = function (this: unknown, sql: string) {
-    if (typeof sql === 'string' && /\bFROM media_files\b/.test(sql)) reads += 1;
-    return original.call(this, sql);
-  };
+  const isMediaRead = (self: { sourceSQL: string }): boolean =>
+    typeof self.sourceSQL === 'string' && /\bFROM media_files\b/.test(self.sourceSQL);
+  function all(this: { sourceSQL: string }, ...args: unknown[]): unknown[] {
+    if (isMediaRead(this)) reads += 1;
+    return originalAll.call(this, ...args);
+  }
+  function get(this: { sourceSQL: string }, ...args: unknown[]): unknown {
+    if (isMediaRead(this)) reads += 1;
+    return originalGet.call(this, ...args);
+  }
+  proto.all = all;
+  proto.get = get;
   try {
     body();
   } finally {
-    proto.prepare = original;
+    proto.all = originalAll;
+    proto.get = originalGet;
   }
   return reads;
 }
@@ -252,6 +273,32 @@ test('129: 一批 requestUnits 只读一次归档快照——查询数与 unit �
 });
 
 /* ------------------------------------------------- 2. same answers, per unit */
+
+test('129: countMediaReads 计的是执行次数——1 次 vs N 次可区分', async () => {
+  // Guard for the counter itself: if the patch ever stopped seeing the engine's
+  // execution path (e.g. the driver moved to `iterate()`), every count would be
+  // 0 and the [2, 2, 2] assertion above would only catch it indirectly here.
+  const scene = await createScene();
+  try {
+    const one = countMediaReads(() => {
+      getDb().prepare('SELECT id FROM media_files').all();
+    });
+    assert.equal(one, 1, '一次执行计一次');
+
+    const three = countMediaReads(() => {
+      for (let i = 0; i < 3; i += 1) getDb().prepare('SELECT id FROM media_files').all();
+    });
+    assert.equal(three, 3, '同一 SQL 文本执行三次计三次');
+
+    const mixed = countMediaReads(() => {
+      getDb().prepare('SELECT id FROM media_files WHERE id = ?').get(1);
+      getDb().prepare('SELECT id FROM media_files WHERE id = ?').get(1);
+    });
+    assert.equal(mixed, 2, '`get` 路径同样计数（不与 `all` 重复计）');
+  } finally {
+    await scene.close();
+  }
+});
 
 test('129: already_archived 判定等价——快照答题与单条读法逐条同答', async () => {
   const scene = await createScene();

@@ -494,6 +494,22 @@ test('128: recordAutoSwitchChange 四态 —— 各改各的列，switch 按 sou
     assert.equal(probed.updated_at, beforeObserve.updated_at, 'probe 也不写 updated_at');
 
     // switch: wins the optimistic lock (the row is still on `fromSourceId`).
+    // `updated_at` must be proven to be *written by this statement*, and the old
+    // "two calls land in different milliseconds" proof is not sound: `nowIso()`
+    // only has millisecond resolution, so a fast write path (statement cache,
+    // `synchronous = NORMAL`) puts observe/probe/switch in the same millisecond
+    // and the timestamps compare equal by clock granularity alone. Seed the
+    // column with a sentinel that `nowIso()` can never produce and assert the
+    // switch moved it off that value — true only if the UPDATE assigns
+    // `updated_at`, independent of clock precision and write speed. The columns
+    // that only the switch branch rewrites (`source_id`, `auto_switch_*`) are
+    // asserted right below.
+    const SENTINEL = '2000-01-01T00:00:00.000Z';
+    assert.equal(
+      run('UPDATE subscriptions SET updated_at = ? WHERE id = ?', SENTINEL, subscriptionId).changes,
+      1,
+    );
+    assert.equal(rowOf(subscriptionId).updated_at, SENTINEL);
     assert.equal(
       recordAutoSwitchChange(subscriptionId, {
         action: 'switch',
@@ -511,7 +527,11 @@ test('128: recordAutoSwitchChange 四态 —— 各改各的列，switch 按 sou
     assert.equal(switched.auto_switch_probe_outcome, 'switched');
     assert.equal(switched.auto_switch_seen_max, 11, '换源后的基线是新来源的观察值');
     assert.equal(switched.auto_switch_count, 5, 'count +1');
-    assert.notEqual(switched.updated_at, beforeObserve.updated_at, 'switch 写 updated_at');
+    assert.notEqual(switched.updated_at, SENTINEL, 'switch 写 updated_at');
+    assert.ok(
+      switched.updated_at > SENTINEL,
+      `switch 的 updated_at 必须是本次写入（实际 ${switched.updated_at}）`,
+    );
 
     // A concurrent manual switch already moved the row: the loser gets `false`
     // and must not overwrite the winner.

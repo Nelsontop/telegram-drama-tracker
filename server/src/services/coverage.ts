@@ -40,11 +40,13 @@ import { nowIso } from '../lib/util.ts';
 import {
   maxUsableEpisode,
   usableCandidates,
-  usableEpisodeRefs,
 } from './candidates.ts';
 import {
   completeEpisodes,
+  completeEpisodesFrom,
   dateEpisodeKey,
+  expectedSegmentsFrom,
+  segmentMapsWithExpected,
   segmentMaps,
   unitComplete,
   unitKey,
@@ -186,6 +188,13 @@ export interface CoverageInput {
    * omitted/empty means nothing is downloadable.
    */
   downloadableEpisodes?: readonly CoverageEpisodeRef[];
+  /**
+   * Expected segments per unit, when the caller already read the usable
+   * candidates (`units.expectedSegmentsFrom`). Supplying it skips the projection's
+   * own candidate scan; the merged answer is identical because it is the same
+   * rows fed to the same fold.
+   */
+  expectedSegments?: ReadonlyMap<string, ReadonlySet<number>>;
   /** Inputs for the aired-boundary rules (see `computeAiredBoundary`). */
   airedEpisodes?: number | null;
   status?: string | null;
@@ -270,6 +279,18 @@ export function computeAiredBoundary(input: AiredBoundaryInput): AiredBoundaryIn
  * the result is always `<= 9999`.
  */
 export function queryObservedMaxEpisode(dramaId: number): number {
+  // The candidate half of the same rule is owned by `candidates.maxUsableEpisode`.
+  const fromCandidates = toEpisodeCount(maxUsableEpisode(dramaId)) ?? 0;
+  return Math.max(observedMaxFromStores(dramaId), fromCandidates);
+}
+
+/**
+ * The `episodes` + `media_files` half of {@link queryObservedMaxEpisode}, without
+ * the candidate aggregate. `coverageFacts()` reads the candidates itself and needs
+ * only this part, so the two halves are named separately instead of scanning the
+ * same table twice.
+ */
+function observedMaxFromStores(dramaId: number): number {
   const row = get<{ max_ep: number | null }>(
     `SELECT MAX(ep) AS max_ep FROM (
        SELECT episode_number AS ep FROM episodes
@@ -284,9 +305,7 @@ export function queryObservedMaxEpisode(dramaId: number): number {
     dramaId,
     MAX_EPISODE_COUNT,
   );
-  const observed = toEpisodeCount(row?.max_ep) ?? 0;
-  // The candidate half of the same rule is owned by `candidates.maxUsableEpisode`.
-  return Math.max(observed, toEpisodeCount(maxUsableEpisode(dramaId)) ?? 0);
+  return toEpisodeCount(row?.max_ep) ?? 0;
 }
 
 export interface CrossSourceEpisodeEvidence {
@@ -297,25 +316,34 @@ export interface CrossSourceEpisodeEvidence {
 }
 
 /**
+ * The drama's primary subscription source (`NULL` when it has none). The oldest
+ * primary row wins, which is the row `primarySubscriptionOf()` reports too.
+ */
+function primarySourceIdOf(dramaId: number): number | null {
+  const row = get<{ source_id: number }>(
+    `SELECT source_id FROM subscriptions
+      WHERE drama_id = ? AND kind = 'primary'
+      ORDER BY id ASC LIMIT 1`,
+    dramaId,
+  );
+  return row ? Number(row.source_id) : null;
+}
+
+/**
  * Cross-source evidence in one pass: both maxima are computed from the same
  * usable-candidate set (`candidates.usableCandidates`), split by the drama's
  * primary subscription source. Without a primary subscription both values are 0
  * (no source to compare against).
  */
 export function queryCrossSourceEpisodeEvidence(dramaId: number): CrossSourceEpisodeEvidence {
-  const primary = get<{ source_id: number }>(
-    `SELECT source_id FROM subscriptions
-      WHERE drama_id = ? AND kind = 'primary'
-      ORDER BY id ASC LIMIT 1`,
-    dramaId,
-  );
-  if (!primary) return { ownSourceMaxEpisode: 0, crossSourceMaxEpisode: 0 };
+  const primarySourceId = primarySourceIdOf(dramaId);
+  if (primarySourceId === null) return { ownSourceMaxEpisode: 0, crossSourceMaxEpisode: 0 };
   let ownSourceMaxEpisode = 0;
   let crossSourceMaxEpisode = 0;
   for (const row of usableCandidates(dramaId, { episodesOnly: true })) {
     const episode = Number(row.episode_number);
     if (!Number.isFinite(episode)) continue;
-    if (row.source_id === primary.source_id) {
+    if (row.source_id === primarySourceId) {
       ownSourceMaxEpisode = Math.max(ownSourceMaxEpisode, Math.trunc(episode));
     } else {
       crossSourceMaxEpisode = Math.max(crossSourceMaxEpisode, Math.trunc(episode));
@@ -557,24 +585,69 @@ export function deriveAiredBoundary(
     airedEpisodes?: number | null;
   } = {},
 ): AiredSyncResult {
-  return deriveBoundary(dramaId, getDramaState(dramaId), resolveDramaMediaType(dramaId), input);
+  return boundaryFromFacts(queryBoundaryFacts(dramaId), input);
 }
 
 /**
- * `deriveAiredBoundary` with the drama row / media type already read, so
- * `coverageFor` does not re-query them (S6).
+ * The boundary inputs of one drama, read exactly once. `coverageFacts()` builds
+ * the same structure from the candidate read it already needs, so neither caller
+ * pays for the other's queries.
  */
-function deriveBoundary(
-  dramaId: number,
-  drama: DramaStateRow | undefined,
-  mediaType: DramaMediaType,
+interface BoundaryFacts {
+  drama: DramaStateRow | undefined;
+  mediaType: DramaMediaType;
+  /** Global max episode number (candidates + episodes + media, clamped). */
+  observedMaxEpisode: number;
+  ownSourceMaxEpisode: number;
+  crossSourceMaxEpisode: number;
+  /** Date-named variety: synthetic keys are not a denominator. */
+  varietyDate: boolean;
+  /** A movie already has a usable archived file (task-37 anchor). */
+  movieArchived: boolean;
+}
+
+/** {@link BoundaryFacts} for a caller that has read nothing yet. */
+function queryBoundaryFacts(dramaId: number): BoundaryFacts {
+  const mediaType = resolveDramaMediaType(dramaId);
+  const observedMaxEpisode = queryObservedMaxEpisode(dramaId);
+  // Only the episodic path needs the cross-source evidence; the movie and
+  // date-variety rules report 0 for it (as they always have).
+  if (mediaType === 'movie') {
+    return {
+      drama: getDramaState(dramaId),
+      mediaType,
+      observedMaxEpisode,
+      ownSourceMaxEpisode: 0,
+      crossSourceMaxEpisode: 0,
+      varietyDate: false,
+      movieArchived: firstArchivedMediaFileId(dramaId) !== null,
+    };
+  }
+  const varietyDate = mediaType === 'variety' && resolveDramaVarietyFormat(dramaId) === 'date';
+  const evidence = varietyDate
+    ? { ownSourceMaxEpisode: 0, crossSourceMaxEpisode: 0 }
+    : queryCrossSourceEpisodeEvidence(dramaId);
+  return {
+    drama: getDramaState(dramaId),
+    mediaType,
+    observedMaxEpisode,
+    ownSourceMaxEpisode: evidence.ownSourceMaxEpisode,
+    crossSourceMaxEpisode: evidence.crossSourceMaxEpisode,
+    varietyDate,
+    movieArchived: false,
+  };
+}
+
+/** The aired-boundary rules over already-read facts (pure, no queries). */
+function boundaryFromFacts(
+  facts: BoundaryFacts,
   input: {
     status?: string | null;
     totalEpisodes?: number | null;
     airedEpisodes?: number | null;
   } = {},
 ): AiredSyncResult {
-  const observed = queryObservedMaxEpisode(dramaId);
+  const { drama, mediaType } = facts;
   const status = input.status !== undefined ? input.status : (drama?.status ?? null);
   const total =
     input.totalEpisodes !== undefined ? input.totalEpisodes : (drama?.total_episodes ?? null);
@@ -584,17 +657,16 @@ function deriveBoundary(
   if (mediaType === 'movie') {
     return {
       statusChanged: null,
-      observedMaxEpisode: observed,
+      observedMaxEpisode: facts.observedMaxEpisode,
       crossObservedMaxEpisode: 0,
       totalEpisodes: total,
-      boundary:
-        firstArchivedMediaFileId(dramaId) === null
-          ? { boundary: 0, source: 'observed' }
-          : { boundary: 1, source: 'auto_completed' },
+      boundary: facts.movieArchived
+        ? { boundary: 1, source: 'auto_completed' }
+        : { boundary: 0, source: 'observed' },
     };
   }
   // Date-named variety: synthetic date keys are not counts → no aired boundary.
-  if (mediaType === 'variety' && resolveDramaVarietyFormat(dramaId) === 'date') {
+  if (mediaType === 'variety' && facts.varietyDate) {
     return {
       statusChanged: null,
       observedMaxEpisode: 0,
@@ -603,19 +675,18 @@ function deriveBoundary(
       boundary: { boundary: 0, source: 'observed' },
     };
   }
-  const evidence = queryCrossSourceEpisodeEvidence(dramaId);
   return {
     statusChanged: null,
-    observedMaxEpisode: observed,
-    crossObservedMaxEpisode: evidence.crossSourceMaxEpisode,
+    observedMaxEpisode: facts.observedMaxEpisode,
+    crossObservedMaxEpisode: facts.crossSourceMaxEpisode,
     totalEpisodes: total,
     boundary: computeAiredBoundary({
       airedEpisodes: aired,
       status,
       totalEpisodes: total,
-      observedMaxEpisode: observed,
-      crossObservedMaxEpisode: evidence.crossSourceMaxEpisode,
-      ownSourceMaxEpisode: evidence.ownSourceMaxEpisode,
+      observedMaxEpisode: facts.observedMaxEpisode,
+      crossObservedMaxEpisode: facts.crossSourceMaxEpisode,
+      ownSourceMaxEpisode: facts.ownSourceMaxEpisode,
     }),
   };
 }
@@ -716,7 +787,18 @@ export function computeCoverage(input: CoverageInput): WireCoverage {
   const season = input.season ?? primarySeason(input.dramaId);
   const archived = input.archivedEpisodes
     ? new Set(input.archivedEpisodes.map((episode) => Math.trunc(episode)))
-    : completeEpisodes(input.dramaId, season);
+    : input.expectedSegments === undefined
+      ? completeEpisodes(input.dramaId, season)
+      : // Same projection, with its candidate half already read by the caller.
+        completeEpisodesFrom(
+          segmentMapsWithExpected(
+            { dramaId: input.dramaId, season },
+            new Map(
+              [...input.expectedSegments].map(([key, segments]) => [key, new Set(segments)]),
+            ),
+          ),
+          season,
+        );
   const startEpisode = Math.max(1, Math.trunc(input.startEpisode ?? 1));
   const mediaType = input.mediaType ?? resolveDramaMediaType(input.dramaId);
 
@@ -869,6 +951,90 @@ export function computeCoverage(input: CoverageInput): WireCoverage {
 }
 
 /**
+ * Everything one candidate read can tell about a drama's coverage inputs.
+ *
+ * `coverageFor()` used to derive these facts twice (its own drama/media-type
+ * read, `deriveBoundary`'s evidence scan, and `completeEpisodes`' expected-segment
+ * scan — three usable-candidate reads of the same rows on a large drama). A
+ * caller that needs the boundary *and* the DTO reads them once and passes them
+ * in; every value is the one the individual readers produced before.
+ */
+export interface CoverageFacts {
+  drama: DramaStateRow | undefined;
+  mediaType: DramaMediaType;
+  /** Distinct usable (season, episode) units — the downloadable set. */
+  downloadableEpisodes: CoverageEpisodeRef[];
+  /** Expected segments per unit (`units.expectedSegmentsFrom` of the same rows). */
+  expectedSegments: Map<string, Set<number>>;
+  observedMaxEpisode: number;
+  ownSourceMaxEpisode: number;
+  crossSourceMaxEpisode: number;
+  /** Derived boundary (the same rule `deriveAiredBoundary()` applies). */
+  boundary: AiredBoundaryInfo;
+}
+
+/**
+ * Reads one drama's coverage inputs with a single usable-candidate scan.
+ *
+ * The three projections of those rows — the downloadable unit set, the expected
+ * segments, and the own/cross-source maxima — used to be three separate reads
+ * (`usableEpisodeRefs`, `units.segmentMaps`, `queryCrossSourceEpisodeEvidence`).
+ */
+export function coverageFacts(dramaId: number): CoverageFacts {
+  const drama = getDramaState(dramaId);
+  const mediaType = resolveDramaMediaType(dramaId);
+  const rows = usableCandidates(dramaId, { episodesOnly: true });
+  const primarySourceId = primarySourceIdOf(dramaId);
+  const byUnit = new Map<string, CoverageEpisodeRef>();
+  let candidateMax = 0;
+  let ownSourceMaxEpisode = 0;
+  let crossSourceMaxEpisode = 0;
+  for (const row of rows) {
+    const season = row.season_number ?? 1;
+    const episode = Number(row.episode_number);
+    if (!Number.isFinite(episode)) continue;
+    const unit = Math.trunc(episode);
+    const key = unitKey(season, unit);
+    if (!byUnit.has(key)) byUnit.set(key, { season, episode: unit });
+    if (unit > candidateMax) candidateMax = unit;
+    if (primarySourceId === null) continue;
+    if (row.source_id === primarySourceId) {
+      ownSourceMaxEpisode = Math.max(ownSourceMaxEpisode, unit);
+    } else {
+      crossSourceMaxEpisode = Math.max(crossSourceMaxEpisode, unit);
+    }
+  }
+  // `usableEpisodeRefs` order: season, then episode.
+  const downloadableEpisodes = [...byUnit.values()].sort(
+    (left, right) => left.season - right.season || (left.episode - right.episode),
+  );
+  const facts: BoundaryFacts = {
+    drama,
+    mediaType,
+    // `queryObservedMaxEpisode`, with the candidate half already in hand.
+    observedMaxEpisode: Math.max(
+      observedMaxFromStores(dramaId),
+      toEpisodeCount(candidateMax) ?? 0,
+    ),
+    ownSourceMaxEpisode,
+    crossSourceMaxEpisode,
+    varietyDate: mediaType === 'variety' && resolveDramaVarietyFormat(dramaId) === 'date',
+    movieArchived: mediaType === 'movie' && firstArchivedMediaFileId(dramaId) !== null,
+  };
+  const derived = boundaryFromFacts(facts);
+  return {
+    drama,
+    mediaType,
+    downloadableEpisodes,
+    expectedSegments: expectedSegmentsFrom(rows),
+    observedMaxEpisode: derived.observedMaxEpisode,
+    ownSourceMaxEpisode,
+    crossSourceMaxEpisode: derived.crossObservedMaxEpisode,
+    boundary: derived.boundary,
+  };
+}
+
+/**
  * S6: the one entry point for "what is this drama's coverage right now?".
  *
  * Callers pass the drama id (plus an optional season) and nothing else. Before
@@ -880,29 +1046,35 @@ export function computeCoverage(input: CoverageInput): WireCoverage {
  * Read-only. A caller that must persist the automatic completion decision runs
  * `syncAiredCompletion()` first; the boundary derived here then reads the row it
  * just wrote and returns the same boundary/source.
+ *
+ * `facts` is optional: passing the result of `coverageFacts()` (as the drama
+ * detail does, because it needs the boundary too) skips the second candidate
+ * read. Omitted, the facts are read here exactly as before.
  */
-export function coverageFor(dramaId: number, season?: number | null): CoverageDTO {
-  const drama = getDramaState(dramaId);
-  const mediaType = resolveDramaMediaType(dramaId);
+export function coverageFor(
+  dramaId: number,
+  season?: number | null,
+  facts?: CoverageFacts,
+): CoverageDTO {
+  const resolved = facts ?? coverageFacts(dramaId);
   // The primary subscription (oldest row) has one owner: `drama-progress.ts`.
   const subscription = primarySubscriptionOf(dramaId);
-  const boundary = deriveBoundary(dramaId, drama, mediaType);
   return computeCoverage({
     dramaId,
-    totalEpisodes: drama?.total_episodes ?? null,
+    totalEpisodes: resolved.drama?.total_episodes ?? null,
     startEpisode: subscription?.start_episode ?? null,
     season: season ?? null,
-    mediaType,
+    mediaType: resolved.mediaType,
     // Readable set = matched/confirmed candidates, drama-wide by default
     // (`season: null` = every season). Only season/episode reach the coverage
     // accounting; the candidate id and the date-unit part stay candidate-side.
-    downloadableEpisodes: usableEpisodeRefs(dramaId, { season: season ?? null }).map((ref) => ({
-      season: ref.season,
-      episode: ref.episode,
-    })),
-    airedBoundary: boundary.boundary.boundary,
-    airedBoundarySource: boundary.boundary.source,
-    observedMaxEpisode: boundary.observedMaxEpisode,
-    crossObservedMaxEpisode: boundary.crossObservedMaxEpisode,
+    downloadableEpisodes: resolved.downloadableEpisodes,
+    // The expected-segment half of `units.segmentMaps` comes from the same rows,
+    // so the projection does not scan the candidates a second time.
+    expectedSegments: resolved.expectedSegments,
+    airedBoundary: resolved.boundary.boundary,
+    airedBoundarySource: resolved.boundary.source,
+    observedMaxEpisode: resolved.observedMaxEpisode,
+    crossObservedMaxEpisode: resolved.crossSourceMaxEpisode,
   });
 }

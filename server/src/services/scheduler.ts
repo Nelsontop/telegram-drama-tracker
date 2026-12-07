@@ -1434,13 +1434,20 @@ export async function tickScheduler(
     const retryAt = new Date(
       now.getTime() + Math.min(ERROR_RECHECK_SECONDS, subscription.schedule_interval_seconds) * 1000,
     ).toISOString();
-    recordScanResult(subscription.id, { nextRunAt: retryAt });
-    recordEvent({
-      category: 'scheduler',
-      severity: 'warning',
-      refType: 'subscription',
-      refId: subscription.id,
-      message: `订阅 #${subscription.id} 调度失败（将在 ${retryAt} 重试）：${message}`,
+    // "next_run_at moved to retryAt" and the warning that explains it are one
+    // fact: two autocommits could leave a retry timestamp with no event (a crash
+    // in between) and cost two WAL commits per failing subscription. The event
+    // is emitted inside the transaction, i.e. before COMMIT — the same window it
+    // already had inside any caller transaction; the write itself is atomic.
+    transaction(() => {
+      recordScanResult(subscription.id, { nextRunAt: retryAt });
+      recordEvent({
+        category: 'scheduler',
+        severity: 'warning',
+        refType: 'subscription',
+        refId: subscription.id,
+        message: `订阅 #${subscription.id} 调度失败（将在 ${retryAt} 重试）：${message}`,
+      });
     });
   }
   // Disabled fallbacks no longer scan, so their failed tasks are advanced here.

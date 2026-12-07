@@ -30,8 +30,8 @@
  * facts: they only exist after the ingest/completion writes landed in this very
  * scan.
  */
-import { all, get, run } from '../db/index.ts';
-import { recordEvent } from '../events.ts';
+import { all, get, getDb, run, transaction } from '../db/index.ts';
+import { recordEvent, recordEvents, type RecordEventInput } from '../events.ts';
 import { nowIso } from '../lib/util.ts';
 import { getAdapter } from '../runtime.ts';
 import { adapterRetryDelayMs, type WebMessage } from '../adapters/types.ts';
@@ -231,6 +231,22 @@ function countMatchedCandidates(subscriptionId: number): number {
   return Number(row?.n ?? 0);
 }
 
+/* -------------------------------------------------------------- transactions */
+
+/**
+ * Join the caller's transaction, or open exactly one for this unit of work.
+ *
+ * The same one-liner the other write owners in this tree use (`subscriptions`,
+ * `catalog`, `task-queue`, `drama-progress`): `node:sqlite` has one connection
+ * and refuses a nested `BEGIN`, so the connection itself is asked whether a
+ * transaction is already open. Without this pattern, `ingestCandidateMessages`
+ * would throw the moment a caller (e.g. a route that already opened one) wraps
+ * it. The body must be synchronous: no `await`, no network IO.
+ */
+function atomically<T>(fn: () => T): T {
+  return getDb().isTransaction ? fn() : transaction(fn);
+}
+
 /* ------------------------------------------------------------------- ingest */
 
 /** One matched message/attachment pair, before anything is persisted. */
@@ -404,69 +420,75 @@ export function relinkSegmentContinuations(
     return { row, segment: parseSegment(name), group: segmentGroupKey(name) };
   });
 
-  // Metadata backfill first, so later grouping can use `segment_base` directly.
-  for (const entry of entries) {
-    if (entry.segment === null || entry.group === null) continue;
-    if (entry.row.segment_index === entry.segment && entry.row.segment_base === entry.group) {
-      continue;
+  // Both repair loops below are one repair, so they share one transaction: a
+  // scan's relink used to autocommit once per repaired row (one WAL commit each)
+  // on top of the ingest it belongs to. Reuses the ingest's transaction when the
+  // scan already opened one; a standalone caller still gets a single commit.
+  return atomically(() => {
+    // Metadata backfill first, so later grouping can use `segment_base` directly.
+    for (const entry of entries) {
+      if (entry.segment === null || entry.group === null) continue;
+      if (entry.row.segment_index === entry.segment && entry.row.segment_base === entry.group) {
+        continue;
+      }
+      run(
+        'UPDATE candidates SET segment_index = ?, segment_base = ? WHERE id = ?',
+        entry.segment,
+        entry.group,
+        entry.row.id,
+      );
     }
-    run(
-      'UPDATE candidates SET segment_index = ?, segment_base = ? WHERE id = ?',
-      entry.segment,
-      entry.group,
-      entry.row.id,
-    );
-  }
 
-  const anchors = new Map<string, Map<string, SegmentIdentity>>();
-  for (const entry of entries) {
-    if (entry.segment !== 1 || entry.group === null) continue;
-    if (!isUsable(entry.row)) continue;
-    // An anchor without any identity cannot help a continuation.
-    if (entry.row.episode_number === null && entry.row.air_date === null) continue;
-    const identity: SegmentIdentity = {
-      seasonNumber: entry.row.season_number,
-      episodeNumber: entry.row.episode_number,
-      airDate: entry.row.air_date,
-      part: entry.row.part === 1 || entry.row.part === 2 ? entry.row.part : null,
-    };
-    let bucket = anchors.get(entry.group);
-    if (bucket === undefined) {
-      bucket = new Map();
-      anchors.set(entry.group, bucket);
+    const anchors = new Map<string, Map<string, SegmentIdentity>>();
+    for (const entry of entries) {
+      if (entry.segment !== 1 || entry.group === null) continue;
+      if (!isUsable(entry.row)) continue;
+      // An anchor without any identity cannot help a continuation.
+      if (entry.row.episode_number === null && entry.row.air_date === null) continue;
+      const identity: SegmentIdentity = {
+        seasonNumber: entry.row.season_number,
+        episodeNumber: entry.row.episode_number,
+        airDate: entry.row.air_date,
+        part: entry.row.part === 1 || entry.row.part === 2 ? entry.row.part : null,
+      };
+      let bucket = anchors.get(entry.group);
+      if (bucket === undefined) {
+        bucket = new Map();
+        anchors.set(entry.group, bucket);
+      }
+      bucket.set(segmentIdentityKey(identity), identity);
     }
-    bucket.set(segmentIdentityKey(identity), identity);
-  }
-  if (anchors.size === 0) return 0;
+    if (anchors.size === 0) return 0;
 
-  let relinked = 0;
-  for (const entry of entries) {
-    const { row } = entry;
-    if (entry.segment === null || entry.segment < 2) continue;
-    if (entry.group === null) continue;
-    if (row.verdict !== 'excluded' || row.review_state !== 'auto') continue;
-    const bucket = anchors.get(entry.group);
-    if (bucket === undefined || bucket.size !== 1) continue;
-    const anchor = bucket.values().next().value as SegmentIdentity;
-    const updated = run(
-      `UPDATE candidates
-          SET verdict = ?, season_number = ?, episode_number = ?, air_date = ?,
-              part = ?, segment_index = ?, segment_base = ?, reason = ?, updated_at = ?
-        WHERE id = ? AND verdict = 'excluded' AND review_state = 'auto'`,
-      'matched',
-      anchor.seasonNumber,
-      anchor.episodeNumber,
-      anchor.airDate,
-      anchor.part,
-      entry.segment,
-      entry.group,
-      `分段续传（seg${entry.segment}），随主消息并入 ${segmentIdentityLabel(anchor)}`,
-      now.toISOString(),
-      row.id,
-    );
-    if (updated.changes > 0) relinked += 1;
-  }
-  return relinked;
+    let relinked = 0;
+    for (const entry of entries) {
+      const { row } = entry;
+      if (entry.segment === null || entry.segment < 2) continue;
+      if (entry.group === null) continue;
+      if (row.verdict !== 'excluded' || row.review_state !== 'auto') continue;
+      const bucket = anchors.get(entry.group);
+      if (bucket === undefined || bucket.size !== 1) continue;
+      const anchor = bucket.values().next().value as SegmentIdentity;
+      const updated = run(
+        `UPDATE candidates
+            SET verdict = ?, season_number = ?, episode_number = ?, air_date = ?,
+                part = ?, segment_index = ?, segment_base = ?, reason = ?, updated_at = ?
+          WHERE id = ? AND verdict = 'excluded' AND review_state = 'auto'`,
+        'matched',
+        anchor.seasonNumber,
+        anchor.episodeNumber,
+        anchor.airDate,
+        anchor.part,
+        entry.segment,
+        entry.group,
+        `分段续传（seg${entry.segment}），随主消息并入 ${segmentIdentityLabel(anchor)}`,
+        now.toISOString(),
+        row.id,
+      );
+      if (updated.changes > 0) relinked += 1;
+    }
+    return relinked;
+  });
 }
 
 /**
@@ -512,131 +534,146 @@ export function ingestCandidateMessages(
 
   // First matched candidate decides the drama's naming (CAS: only while NULL).
   let varietyFormat = isVariety ? resolveDramaVarietyFormat(drama.id) : null;
-  let ingested = 0;
-  for (const entry of prepared) {
-    const { message, attachment, decision } = entry;
-    // Date identity (variety only): the air date + 上/下 part is the episode
-    // identity even when a 期号 is present. `units.identify` is the single owner
-    // of "date unit → season 1 + synthetic key"; the guard stays here because the
-    // ingest still persists `episode_number = NULL` for a post without a 期号
-    // (parsed_* stays an audit trail), which `identify` must not do.
-    const dateIdentity = isVariety && decision.airDate !== null && decision.episodeNumber === null;
-    const identity = dateIdentity ? identify(decision, { variety: true }) : null;
-    const seasonNumber = identity === null ? decision.seasonNumber : identity.season;
-    const episodeNumber = identity === null ? decision.episodeNumber : identity.episode;
-    const reviewState = decision.verdict === 'needs_review' ? 'needs_review' : 'auto';
-    // Split-期 metadata is variety-only; tv/movie keep it NULL so a stray
-    // `seg1` in a TV file name never turns into multi-file semantics.
-    const segmentIndex = isVariety ? decision.segment : null;
-    const segmentBase = isVariety ? entry.segmentBase : null;
-    const media = entry.media;
-    const inserted = run(
-      `INSERT INTO candidates
-         (subscription_id, source_id, drama_id, message_key, message_link, raw_text,
-          parsed_season, parsed_episode, parsed_range_from, parsed_range_to,
-          parsed_quality, parsed_collection,
-          quality, size_bytes, width, height, duration_seconds, video_codec,
-          attachment_key, attachment_name, verdict, reason, review_state,
-          season_number, episode_number, air_date, part, segment_index, segment_base,
-          first_seen_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(subscription_id, message_key, attachment_key) DO UPDATE SET
-         verdict = excluded.verdict,
-         reason = excluded.reason,
-         quality = excluded.quality,
-         parsed_season = excluded.parsed_season,
-         parsed_episode = excluded.parsed_episode,
-         parsed_range_from = excluded.parsed_range_from,
-         parsed_range_to = excluded.parsed_range_to,
-         parsed_quality = excluded.parsed_quality,
-         parsed_collection = excluded.parsed_collection,
-         season_number = excluded.season_number,
-         episode_number = excluded.episode_number,
-         air_date = excluded.air_date,
-         part = excluded.part,
-         segment_index = excluded.segment_index,
-         segment_base = excluded.segment_base,
-         -- 实测元数据只在**新值非空**时刷新：重扫一条老消息（这次没读到
-         -- document 属性）不该把已有的分辨率擦成 NULL。size_bytes 的刷新语义
-         -- 保持不变（历史上它本来就不在这个 DO UPDATE 里）。
-         width = COALESCE(excluded.width, candidates.width),
-         height = COALESCE(excluded.height, candidates.height),
-         duration_seconds = COALESCE(excluded.duration_seconds, candidates.duration_seconds),
-         video_codec = COALESCE(excluded.video_codec, candidates.video_codec),
-         updated_at = excluded.updated_at
-       WHERE candidates.review_state = 'auto'
-         AND (candidates.verdict <> excluded.verdict
-              OR candidates.quality IS NOT excluded.quality
-              OR candidates.season_number IS NOT excluded.season_number
-              OR candidates.episode_number IS NOT excluded.episode_number
-              OR candidates.air_date IS NOT excluded.air_date
-              OR candidates.part IS NOT excluded.part
-              OR candidates.segment_index IS NOT excluded.segment_index
-              OR candidates.segment_base IS NOT excluded.segment_base
-              -- 纯元数据补写也要落库：老行没有分辨率、这次读到了，就该补上
-              -- （否则 COALESCE 只对"恰好还改了什么"的行生效）。
-              -- 前置 excluded IS NOT NULL 是必须的：只有新值非空才算变化，否则
-              -- 「库里有值 + 这次读不到」会变成一次空转 UPDATE（COALESCE 保住旧值，
-              -- 但 updated_at 被顶新、ingested 多算一条，而 updated_at 是候选排序的
-              -- 最后一级 tie-break）。
-              OR (excluded.width IS NOT NULL AND candidates.width IS NOT excluded.width)
-              OR (excluded.height IS NOT NULL AND candidates.height IS NOT excluded.height)
-              OR (excluded.duration_seconds IS NOT NULL
-                  AND candidates.duration_seconds IS NOT excluded.duration_seconds)
-              OR (excluded.video_codec IS NOT NULL AND candidates.video_codec IS NOT excluded.video_codec))`,
-      subscription.id,
-      source.id,
-      drama.id,
-      message.messageKey,
-      message.link ?? null,
-      message.text,
-      decision.parsed.season,
-      dateIdentity ? null : decision.parsed.episode,
-      decision.parsed.episodeRange?.from ?? null,
-      decision.parsed.episodeRange?.to ?? null,
-      decision.parsed.quality,
-      decision.parsed.collection ? 1 : 0,
-      decision.quality,
-      attachment.sizeBytes ?? null,
-      media.width,
-      media.height,
-      media.durationSeconds,
-      media.videoCodec,
-      attachment.attachmentKey,
-      attachment.fileName,
-      decision.verdict,
-      decision.reason,
-      reviewState,
-      seasonNumber,
-      episodeNumber,
-      // Only variety has date identity. A tv/movie post may mention a date in
-      // its title/file name; persisting it here would turn episode 5/6 of the
-      // same day into one synthetic date unit.
-      isVariety ? decision.airDate : null,
-      isVariety ? decision.part : null,
-      segmentIndex,
-      segmentBase,
-      now.toISOString(),
-      now.toISOString(),
-    );
-    if (inserted.changes > 0) ingested += 1;
-    if (isVariety && varietyFormat === null && decision.verdict === 'matched') {
-      varietyFormat = decision.airDate !== null ? 'date' : 'episode';
-      run(
-        `UPDATE dramas SET variety_format = ?, updated_at = ?
-          WHERE id = ? AND variety_format IS NULL`,
-        varietyFormat,
-        now.toISOString(),
+  // One transaction for the whole batch. Every write below used to autocommit on
+  // its own, so a 500-attachment page paid 500 implicit transactions — i.e. 500
+  // WAL commits and fsyncs — for one page read. The batch *is* one observation of
+  // one page, so "all or nothing" is also the better failure mode: a throw used
+  // to leave half a page behind, and for variety a committed seg1 anchor whose
+  // continuations never landed (a state the historical relink then has to guess
+  // at). The three callers — `applyScanDecisions` (`ingest` step),
+  // `seedDiscoveredMessages`, and the daily reconcile — all treat a throw as
+  // "this ingest did not happen" and retry the batch, so none of them reads a
+  // partially-written batch. No `await`/network IO may enter here.
+  const ingested = atomically(() => {
+    let count = 0;
+    for (const entry of prepared) {
+      const { message, attachment, decision } = entry;
+      // Date identity (variety only): the air date + 上/下 part is the episode
+      // identity even when a 期号 is present. `units.identify` is the single owner
+      // of "date unit → season 1 + synthetic key"; the guard stays here because the
+      // ingest still persists `episode_number = NULL` for a post without a 期号
+      // (parsed_* stays an audit trail), which `identify` must not do.
+      const dateIdentity = isVariety && decision.airDate !== null && decision.episodeNumber === null;
+      const identity = dateIdentity ? identify(decision, { variety: true }) : null;
+      const seasonNumber = identity === null ? decision.seasonNumber : identity.season;
+      const episodeNumber = identity === null ? decision.episodeNumber : identity.episode;
+      const reviewState = decision.verdict === 'needs_review' ? 'needs_review' : 'auto';
+      // Split-期 metadata is variety-only; tv/movie keep it NULL so a stray
+      // `seg1` in a TV file name never turns into multi-file semantics.
+      const segmentIndex = isVariety ? decision.segment : null;
+      const segmentBase = isVariety ? entry.segmentBase : null;
+      const media = entry.media;
+      const inserted = run(
+        `INSERT INTO candidates
+           (subscription_id, source_id, drama_id, message_key, message_link, raw_text,
+            parsed_season, parsed_episode, parsed_range_from, parsed_range_to,
+            parsed_quality, parsed_collection,
+            quality, size_bytes, width, height, duration_seconds, video_codec,
+            attachment_key, attachment_name, verdict, reason, review_state,
+            season_number, episode_number, air_date, part, segment_index, segment_base,
+            first_seen_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(subscription_id, message_key, attachment_key) DO UPDATE SET
+           verdict = excluded.verdict,
+           reason = excluded.reason,
+           quality = excluded.quality,
+           parsed_season = excluded.parsed_season,
+           parsed_episode = excluded.parsed_episode,
+           parsed_range_from = excluded.parsed_range_from,
+           parsed_range_to = excluded.parsed_range_to,
+           parsed_quality = excluded.parsed_quality,
+           parsed_collection = excluded.parsed_collection,
+           season_number = excluded.season_number,
+           episode_number = excluded.episode_number,
+           air_date = excluded.air_date,
+           part = excluded.part,
+           segment_index = excluded.segment_index,
+           segment_base = excluded.segment_base,
+           -- 实测元数据只在**新值非空**时刷新：重扫一条老消息（这次没读到
+           -- document 属性）不该把已有的分辨率擦成 NULL。size_bytes 的刷新语义
+           -- 保持不变（历史上它本来就不在这个 DO UPDATE 里）。
+           width = COALESCE(excluded.width, candidates.width),
+           height = COALESCE(excluded.height, candidates.height),
+           duration_seconds = COALESCE(excluded.duration_seconds, candidates.duration_seconds),
+           video_codec = COALESCE(excluded.video_codec, candidates.video_codec),
+           updated_at = excluded.updated_at
+         WHERE candidates.review_state = 'auto'
+           AND (candidates.verdict <> excluded.verdict
+                OR candidates.quality IS NOT excluded.quality
+                OR candidates.season_number IS NOT excluded.season_number
+                OR candidates.episode_number IS NOT excluded.episode_number
+                OR candidates.air_date IS NOT excluded.air_date
+                OR candidates.part IS NOT excluded.part
+                OR candidates.segment_index IS NOT excluded.segment_index
+                OR candidates.segment_base IS NOT excluded.segment_base
+                -- 纯元数据补写也要落库：老行没有分辨率、这次读到了，就该补上
+                -- （否则 COALESCE 只对"恰好还改了什么"的行生效）。
+                -- 前置 excluded IS NOT NULL 是必须的：只有新值非空才算变化，否则
+                -- 「库里有值 + 这次读不到」会变成一次空转 UPDATE（COALESCE 保住旧值，
+                -- 但 updated_at 被顶新、ingested 多算一条，而 updated_at 是候选排序的
+                -- 最后一级 tie-break）。
+                OR (excluded.width IS NOT NULL AND candidates.width IS NOT excluded.width)
+                OR (excluded.height IS NOT NULL AND candidates.height IS NOT excluded.height)
+                OR (excluded.duration_seconds IS NOT NULL
+                    AND candidates.duration_seconds IS NOT excluded.duration_seconds)
+                OR (excluded.video_codec IS NOT NULL AND candidates.video_codec IS NOT excluded.video_codec))`,
+        subscription.id,
+        source.id,
         drama.id,
+        message.messageKey,
+        message.link ?? null,
+        message.text,
+        decision.parsed.season,
+        dateIdentity ? null : decision.parsed.episode,
+        decision.parsed.episodeRange?.from ?? null,
+        decision.parsed.episodeRange?.to ?? null,
+        decision.parsed.quality,
+        decision.parsed.collection ? 1 : 0,
+        decision.quality,
+        attachment.sizeBytes ?? null,
+        media.width,
+        media.height,
+        media.durationSeconds,
+        media.videoCodec,
+        attachment.attachmentKey,
+        attachment.fileName,
+        decision.verdict,
+        decision.reason,
+        reviewState,
+        seasonNumber,
+        episodeNumber,
+        // Only variety has date identity. A tv/movie post may mention a date in
+        // its title/file name; persisting it here would turn episode 5/6 of the
+        // same day into one synthetic date unit.
+        isVariety ? decision.airDate : null,
+        isVariety ? decision.part : null,
+        segmentIndex,
+        segmentBase,
+        now.toISOString(),
+        now.toISOString(),
       );
+      if (inserted.changes > 0) count += 1;
+      if (isVariety && varietyFormat === null && decision.verdict === 'matched') {
+        varietyFormat = decision.airDate !== null ? 'date' : 'episode';
+        run(
+          `UPDATE dramas SET variety_format = ?, updated_at = ?
+            WHERE id = ? AND variety_format IS NULL`,
+          varietyFormat,
+          now.toISOString(),
+          drama.id,
+        );
+      }
     }
-  }
 
-  // Historical fix: rows stored as `excluded` before this feature (or whose
-  // message is no longer on a scanned page) are repaired without re-reading the
-  // message, so production seg2/seg3 rows get downloaded after a restart.
-  if (isVariety) relinkSegmentContinuations(subscription.id, drama.id, now);
+    // Historical fix: rows stored as `excluded` before this feature (or whose
+    // message is no longer on a scanned page) are repaired without re-reading
+    // the message, so production seg2/seg3 rows get downloaded after a restart.
+    // It writes, so it belongs to this batch's transaction: the repair and the
+    // rows it repairs are one observation.
+    if (isVariety) relinkSegmentContinuations(subscription.id, drama.id, now);
 
+    return count;
+  });
   return ingested;
 }
 
@@ -771,77 +808,86 @@ export function refreshCrossSourceCandidates(
 
   const matchContext = matchContextFor({ drama, subscription });
   const stamp = now.toISOString();
-  let ingested = 0;
-  let maxEpisode = 0;
-  for (const row of unique) {
-    const decision = matchMessage(
-      matchContext,
-      {
-        messageKey: row.message_key,
-        link: row.message_link,
-        text: row.raw_text,
-        attachments: [
-          {
-            attachmentKey: row.attachment_key,
-            fileName: row.attachment_name ?? '',
-            sizeBytes: row.size_bytes,
-          },
-        ],
-      },
-      {
-        attachmentKey: row.attachment_key,
-        fileName: row.attachment_name ?? '',
-        sizeBytes: row.size_bytes,
-      },
-    );
-    // Ambiguous/excluded rows are silently dropped: reusing them would only add
-    // `needs_review` noise to a subscription that never scanned this message.
-    if (decision.verdict !== 'matched') continue;
-    const inserted = run(
-      `INSERT INTO candidates
-         (subscription_id, source_id, drama_id, message_key, message_link, raw_text,
-          parsed_season, parsed_episode, parsed_range_from, parsed_range_to,
-          parsed_quality, parsed_collection,
-          quality, size_bytes, width, height, duration_seconds, video_codec,
-          attachment_key, attachment_name, verdict, reason, review_state,
-          season_number, episode_number, first_seen_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'matched', ?, 'auto', ?, ?, ?, ?)
-       ON CONFLICT(subscription_id, message_key, attachment_key) DO NOTHING`,
-      subscription.id,
-      // Never the subscription's own source: the download worker resolves the
-      // channel from here, and the message lives on the foreign one.
-      row.source_id,
-      drama.id,
-      row.message_key,
-      row.message_link,
-      row.raw_text,
-      row.parsed_season,
-      row.parsed_episode,
-      row.parsed_range_from,
-      row.parsed_range_to,
-      row.parsed_quality,
-      decision.parsed.collection ? 1 : 0,
-      decision.quality,
-      row.size_bytes,
-      // 复用的行带着原扫描时落库的实测元数据：新行没有重读消息，不 copy 就丢了。
-      row.width,
-      row.height,
-      row.duration_seconds,
-      row.video_codec,
-      row.attachment_key,
-      row.attachment_name,
-      decision.reason,
-      decision.seasonNumber,
-      decision.episodeNumber,
-      stamp,
-      stamp,
-    );
-    if (inserted.changes <= 0) continue;
-    ingested += 1;
-    if (decision.episodeNumber !== null) {
-      maxEpisode = Math.max(maxEpisode, decision.episodeNumber);
+  // One reuse pass is one write unit: the loop used to autocommit one INSERT per
+  // reused message (up to `CROSS_SOURCE_MAX_ROWS`, i.e. 500 WAL commits) for a
+  // single read of foreign rows. The summary event stays outside this
+  // transaction: it reports rows that are already committed, and a failing event
+  // write must not un-reuse messages the next scan would just find again.
+  const reused = atomically(() => {
+    let count = 0;
+    let highest = 0;
+    for (const row of unique) {
+      const decision = matchMessage(
+        matchContext,
+        {
+          messageKey: row.message_key,
+          link: row.message_link,
+          text: row.raw_text,
+          attachments: [
+            {
+              attachmentKey: row.attachment_key,
+              fileName: row.attachment_name ?? '',
+              sizeBytes: row.size_bytes,
+            },
+          ],
+        },
+        {
+          attachmentKey: row.attachment_key,
+          fileName: row.attachment_name ?? '',
+          sizeBytes: row.size_bytes,
+        },
+      );
+      // Ambiguous/excluded rows are silently dropped: reusing them would only add
+      // `needs_review` noise to a subscription that never scanned this message.
+      if (decision.verdict !== 'matched') continue;
+      const inserted = run(
+        `INSERT INTO candidates
+           (subscription_id, source_id, drama_id, message_key, message_link, raw_text,
+            parsed_season, parsed_episode, parsed_range_from, parsed_range_to,
+            parsed_quality, parsed_collection,
+            quality, size_bytes, width, height, duration_seconds, video_codec,
+            attachment_key, attachment_name, verdict, reason, review_state,
+            season_number, episode_number, first_seen_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'matched', ?, 'auto', ?, ?, ?, ?)
+         ON CONFLICT(subscription_id, message_key, attachment_key) DO NOTHING`,
+        subscription.id,
+        // Never the subscription's own source: the download worker resolves the
+        // channel from here, and the message lives on the foreign one.
+        row.source_id,
+        drama.id,
+        row.message_key,
+        row.message_link,
+        row.raw_text,
+        row.parsed_season,
+        row.parsed_episode,
+        row.parsed_range_from,
+        row.parsed_range_to,
+        row.parsed_quality,
+        decision.parsed.collection ? 1 : 0,
+        decision.quality,
+        row.size_bytes,
+        // 复用的行带着原扫描时落库的实测元数据：新行没有重读消息，不 copy 就丢了。
+        row.width,
+        row.height,
+        row.duration_seconds,
+        row.video_codec,
+        row.attachment_key,
+        row.attachment_name,
+        decision.reason,
+        decision.seasonNumber,
+        decision.episodeNumber,
+        stamp,
+        stamp,
+      );
+      if (inserted.changes <= 0) continue;
+      count += 1;
+      if (decision.episodeNumber !== null) {
+        highest = Math.max(highest, decision.episodeNumber);
+      }
     }
-  }
+    return { ingested: count, maxEpisode: highest };
+  });
+  const { ingested, maxEpisode } = reused;
 
   if (ingested > 0) {
     recordEvent({
@@ -993,37 +1039,63 @@ function cancelUpcomingAutomatedTasks(dramaId: number, airedBoundary: number): n
     ...CANCELLABLE_UPCOMING_TASK_STATES,
     airedBoundary,
   );
-  let cancelled = 0;
-  for (const row of rows) {
-    const message = `第${row.episode_number}集尚未播出，已跳过（已播边界=${airedBoundary}）`;
-    const result = run(
-      `UPDATE download_tasks
-          SET state = 'cancelled', lease_owner = NULL, lease_expires_at = NULL,
-              next_retry_at = NULL, error_code = 'upcoming', error_message = ?, updated_at = ?
-        WHERE id = ? AND automated = 1 AND state IN (${statePlaceholders})`,
-      message,
-      nowIso(),
-      row.id,
-      ...CANCELLABLE_UPCOMING_TASK_STATES,
-    );
-    if (result.changes !== 1) continue;
-    cancelled += 1;
-    recordEvent({
-      category: 'scheduler',
-      severity: 'warning',
-      refType: 'task',
-      refId: row.id,
-      message,
-      data: {
-        dramaId,
-        season: row.season_number,
-        episode: row.episode_number,
-        airedBoundary,
-        automated: true,
-      },
-    });
-  }
-  return cancelled;
+  // The air boundary moved once, so every cancellation it causes is one fact:
+  // one transaction instead of two autocommits (UPDATE + event) per task, so
+  // the cancellations and the events explaining them always commit together.
+  //
+  // Known window, documented rather than fixed: `recordEvents` broadcasts to the
+  // SSE subscribers from *inside* the caller's transaction — `events.atomically`
+  // sees `db.isTransaction` and does not open a nested BEGIN, and its `emit`
+  // loop runs before it returns, i.e. before the COMMIT that closes this
+  // callback. If that COMMIT fails (IO error, or SQLITE_BUSY past
+  // `busy_timeout`), the task rows and their event rows roll back while live
+  // subscribers have already received the "已跳过" notices. The persisted log
+  // stays consistent (`/api/events/recent` reads the rolled-back table), and the
+  // next scan cancels the same still-waiting tasks and re-emits, so the stream
+  // converges on the truth; only that one broadcast is ahead of it. Anything
+  // appended after `recordEvents(...)` inside this callback would widen the
+  // window by its own failure modes, so it stays the last statement.
+  //
+  // Closing the window for good needs a commit hook (emit only after COMMIT),
+  // which `db/index.ts` does not offer; not worth it for one stale warning.
+  return atomically(() => {
+    let cancelled = 0;
+    const notices: RecordEventInput[] = [];
+    for (const row of rows) {
+      const message = `第${row.episode_number}集尚未播出，已跳过（已播边界=${airedBoundary}）`;
+      const result = run(
+        `UPDATE download_tasks
+            SET state = 'cancelled', lease_owner = NULL, lease_expires_at = NULL,
+                next_retry_at = NULL, error_code = 'upcoming', error_message = ?, updated_at = ?
+          WHERE id = ? AND automated = 1 AND state IN (${statePlaceholders})`,
+        message,
+        nowIso(),
+        row.id,
+        ...CANCELLABLE_UPCOMING_TASK_STATES,
+      );
+      if (result.changes !== 1) continue;
+      cancelled += 1;
+      notices.push({
+        category: 'scheduler',
+        severity: 'warning',
+        refType: 'task',
+        refId: row.id,
+        message,
+        data: {
+          dramaId,
+          season: row.season_number,
+          episode: row.episode_number,
+          airedBoundary,
+          automated: true,
+        },
+      });
+    }
+    // One batch for every warning of this boundary move: `recordEvents` joins
+    // the transaction this loop already owns (it never opens a nested BEGIN), so
+    // the cancellations and the events that explain them commit together.
+    recordEvents(notices);
+    return cancelled;
+  });
 }
 
 /** `true` when the subscription's schedule has not reached this scan clock. */
@@ -1687,8 +1759,13 @@ export function applyScanDecisions(input: ScanWriteInput): ScanApplied {
   };
 
   // Cursor advances describe reads that already happened: persist them first.
+  // They are one journal of one read (head + up to `backfillPages` pages), so
+  // they land in one transaction: a 50-page catch-up used to pay one WAL commit
+  // per page just to record where it had been.
   at('cursor-pages');
-  for (const record of decisions.cursorWrites) recordScan(subscription.id, record);
+  atomically(() => {
+    for (const record of decisions.cursorWrites) recordScan(subscription.id, record);
+  });
 
   at('ingest');
   applied.ingested = ingestCandidateMessages(subscription, source, drama, facts.messages, now);

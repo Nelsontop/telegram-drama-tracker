@@ -22,9 +22,55 @@ import type { WireHomeSummary } from '../../../shared/wire.ts';
 const HOME_ACTIVE_STATES = ACTIVE_TASK_STATES;
 const HOME_ATTENTION_STATES = ATTENTION_TASK_STATES;
 
-function count(sql: string, ...params: (string | number | null)[]): number {
-  const row = get<{ n: number }>(sql, ...params);
-  return Number(row?.n ?? 0);
+function placeholders(count: number): string {
+  return new Array(count).fill('?').join(',');
+}
+
+/**
+ * The six independent counters of the dashboard, in **one** statement.
+ *
+ * Each counter used to be its own `get()`: six prepares and six database
+ * round-trips for numbers that share no rows. Scalar sub-selects keep every
+ * count's shape (and its index/scan plan) while the page pays for one statement.
+ * `completedToday` keeps the documented UTC day boundary of the caller.
+ */
+function dashboardCounts(dayStart: string): {
+  tracking: number;
+  completedToday: number;
+  downloading: number;
+  needsAttention: number;
+  sources: number;
+  healthySources: number;
+} {
+  const row = get<{
+    tracking: number;
+    completedToday: number;
+    downloading: number;
+    needsAttention: number;
+    sources: number;
+    healthySources: number;
+  }>(
+    `SELECT
+       (SELECT COUNT(*) FROM dramas) AS tracking,
+       (SELECT COUNT(*) FROM media_files WHERE archived_at >= ?) AS completedToday,
+       (SELECT COUNT(*) FROM download_tasks
+         WHERE state IN (${placeholders(HOME_ACTIVE_STATES.length)})) AS downloading,
+       (SELECT COUNT(*) FROM download_tasks
+         WHERE state IN (${placeholders(HOME_ATTENTION_STATES.length)})) AS needsAttention,
+       (SELECT COUNT(*) FROM sources) AS sources,
+       (SELECT COUNT(*) FROM sources WHERE health IN ('healthy', 'ok')) AS healthySources`,
+    dayStart,
+    ...HOME_ACTIVE_STATES,
+    ...HOME_ATTENTION_STATES,
+  );
+  return {
+    tracking: Number(row?.tracking ?? 0),
+    completedToday: Number(row?.completedToday ?? 0),
+    downloading: Number(row?.downloading ?? 0),
+    needsAttention: Number(row?.needsAttention ?? 0),
+    sources: Number(row?.sources ?? 0),
+    healthySources: Number(row?.healthySources ?? 0),
+  };
 }
 
 export function register(app: FastifyInstance): void {
@@ -50,25 +96,18 @@ export function register(app: FastifyInstance): void {
     let missingTotal = 0;
     for (const entry of progress.values()) missingTotal += entry.missing;
 
+    const counts = dashboardCounts(dayStart);
+
     return {
-      tracking: count('SELECT COUNT(*) AS n FROM dramas'),
-      completedToday: count(
-        'SELECT COUNT(*) AS n FROM media_files WHERE archived_at >= ?',
-        dayStart,
-      ),
-      downloading: count(
-        `SELECT COUNT(*) AS n FROM download_tasks WHERE state IN (${HOME_ACTIVE_STATES.map(() => '?').join(',')})`,
-        ...HOME_ACTIVE_STATES,
-      ),
-      needsAttention: count(
-        `SELECT COUNT(*) AS n FROM download_tasks WHERE state IN (${HOME_ATTENTION_STATES.map(() => '?').join(',')})`,
-        ...HOME_ATTENTION_STATES,
-      ),
+      tracking: counts.tracking,
+      completedToday: counts.completedToday,
+      downloading: counts.downloading,
+      needsAttention: counts.needsAttention,
       storage: { mediaOk: storage.ok, reason: storage.reason },
       telegram: { state: telegramState },
       sources: {
-        count: count('SELECT COUNT(*) AS n FROM sources'),
-        healthy: count("SELECT COUNT(*) AS n FROM sources WHERE health IN ('healthy', 'ok')"),
+        count: counts.sources,
+        healthy: counts.healthySources,
       },
       missingTotal,
     };

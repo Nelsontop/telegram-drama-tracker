@@ -227,15 +227,25 @@ function addSegment(map: Map<string, Set<number>>, key: string, segment: number)
   bucket.add(segment);
 }
 
-/** Expected segments per unit (usable candidates; the gate is `candidates.ts`). */
-function expectedRows(scope: SegmentScope, subscriptionId?: number): Map<string, Set<number>> {
-  const candidateScope = {
-    episodesOnly: true,
-    ...(subscriptionId === undefined ? {} : { subscriptionId }),
-    ...(scope.dateOnly === true ? { dateOnly: true } : {}),
-  };
+/** Which units of a {@link SegmentScope} the expected-half fold keeps. */
+export interface ExpectedScope {
+  /** Narrow to one season (`null`/absent = every season). */
+  season?: number | null;
+  /** Narrow to one episode; `null`/absent = every unit. */
+  episode?: number | null;
+}
+
+/**
+ * Expected segments per unit from candidate rows the caller already holds —
+ * the pure half of the projection, so a caller that just read the usable
+ * candidates (`coverage.coverageFacts`) does not scan them again.
+ */
+export function expectedSegmentsFrom(
+  rows: readonly CandidateRow[],
+  scope: ExpectedScope = {},
+): Map<string, Set<number>> {
   const map: Map<string, Set<number>> = new Map();
-  for (const row of usableCandidates(scope.dramaId, candidateScope)) {
+  for (const row of rows) {
     const season = row.season_number ?? 1;
     const episode = Number(row.episode_number);
     if (scope.season !== null && scope.season !== undefined && season !== Math.trunc(scope.season)) {
@@ -251,6 +261,19 @@ function expectedRows(scope: SegmentScope, subscriptionId?: number): Map<string,
     addSegment(map, unitKey(season, episode), normalizeSegmentIndex(row.segment_index));
   }
   return map;
+}
+
+/** Expected segments per unit (usable candidates; the gate is `candidates.ts`). */
+function expectedRows(scope: SegmentScope, subscriptionId?: number): Map<string, Set<number>> {
+  const candidateScope = {
+    episodesOnly: true,
+    ...(subscriptionId === undefined ? {} : { subscriptionId }),
+    ...(scope.dateOnly === true ? { dateOnly: true } : {}),
+  };
+  return expectedSegmentsFrom(usableCandidates(scope.dramaId, candidateScope), {
+    season: scope.season,
+    episode: scope.episode,
+  });
 }
 
 /** Archived segment rows per unit (usable media, merge products excluded). */
@@ -320,8 +343,21 @@ function mergedCounts(scope: SegmentScope): Map<string, number> {
 
 /** Three grouped queries → the whole projection of one drama (no N+1). */
 export function segmentMaps(scope: SegmentScope): SegmentMaps {
+  return segmentMapsWithExpected(scope, expectedRows(scope));
+}
+
+/**
+ * The same projection with its candidate half supplied by the caller
+ * (`expectedSegmentsFrom` of rows it just read). Only the two media reads remain,
+ * so a coverage caller that already holds the usable candidates pays for one
+ * candidate scan instead of two.
+ */
+export function segmentMapsWithExpected(
+  scope: SegmentScope,
+  expected: Map<string, Set<number>>,
+): SegmentMaps {
   return {
-    expected: expectedRows(scope),
+    expected,
     archived: archivedRows(scope),
     merged: mergedCounts(scope),
   };
@@ -795,7 +831,14 @@ export function multiSegmentUnits(dramaId: number): Set<string> {
  * segment rows left, so iterating archived alone would drop it (plan §11.3).
  */
 export function completeEpisodes(dramaId: number, season: number): Set<number> {
-  const maps = segmentMaps({ dramaId, season });
+  return completeEpisodesFrom(segmentMaps({ dramaId, season }), season);
+}
+
+/**
+ * {@link completeEpisodes} over a projection the caller already holds (see
+ * `segmentMapsWithExpected`); pure, no query.
+ */
+export function completeEpisodesFrom(maps: SegmentMaps, season: number): Set<number> {
   const episodes = new Set<number>();
   const keys = new Set<string>([
     ...maps.expected.keys(),

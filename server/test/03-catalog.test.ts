@@ -264,10 +264,36 @@ interface DetailResponse {
   coverage: CoverageDTO;
 }
 
-async function getDetail(harness: CatalogHarness): Promise<DetailResponse> {
-  const response = await harness.t.client.get(`/api/dramas/${harness.dramaId}`);
+/** `GET /api/dramas/:id` with an explicit query; the 200 is part of the contract. */
+async function fetchDetail(
+  t: TestApp,
+  dramaId: number,
+  query = '',
+): Promise<DetailResponse> {
+  const response = await t.client.get(`/api/dramas/${dramaId}${query}`);
   assert.equal(response.status, 200, JSON.stringify(response.body));
   return response.body as DetailResponse;
+}
+
+/**
+ * The detail **with** the candidate list. The list is opt-in since the endpoint
+ * stopped embedding the whole subscription history (`?include=candidates`), so
+ * the assertions that pin the list and its order ask for it explicitly.
+ */
+async function getDetail(harness: CatalogHarness): Promise<DetailResponse> {
+  return fetchDetail(harness.t, harness.dramaId, '?include=candidates');
+}
+
+/**
+ * The detail **as every page receives it**: no query at all.
+ *
+ * An "the candidates must be absent" assertion has to go through this helper.
+ * Asking with `?include=candidates` makes such an assertion trivially true (the
+ * request itself brings the list back), which is exactly the degenerate shape
+ * this helper exists to prevent.
+ */
+async function getDetailDefault(t: TestApp, dramaId: number): Promise<DetailResponse> {
+  return fetchDetail(t, dramaId);
 }
 
 /* ------------------------------------------------------------------ */
@@ -565,9 +591,9 @@ test('建剧校验、列表过滤与 PATCH', async () => {
     assert.equal(missingPatch.status, 404);
 
     // 详情：无订阅时 subscription=null，coverage 依据总集数给出全部缺集。
-    const detail = await t.client.get(`/api/dramas/${drama.id}`);
-    assert.equal(detail.status, 200);
-    const detailBody = detail.body as DetailResponse;
+    // 走**默认**请求（不带 `?include=`）：这条断言说的是"没人要列表时就没有列表"，
+    // 用 include 帮手拿数据会让它恒真（帮手自己把列表要回来了）。
+    const detailBody = await getDetailDefault(t, drama.id);
     assert.equal(detailBody.subscription, null);
     assert.deepEqual(detailBody.candidates, []);
     assert.equal(detailBody.coverage.total, 12);
@@ -578,6 +604,56 @@ test('建剧校验、列表过滤与 PATCH', async () => {
     assert.equal(detailBody.coverage.upcomingCount, 12);
     assert.deepEqual(detailBody.coverage.upcoming[0], { season: 1, episode: 1 });
     assert.equal(detailBody.coverage.completedAutoDetected, false);
+
+    // 上面那条 `candidates: []` 在这个 fixture 里是**恒真**的：该剧没有订阅，服务端
+    // 无论"默认是否内嵌"都会返回空数组（`listCandidatesBySubscription(-1)` 也是空，
+    // 而给这部还没有订阅的剧加订阅会撞上同一用例里 `subscription === null` 的断言）。
+    // 所以这里补一个真有候选的场景，让"默认不内嵌"这件事可被证伪：同一部剧加上订阅
+    // 和 1 条候选后，**默认**响应仍必须是 `[]`，只有 `?include=candidates` 才带出来。
+    const teethSource = insertSource('detail-default-teeth');
+    const teethSaved = await t.client.put(`/api/dramas/${drama.id}/subscription`, {
+      sourceId: teethSource,
+      include: [],
+      exclude: [],
+      startEpisode: 1,
+      scheduleIntervalSeconds: 3600,
+      timezone: 'Asia/Shanghai',
+      enabled: false,
+    });
+    assert.equal(teethSaved.status, 200, JSON.stringify(teethSaved.body));
+    const teethSubscriptionId = (teethSaved.body as { subscription: SubscriptionDTO }).subscription.id;
+    const teethAt = nowIso();
+    run(
+      `INSERT INTO candidates
+         (subscription_id, source_id, drama_id, message_key, message_link, raw_text,
+          attachment_key, attachment_name, verdict, reason, review_state,
+          season_number, episode_number, first_seen_at, updated_at)
+       VALUES (?, ?, ?, 'detail-default-1', 'https://t.me/detail-default/1',
+               '漫长的季节 第1集', 'detail-default-1', 'detail-default-1.mp4',
+               'matched', '匹配成功', 'auto', 1, 1, ?, ?)`,
+      teethSubscriptionId,
+      teethSource,
+      drama.id,
+      teethAt,
+      teethAt,
+    );
+
+    const withCandidatesDefault = await getDetailDefault(t, drama.id);
+    assert.deepEqual(
+      withCandidatesDefault.candidates,
+      [],
+      '默认详情不得内嵌候选（即使这部剧已经有候选）',
+    );
+    const withCandidatesIncluded = await fetchDetail(t, drama.id, '?include=candidates');
+    assert.equal(withCandidatesIncluded.candidates.length, 1, '显式 include 才带出候选');
+    assert.equal(withCandidatesIncluded.candidates[0]?.episode, 1);
+    assert.deepEqual(withCandidatesIncluded.candidates[0]?.verdict, 'matched');
+    // 默认与 include 只允许差在 `candidates` 这一样东西上。
+    assert.deepEqual(
+      { ...withCandidatesDefault, candidates: null },
+      { ...withCandidatesIncluded, candidates: null },
+      '默认响应除候选列表外必须与 include 响应一致',
+    );
 
     const deleted = await t.client.del(`/api/dramas/${drama.id}`);
     assert.equal(deleted.status, 204);

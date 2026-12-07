@@ -27,9 +27,9 @@ import {
   type Verdict,
 } from './matcher.ts';
 import {
+  coverageFacts,
   coverageFor,
   dateEpisodeKey,
-  deriveAiredBoundary,
   syncAiredCompletion,
   type CoverageDTO,
 } from './coverage.ts';
@@ -509,10 +509,56 @@ function toSubscriptionDto(row: SubscriptionRow): SubscriptionDTO {
 }
 
 /**
+ * The columns `candidateDto` reads, i.e. the row shape a candidate *read*
+ * needs. `candidates` is a wide table (it carries `raw_text`, `reason`,
+ * `message_link` and four measurement columns no endpoint serialises), so the
+ * list reads below name this projection instead of `SELECT *`.
+ *
+ * `CandidateRow` is assignable to it, which keeps `candidateDto` usable on a
+ * whole row (task detail, preview, confirm/reject) without a second serialiser.
+ */
+export type CandidateDtoRow = Pick<
+  CandidateRow,
+  | 'id'
+  | 'drama_id'
+  | 'subscription_id'
+  | 'source_id'
+  | 'message_key'
+  | 'message_link'
+  | 'raw_text'
+  | 'attachment_key'
+  | 'attachment_name'
+  | 'quality'
+  | 'size_bytes'
+  | 'verdict'
+  | 'reason'
+  | 'review_state'
+  | 'season_number'
+  | 'episode_number'
+  | 'air_date'
+  | 'part'
+  | 'parsed_season'
+  | 'parsed_episode'
+  | 'parsed_range_from'
+  | 'parsed_range_to'
+  | 'parsed_quality'
+  | 'parsed_collection'
+  | 'first_seen_at'
+  | 'updated_at'
+>;
+
+/** `CandidateDtoRow` as a SQL projection (one list, so it cannot drift). */
+const CANDIDATE_DTO_COLUMNS = `id, drama_id, subscription_id, source_id, message_key,
+  message_link, raw_text, attachment_key, attachment_name, quality, size_bytes, verdict,
+  reason, review_state, season_number, episode_number, air_date, part, parsed_season,
+  parsed_episode, parsed_range_from, parsed_range_to, parsed_quality, parsed_collection,
+  first_seen_at, updated_at`;
+
+/**
  * The single candidate serialiser. All endpoints that expose a candidate go
  * through this function (the task routes used to build a narrower copy).
  */
-export function candidateDto(row: CandidateRow): CandidateDTO {
+export function candidateDto(row: CandidateDtoRow): CandidateDTO {
   return {
     id: row.id,
     dramaId: row.drama_id,
@@ -1083,8 +1129,8 @@ function upsertCandidate(subscriptionId: number, sourceId: number, dramaId: numb
 }
 
 function listCandidatesBySubscription(subscriptionId: number): CandidateDTO[] {
-  return all<CandidateRow>(
-    'SELECT * FROM candidates WHERE subscription_id = ? ORDER BY id ASC',
+  return all<CandidateDtoRow>(
+    `SELECT ${CANDIDATE_DTO_COLUMNS} FROM candidates WHERE subscription_id = ? ORDER BY id ASC`,
     subscriptionId,
   ).map(candidateDto);
 }
@@ -1197,12 +1243,22 @@ export async function previewCandidates(
 
 /* ----------------------------------------------------------- candidates */
 
+/**
+ * 404 gate of the candidate list. The list used to call `getDramaOrThrow`,
+ * which read the whole drama row *and* its aliases only to throw the DTO away;
+ * an existence probe answers the same 404 with one primary-key lookup.
+ */
+function assertDramaExists(dramaId: number): void {
+  const row = get<{ id: number }>('SELECT id FROM dramas WHERE id = ?', dramaId);
+  if (!row) throw errors.notFound('剧集不存在');
+}
+
 export function listCandidates(
   dramaId: number,
   reviewState?: string | null,
   verdict?: string | null,
 ): CandidateDTO[] {
-  getDramaOrThrow(dramaId);
+  assertDramaExists(dramaId);
   const conditions: string[] = [];
   const params: (string | number)[] = [dramaId];
   if (reviewState) {
@@ -1214,11 +1270,10 @@ export function listCandidates(
     params.push(verdict);
   }
   const where = conditions.length > 0 ? ` AND ${conditions.join(' AND ')}` : '';
-  const rows = all<CandidateRow>(
-    `SELECT * FROM candidates WHERE drama_id = ?${where} ORDER BY id ASC`,
+  return all<CandidateDtoRow>(
+    `SELECT ${CANDIDATE_DTO_COLUMNS} FROM candidates WHERE drama_id = ?${where} ORDER BY id ASC`,
     ...params,
-  );
-  return rows.map(candidateDto);
+  ).map(candidateDto);
 }
 
 function getCandidateRow(id: number): CandidateRow {
@@ -1401,7 +1456,10 @@ export function rejectCandidate(candidateId: number, reason: string | null): Can
 /* ------------------------------------------------------------- episodes */
 
 export function listEpisodes(dramaId: number): EpisodeDTO[] {
-  getDramaOrThrow(dramaId);
+  // Existence gate only: this used to read the drama row *and* its aliases
+  // through `getDramaOrThrow` just to discard the DTO (one wasted query pair per
+  // `/api/dramas/:id/episodes` and per drama-detail call).
+  assertDramaExists(dramaId);
   const rows = all<EpisodeWithMediaFile>(
     `SELECT e.*, (
        SELECT m.id FROM media_files m WHERE m.episode_id = e.id ORDER BY m.id ASC LIMIT 1
@@ -1573,14 +1631,36 @@ export function recomputeCoverage(dramaId: number, season?: number | null): Cove
 
 /* --------------------------------------------------------------- detail */
 
-export function getDramaDetail(dramaId: number): DramaDetail {
+/**
+ * What `getDramaDetail()` reads besides the drama itself.
+ *
+ * The candidate list is opt-in because it is the whole subscription's history:
+ * 14 258 rows / 11.8 MB for the largest drama in the reference database, while
+ * the detail page reads none of it (`GET /api/dramas/:id/candidates` is the list
+ * endpoint, and `web/src/pages/DramaDetail.tsx` never touches
+ * `detail.candidates`). The default answer therefore carries the same object
+ * without the list, and must not *query* it either — the read is skipped, not
+ * filtered afterwards.
+ */
+export interface DramaDetailOptions {
+  /** Include every candidate of the drama's subscription (`?include=candidates`). */
+  includeCandidates?: boolean;
+}
+
+export function getDramaDetail(dramaId: number, options: DramaDetailOptions = {}): DramaDetail {
   const row = getDramaRow(dramaId);
   if (!row) throw errors.notFound('剧集不存在');
   // Read path: derive (not persist) the auto-completed status so the UI shows
   // "已完结" as soon as the boundary is reached. No DB writes/events here.
-  const boundary = deriveAiredBoundary(dramaId);
+  //
+  // The boundary and the coverage DTO are two projections of the same facts, and
+  // this used to derive them twice — `deriveAiredBoundary()` and `coverageFor()`
+  // each re-read the drama row, the media type, the observed maximum and the
+  // usable-candidate set (one extra full candidate scan per call on a large
+  // drama). `coverageFacts()` reads them once and feeds both halves.
+  const facts = coverageFacts(dramaId);
   const drama = toDramaDto(row, dramaAliases(row.id));
-  if (boundary.boundary.source === 'auto_completed' && drama.status === 'watching') {
+  if (facts.boundary.source === 'auto_completed' && drama.status === 'watching') {
     drama.status = 'completed';
   }
   const episodes = listEpisodes(dramaId);
@@ -1590,8 +1670,12 @@ export function getDramaDetail(dramaId: number): DramaDetail {
     seasons: seasonSummaries(dramaId, episodes),
     episodes,
     subscription: subscription ? toSubscriptionDto(subscription) : null,
-    candidates: listCandidatesBySubscription(subscription?.id ?? -1),
-    coverage: coverageFor(dramaId),
+    // Only read when asked for: the default response has no candidate list at all.
+    candidates:
+      options.includeCandidates === true
+        ? listCandidatesBySubscription(subscription?.id ?? -1)
+        : [],
+    coverage: coverageFor(dramaId, null, facts),
   };
 }
 

@@ -574,7 +574,9 @@ test('wire contract: drama detail is one copy, candidate/subscription use the wi
     const fix = seedWireFixture();
     assert.equal((await app.client.login('admin', 'test-password-123')).status, 200);
 
-    const detail = await app.client.get(`/api/dramas/${fix.dramaId}`);
+    // `?include=candidates`: the list is opt-in since the detail stopped embedding
+    // the whole subscription history; this case pins the candidate wire shape.
+    const detail = await app.client.get(`/api/dramas/${fix.dramaId}?include=candidates`);
     assert.equal(detail.status, 200, JSON.stringify(detail.body));
     const body = detail.body as Record<string, unknown> & {
       candidates: WireCandidate[];
@@ -607,7 +609,9 @@ test('wire contract: the candidate has one shape on every endpoint', async () =>
     const fix = seedWireFixture();
     assert.equal((await app.client.login('admin', 'test-password-123')).status, 200);
 
-    const detail = await app.client.get(`/api/dramas/${fix.dramaId}`);
+    // `?include=candidates`: the detail endpoint no longer embeds the full list by
+    // default, and this case compares the candidate *shape* it renders.
+    const detail = await app.client.get(`/api/dramas/${fix.dramaId}?include=candidates`);
     const detailBody = detail.body as { candidates: Record<string, unknown>[] };
     const listed = await app.client.get(`/api/dramas/${fix.dramaId}/candidates`);
     assert.equal(listed.status, 200, JSON.stringify(listed.body));

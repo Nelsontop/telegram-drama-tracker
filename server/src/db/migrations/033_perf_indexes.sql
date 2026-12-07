@@ -1,0 +1,133 @@
+-- Performance indexes for the read paths that were doing sequential scans.
+--
+-- Every index below was added only after measuring the query it serves on a
+-- copy of the production database (58 217 `candidates` rows, 29 390 `events`
+-- rows, 40 MB of live pages) with `EXPLAIN QUERY PLAN` before/after. The plan
+-- and the warm-cache milliseconds are quoted per index. Warm here means "page
+-- cache is populated", which is the steady state of a long-running service;
+-- the cold numbers only differ by the first-touch I/O, which an index either
+-- avoids entirely (seek instead of scan) or does not change.
+--
+-- Indexes that were measured and rejected are listed at the bottom with their
+-- numbers, so nobody re-litigates this without new evidence.
+
+-- 1. Usable-candidate reads of one drama.
+--
+-- Serves (`server/src/services/candidates.ts`):
+--   `usableCandidates`   — WHERE drama_id = ? AND (verdict = 'matched' OR
+--                          review_state = 'confirmed') AND episode_number IS
+--                          NOT NULL ORDER BY COALESCE(season_number,1), episode_number, id
+--   `maxUsableEpisode`   — same predicate, SELECT MAX(episode_number)
+-- and `listCandidates` in `services/catalog.ts` when it filters `verdict`, which
+-- is passed as a bound parameter.
+--
+-- Before: SEARCH candidates USING INDEX idx_candidates_segment (drama_id=?)
+--         — reads every candidate of the drama (14 258 for the largest one)
+--         to return 18 usable rows. usableCandidates 4.57 ms,
+--         maxUsableEpisode 4.36 ms, listCandidates(matched) 4.02 ms.
+-- After:  SEARCH candidates USING INDEX idx_candidates_usable (drama_id=? AND episode_number>?)
+--         usableCandidates 0.09 ms, maxUsableEpisode 0.005 ms,
+--         listCandidates(matched) 0.20 ms  (≈50x / 870x / 20x).
+--
+-- Partial on purpose: 99.5 % of the table is `verdict = 'excluded'` history
+-- (57 906 of 58 217 rows), so the whole index is 4 KiB / ~400 entries instead
+-- of a 1.1 MiB full index. The predicate is spelled exactly like
+-- `USABLE_PREDICATE` in candidates.ts — SQLite only considers a partial index
+-- when the query's WHERE clause contains the same terms, so the two must not
+-- drift. A bound parameter is fine: `WHERE drama_id = ? AND verdict = ?` uses
+-- this index when the value is 'matched' and falls back to the old index for
+-- any other value (verified with both bindings: 18 rows for 'matched',
+-- 14 236 for 'excluded', both equal to the full-table count).
+CREATE INDEX IF NOT EXISTS idx_candidates_usable
+  ON candidates (drama_id, episode_number)
+  WHERE verdict = 'matched' OR review_state = 'confirmed';
+
+-- 2. Per-episode source decision.
+--
+-- Serves `sourceExhaustedForTarget` (`services/scheduler.ts`), which runs once
+-- per fallback episode of every scheduler tick:
+--   WHERE drama_id = ? AND source_id = ? AND episode_number = ?
+--     AND COALESCE(season_number, 1) = ?
+--
+-- Before: SEARCH candidates USING INDEX idx_candidates_segment (drama_id=?)
+--         — 4.39 ms (filters source and episode in memory over the drama).
+-- After:  SEARCH candidates USING INDEX idx_candidates_drama_source_episode
+--         (drama_id=? AND source_id=? AND episode_number=?) — 0.21 ms (21x).
+--
+-- 780 KiB. Only this query needs `source_id`; the two indexes above/below do not
+-- cover it, and with a 20-episode fallback that is 88 ms → 4 ms per tick.
+CREATE INDEX IF NOT EXISTS idx_candidates_drama_source_episode
+  ON candidates (drama_id, source_id, episode_number);
+
+-- 3. "Was this drama auto-completed?" lookups on the event log.
+--
+-- Serves `wasAutoCompleted` (`services/coverage.ts`), called for every drama
+-- whose completion state is recomputed:
+--   WHERE ref_type = 'drama' AND ref_id = ?
+--     AND (message LIKE ? OR message LIKE ?) ORDER BY id DESC LIMIT 1
+--
+-- Before: SCAN events — walks the 29 390-row log backwards until a match:
+--         3.2-3.9 ms per drama (×8 dramas per coverage recompute).
+-- After:  SEARCH events USING INDEX idx_events_drama_ref (ref_id=?) — 0.015 ms.
+--
+-- 4 KiB: `ref_type = 'drama'` is a literal in the query and only 25 rows of the
+-- log carry it, so a partial index is nearly free. The `id` column makes the
+-- `ORDER BY id DESC LIMIT 1` a backwards walk of one short range instead of a
+-- temp b-tree.
+CREATE INDEX IF NOT EXISTS idx_events_drama_ref
+  ON events (ref_id, id)
+  WHERE ref_type = 'drama';
+
+-- ---------------------------------------------------------------------------
+-- Measured and rejected (do not add without new measurements):
+--
+-- * candidates(message_key) — already fast, so the index would buy almost nothing.
+--   Measured `SELECT id FROM candidates WHERE message_key = ?` on a physical
+--   (`cp --reflink=never`, not a CoW-shared) copy of the migrated 58 185-row
+--   database, warm, 500 executions per sample: 0.011-0.029 ms. The existing
+--   UNIQUE(subscription_id, message_key, attachment_key) covers the query, and
+--   with `sqlite_stat1` present the planner turns it into a skip-scan over the
+--   8 distinct `subscription_id` values:
+--     SEARCH candidates USING COVERING INDEX sqlite_autoindex_candidates_1
+--       (ANY(subscription_id) AND message_key=?)
+--   The statistics are what makes it cheap, not a new index: the same query on
+--   the same data *without* `sqlite_stat1` falls back to a full covering-index
+--   scan and costs 3.96 ms (`SCAN candidates USING COVERING INDEX ...`) — which
+--   is why `db/index.ts` runs `PRAGMA optimize` after a migration.
+--   A dedicated candidates(message_key) index does make it 0.0067 ms, i.e. it
+--   buys ~0.005-0.02 ms on a query shape production never issues bare
+--   (`grep -rn "message_key = ?" server/src` always carries `subscription_id`,
+--   which hits the unique index in 0.014 ms), for 1.1 MiB of index written on
+--   every scanned message. Rejected because the read is already sub-0.03 ms, not
+--   because "the speedup would not be worth 1.1 MiB".
+-- * candidates(verdict) — bare `WHERE verdict = 'matched'` drops 10.5 ms → 0.04 ms for a
+--   query shape that does not exist either: every read of the table filters by
+--   drama_id / subscription_id first. 1.0 MiB on the scan insert path.
+-- * candidates(subscription_id, verdict) — `countMatchedCandidates` (3 calls per scan
+--   run) drops 3.94 ms → 0.005 ms, i.e. ~12 ms per scan cycle saved for a 1.1 MiB
+--   index on the hottest insert path. Not worth the write amplification.
+-- * candidates(subscription_id, drama_id) — `sizeBlockedCandidates` plan changes to a
+--   two-column seek but the query still materialises 14 258 rows: 61.0 ms → 61.6 ms.
+--   The cost is the result set, not the scan.
+-- * candidates(drama_id, first_seen_at) — cross-source relink (`scan-run.ts`,
+--   `c.drama_id <> ? AND c.first_seen_at >= ? ... ORDER BY c.first_seen_at DESC`):
+--   14.07 ms → 14.4 ms. A `<>` predicate cannot use a drama_id-prefixed index.
+-- * events(category, created_at) — watchdog adapter window (`rules.ts`):
+--   3.9 ms → 0.02 ms, but 1.2 MiB on the event-log insert path for a rule that runs
+--   once per watchdog tick. The log is append-heavy; not paying 1.2 MiB of writes
+--   per tick for 4 ms.
+-- * download_tasks / episodes / subscriptions — no new index needed, the
+--   existing ones already serve the reads: `WHERE state IN (...) ORDER BY id`
+--   and `WHERE state = ? ORDER BY priority DESC, created_at` both run in
+--   0.006-0.01 ms on 117-157 rows; `episodes` by id and `subscriptions` by
+--   drama_id are primary-key / `idx_subscriptions_kind` seeks.
+-- * media_files(task_id) — there is **no** index starting with `task_id`; the
+--   plan for `SELECT * FROM media_files WHERE task_id = ?` is `SCAN media_files`.
+--   That is fine and stays: the table holds 141 rows, the read measured
+--   0.029 ms/call (2000 calls, warm), and the write path (`archive.ts` inserts
+--   one row per archived file) would pay for the index on every insert to save
+--   microseconds on a reader that runs once per task detail request.
+--   (`media_files` does have `idx_media_episode (drama_id, episode_id)`,
+--   `idx_media_episode_segment (episode_id, segment_index)` and
+--   `idx_media_merged (episode_id, merged_at)` — those serve `episode_id`
+--   lookups, not `task_id`.)
