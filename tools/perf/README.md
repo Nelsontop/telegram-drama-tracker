@@ -180,3 +180,39 @@ node tools/perf/bench.mjs \
 - DB 查询的 `coldMsAllRounds[1..]` 不是磁盘冷，别拿它们当冷值。
 - 写吞吐的 `prepare_each_row_no_txn`/`reuse_stmt_no_txn` 完全由 fsync 延迟决定，换盘/换机器不可比。
 - 首次 `node` 进程本身的热身（V8 代码缓存、模块解析）已被 primer 吸收；如果要测"冷机器上的第一次启动"，删掉 primer 再跑，但那不是可比指标。
+
+## CSS 层叠等价检查（拆分/移动样式后必跑）
+
+`cascade-check.mjs` 回答一个拆分 CSS 后最容易漏的问题：**把规则从一个大文件搬进「入口 + 页面」多个文件后，层叠的赢家还是同一个吗？** 它按实际加载顺序（入口 CSS 在前、页面 CSS 在后）解析两侧 CSS，对每个 `(选择器, 属性)`、每个代表宽度（320–1440 共 24 档）和明/暗两种配色求出胜出声明，逐项对比；胜者不同即报差异并以非零码退出。
+
+```bash
+# 推荐：自动发现 web/src/styles.css + 全部 styles/*.css（手写文件列表一定会漏）
+node tools/perf/cascade-check.mjs --before /tmp/before.css --tree web/src
+
+# 只比两个指定文件（按加载顺序传 --after）
+node tools/perf/cascade-check.mjs --before /tmp/before.css --after web/src/styles.css web/src/styles/home.css
+
+# 按路由拆分比较（入口 + 该路由的页面文件；页面文件可逗号列多个，如组件 CSS）
+node tools/perf/cascade-check.mjs --before /tmp/before.css \
+  --routes web/src/styles.css \
+    home:web/src/styles/home.css \
+    library:web/src/styles/library.css,web/src/styles/bot-query.css \
+    settings:web/src/styles/settings.css
+```
+
+- `--before` 通常是拆分前的单文件（例如 `git show HEAD:web/src/styles.css > /tmp/before.css`）。
+- `--tree` 自动发现分片，**不要手工列**：以前手工列漏了 `watchdog.css`，示例命令本身就会假报 160 条差异。
+- **`skipped` 摘要每次都会打印**（默认输出和 `--json` 都有）：`@container`、`@supports`、`@layer`、`@keyframes`、`@font-face` 里的规则**不参与比较**，只统计块数与声明数，并额外打一行 `WARNING`；最后一行 `OK/FAIL` 末尾也会带上 `[skipped: @container×9/83decl …]`，防止只 grep `OK` 的人误以为全覆盖。
+- 只比较两侧都存在的 `(选择器, 属性)`；被删除的选择器单独计数（`only-before`），不算失败——删规则该由“引用计数 + 声明完整性”检查负责，这里只盯层叠顺序。
+- 选择器若只属于某个页面文件，只在该页路由上比较（`--routes` 模式）；`--tree` 模式把所有分片放在一起比，不受此限制。
+- 宽度类 `@media`、`prefers-color-scheme` 求值；`prefers-reduced-motion` / `prefers-reduced-transparency` **本脚本不评估**（两侧同样按“不匹配”处理，因此不会因此产生差异，但这不等于检查过它们）。
+
+退出码：`0` 无差异；`1` 有差异；`2` 用法错误。
+
+### 不覆盖什么（读输出前先看这一节）
+
+1. **`@container` 不求值**：容器尺寸没有被建模。script 只统计块数/声明数并在摘要里报 `@container N block(s) / M declaration(s)`；容器内规则的顺序反转**不会**被本脚本发现（仓库现有 9 块 / 83 条声明）。要看容器内行为，用浏览器快照在对应容器宽度下比。
+2. **`@supports` / `@layer` / `@keyframes` / `@font-face` 不求值**：整块跳过并计数；嵌套在其中的层叠关系不在覆盖范围。
+3. **跨选择器竞争不建模**：本脚本比较的是「同一个 `(选择器, 属性)` 在两个状态里的胜者」。两个不同选择器命中同一元素（例如 `.x .y` 与 `.p .q` 特异性相同）时的先后反转需要 DOM 匹配，这里不比较——这类反转确实会改渲染，靠 10 路由 × 3 条件的浏览器快照兜底。
+4. **`--routes` 模式下的 `only-before` 不是删除信号**：该计数会被“其它路由的页面选择器”灌满（每个路由只加载自己的分片），只能用于排查，不能据此判断某条规则被删除。
+5. **不评估 `prefers-reduced-motion` / `prefers-reduced-transparency` 的实际效果**：脚本把这两个特性按“不匹配”处理，两侧一致因此不会报差异；它们的实际渲染需要真机/浏览器验证。

@@ -155,6 +155,34 @@
 
 ## 7. 状态
 
-- 第 1 批：5 个代理完成（基线 / DB / 写路径 / 读路径 / 前端），正在修 P0 与跑验收。
-- 第 2 批已插入一项高收益改动：`GET /api/dramas/:id` 默认不再内嵌全量候选。
-- 本文件随验收结果更新，不写未发生的结论。
+**第 1 批：完成并已推送**（`be654a9` 服务端 / `b4f5c70` 前端 / `264a2d3` 工具与文档）。
+两个独立验收代理均判 PASS WITH CAVEATS、阻塞项 0；caveat 已逐条修掉后提交。
+
+**第 2 批：验收中发现一处真实回归，正在修**（三个切片）：
+
+| 切片 | 结果 |
+| --- | --- |
+| worker 独立调度 | 慢 handler 不再阻塞（300ms 场景 fast 4→19 次/秒，3000ms 场景 1→59）；`runTickOnce()` 经逐字节确认未改。验收纠正了"旧代码心跳会停"的错误论据；又补了 `scheduleSlot` 先 `clearTimeout` 的一行，把"每 slot 恒一条 timer 链"从 timing 巧合变成代码保证（去掉该行测试即挂：16 次/400ms vs 上限 10） |
+| candidates 端点防护 | `/candidates` 默认 11 816 642 B / 249 ms → **773 862 B / 21 ms**（15×）；`?include=candidates` 11 820 716 B / 232 ms → **777 932 B / 21 ms**。两出口共用同一 clamp，逐元素相同；detail 的候选作用域从 `subscription_id` 统一为 `drama_id`（8 部剧差额全 0） |
+| CSS 裁剪 + 按路由拆分 | 删 41 条真死规则；拆成 13 片；`/` 首屏 CSS br 11 236 → **7 319**（−34.9%）；全站合计 11 236 → 14 405（+28.2%，分片压缩流开销） |
+
+### 回归复盘：CSS 拆分破坏了移动端层叠顺序
+
+验收代理在**移动 390×844** 下抓到两处真实渲染回归（桌面 1440 全等，测不出来）：
+
+1. `.synopsis-toggle` / `.qq-replies-toggle` 的 `min-height` **44px → 32px**（≤900px）。原因：`@media(max-width:900px)` 的覆盖留在入口 CSS（先加载），基规则被搬进页面 CSS（后加载）⇒ 基规则赢，覆盖失效。
+2. `.drama-progress-label` / `.drama-archived` 的 `font-size` **13px → 11px**（≤560px）。原因：HEAD 里那条 `≤560px { 11px }` 排在基规则**之前**，本来就是死规则；搬进 `library.css` 后排到基规则之后，死规则复活。
+
+教训：**"只移动不改值"不足以保证等价**——CSS 是层叠的，位置本身就是语义。拆分后跨文件的加载顺序（入口 → 页面）会反转原先同文件内的顺序。修法与固化检查见 `tools/perf/cascade-check.mjs`（按实际加载顺序重建 `(媒体条件, 选择器, 属性)` 的胜者，两侧不一致即报错）。
+
+第 2 批之后仍未处理（需要产品决策，不在性能切片内）：
+
+- **数据保留策略**：`candidates` 58 217 行里 57 875 行是 `verdict='excluded'` 的历史（表 25 MB，
+  占库一半）。索引已让热路径不再扫它，但冷启动仍要读满页 —— 根治只能靠按时间归档/清理。
+- `POST /api/dramas/:id/preview` 仍是无上限出口（返回 `listCandidatesBySubscription` 全量）。
+- `MAX_TASKS=1000` 展开后约 36k DOM / 93 ms long task：当前真实数据 157 条，不紧急。
+- 长链路：Telegram 页面 round-trip（`DEFAULT_SCAN_LIMIT=50`，上限 100）。
+- 死端点审计（88 路由 → 8 个 UI 不用）里 A 组仅 `POST /api/_test/mock/reset`，B 组
+  `POST /api/storage/check` 与 `/api/settings/storage/check` 重复，可收敛。
+
+本文件随验收结果更新，不写未发生的结论。
