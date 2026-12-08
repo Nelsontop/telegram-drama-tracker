@@ -273,3 +273,59 @@ test('invalid arguments exit with code 2', (t) => {
   }
   assert.equal(fs.statSync(path.join(dir, 'logs', 'app.log')).size, jsonLines('args', 1).length);
 });
+
+test('同 year+week 的多个 base 名：不崩，且按 name 降序参与 retention', (t) => {
+  // Production shape that crashed the 2026-12-07 weekly run: three
+  // `dev-finalizer-*-2026-W45.log` files next to `app-2026-W45.log`.
+  // `sortWeekFilesDesc` reaches its `name` tie-break exactly here, and the
+  // `weekly` entries used to be built without a `name` -> TypeError.
+  const dir = makeWorkdir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const logs = path.join(dir, 'logs');
+  fs.writeFileSync(path.join(logs, 'app-2026-W45.log'), jsonLines('w45-app', 1));
+  fs.writeFileSync(path.join(logs, 'dev-finalizer-6-2026-W45.log'), jsonLines('w45-dev6', 1));
+  fs.writeFileSync(path.join(logs, 'dev-finalizer-7-2026-W45.log'), jsonLines('w45-dev7', 1));
+  fs.writeFileSync(path.join(logs, 'app-2026-W46.log'), jsonLines('w46-app', 1));
+  fs.writeFileSync(path.join(logs, 'app.log'), jsonLines('current', 2));
+
+  const current = isoWeekLabel(new Date());
+  const result = runScript(dir, ['--dir', 'logs', '--keep', '2']);
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(!result.stderr.includes('TypeError'), result.stderr);
+
+  // Newest two survive: this week's rotation target, then W46.
+  assert.deepEqual(weekFilesIn(dir), [`app-2026-W46.log`, `app-${current}.log`]);
+
+  // The tie-break is name-desc inside one week: dev-7, dev-6, app.
+  assert.ok(
+    result.stdout.includes(
+      'deleted=[dev-finalizer-7-2026-W45.log, dev-finalizer-6-2026-W45.log, app-2026-W45.log]',
+    ),
+    result.stdout,
+  );
+});
+
+test('rotation target 与已有周文件同名：Map 按 name 去重，内容追加、只保留一条记录', (t) => {
+  // `weekly` is keyed by file name, so a same-week re-run cannot produce two
+  // entries for the same week file — the second `set` replaces the first. The
+  // observable contract: one file, appended bytes, retention sees it once.
+  const dir = makeWorkdir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const logs = path.join(dir, 'logs');
+  const current = isoWeekLabel(new Date());
+  const weekly = path.join(logs, `app-${current}.log`);
+  fs.writeFileSync(weekly, 'old\n');
+  fs.writeFileSync(path.join(logs, 'app.log'), 'new\n');
+
+  const result = runScript(dir, ['--dir', 'logs', '--keep', '1']);
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(fs.readFileSync(weekly, 'utf8'), 'old\nnew\n');
+  assert.deepEqual(weekFilesIn(dir), [`app-${current}.log`]);
+  assert.equal(fs.statSync(path.join(logs, 'app.log')).size, 0);
+  assert.ok(result.stdout.includes('deleted=[none]'), result.stdout);
+  assert.ok(result.stdout.includes(`app.log -> app-${current}.log`), result.stdout);
+});

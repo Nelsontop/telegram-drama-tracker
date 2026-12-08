@@ -231,12 +231,22 @@ function listWeekFiles(dir) {
     });
 }
 
-/** Newest first: ISO week desc, then name desc for the (rare) tie. */
+/**
+ * Newest first: ISO week desc, then name desc for the (common) same-week tie.
+ *
+ * Two files can share a year+week whenever the directory holds several bases
+ * (`app-2026-W45.log` next to `dev-finalizer-6-2026-W45.log`), so the tie-break
+ * runs in production daily. `weekly` entries always carry `name`; the
+ * `path.basename` fallback is defense in depth for a future caller that builds
+ * an entry without it — the same spelling `deleted` already uses — because a
+ * missing name used to crash the whole rotation (2026-12-07).
+ */
 function sortWeekFilesDesc(files) {
+  const nameOf = (entry) => entry.name ?? path.basename(entry.full);
   return [...files].sort((a, b) => {
     if (a.year !== b.year) return b.year - a.year;
     if (a.week !== b.week) return b.week - a.week;
-    return b.name.localeCompare(a.name);
+    return nameOf(b).localeCompare(nameOf(a));
   });
 }
 
@@ -246,7 +256,12 @@ function rotate({ dir, keep, dryRun }) {
 
   // Plan rotation targets. In dry-run nothing is written, so the plan is just data.
   const weekly = new Map();
-  for (const file of listWeekFiles(dir)) weekly.set(file.name, { year: file.year, week: file.week, full: file.full });
+  // Every entry carries `name`: retention sorts *and* reports by it, and the
+  // target below overwrites the entry with the same key, so one week file is
+  // exactly one map entry.
+  for (const file of listWeekFiles(dir)) {
+    weekly.set(file.name, { name: file.name, year: file.year, week: file.week, full: file.full });
+  }
 
   for (const candidate of listRotateCandidates(dir)) {
     const label = weekLabel(candidate.mtime);
@@ -265,7 +280,12 @@ function rotate({ dir, keep, dryRun }) {
     }
 
     const [yearPart, weekPart] = label.split('-W');
-    weekly.set(targetName, { year: Number(yearPart), week: Number(weekPart), full: targetPath });
+    weekly.set(targetName, {
+      name: targetName,
+      year: Number(yearPart),
+      week: Number(weekPart),
+      full: targetPath,
+    });
   }
 
   const ordered = sortWeekFilesDesc([...weekly.values()]);
