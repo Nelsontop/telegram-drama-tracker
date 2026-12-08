@@ -153,6 +153,41 @@
 教训（写在这里防止重犯）：**pragma 调优必须在这台机器的真实库 + 冷页缓存上测首次读**，
 热态基准看不出来——热态下 mmap 甚至可能略快。
 
+### 运行期发现的第二个 P0：分页把排序树塞进事件循环
+
+第 2 批上线后，独立验收在**正在运行的生产实例**上抓到 `GET /api/dramas/6/candidates?offset=14000`
+耗时 **20 651 ms**（`logs/app.log` 有 `RES 200 20651ms`）。暖缓存下只有 142 ms，
+所以在副本 + 暖缓存上做过的验收没能发现它。
+
+根因链（三步，缺一不可）：
+1. 分页查询的 WHERE 只有 `drama_id`，而三个 `drama_id` 前缀索引的第二列分别是
+   `air_date` / `segment_base` / `source_id, episode_number`——**没有一个是 `id`**，
+   所以 `ORDER BY id` 无法由索引满足。
+2. 于是 SQLite `USE TEMP B-TREE FOR ORDER BY`，树里装的是 **26 列整行（含 `raw_text`）**，
+   14 258 行 ≈ 25 MB。
+3. 这块盘冷读约 0.8 MB/s ⇒ 20 秒。`OFFSET` 越大越糟，因为它让被跳过的行也必须物化。
+
+修法（迁移 034 + 两段式查询）：
+- `CREATE INDEX idx_candidates_drama_id ON candidates (drama_id, id)`——让 `ORDER BY id` 有序。
+- **延迟回表**：内层只查 id（covering index，`USING COVERING INDEX ... ` 且无 temp b-tree），
+  外层 `WHERE id IN (...)` 只回表 `limit` 次（1000 次而不是 15 000 次）。
+- `offset` 上限 5000（超过 400，提示改用 `?afterId=`），新增 keyset 分页 `?afterId=`。
+
+实测（物理副本 + `posix_fadvise(DONTNEED)` 冷读）：`offset=0` 310 → **195 ms**、
+`offset=1150` 484 → **68 ms**、`offset=5000` 1 806 → **67 ms**（27×）、
+`offset=14000` 2 027 ms → **HTTP 400 / 2 ms**。索引写成本 **+0.99 µs/行（+7.7%）**，
+一页 50 个附件合计 +0.05 ms。
+
+**同一个运行期验收还揭示了一条架构限制**：`node:sqlite` 是同步 API，一次同步段里的宽表扫描
+会把整个事件循环占住——观测到一次 `curl /api/health` 客户端等 10.99 秒、而服务端日志是
+`REQ → RES 200 1ms`（请求连 dispatch 都没轮到）。所以第 2 批的 per-slot worker 调度
+**只解决 `await` 型阻塞**，不解决同步工作的耗时上限；心跳也跑在同一条事件循环上，
+因此"心跳新鲜"不能证明"没有长同步段"。判据是 `responseTime` 与客户端实测耗时的差异。
+这条已写进 `workers/registry.ts` 的注释。
+
+**教训**：性能验收必须在"冷页缓存 + 真实实例"上跑过一次，暖缓存的副本会掩盖 IO 放大；
+而且要在**边界参数**上测（`offset` 取最大值、过滤组合取极值），不能只测默认路径。
+
 ## 7. 状态
 
 **第 1 批：完成并已推送**（`be654a9` 服务端 / `b4f5c70` 前端 / `264a2d3` 工具与文档）。

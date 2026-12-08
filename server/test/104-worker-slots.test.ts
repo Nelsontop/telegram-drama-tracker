@@ -5,10 +5,13 @@
  * a global `pumping` flag, so a slow handler (a scheduler scan: up to 5
  * subscriptions × paginated adapter reads) blocked download / media-merge /
  * watchdog / metadata / traffic-alert for its whole duration. The registry now
- * gives each handler its own slot; these tests pin the four properties that
+ * gives each handler its own slot; these tests pin the five properties that
  * matter:
  *
- *  1. a slow handler no longer delays a fast one (the whole point);
+ *  1. a slow handler that is **waiting on IO** no longer delays a fast one (the
+ *     whole point). A slow *synchronous* section still blocks every handler and
+ *     the HTTP server — the slots only remove the waiting serialization; see
+ *     `startWorkerLoop`'s doc in the registry;
  *  2. one handler never overlaps itself (the only mutex that remains);
  *  3. `runTickOnce()` stays strictly serial, registration order, one await each
  *     (tests 72/73 depend on that semantics);
@@ -77,7 +80,7 @@ async function withLoop(run: () => Promise<void>): Promise<void> {
 
 /* ------------------------------------------------------------------- tests */
 
-test('104: 慢 handler 不再阻塞快 handler', async () => {
+test('104: 等 IO 的慢 handler 不再阻塞快 handler', async () => {
   let fastRuns = 0;
   let slowDone = 0;
   const fastAtSlowDone: number[] = [];

@@ -19,11 +19,16 @@ export interface TickHandlerOptions {
  * One handler plus its own schedule.
  *
  * The old loop ran every handler inside one `runTickOnce()` pass and skipped the
- * whole pass while `pumping` was set, so a handler that waited on the network
+ * whole pass while `pumping` was set, so a handler that *waited* on the network
  * (a scheduler scan: up to 5 subscriptions × paginated adapter reads) starved
  * download / merge / watchdog / metadata / traffic-alert for its entire
- * duration. Each handler now owns a slot: same cadence, but a slow handler only
- * delays itself.
+ * duration. Each handler now owns a slot: same cadence, and a handler waiting on
+ * IO only delays itself.
+ *
+ * That is a statement about **waiting**, not about synchronous work: a long
+ * synchronous stretch (a wide `node:sqlite` query, file hashing) still blocks
+ * the whole event loop — every other slot *and* the HTTP server.
+ * `startWorkerLoop`'s doc spells out the boundary and how to observe it.
  *
  * `inFlight` is the one mutex that remains: a single handler must never overlap
  * itself (the scheduler mutates its cursor/tasks in steps that assume it is the
@@ -249,7 +254,10 @@ function scheduleSlot(slot: HandlerSlot, dueAt: number): void {
  *    body — every one of them is sync) runs to completion on the event loop, so
  *    two handlers can only interleave at `await` boundaries, never inside a
  *    statement. Nothing in this codebase holds a `BEGIN` across an `await`
- *    (the only manual `BEGIN`s are startup-only and do sync work).
+ *    (the only manual `BEGIN`s are startup-only and do sync work). The flip
+ *    side is the known limit that no slot can dodge: while one slow synchronous
+ *    statement runs, no other handler and no HTTP request can run — see
+ *    `startWorkerLoop`.
  *  - task rows are fenced optimistically: `claimNextTask` is one `UPDATE … WHERE
  *    id = ? AND state = ? AND generation = ?`, `transitionTask` is `WHERE id = ?
  *    AND generation = ?`, `claimWaitingTask` is `WHERE id = ? AND state = ?`.
@@ -293,6 +301,34 @@ async function pumpSlot(slot: HandlerSlot): Promise<void> {
 
 /**
  * Start the independent per-handler schedule.
+ *
+ * **What the slots fix, and what they do not.**
+ *
+ * They fix *waiting*: a handler that is `await`-ing — adapter page reads, file
+ * IO, timers, anything genuinely asynchronous — no longer makes the other
+ * handlers queue behind it. That is the whole improvement.
+ *
+ * They do **not** bound a handler's synchronous work. `node:sqlite` is
+ * synchronous end to end (`prepare`/`get`/`all`/`run`), so one statement that
+ * scans ~25 MB and sorts ~14k wide rows holds the event loop for seconds, and
+ * while it runs *everything* stops — every other slot **and** the HTTP server.
+ * Observed on the live instance: a `curl /api/health` took 10.99 s on the client
+ * while the server logged `REQ 06:41:12.816 → RES 200 1 ms`, i.e. the request was
+ * not dispatched until the scan finished. The old pump stopped in the same
+ * situation, just in a different shape (one serialized pass): per-slot
+ * scheduling changes the *shape of the waiting*, not the cost of one synchronous
+ * piece of work.
+ *
+ * A fresh heartbeat therefore proves nothing about long synchronous sections:
+ * both heartbeat writers (the unconditional 15 s timer and each finished slot)
+ * are callbacks on that same event loop, so a starved loop stops the heartbeat
+ * too. The observable signature is in `logs/app.log` — a server-side
+ * `responseTime` of a few ms next to a client that waited seconds means the loop
+ * was held between dispatch points.
+ *
+ * Known limitation, not a TODO: the lever is to keep the heaviest read path off
+ * the loop (narrower queries, deferred wide columns, an index that avoids the
+ * wide-row sort) or to move that work off the main thread. Neither is done here.
  *
  * Idempotent like the old pump (`startWorkerLoop` twice = one loop). Each slot's
  * first run happens one interval after start, matching `setInterval`'s first
