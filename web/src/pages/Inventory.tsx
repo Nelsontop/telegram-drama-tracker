@@ -22,6 +22,7 @@ import {
   Toolbar,
 } from '../components/Ui.tsx';
 import { Icon } from '../components/Icons.tsx';
+import '../styles/inventory.css';
 
 const VERIFY_FILTERS = ['all', 'verified', 'unverified', 'pending', 'missing', 'conflict'] as const;
 type VerifyFilter = (typeof VERIFY_FILTERS)[number];

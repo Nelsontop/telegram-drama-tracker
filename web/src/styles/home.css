@@ -1,0 +1,142 @@
+/* Page-scoped rules for /home — moved verbatim from web/src/styles.css. */
+
+
+
+.row-time {
+  font-size: 12px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+
+/* ------------------------------------------------------------------ */
+/* home events                                                        */
+/* ------------------------------------------------------------------ */
+
+.event-panel {
+  padding: 2px 16px 14px 58px;
+}
+
+
+.event-detail-message {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+
+.event-detail-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+
+.event-detail-link {
+  color: var(--tint-text);
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+
+.event-detail-link:hover {
+  text-decoration: underline;
+}
+
+
+.event-detail-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 260px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+
+.event-detail-item + .event-detail-item {
+  border-top: 1px solid var(--sep);
+  padding-top: 10px;
+}
+
+
+.event-detail-time {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+
+@media (max-width: 360px) {
+  .event-panel {
+    padding-left: 16px;
+  }
+}
+
+.page[data-page='/'] > .stat-grid {
+  gap: 1px;
+  overflow: hidden;
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius-lg);
+  background: var(--sep);
+}
+
+.page[data-page='/'] > .stat-grid > .stat {
+  position: relative;
+  gap: 4px;
+  min-height: 94px;
+  padding: 13px 14px;
+  border: 0;
+  border-radius: 0;
+}
+
+.page[data-page='/'] > .stat-grid > .stat:hover {
+  background: var(--surface-hover);
+}
+
+.page[data-page='/'] > .stat-grid > .stat:focus-visible {
+  z-index: 1;
+  outline-offset: -3px;
+}
+
+.page[data-page='/'] > .stat-grid > .stat > .stat-icon {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+}
+
+.page[data-page='/'] > .stat-grid > .stat > .stat-label {
+  order: -1;
+  padding-right: 32px;
+}
+
+@media (max-width: 559px) {
+  .page[data-page='/'] > .stat-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .page[data-page='/'] > .stat-grid > .stat {
+    min-height: 74px;
+    padding: 10px;
+  }
+
+  .page[data-page='/'] > .stat-grid > .stat > .stat-icon {
+    top: 10px;
+    right: 10px;
+  }
+
+  .page[data-page='/'] > .stat-grid .stat-value {
+    font-size: 23px;
+  }
+}

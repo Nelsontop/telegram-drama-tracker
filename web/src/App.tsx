@@ -76,11 +76,11 @@ const ROUTE_LOADERS: Record<string, () => Promise<unknown>> = {
 };
 
 /**
- * Start the current route's chunk download while `/api/auth/me` is in flight.
+ * Start the current route's chunk as soon as `/api/auth/me` confirms a session.
  *
- * Without this the first screen pays three serial round trips: entry script →
- * boot reads → route chunk → route data. The chunk fetch overlaps the session
- * probe, and `React.lazy` later finds the module already in the module map.
+ * Called only from the authenticated branch: a logged-out visitor gets the
+ * login screen, so page code for the requested route is bytes nobody can use.
+ * `React.lazy` finds the module already in the module map when the route renders.
  */
 function prefetchRoute(path: string): void {
   const loader = path.startsWith('/dramas/') ? loadDramaDetail : ROUTE_LOADERS[path];
@@ -221,11 +221,11 @@ export function App() {
       setBoot({ phase: 'setup', status });
       return;
     }
-    // An initialized install almost always has a session: start the current
-    // route's chunk while /api/auth/me is still on the wire.
-    prefetchRoute(window.location.pathname);
     const me = await meRead;
     if (me.ok) {
+      // Only a confirmed session may pull the route chunk: a logged-out visitor
+      // must not download page code for a page they cannot see.
+      prefetchRoute(window.location.pathname);
       setBoot({ phase: 'ready', admin: me.admin, status });
       return;
     }

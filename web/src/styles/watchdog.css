@@ -1,0 +1,8 @@
+/* Page-scoped rules for /watchdog — moved verbatim from web/src/styles.css. */
+
+
+@media (min-width: 560px) {
+.stat-grid-five {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+}

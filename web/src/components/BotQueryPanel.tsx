@@ -18,6 +18,7 @@ import type {
 } from '../types.ts';
 import { Icon } from './Icons.tsx';
 import { Button, EmptyState, Field, KeyValue, ListSkeleton, Notice, Sheet, TextInput } from './Ui.tsx';
+import '../styles/bot-query.css';
 
 export interface BotQueryPanelProps {
   open: boolean;

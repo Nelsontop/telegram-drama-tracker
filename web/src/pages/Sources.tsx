@@ -30,6 +30,7 @@ import {
   Spinner,
   TextInput,
 } from '../components/Ui.tsx';
+import '../styles/sources.css';
 
 function channelLabel(item: ChannelInfoDTO): string {
   return item.title ?? item.username ?? item.channelKey ?? '未知频道';

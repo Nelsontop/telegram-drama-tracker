@@ -30,6 +30,7 @@ import {
 import { QqBotCard } from './QqBotCard.tsx';
 import { DevAgentCard } from './DevAgentCard.tsx';
 import { SystemAlertsCard } from './SystemAlertsCard.tsx';
+import '../../styles/settings.css';
 
 const TIMEZONE_PRESETS = [
   'Asia/Shanghai',

@@ -59,6 +59,7 @@ import {
   Toggle,
 } from '../components/Ui.tsx';
 import { BotQueryPanel } from '../components/BotQueryPanel.tsx';
+import '../styles/drama-detail.css';
 
 const POSTER_GRADIENTS = [
   'linear-gradient(150deg, #0a84ff, #5e5ce6)',

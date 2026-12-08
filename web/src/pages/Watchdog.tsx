@@ -34,6 +34,7 @@ import {
   TextInput,
   Toggle,
 } from '../components/Ui.tsx';
+import '../styles/watchdog.css';
 
 const INCIDENT_PAGE_SIZE = 50;
 const MUTE_MINUTES = 60;

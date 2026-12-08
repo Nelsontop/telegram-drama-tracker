@@ -1,0 +1,72 @@
+/* Page-scoped rules for /backup — moved verbatim from web/src/styles.css. */
+
+
+
+.plain-list {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 14px;
+  color: var(--text-2);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+
+/* ------------------------------------------------------------------ */
+/* backup                                                             */
+/* ------------------------------------------------------------------ */
+
+.backup-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 16px;
+  flex-wrap: wrap;
+}
+
+
+.backup-item + .backup-item {
+  border-top: 1px solid var(--sep);
+}
+
+
+.backup-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+
+.backup-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+
+.backup-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+
+.backup-sub,
+.backup-path {
+  font-size: 13px;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+
+.backup-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}

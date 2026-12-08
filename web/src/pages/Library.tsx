@@ -24,6 +24,7 @@ import {
 } from '../components/Ui.tsx';
 import { Icon } from '../components/Icons.tsx';
 import { BotQueryPanel } from '../components/BotQueryPanel.tsx';
+import '../styles/library.css';
 
 type StatusFilter = 'all' | 'watching' | 'completed' | 'paused';
 type MediaTypeFilter = 'all' | 'tv' | 'variety' | 'movie';

@@ -19,6 +19,7 @@ import {
   Sheet,
   Spinner,
 } from '../components/Ui.tsx';
+import '../styles/backup.css';
 
 function verifySummary(result: Record<string, unknown>): { text: string; ok: boolean | null } {
   if (typeof result.ok === 'boolean') {

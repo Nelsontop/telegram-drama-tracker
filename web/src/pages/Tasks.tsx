@@ -43,6 +43,7 @@ import {
   Toolbar,
 } from '../components/Ui.tsx';
 import { Icon } from '../components/Icons.tsx';
+import '../styles/tasks.css';
 
 type TaskFilter = 'all' | 'active' | 'waiting' | 'error' | 'manual' | 'completed';
 

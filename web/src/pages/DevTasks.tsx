@@ -28,6 +28,7 @@ import {
 } from '../components/Ui.tsx';
 import { Icon, type IconName } from '../components/Icons.tsx';
 import { LogTerminal } from '../components/LogTerminal.tsx';
+import '../styles/dev-tasks.css';
 
 type StatusFilter = 'all' | 'queued' | 'running' | 'paused' | 'succeeded' | 'failed';
 

@@ -23,6 +23,7 @@ import {
   SegmentedControl,
   StatTile,
 } from '../components/Ui.tsx';
+import '../styles/home.css';
 
 /** Alerts closer together than this are folded into one row. */
 const ALERT_GROUP_WINDOW_MS = 10 * 60 * 1000;

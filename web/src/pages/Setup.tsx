@@ -3,6 +3,7 @@ import { api, toApiError } from '../api.ts';
 import type { AdminDTO, SetupStatus } from '../types.ts';
 import { Button, Field, InfoTip, Notice, TextInput, Toggle } from '../components/Ui.tsx';
 import { Icon } from '../components/Icons.tsx';
+import '../styles/setup.css';
 
 const TIMEZONE_PRESETS = [
   'Asia/Shanghai',

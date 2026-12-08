@@ -1,0 +1,262 @@
+/* Page-scoped rules for /dramadetail — moved verbatim from web/src/styles.css. */
+
+
+
+.card-sub {
+  font-size: 13px;
+  color: var(--text-2);
+  margin-top: 2px;
+}
+
+
+.trailing-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  font-size: 13px;
+}
+
+
+/* ------------------------------------------------------------------ */
+/* drama detail                                                       */
+/* ------------------------------------------------------------------ */
+
+.detail-hero {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 16px;
+}
+
+
+.detail-poster {
+  width: 104px;
+  flex: 0 0 auto;
+  aspect-ratio: 2 / 3;
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background: var(--surface-2);
+}
+
+
+.detail-poster img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+
+.detail-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+
+.detail-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+
+.detail-title {
+  font-size: 21px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  overflow-wrap: anywhere;
+}
+
+
+.detail-sub,
+.detail-aliases {
+  font-size: 13px;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+
+.detail-notes {
+  font-size: 13px;
+  color: var(--text-2);
+  line-height: 1.5;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+
+.metadata-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  font-size: 12px;
+  color: var(--text-3);
+  margin-top: 2px;
+}
+
+
+.meta-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  margin-top: 2px;
+  min-width: 0;
+}
+
+
+.meta-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+
+.synopsis-text {
+  max-inline-size: 72ch;
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+
+.synopsis-text.clamped {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+
+.synopsis-toggle {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  min-height: 32px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--tint);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  margin-top: 2px;
+}
+
+
+.detail-stats {
+  display: flex;
+  gap: 20px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+
+
+.detail-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+
+.detail-stat-value {
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+
+.detail-stat-label {
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+
+.rule-grid {
+  gap: 14px;
+}
+
+
+.inline-link {
+  color: var(--tint-text);
+  font-weight: 500;
+}
+
+
+.episode-seasons {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+
+.episode-season {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+
+.episode-season-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+
+.episode-legend {
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+
+.coverage-actions {
+  justify-content: flex-start;
+  gap: 8px;
+}
+
+@media (min-width: 560px)  {
+.detail-hero {
+    gap: 22px;
+  }
+.detail-poster {
+    width: 140px;
+  }
+}
+
+@media (min-width: 560px) {
+.detail-title {
+    font-size: 24px;
+  }
+}
+
+@media (max-width: 900px)  {
+.inline-link {
+    padding-block: 13.5px;
+    margin-block: -13.5px;
+  }
+.synopsis-toggle {
+    padding-inline: 9px;
+    margin-inline: -9px;
+  }
+}
+
+@media (max-width: 900px) {
+.synopsis-toggle {
+    min-height: 44px;
+  }
+}

@@ -1,0 +1,180 @@
+/* Page-scoped rules for /sources — moved verbatim from web/src/styles.css. */
+
+
+
+/* ------------------------------------------------------------------ */
+/* sources                                                            */
+/* ------------------------------------------------------------------ */
+
+.auth-state-ready,
+.auth-state-idle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+
+.auth-state-summary {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-width: 0;
+}
+
+
+.auth-state-title {
+  font-size: 15px;
+  font-weight: 600;
+  margin-bottom: 2px;
+}
+
+
+.qr-layout {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+
+.qr-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 18px;
+  border-radius: var(--radius-lg);
+  background: var(--surface-2);
+}
+
+
+.qr-image {
+  display: block;
+  width: 216px;
+  height: 216px;
+  border-radius: 14px;
+  background: #fff;
+  padding: 10px;
+}
+
+
+.qr-placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: 216px;
+  height: 216px;
+  border-radius: 14px;
+  border: 1.5px dashed var(--sep-strong);
+}
+
+
+.qr-guide {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+}
+
+
+.qr-guide-title {
+  font-size: 16px;
+  font-weight: 600;
+}
+
+
+.qr-steps {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 14px;
+  color: var(--text-2);
+  line-height: 1.5;
+}
+
+
+.password-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-width: 420px;
+}
+
+
+.source-item {
+  padding: 13px 16px;
+}
+
+
+.source-item + .source-item {
+  border-top: 1px solid var(--sep);
+}
+
+
+.source-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+
+.source-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+
+.source-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+
+.source-title {
+  font-size: 15px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+
+.source-sub,
+.source-scan-result {
+  font-size: 13px;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+
+.source-error {
+  font-size: 13px;
+  color: var(--red-text);
+  overflow-wrap: anywhere;
+}
+
+
+.source-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+@media (min-width: 700px) {
+.qr-layout {
+    flex-direction: row;
+    align-items: flex-start;
+  }
+}
