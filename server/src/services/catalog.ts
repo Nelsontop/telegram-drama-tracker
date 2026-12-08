@@ -1328,12 +1328,24 @@ export function clampCandidateLimit(raw: number | null | undefined): number {
   return Math.min(Math.max(raw ?? CANDIDATE_PAGE_DEFAULT, 1), CANDIDATE_PAGE_MAX);
 }
 
+/**
+ * Highest `offset` a caller may ask for. Beyond it a page costs the database a
+ * full sort-and-skip over the drama's history (see the module note on
+ * `listCandidatesPage`), so the route rejects it and points at `afterId`.
+ */
+export const CANDIDATE_OFFSET_MAX = 5000;
+
 /** One page of the filtered candidate list. */
 export interface CandidatePage {
   /** Rows to return (the route clamps it to `1..5000`). */
   limit: number;
-  /** Rows to skip. */
+  /** Rows to skip (`0..CANDIDATE_OFFSET_MAX`). Ignored when `afterId` is set. */
   offset: number;
+  /**
+   * Keyset cursor: return rows with `id > afterId`. O(limit) instead of
+   * O(offset), which is what a client walking a long history should use.
+   */
+  afterId?: number | null;
 }
 
 /** A page plus the size of the filtered set it was taken from. */
@@ -1341,22 +1353,72 @@ export interface CandidatePageResult {
   candidates: CandidateDTO[];
   /** Matching rows, ignoring `limit`/`offset`. */
   total: number;
+  /**
+   * Whether the page **the caller just got** has a successor.
+   *
+   * Computed per mode, because one formula cannot serve both (this was a real
+   * defect: the offset formula `offset + rows.length < total` is true for almost
+   * every keyset page, since a keyset page always reports `offset: 0` — a client
+   * that walks `truncated` would never stop on a one-row-at-a-time cursor):
+   *
+   *  - offset page: `offset + rows.length < total` — exact, so the last page
+   *    answers `false` even when it is full;
+   *  - keyset page: `rows.length === limit` — a short (or empty) page is the tail
+   *    by construction, a full one *may* have more. The boundary case (the tail is
+   *    exactly `limit` rows) therefore answers `true` once and costs the client
+   *    one empty request — accepted, because the alternative is an extra
+   *    `id > lastId LIMIT 1` probe on **every** full page, and `total` is always
+   *    present so a client never has to guess.
+   */
+  truncated: boolean;
 }
 
 /**
- * One page of candidates for the drama route.
+ * One page of candidates for both candidate outlets (the `/candidates` route and
+ * the detail's `?include=candidates`).
  *
- * `LIMIT ? OFFSET ?` runs in SQL — the route never reads the whole list and then
- * slices it, so a drama with 14 258 candidates costs one bounded read instead of
- * a full materialisation.
+ * **Two stages, on purpose.** The page is selected by `id` first and the wide
+ * row is fetched afterwards:
+ *
+ * ```sql
+ * SELECT <26 columns> FROM candidates
+ *  WHERE id IN (
+ *    SELECT id FROM candidates
+ *     WHERE drama_id = ? [AND reviewState/verdict…] AND id > ?   -- keyset
+ *     ORDER BY id ASC LIMIT ? OFFSET ?
+ *  )
+ *  ORDER BY id ASC
+ * ```
+ *
+ * The single-statement form (`SELECT <26 columns> … ORDER BY id LIMIT ? OFFSET ?`)
+ * made SQLite sort every projected row: migration 033 measured no index that
+ * could deliver `drama_id`-filtered rows in `id` order, so `ORDER BY id` built a
+ * temp B-tree over 26 columns (~25 MB for the largest drama) and `OFFSET 14000`
+ * re-fetched 14 100 full rows. Cold, that was seconds per request.
+ *
+ * With migration 034's `(drama_id, id)` index the inner statement walks the index
+ * in `id` order, so no sorter is needed and only the `limit` window is read; the
+ * outer statement then does exactly `limit` rowid lookups (`SEARCH … USING
+ * INTEGER PRIMARY KEY (rowid=?)`). The filter is built once by
+ * `candidateFilter()`, so the two halves cannot drift.
+ *
+ * One precision, because it was reported wrongly once: the inner scan is
+ * *covering* (no table access at all) only for the unfiltered list. With
+ * `reviewState=`/`verdict=` the predicate is not part of the index, so those rows
+ * are touched to test it — still index-ordered and still sorter-free, but not
+ * covering. The sets are tiny there (18 rows for `verdict='matched'` in the
+ * reference database), so the distinction costs milliseconds at most.
+ *
+ * The `id > ?` term is the keyset cursor: `afterId` makes a deep page cost
+ * O(limit) instead of O(offset), which is why the route caps `offset` at
+ * `CANDIDATE_OFFSET_MAX` and points deep readers here.
  *
  * `total` is a second `COUNT(*)` over the same WHERE rather than
  * `COUNT(*) OVER ()` in the page query: a window count only exists on returned
  * rows, so an offset past the end (a legal request: "is there anything after
  * row N?") would report no total at all and need a second statement anyway. The
  * count is index-only (`EXPLAIN`: `SEARCH … USING COVERING INDEX
- * idx_candidates_drama_source_episode`, 0.44 ms for 14 258 rows; 0.01 ms when a
- * `verdict` filter lets the partial index answer it).
+ * idx_candidates_drama_id`, ~0.4 ms for 14 258 rows).
  */
 export function listCandidatesPage(
   dramaId: number,
@@ -1370,14 +1432,33 @@ export function listCandidatesPage(
     `SELECT COUNT(*) AS n FROM candidates WHERE drama_id = ?${where}`,
     ...params,
   );
+  const keyset = page.afterId !== null && page.afterId !== undefined;
+  const innerWhere = keyset ? `${where} AND id > ?` : where;
+  const innerParams: (string | number)[] = keyset
+    ? [...params, Math.trunc(page.afterId as number)]
+    : [...params];
   const candidates = all<CandidateDtoRow>(
-    `SELECT ${CANDIDATE_DTO_COLUMNS} FROM candidates WHERE drama_id = ?${where}
-      ORDER BY id ASC LIMIT ? OFFSET ?`,
-    ...params,
+    `SELECT ${CANDIDATE_DTO_COLUMNS} FROM candidates
+      WHERE id IN (
+        SELECT id FROM candidates WHERE drama_id = ?${innerWhere}
+         ORDER BY id ASC LIMIT ? OFFSET ?
+      )
+      ORDER BY id ASC`,
+    ...innerParams,
     page.limit,
-    page.offset,
+    // A keyset page never skips: the cursor already moved the window.
+    keyset ? 0 : page.offset,
   ).map(candidateDto);
-  return { candidates, total: Number(totalRow?.n ?? 0) };
+  const total = Number(totalRow?.n ?? 0);
+  return {
+    candidates,
+    total,
+    // See `CandidatePageResult.truncated`: one formula per mode, and the keyset
+    // one converges (a short/empty page is always the tail).
+    truncated: keyset
+      ? candidates.length === page.limit
+      : page.offset + candidates.length < total,
+  };
 }
 
 function getCandidateRow(id: number): CandidateRow {
@@ -1751,8 +1832,10 @@ export interface DramaDetailOptions {
   includeCandidates?: boolean;
   /** Page size of that list (`?candidateLimit`); clamped by {@link clampCandidateLimit}. */
   candidateLimit?: number | null;
-  /** Rows to skip (`?candidateOffset`). */
+  /** Rows to skip (`?candidateOffset`, `0..CANDIDATE_OFFSET_MAX`). */
   candidateOffset?: number | null;
+  /** Keyset cursor of the embedded list (`?candidateAfterId`). */
+  candidateAfterId?: number | null;
 }
 
 export function getDramaDetail(dramaId: number, options: DramaDetailOptions = {}): DramaDetail {
@@ -1786,6 +1869,7 @@ export function getDramaDetail(dramaId: number, options: DramaDetailOptions = {}
       ? listCandidatesPage(dramaId, null, null, {
           limit: clampCandidateLimit(options.candidateLimit),
           offset: Math.max(0, Math.trunc(options.candidateOffset ?? 0)),
+          afterId: options.candidateAfterId ?? null,
         })
       : null;
   return {
@@ -1797,8 +1881,9 @@ export function getDramaDetail(dramaId: number, options: DramaDetailOptions = {}
     // Present-but-zero without the include: omitting them would decode as
     // `undefined` on the client and force every reader to special-case it.
     candidatesTotal: page?.total ?? 0,
-    candidatesTruncated:
-      page === null ? false : Math.max(0, Math.trunc(options.candidateOffset ?? 0)) + page.candidates.length < page.total,
+    // Same mode-correct rule as the endpoint: `page.truncated` is computed for
+    // the window actually requested (offset or keyset).
+    candidatesTruncated: page?.truncated ?? false,
     coverage: coverageFor(dramaId, null, facts),
   };
 }

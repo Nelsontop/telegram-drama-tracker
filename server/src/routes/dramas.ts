@@ -15,6 +15,7 @@ import {
   createDrama,
   deleteDrama,
   getDramaDetail,
+  CANDIDATE_OFFSET_MAX,
   clampCandidateLimit,
   listCandidatesPage,
   listDramas,
@@ -424,10 +425,20 @@ export function register(app: FastifyInstance): void {
       optionalInt(query, 'candidateLimit', { label: '候选每页条数' }),
     );
     const candidateOffset = optionalInt(query, 'candidateOffset', { min: 0, label: '候选偏移' }) ?? 0;
+    const candidateAfterId = optionalInt(query, 'candidateAfterId', { min: 1, label: '候选游标' }) ?? null;
+    if (candidateOffset > CANDIDATE_OFFSET_MAX) {
+      throw errors.badRequest(
+        `候选偏移不能大于 ${CANDIDATE_OFFSET_MAX}，大范围翻页请用 ?candidateAfterId=${CANDIDATE_OFFSET_MAX}`,
+      );
+    }
+    if (candidateAfterId !== null && candidateOffset > 0) {
+      throw errors.badRequest('candidateOffset 与 candidateAfterId 只能二选一');
+    }
     const detail = getDramaDetail(dramaId, {
       includeCandidates: include !== undefined,
       candidateLimit,
       candidateOffset,
+      candidateAfterId,
     });
     const metadata = metadataAuditRecord(dramaId);
     // task-36: movie details are single-resource — no seasons/episodes are exposed.
@@ -635,7 +646,20 @@ export function register(app: FastifyInstance): void {
       // `clampCandidateLimit` is the one rule both candidate outlets share.
       const limit = clampCandidateLimit(optionalInt(query, 'limit', { label: '每页条数' }));
       const offset = optionalInt(query, 'offset', { min: 0, label: '偏移' }) ?? 0;
-      const page = listCandidatesPage(id, reviewState, verdict, { limit, offset });
+      const afterId = optionalInt(query, 'afterId', { min: 1, label: '游标' }) ?? null;
+      // A deep `offset` costs an O(offset) skip inside the database; beyond the
+      // ceiling the answer is a 400 naming the O(limit) alternative, not a slow query.
+      if (offset > CANDIDATE_OFFSET_MAX) {
+        throw errors.badRequest(
+          `偏移不能大于 ${CANDIDATE_OFFSET_MAX}，大范围翻页请用 ?afterId=${CANDIDATE_OFFSET_MAX}`,
+        );
+      }
+      // Two ways to move the window, so exactly one may be given: silently
+      // preferring one would answer a page the caller did not ask for.
+      if (afterId !== null && offset > 0) {
+        throw errors.badRequest('offset 与 afterId 只能二选一（afterId 用于大范围翻页）');
+      }
+      const page = listCandidatesPage(id, reviewState, verdict, { limit, offset, afterId });
       return {
         candidates: page.candidates,
         // Additive fields: an existing caller that only reads `candidates` keeps
@@ -643,7 +667,8 @@ export function register(app: FastifyInstance): void {
         total: page.total,
         limit,
         offset,
-        truncated: offset + page.candidates.length < page.total,
+        // Mode-correct (offset vs keyset) — computed by the reader, not here.
+        truncated: page.truncated,
       };
     },
   );

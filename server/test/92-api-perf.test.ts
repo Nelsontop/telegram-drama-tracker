@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import { all, get, run, transaction } from '../src/db/index.ts';
 import { mediaFileDto } from '../src/routes/library.ts';
 import {
+  CANDIDATE_OFFSET_MAX,
   CANDIDATE_PAGE_DEFAULT,
   CANDIDATE_PAGE_MAX,
   candidateDto,
@@ -1099,6 +1100,185 @@ test('92 读路径优化后：候选/详情/媒体库/首页/任务的返回结�
         200,
       );
 
+      // 8) `offset` beyond the ceiling is a 400 naming the keyset alternative, so a
+      // deep page can never turn into a multi-second sort-and-skip.
+      const deep = await app.client.get(
+        `/api/dramas/${pagedDramaId}/candidates?offset=${CANDIDATE_OFFSET_MAX + 1}`,
+      );
+      assert.equal(deep.status, 400);
+      assert.match(
+        JSON.stringify(deep.body),
+        /afterId/,
+        '错误信息必须指向 keyset 翻页（afterId）',
+      );
+      assert.equal(
+        (await app.client.get(`/api/dramas/${pagedDramaId}/candidates?offset=${CANDIDATE_OFFSET_MAX}`))
+          .status,
+        200,
+        '上限本身仍可用',
+      );
+      // Both ways to move the window at once is a client bug, not a precedence rule.
+      assert.equal(
+        (await app.client.get(
+          `/api/dramas/${pagedDramaId}/candidates?offset=1&afterId=${firstBody.candidates[0]!.id}`,
+        )).status,
+        400,
+      );
+      // Same ceiling on the detail's own candidate page knobs.
+      assert.equal(
+        (await app.client.get(
+          `/api/dramas/${pagedDramaId}?include=candidates&candidateOffset=${CANDIDATE_OFFSET_MAX + 1}`,
+        )).status,
+        400,
+      );
+
+      // 9) Keyset paging: ids strictly after the cursor, same window as `offset`
+      //    inside the ceiling, and it keeps working past the offset cap.
+      const cursor = firstBody.candidates[99]!.id; // rows 0..99 returned above
+      const keyset = await app.client.get(
+        `/api/dramas/${pagedDramaId}/candidates?afterId=${cursor}&limit=100`,
+      );
+      assert.equal(keyset.status, 200);
+      const keysetBody = keyset.body as {
+        candidates: WireCandidate[];
+        limit: number;
+        offset: number;
+        total: number;
+        truncated: boolean;
+      };
+      assert.equal(keysetBody.candidates.length, 100);
+      assert.ok(
+        keysetBody.candidates.every((row) => row.id > cursor),
+        'afterId 之后的行：id 全部大于游标',
+      );
+      assert.equal(keysetBody.offset, 0);
+      const offsetWindow = await app.client.get(
+        `/api/dramas/${pagedDramaId}/candidates?offset=100&limit=100`,
+      );
+      assert.deepEqual(
+        keysetBody.candidates.map((row) => row.id),
+        (offsetWindow.body as { candidates: WireCandidate[] }).candidates.map((row) => row.id),
+        'afterId 与 offset 窗口必须返回同一批行',
+      );
+      // Past the offset cap the keyset still answers: that is the whole point.
+      const beyond = await app.client.get(
+        `/api/dramas/${pagedDramaId}/candidates?afterId=${keysetBody.candidates[99]!.id}&limit=50`,
+      );
+      assert.equal(beyond.status, 200);
+      assert.equal((beyond.body as { candidates: WireCandidate[] }).candidates.length, 50);
+
+      // 10) A large-but-allowed offset stays self-consistent with total/truncated.
+      const deepPage = await app.client.get(
+        `/api/dramas/${pagedDramaId}/candidates?offset=1000&limit=100`,
+      );
+      assert.equal(deepPage.status, 200);
+      const deepBody = deepPage.body as typeof keysetBody;
+      assert.equal(deepBody.candidates.length, 100);
+      assert.equal(deepBody.total, 1200);
+      assert.equal(deepBody.truncated, true, '1000 + 100 < 1200，后面还有，故截断标记为真');
+      assert.equal(deepBody.candidates[0]!.id, firstBody.candidates[0]!.id + 1000);
+
+      // 10b) keyset `truncated` must converge: the tail is a short/empty page, and
+      //      `truncated` there is false. (It used to be `offset + len < total`, which
+      //      is true for almost every keyset page because a keyset page reports
+      //      offset 0 — a client walking `truncated` would never stop.)
+      const allIds = all<{ id: number }>(
+        'SELECT id FROM candidates WHERE drama_id = ? ORDER BY id ASC',
+        pagedDramaId,
+      ).map((row) => row.id);
+      assert.equal(allIds.length, 1200);
+      const lastId = allIds[allIds.length - 1]!;
+
+      // (a) afterId = last row → empty page, not truncated.
+      const atEnd = await app.client.get(
+        `/api/dramas/${pagedDramaId}/candidates?afterId=${lastId}`,
+      );
+      assert.equal(atEnd.status, 200);
+      const atEndBody = atEnd.body as typeof keysetBody;
+      assert.equal(atEndBody.candidates.length, 0, '游标在最后一行时没有下一页');
+      assert.equal(atEndBody.truncated, false, '末尾必须收敛到 false（否则客户端死循环）');
+      assert.equal(atEndBody.total, 1200);
+
+      // (b) 50 rows left, limit 100 → short page, not truncated.
+      const rest50 = await app.client.get(
+        `/api/dramas/${pagedDramaId}/candidates?afterId=${allIds[1149]}&limit=100`,
+      );
+      const rest50Body = rest50.body as typeof keysetBody;
+      assert.equal(rest50Body.candidates.length, 50);
+      assert.equal(rest50Body.truncated, false, '不满一页 ⇒ 已是末尾');
+
+      // (c) 150 rows left, limit 100 → full page, truncated.
+      const rest150 = await app.client.get(
+        `/api/dramas/${pagedDramaId}/candidates?afterId=${allIds[1049]}&limit=100`,
+      );
+      const rest150Body = rest150.body as typeof keysetBody;
+      assert.equal(rest150Body.candidates.length, 100);
+      assert.equal(rest150Body.truncated, true, '满页 ⇒ 可能还有下一页');
+
+      // 10c) Walk the whole history page by page and prove it terminates.
+      // The first page has no cursor; every following page uses the last id it saw.
+      const walk = async (url: string): Promise<typeof keysetBody> => {
+        const response = await app.client.get(url);
+        assert.equal(response.status, 200, JSON.stringify(response.body));
+        return response.body as typeof keysetBody;
+      };
+      let walkCursor: number | null = null;
+      let pages = 0;
+      let rowsSeen = 0;
+      let more = true;
+      const seenIds: number[] = [];
+      while (more) {
+        const url =
+          walkCursor === null
+            ? `/api/dramas/${pagedDramaId}/candidates?limit=100`
+            : `/api/dramas/${pagedDramaId}/candidates?afterId=${walkCursor}&limit=100`;
+        const body = await walk(url);
+        pages += 1;
+        rowsSeen += body.candidates.length;
+        if (body.candidates.length > 0) {
+          walkCursor = body.candidates[body.candidates.length - 1]!.id;
+        }
+        seenIds.push(...body.candidates.map((row) => row.id));
+        more = body.truncated;
+        assert.ok(pages <= Math.ceil(1200 / 100) + 1, `翻页必须收敛，已翻 ${pages} 页`);
+      }
+      assert.equal(rowsSeen, 1200, '逐页翻完必须正好覆盖全部候选');
+      assert.deepEqual(seenIds, allIds, '逐页翻的 id 序列必须与整表顺序一致');
+      // 1200 / 100 = 12 个满页 + 1 次空页（正好整除时 keyset 多一次空请求，已在
+      // `CandidatePageResult.truncated` 的注释里写明这是已知取舍）。
+      assert.equal(pages, 13);
+
+      // 11) The detail's `candidateAfterId` is the same cursor on the embedded list.
+      const detailKeyset = await app.client.get(
+        `/api/dramas/${pagedDramaId}?include=candidates&candidateAfterId=${cursor}&candidateLimit=100`,
+      );
+      assert.equal(detailKeyset.status, 200);
+      const detailKeysetBody = detailKeyset.body as {
+        candidates: WireCandidate[];
+        candidatesTotal: number;
+        candidatesTruncated: boolean;
+      };
+      assert.equal(detailKeysetBody.candidatesTotal, 1200);
+      assert.deepEqual(
+        detailKeysetBody.candidates.map((row) => row.id),
+        keysetBody.candidates.map((row) => row.id),
+        'detail 的 candidateAfterId 与端点的 afterId 是同一个游标',
+      );
+      // The detail's own `candidatesTruncated` converges at the tail as well (it used
+      // the offset formula before, which is always true for a keyset page).
+      const detailAtEnd = await app.client.get(
+        `/api/dramas/${pagedDramaId}?include=candidates&candidateAfterId=${lastId}`,
+      );
+      assert.equal(detailAtEnd.status, 200);
+      const detailAtEndBody = detailAtEnd.body as {
+        candidates: WireCandidate[];
+        candidatesTotal: number;
+        candidatesTruncated: boolean;
+      };
+      assert.equal(detailAtEndBody.candidates.length, 0);
+      assert.equal(detailAtEndBody.candidatesTruncated, false, 'detail 末尾也必须收敛到 false');
+      assert.equal(detailAtEndBody.candidatesTotal, 1200);
+
       // 8) A bad page knob on the detail is the same client error as on the endpoint.
       assert.equal(
         (await app.client.get(`/api/dramas/${pagedDramaId}?include=candidates&candidateLimit=abc`))
@@ -1110,6 +1290,53 @@ test('92 读路径优化后：候选/详情/媒体库/首页/任务的返回结�
           .status,
         400,
       );
+    });
+    await t.test('分页 SQL 的执行计划：内层 covering 索引无 temp b-tree，外层 rowid 查找', async () => {
+      // The P0 regression was a plan, not a number: `ORDER BY id` over a
+      // `drama_id`-filtered scan used to build a temp B-tree of the whole 26-column
+      // row. Migration 034 + the two-stage statement must keep the sorter out of
+      // the plan; if a future index/query edit brings it back, this fails first.
+      const planOf = (sql: string, ...params: (string | number)[]): string =>
+        all<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`, ...params)
+          .map((row) => row.detail)
+          .join(' | ');
+      const innerPlan = planOf(
+        'SELECT id FROM candidates WHERE drama_id = ? ORDER BY id ASC LIMIT ? OFFSET ?',
+        1,
+        1000,
+        0,
+      );
+      assert.match(innerPlan, /COVERING INDEX idx_candidates_drama_id/, innerPlan);
+      assert.doesNotMatch(innerPlan, /TEMP B-TREE/, '内层不得再排序（P0 根因）');
+
+      const outerPlan = planOf(
+        'SELECT id FROM candidates WHERE id IN (1, 2, 3) ORDER BY id ASC',
+      );
+      assert.match(outerPlan, /INTEGER PRIMARY KEY \(rowid=\?\)/, outerPlan);
+
+      const twoStagePlan = planOf(
+        `SELECT id FROM candidates
+          WHERE id IN (SELECT id FROM candidates WHERE drama_id = ? ORDER BY id ASC LIMIT ? OFFSET ?)
+          ORDER BY id ASC`,
+        1,
+        1000,
+        0,
+      );
+      assert.match(twoStagePlan, /COVERING INDEX idx_candidates_drama_id/, twoStagePlan);
+      assert.match(twoStagePlan, /INTEGER PRIMARY KEY \(rowid=\?\)/, twoStagePlan);
+      assert.doesNotMatch(twoStagePlan, /TEMP B-TREE/, '两段式也不得排序');
+
+      // The keyset form keeps the same covering seek and adds the range term.
+      const keysetPlan = planOf(
+        `SELECT id FROM candidates
+          WHERE id IN (SELECT id FROM candidates WHERE drama_id = ? AND id > ? ORDER BY id ASC LIMIT ?)
+          ORDER BY id ASC`,
+        1,
+        1,
+        1000,
+      );
+      assert.match(keysetPlan, /idx_candidates_drama_id \(drama_id=\? AND id>\?\)/, keysetPlan);
+      assert.doesNotMatch(keysetPlan, /TEMP B-TREE/, keysetPlan);
     });
   } finally {
     await app.close();

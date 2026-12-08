@@ -104,9 +104,10 @@ test('101 迁移：ops_incidents / ops_incident_events 存在且记录 031/033 �
     // 032（candidates 实测媒体元数据）同样点名断言：它属于 catalog 侧的既有迁移，
     // 不能因为 033 成了"最新"就从断言里消失（历史迁移要逐个点名，否则回退时无人发现）。
     assert.ok(applied.includes('032_candidate_media_meta.sql'), applied.join(','));
-    // `schemaVersion()` 返回**最新**一条，所以只有它随新迁移一起推进（033 = 性能索引）。
+    // `schemaVersion()` 返回**最新**一条，所以只有它随新迁移一起推进（034 = 候选分页索引）。
     assert.ok(applied.includes('033_perf_indexes.sql'), applied.join(','));
-    assert.equal(schemaVersion(), '033_perf_indexes.sql');
+    assert.ok(applied.includes('034_candidates_drama_id_index.sql'), applied.join(','));
+    assert.equal(schemaVersion(), '034_candidates_drama_id_index.sql');
 
     const incidentColumns = (
       getDb().prepare(`SELECT name FROM pragma_table_info('ops_incidents')`).all() as {

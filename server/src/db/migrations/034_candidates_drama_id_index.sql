@@ -1,0 +1,42 @@
+-- `(drama_id, id)` for the paged candidate reads.
+--
+-- `GET /api/dramas/:id/candidates` pages one drama's candidates in `id` order.
+-- Before this index the only `drama_id`-prefixed indexes were
+-- `(drama_id, air_date)`, `(drama_id, segment_base)` and
+-- `(drama_id, source_id, episode_number)`, so `WHERE drama_id = ? ORDER BY id`
+-- had no index that could deliver the rows ordered: SQLite built a temp B-tree
+-- over the **whole projected row** (26 columns including `raw_text`, ~25 MB for
+-- the largest drama) and the cold read of that sorter took seconds.
+--
+-- `id` is the `INTEGER PRIMARY KEY`, i.e. the rowid, so a plain
+-- `(drama_id)` index is already ordered by `(drama_id, rowid) = (drama_id, id)`;
+-- spelling the second column out only makes the intent visible to whoever reads
+-- this next. What matters is that the key order matches the query's ORDER BY.
+--
+-- What this buys, exactly (measured with `EXPLAIN QUERY PLAN` on the reference
+-- database, 58 321 candidates):
+--
+--   unfiltered  `WHERE drama_id = ? ORDER BY id`      → `SEARCH candidates USING
+--               COVERING INDEX idx_candidates_drama_id (drama_id=?)`, no sorter,
+--               no table access (the index carries both columns)
+--   filtered    `… AND verdict = ?` / `review_state = ?`
+--               → `SEARCH candidates USING INDEX idx_candidates_drama_id
+--               (drama_id=?)`, still index-ordered and still **without** a temp
+--               B-tree, but *not* covering: the predicate is not in the index, so
+--               those rows are touched to test it (18 rows for `verdict='matched'`,
+--               4 for `review_state='needs_review'` — a few milliseconds at most).
+--               On a database *without* this migration the same filtered query
+--               does fall back to `USE TEMP B-TREE FOR ORDER BY` over its few rows;
+--               that is the shape a reviewer reported, and it is harmless either
+--               way because the filtered sets are tiny.
+--
+-- Write cost (measured, not estimated): one extra ordered insert per candidate row.
+-- 10 000 candidate inserts in 50-row transactions, `journal_mode=MEMORY` +
+-- `synchronous=OFF` (zero fsync, so only B-tree work is timed), 9 rounds with the
+-- first dropped, alternating with/without this index: 129 ms → 138 ms, i.e.
+-- **+0.99 µs/row (+7.7 %)**. A second run with the rollback/WAL journal active
+-- showed the same relative overhead (+12.7 %). Per ingest transaction (a page is
+-- ~50 attachments) that is **+0.05 ms** — two orders of magnitude below fetching
+-- one message. The table is append-mostly, so the entry lands in the hot right-most
+-- leaf page instead of splitting random pages.
+CREATE INDEX IF NOT EXISTS idx_candidates_drama_id ON candidates (drama_id, id);
