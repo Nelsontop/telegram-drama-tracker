@@ -15,7 +15,8 @@ import {
   createDrama,
   deleteDrama,
   getDramaDetail,
-  listCandidates,
+  clampCandidateLimit,
+  listCandidatesPage,
   listDramas,
   listEpisodes,
   previewCandidates,
@@ -77,6 +78,7 @@ const CONFIRM_REVIEW_STATES = ['confirmed'] as const;
 
 /** task-36 frontend contract: only these review-state filters are accepted. */
 const CANDIDATE_FILTER_STATES = ['needs_review', 'confirmed', 'rejected'] as const;
+
 
 /**
  * `GET /api/dramas/:id?include=` — what the detail payload must carry beyond the
@@ -147,7 +149,12 @@ type DramaDetailPayload = WireDrama &
     seasons: SeasonSummary[];
     episodes: EpisodeDTO[];
     subscription: WireSubscription | null;
+    /** One page (default 1000, max 5000); empty without `?include=candidates`. */
     candidates: WireCandidate[];
+    /** Matching candidates in total, ignoring the page; `0` without the include. */
+    candidatesTotal: number;
+    /** `candidateOffset + candidates.length < candidatesTotal`; `false` without the include. */
+    candidatesTruncated: boolean;
     coverage: WireCoverage;
   };
 
@@ -400,15 +407,28 @@ export function register(app: FastifyInstance): void {
 
   app.get('/api/dramas/:id', async (request): Promise<DramaDetailPayload> => {
     const dramaId = pathId(request.params);
+    const query = readQuery(request);
     // Absent/unknown handling follows the rest of this router: an enumerated
     // query value outside the vocabulary is a 400, an absent one is the default.
     const include = oneOf(
-      { include: readQuery(request).include },
+      { include: query.include },
       'include',
       DRAMA_DETAIL_INCLUDE,
       '包含内容',
     );
-    const detail = getDramaDetail(dramaId, { includeCandidates: include !== undefined });
+    // `candidateLimit` / `candidateOffset` page the embedded list. They are named
+    // apart from this endpoint's future generic paging on purpose, and follow the
+    // identical clamp/offset rules as `GET /api/dramas/:id/candidates` — one
+    // shared `clampCandidateLimit`, one page window, element-identical rows.
+    const candidateLimit = clampCandidateLimit(
+      optionalInt(query, 'candidateLimit', { label: '候选每页条数' }),
+    );
+    const candidateOffset = optionalInt(query, 'candidateOffset', { min: 0, label: '候选偏移' }) ?? 0;
+    const detail = getDramaDetail(dramaId, {
+      includeCandidates: include !== undefined,
+      candidateLimit,
+      candidateOffset,
+    });
     const metadata = metadataAuditRecord(dramaId);
     // task-36: movie details are single-resource — no seasons/episodes are exposed.
     const isMovie = metadata.mediaType === 'movie';
@@ -421,6 +441,8 @@ export function register(app: FastifyInstance): void {
       episodes: isMovie ? [] : detail.episodes,
       subscription: detail.subscription,
       candidates: detail.candidates,
+      candidatesTotal: detail.candidatesTotal,
+      candidatesTruncated: detail.candidatesTruncated,
       coverage: detail.coverage,
     };
   });
@@ -578,29 +600,53 @@ export function register(app: FastifyInstance): void {
 
   /* ---------------------------------------------------------- candidates */
 
-  app.get('/api/dramas/:id/candidates', async (request): Promise<{ candidates: WireCandidate[] }> => {
-    const id = pathId(request.params);
-    const query = readQuery(request);
-    // Optional `?verdict=` narrows to one matcher outcome (e.g. `excluded` shows
-    // the size-blocked candidates the default tabs hide). Combines with reviewState.
-    // The accepted values are `CANDIDATE_VERDICTS` (`shared/taxonomy.ts`) — the
-    // matcher's outcomes, i.e. what the column can actually hold. `rejected` is a
-    // *review* state, never a stored verdict, so it answers 400 here.
-    const verdict =
-      oneOf({ verdict: query.verdict }, 'verdict', CANDIDATE_VERDICTS, '判定结果') ?? null;
-    // task-36: server-side filter `?reviewState=needs_review|confirmed|rejected`
-    // (invalid values are a client error; absent = all). With `?verdict=` the state
-    // facet also accepts `auto` — that is the state matcher-excluded rows carry, so
-    // `?verdict=excluded&reviewState=auto` can isolate untouched size-blocked candidates.
-    const reviewState =
-      oneOf(
-        { reviewState: query.reviewState },
-        'reviewState',
-        verdict ? CANDIDATE_REVIEW_STATES : CANDIDATE_FILTER_STATES,
-        '审核状态',
-      ) ?? null;
-    return { candidates: listCandidates(id, reviewState, verdict) };
-  });
+  app.get(
+    '/api/dramas/:id/candidates',
+    async (request): Promise<{
+      candidates: WireCandidate[];
+      total: number;
+      limit: number;
+      offset: number;
+      truncated: boolean;
+    }> => {
+      const id = pathId(request.params);
+      const query = readQuery(request);
+      // Optional `?verdict=` narrows to one matcher outcome (e.g. `excluded` shows
+      // the size-blocked candidates the default tabs hide). Combines with reviewState.
+      // The accepted values are `CANDIDATE_VERDICTS` (`shared/taxonomy.ts`) — the
+      // matcher's outcomes, i.e. what the column can actually hold. `rejected` is a
+      // *review* state, never a stored verdict, so it answers 400 here.
+      const verdict =
+        oneOf({ verdict: query.verdict }, 'verdict', CANDIDATE_VERDICTS, '判定结果') ?? null;
+      // task-36: server-side filter `?reviewState=needs_review|confirmed|rejected`
+      // (invalid values are a client error; absent = all). With `?verdict=` the state
+      // facet also accepts `auto` — that is the state matcher-excluded rows carry, so
+      // `?verdict=excluded&reviewState=auto` can isolate untouched size-blocked candidates.
+      const reviewState =
+        oneOf(
+          { reviewState: query.reviewState },
+          'reviewState',
+          verdict ? CANDIDATE_REVIEW_STATES : CANDIDATE_FILTER_STATES,
+          '审核状态',
+        ) ?? null;
+      // `limit` is a protection cap, not a user knob: out of range is clamped (the
+      // same convention `/api/tasks` uses) and echoed, so a caller that asked for
+      // more sees what it got. `offset` is a plain cursor — negative is a 400.
+      // `clampCandidateLimit` is the one rule both candidate outlets share.
+      const limit = clampCandidateLimit(optionalInt(query, 'limit', { label: '每页条数' }));
+      const offset = optionalInt(query, 'offset', { min: 0, label: '偏移' }) ?? 0;
+      const page = listCandidatesPage(id, reviewState, verdict, { limit, offset });
+      return {
+        candidates: page.candidates,
+        // Additive fields: an existing caller that only reads `candidates` keeps
+        // working, and `total`/`truncated` are how it learns the list was capped.
+        total: page.total,
+        limit,
+        offset,
+        truncated: offset + page.candidates.length < page.total,
+      };
+    },
+  );
 
   app.post('/api/candidates/:id/confirm', async (request) => {
     const candidateId = pathId(request.params);

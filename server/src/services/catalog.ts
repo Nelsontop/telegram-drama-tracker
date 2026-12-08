@@ -163,7 +163,15 @@ export interface DramaDetail {
   seasons: SeasonSummary[];
   episodes: EpisodeDTO[];
   subscription: SubscriptionDTO | null;
+  /**
+   * One *page* of the drama's candidates — empty unless the caller asked for the
+   * list (`?include=candidates`), and never larger than `CANDIDATE_PAGE_MAX`.
+   */
   candidates: CandidateDTO[];
+  /** Matching candidates in total, ignoring the page (0 without the include). */
+  candidatesTotal: number;
+  /** `offset + candidates.length < candidatesTotal` (false without the include). */
+  candidatesTruncated: boolean;
   coverage: CoverageDTO;
 }
 
@@ -1253,12 +1261,15 @@ function assertDramaExists(dramaId: number): void {
   if (!row) throw errors.notFound('剧集不存在');
 }
 
-export function listCandidates(
+/**
+ * The WHERE fragment both candidate statements share, so a page and its `total`
+ * can never disagree about which rows they describe.
+ */
+function candidateFilter(
   dramaId: number,
   reviewState?: string | null,
   verdict?: string | null,
-): CandidateDTO[] {
-  assertDramaExists(dramaId);
+): { where: string; params: (string | number)[] } {
   const conditions: string[] = [];
   const params: (string | number)[] = [dramaId];
   if (reviewState) {
@@ -1269,11 +1280,104 @@ export function listCandidates(
     conditions.push('verdict = ?');
     params.push(verdict);
   }
-  const where = conditions.length > 0 ? ` AND ${conditions.join(' AND ')}` : '';
+  return { where: conditions.length > 0 ? ` AND ${conditions.join(' AND ')}` : '', params };
+}
+
+/**
+ * Every matching candidate, unpaged.
+ *
+ * Kept as the full read for internal callers and tests (the wire route pages
+ * instead, see `listCandidatesPage`); this is the shape the API had before the
+ * endpoint grew a protection cap.
+ */
+export function listCandidates(
+  dramaId: number,
+  reviewState?: string | null,
+  verdict?: string | null,
+): CandidateDTO[] {
+  assertDramaExists(dramaId);
+  const { where, params } = candidateFilter(dramaId, reviewState, verdict);
   return all<CandidateDtoRow>(
     `SELECT ${CANDIDATE_DTO_COLUMNS} FROM candidates WHERE drama_id = ?${where} ORDER BY id ASC`,
     ...params,
   ).map(candidateDto);
+}
+
+/**
+ * The candidate outlets' one cap rule.
+ *
+ * Both readers of this list — `GET /api/dramas/:id/candidates` and the detail
+ * payload's `?include=candidates` — must answer the same page for the same
+ * request, so the default and the ceiling live here and the clamp is a single
+ * function. `1000` rows keep every caller that reads the list whole unchanged
+ * (today's largest fixture is 25 rows); `5000` is the hard ceiling a caller may
+ * ask for explicitly.
+ */
+export const CANDIDATE_PAGE_DEFAULT = 1000;
+export const CANDIDATE_PAGE_MAX = 5000;
+
+/**
+ * Clamp a requested page size into `1..CANDIDATE_PAGE_MAX`.
+ *
+ * Out-of-range values are clamped rather than rejected (the convention
+ * `/api/tasks` uses for its page size), and callers echo the effective value, so
+ * a request for "everything" gets a bounded page plus `total`/`truncated`
+ * instead of a 400.
+ */
+export function clampCandidateLimit(raw: number | null | undefined): number {
+  return Math.min(Math.max(raw ?? CANDIDATE_PAGE_DEFAULT, 1), CANDIDATE_PAGE_MAX);
+}
+
+/** One page of the filtered candidate list. */
+export interface CandidatePage {
+  /** Rows to return (the route clamps it to `1..5000`). */
+  limit: number;
+  /** Rows to skip. */
+  offset: number;
+}
+
+/** A page plus the size of the filtered set it was taken from. */
+export interface CandidatePageResult {
+  candidates: CandidateDTO[];
+  /** Matching rows, ignoring `limit`/`offset`. */
+  total: number;
+}
+
+/**
+ * One page of candidates for the drama route.
+ *
+ * `LIMIT ? OFFSET ?` runs in SQL — the route never reads the whole list and then
+ * slices it, so a drama with 14 258 candidates costs one bounded read instead of
+ * a full materialisation.
+ *
+ * `total` is a second `COUNT(*)` over the same WHERE rather than
+ * `COUNT(*) OVER ()` in the page query: a window count only exists on returned
+ * rows, so an offset past the end (a legal request: "is there anything after
+ * row N?") would report no total at all and need a second statement anyway. The
+ * count is index-only (`EXPLAIN`: `SEARCH … USING COVERING INDEX
+ * idx_candidates_drama_source_episode`, 0.44 ms for 14 258 rows; 0.01 ms when a
+ * `verdict` filter lets the partial index answer it).
+ */
+export function listCandidatesPage(
+  dramaId: number,
+  reviewState: string | null | undefined,
+  verdict: string | null | undefined,
+  page: CandidatePage,
+): CandidatePageResult {
+  assertDramaExists(dramaId);
+  const { where, params } = candidateFilter(dramaId, reviewState, verdict);
+  const totalRow = get<{ n: number }>(
+    `SELECT COUNT(*) AS n FROM candidates WHERE drama_id = ?${where}`,
+    ...params,
+  );
+  const candidates = all<CandidateDtoRow>(
+    `SELECT ${CANDIDATE_DTO_COLUMNS} FROM candidates WHERE drama_id = ?${where}
+      ORDER BY id ASC LIMIT ? OFFSET ?`,
+    ...params,
+    page.limit,
+    page.offset,
+  ).map(candidateDto);
+  return { candidates, total: Number(totalRow?.n ?? 0) };
 }
 
 function getCandidateRow(id: number): CandidateRow {
@@ -1643,8 +1747,12 @@ export function recomputeCoverage(dramaId: number, season?: number | null): Cove
  * filtered afterwards.
  */
 export interface DramaDetailOptions {
-  /** Include every candidate of the drama's subscription (`?include=candidates`). */
+  /** Include a page of the drama's candidates (`?include=candidates`). */
   includeCandidates?: boolean;
+  /** Page size of that list (`?candidateLimit`); clamped by {@link clampCandidateLimit}. */
+  candidateLimit?: number | null;
+  /** Rows to skip (`?candidateOffset`). */
+  candidateOffset?: number | null;
 }
 
 export function getDramaDetail(dramaId: number, options: DramaDetailOptions = {}): DramaDetail {
@@ -1665,16 +1773,32 @@ export function getDramaDetail(dramaId: number, options: DramaDetailOptions = {}
   }
   const episodes = listEpisodes(dramaId);
   const subscription = getSubscriptionRowByDrama(dramaId);
+  // The candidate list is opt-in **and bounded**, through the very function the
+  // `/candidates` route serves: same WHERE (the drama), same page window, same
+  // default/ceiling. A caller that reads both outlets for one drama therefore
+  // gets element-identical rows. The detail used to read `subscription_id`
+  // instead of `drama_id`, which silently dropped confirmed candidates left
+  // behind by an earlier subscription (a source change retires the row, not the
+  // human decisions) — the drama scope is what the endpoint's own name and the
+  // `/candidates` route already meant.
+  const page =
+    options.includeCandidates === true
+      ? listCandidatesPage(dramaId, null, null, {
+          limit: clampCandidateLimit(options.candidateLimit),
+          offset: Math.max(0, Math.trunc(options.candidateOffset ?? 0)),
+        })
+      : null;
   return {
     drama,
     seasons: seasonSummaries(dramaId, episodes),
     episodes,
     subscription: subscription ? toSubscriptionDto(subscription) : null,
-    // Only read when asked for: the default response has no candidate list at all.
-    candidates:
-      options.includeCandidates === true
-        ? listCandidatesBySubscription(subscription?.id ?? -1)
-        : [],
+    candidates: page?.candidates ?? [],
+    // Present-but-zero without the include: omitting them would decode as
+    // `undefined` on the client and force every reader to special-case it.
+    candidatesTotal: page?.total ?? 0,
+    candidatesTruncated:
+      page === null ? false : Math.max(0, Math.trunc(options.candidateOffset ?? 0)) + page.candidates.length < page.total,
     coverage: coverageFor(dramaId, null, facts),
   };
 }

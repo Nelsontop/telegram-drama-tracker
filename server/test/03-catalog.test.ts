@@ -261,6 +261,9 @@ interface DetailResponse {
   episodes: EpisodeDTO[];
   subscription: SubscriptionDTO | null;
   candidates: CandidateDTO[];
+  /** 页元数据：不 include 时为 0/false，字段始终存在（加法契约）。 */
+  candidatesTotal: number;
+  candidatesTruncated: boolean;
   coverage: CoverageDTO;
 }
 
@@ -648,12 +651,19 @@ test('建剧校验、列表过滤与 PATCH', async () => {
     assert.equal(withCandidatesIncluded.candidates.length, 1, '显式 include 才带出候选');
     assert.equal(withCandidatesIncluded.candidates[0]?.episode, 1);
     assert.deepEqual(withCandidatesIncluded.candidates[0]?.verdict, 'matched');
-    // 默认与 include 只允许差在 `candidates` 这一样东西上。
+    // 默认与 include 只允许差在候选列表本身和它的两个页元数据上
+    // （`candidatesTotal`/`candidatesTruncated`：不 include 时是 0/false，
+    //   include 时是真实的 total/截断标记 —— 这是设计，不是漂移）。
     assert.deepEqual(
-      { ...withCandidatesDefault, candidates: null },
-      { ...withCandidatesIncluded, candidates: null },
-      '默认响应除候选列表外必须与 include 响应一致',
+      { ...withCandidatesDefault, candidates: null, candidatesTotal: null, candidatesTruncated: null },
+      { ...withCandidatesIncluded, candidates: null, candidatesTotal: null, candidatesTruncated: null },
+      '默认响应除候选列表（及其页元数据）外必须与 include 响应一致',
     );
+    // 页元数据本身也钉住：默认 0 条、include 1 条且未截断。
+    assert.equal(withCandidatesDefault.candidatesTotal, 0);
+    assert.equal(withCandidatesDefault.candidatesTruncated, false);
+    assert.equal(withCandidatesIncluded.candidatesTotal, 1);
+    assert.equal(withCandidatesIncluded.candidatesTruncated, false);
 
     const deleted = await t.client.del(`/api/dramas/${drama.id}`);
     assert.equal(deleted.status, 204);

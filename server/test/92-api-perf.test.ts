@@ -2,9 +2,15 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { StatementSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { all, get, run } from '../src/db/index.ts';
+import { all, get, run, transaction } from '../src/db/index.ts';
 import { mediaFileDto } from '../src/routes/library.ts';
-import { candidateDto, getDramaDetail } from '../src/services/catalog.ts';
+import {
+  CANDIDATE_PAGE_DEFAULT,
+  CANDIDATE_PAGE_MAX,
+  candidateDto,
+  clampCandidateLimit,
+  getDramaDetail,
+} from '../src/services/catalog.ts';
 import type { CandidateRow } from '../src/services/download.ts';
 import type { MediaFileRow } from '../src/services/archive.ts';
 import type {
@@ -355,8 +361,25 @@ test('92 读路径优化后：候选/详情/媒体库/首页/任务的返回结�
     await t.test('GET /api/dramas/:id/candidates 与 SELECT * 参考结果逐字段相同', async () => {
       const response = await app.client.get(`/api/dramas/${ids.dramaA}/candidates`);
       assert.equal(response.status, 200, JSON.stringify(response.body));
-      const body = response.body as { candidates: WireCandidate[] };
-      assert.deepEqual(Object.keys(body), ['candidates']);
+      const body = response.body as {
+        candidates: WireCandidate[];
+        total: number;
+        limit: number;
+        offset: number;
+        truncated: boolean;
+      };
+      // Additive envelope: the list keeps its place, the page facts are new.
+      assert.deepEqual(Object.keys(body).sort(), [
+        'candidates',
+        'limit',
+        'offset',
+        'total',
+        'truncated',
+      ]);
+      assert.equal(body.total, 5);
+      assert.equal(body.limit, 1000, '默认页大小 1000');
+      assert.equal(body.offset, 0);
+      assert.equal(body.truncated, false, '5 行 < 1000，不截断');
 
       const expected = referenceCandidates(ids.dramaA);
       assert.equal(expected.length, 5);
@@ -717,14 +740,25 @@ test('92 读路径优化后：候选/详情/媒体库/首页/任务的返回结�
       // HTTP level: the default payload carries the same object without the list.
       const response = await app.client.get(`/api/dramas/${ids.dramaA}`);
       assert.equal(response.status, 200);
-      const body = response.body as { candidates: WireCandidate[] };
+      const body = response.body as {
+        candidates: WireCandidate[];
+        candidatesTotal: number;
+        candidatesTruncated: boolean;
+      };
       assert.deepEqual(body.candidates, []);
+      // Present-but-zero, never `undefined`: the field must decode on the client.
+      assert.equal(body.candidatesTotal, 0);
+      assert.equal(body.candidatesTruncated, false);
+      assert.equal('candidatesTotal' in body, true);
+      assert.equal('candidatesTruncated' in body, true);
       assert.deepEqual(
         Object.keys(body).sort(),
         [
           'airedEpisodes',
           'aliases',
           'candidates',
+          'candidatesTotal',
+          'candidatesTruncated',
           'cast',
           'coverage',
           'createdAt',
@@ -817,7 +851,7 @@ test('92 读路径优化后：候选/详情/媒体库/首页/任务的返回结�
       const after = await app.client.get(`/api/dramas/${ids.dramaA}`);
       assert.equal((after.body as { totalEpisodes: number }).totalEpisodes, 8);
     });
-    await t.test('响应体实测：默认 < 64KB，include 时为全量（不裁剪）', async () => {
+    await t.test('响应体实测：默认 < 64KB，include 时为整页（405 条 < 1000 上限，未截断）', async () => {
       // A detail response is "small" only if the history is big enough to matter:
       // 400 extra rows with a 200-char body make the include variant ~100 KB.
       for (let index = 0; index < 400; index += 1) {
@@ -861,6 +895,220 @@ test('92 读路径优化后：候选/详情/媒体库/首页/任务的返回结�
       assert.ok(
         includedBytes > plainBytes * 5,
         `include/默认 体积比 ${(includedBytes / plainBytes).toFixed(1)}× 应显著`,
+      );
+    });
+
+    await t.test('detail 的 include 与 /candidates 共用同一页窗口（两个出口逐元素相同）', async () => {
+      // One drama, two outlets: the embedded list must be the very page the
+      // dedicated endpoint serves — for the default window and for explicit ones.
+      // (Earlier subtests already added rows to this drama, so the expected size
+      // comes from the database, not from a literal.)
+      const total = Number(
+        get<{ n: number }>('SELECT COUNT(*) AS n FROM candidates WHERE drama_id = ?', ids.dramaA)!.n,
+      );
+      assert.ok(total > 3, 'compare窗口需要至少几条候选');
+
+      const windows = [
+        { label: '(默认)', detail: '', dedicated: '', offset: 0 },
+        { label: 'limit=2&offset=1', detail: '&candidateLimit=2&candidateOffset=1', dedicated: '?limit=2&offset=1', offset: 1 },
+        { label: 'limit=2&offset=' + (total - 1), detail: `&candidateLimit=2&candidateOffset=${total - 1}`, dedicated: `?limit=2&offset=${total - 1}`, offset: total - 1 },
+      ];
+      for (const window of windows) {
+        const embedded = await app.client.get(
+          `/api/dramas/${ids.dramaA}?include=candidates${window.detail}`,
+        );
+        assert.equal(embedded.status, 200, `${window.label}: ${JSON.stringify(embedded.body)}`);
+        const embeddedBody = embedded.body as {
+          candidates: WireCandidate[];
+          candidatesTotal: number;
+          candidatesTruncated: boolean;
+        };
+        const dedicated = await app.client.get(
+          `/api/dramas/${ids.dramaA}/candidates${window.dedicated}`,
+        );
+        assert.equal(dedicated.status, 200);
+        const dedicatedBody = dedicated.body as { candidates: WireCandidate[]; total: number };
+
+        assert.equal(
+          JSON.stringify(embeddedBody.candidates),
+          JSON.stringify(dedicatedBody.candidates),
+          `${window.label}：两个出口的候选数组必须逐元素相同`,
+        );
+        assert.equal(embeddedBody.candidatesTotal, dedicatedBody.total, `${window.label}：total 一致`);
+        if (window.offset === 0 && total < CANDIDATE_PAGE_DEFAULT) {
+          assert.equal(
+            embeddedBody.candidatesTotal,
+            embeddedBody.candidates.length,
+            '候选数 < 默认页大小时，include 返回整份列表',
+          );
+          assert.equal(embeddedBody.candidatesTruncated, false);
+        }
+        assert.equal(embeddedBody.candidatesTotal, total, `${window.label}：total 是过滤后的真实总数`);
+        assert.equal(
+          embeddedBody.candidatesTruncated,
+          window.offset + embeddedBody.candidates.length < total,
+          `${window.label}：truncated = offset + returned < total`,
+        );
+      }
+    });
+
+    await t.test('candidates 端点上限与分页：默认 1000、total 真实、越界如实告知', async () => {
+      // A dedicated drama keeps the numbers exact (the other fixture already holds
+      // hundreds of rows from the byte test above).
+      const created = await app.client.post('/api/dramas', {
+        title: '分页样本剧',
+        totalEpisodes: 2000,
+      });
+      assert.equal(created.status, 201, JSON.stringify(created.body));
+      const pagedDramaId = (created.body as { drama: { id: number } }).drama.id;
+      const pagedSubscriptionId = seedSubscription({
+        dramaId: pagedDramaId,
+        sourceId: ids.sourceId,
+        startEpisode: 1,
+        at: AT,
+      });
+      transaction(() => {
+        for (let index = 0; index < 1200; index += 1) {
+          run(
+            `INSERT INTO candidates
+               (subscription_id, source_id, drama_id, message_key, message_link, raw_text,
+                attachment_key, attachment_name, verdict, reason, review_state,
+                season_number, episode_number, first_seen_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'excluded', '分页样本', 'auto', 1, ?, ?, ?)`,
+            pagedSubscriptionId,
+            ids.sourceId,
+            pagedDramaId,
+            `paged-${index}`,
+            `https://t.me/perf-src/paged-${index}`,
+            `分页样本 ${index}`,
+            `paged-${index}`,
+            `paged-${index}.mp4`,
+            index + 1,
+            AT,
+            AT,
+          );
+        }
+      });
+
+      // 1) The default request is capped, and says so.
+      const first = await app.client.get(`/api/dramas/${pagedDramaId}/candidates`);
+      assert.equal(first.status, 200);
+      const firstBody = first.body as {
+        candidates: WireCandidate[];
+        total: number;
+        limit: number;
+        offset: number;
+        truncated: boolean;
+      };
+      assert.equal(firstBody.candidates.length, 1000, '默认返回 1000 条');
+      assert.ok(firstBody.candidates.length <= 1000);
+      assert.equal(firstBody.total, 1200, 'total 是过滤后的真实总数，不受 limit 影响');
+      assert.equal(firstBody.limit, 1000);
+      assert.equal(firstBody.offset, 0);
+      assert.equal(firstBody.truncated, true);
+      assert.deepEqual(
+        firstBody.candidates.map((row) => row.id),
+        Array.from({ length: 1000 }, (_, index) => firstBody.candidates[0]!.id + index),
+        'ORDER BY id ASC 且从第一条开始',
+      );
+
+      // 2) A page that ends exactly at the last row is not truncated.
+      const tail = await app.client.get(
+        `/api/dramas/${pagedDramaId}/candidates?limit=100&offset=1150`,
+      );
+      assert.equal(tail.status, 200);
+      const tailBody = tail.body as typeof firstBody;
+      assert.equal(tailBody.candidates.length, 50);
+      assert.equal(tailBody.total, 1200);
+      assert.equal(tailBody.limit, 100);
+      assert.equal(tailBody.offset, 1150);
+      assert.equal(tailBody.truncated, false);
+      assert.equal(
+        tailBody.candidates[49]!.id,
+        firstBody.candidates[999]!.id + 200,
+        'offset 在 SQL 层生效（不是查完再切）',
+      );
+
+      // 3) `limit` is a cap: it is clamped to 5000 and the effective value is echoed.
+      const huge = await app.client.get(`/api/dramas/${pagedDramaId}/candidates?limit=99999`);
+      assert.equal(huge.status, 200);
+      const hugeBody = huge.body as typeof firstBody;
+      assert.equal(hugeBody.limit, 5000, 'limit 截到 5000（不是 400）');
+      assert.ok(hugeBody.candidates.length <= 5000);
+
+      // 4) A negative offset is a client error.
+      assert.equal(
+        (await app.client.get(`/api/dramas/${pagedDramaId}/candidates?offset=-1`)).status,
+        400,
+      );
+      // 5) A non-integer limit is a client error too.
+      assert.equal(
+        (await app.client.get(`/api/dramas/${pagedDramaId}/candidates?limit=abc`)).status,
+        400,
+      );
+
+      // 6) A small list keeps answering in full (no behaviour change for today's callers).
+      const small = await app.client.get(`/api/dramas/${ids.dramaA}/candidates`);
+      const smallBody = small.body as typeof firstBody;
+      assert.equal(smallBody.total, smallBody.candidates.length);
+      assert.equal(smallBody.truncated, false);
+
+      // 7) The detail's include path is capped by the same rule, and reports it.
+      const detailDefault = await app.client.get(
+        `/api/dramas/${pagedDramaId}?include=candidates`,
+      );
+      assert.equal(detailDefault.status, 200);
+      const detailDefaultBody = detailDefault.body as {
+        candidates: WireCandidate[];
+        candidatesTotal: number;
+        candidatesTruncated: boolean;
+      };
+      assert.equal(detailDefaultBody.candidates.length, 1000, 'detail 默认也只发 1000 条');
+      assert.equal(detailDefaultBody.candidatesTotal, 1200);
+      assert.equal(detailDefaultBody.candidatesTruncated, true);
+
+      const detailTail = await app.client.get(
+        `/api/dramas/${pagedDramaId}?include=candidates&candidateLimit=100&candidateOffset=1150`,
+      );
+      assert.equal(detailTail.status, 200);
+      const detailTailBody = detailTail.body as typeof detailDefaultBody;
+      assert.equal(detailTailBody.candidates.length, 50);
+      assert.equal(detailTailBody.candidatesTotal, 1200);
+      assert.equal(detailTailBody.candidatesTruncated, false);
+      assert.equal(detailTailBody.candidates[49]!.id, firstBody.candidates[999]!.id + 200);
+
+      const detailHuge = await app.client.get(
+        `/api/dramas/${pagedDramaId}?include=candidates&candidateLimit=99999`,
+      );
+      assert.equal(detailHuge.status, 200);
+      assert.equal(
+        (detailHuge.body as typeof detailDefaultBody).candidates.length,
+        1200,
+        '1200 条 < 上限，全部返回',
+      );
+      // The clamp is the same rule for both outlets (one exported function).
+      assert.equal(clampCandidateLimit(undefined), CANDIDATE_PAGE_DEFAULT);
+      assert.equal(CANDIDATE_PAGE_DEFAULT, 1000);
+      assert.equal(clampCandidateLimit(99999), 5000);
+      assert.equal(clampCandidateLimit(99999), CANDIDATE_PAGE_MAX);
+      assert.equal(clampCandidateLimit(0), 1);
+      // `/candidates` echoes the clamped value for the same ask.
+      assert.equal(hugeBody.limit, 5000);
+      assert.equal(
+        (await app.client.get(`/api/dramas/${pagedDramaId}/candidates?limit=99999`)).status,
+        200,
+      );
+
+      // 8) A bad page knob on the detail is the same client error as on the endpoint.
+      assert.equal(
+        (await app.client.get(`/api/dramas/${pagedDramaId}?include=candidates&candidateLimit=abc`))
+          .status,
+        400,
+      );
+      assert.equal(
+        (await app.client.get(`/api/dramas/${pagedDramaId}?include=candidates&candidateOffset=-1`))
+          .status,
+        400,
       );
     });
   } finally {
