@@ -15,6 +15,7 @@ import {
   telegramProfileLabel,
   toTelegramAppError,
 } from '../services/telegram.ts';
+import { armTelegramRecovery, pauseTelegramRecovery } from '../services/telegram-recovery.ts';
 
 /**
  * VS02 authorization surface. The adapter owns the live page; the service
@@ -44,6 +45,9 @@ export function register(app: FastifyInstance): void {
     }
     const status = await refreshStatusFromAdapter();
     applyAdapterStateToSources(status.state, { authError: status.lastError });
+    // 人工连接成功即解除「需要扫码/两步验证」或「管理员断开」的暂停：运行期
+    // 自愈从这里重新接管，否则一次人工恢复会把自动重连永久关掉。
+    armTelegramRecovery();
     return { status };
   });
 
@@ -70,6 +74,8 @@ export function register(app: FastifyInstance): void {
       const status =
         submitted.state === 'ready' ? await refreshStatusFromAdapter() : submitted;
       applyAdapterStateToSources(status.state, { authError: status.lastError });
+      // 两步验证通过（或扫码那一步已经把人带到 ready）：解除暂停，交回自动重连。
+      if (status.state === 'ready') armTelegramRecovery();
       return { status };
     } catch (error) {
       if (isAdapterError(error) && error.code === 'unauthorized') {
@@ -82,6 +88,9 @@ export function register(app: FastifyInstance): void {
   });
 
   app.post('/api/telegram/disconnect', async () => {
+    // 必须先暂停再断开：否则运行期自愈会在下一拍（≤15s）把管理员刚断开的会话
+    // 立刻重连回来，管理员的「注销」看起来完全没生效。
+    pauseTelegramRecovery('管理员主动断开');
     try {
       await getAdapter().disconnect();
     } catch (error) {

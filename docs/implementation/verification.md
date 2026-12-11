@@ -2764,3 +2764,73 @@ HEAD / 被驳回的全局 nowrap / 最终版）。
 
 **证据**：`artifacts/e2e/media-chips/20261207T020038/periods-verify/`、
 `artifacts/e2e/media-chips/20261207T021420/periods-recheck/`。
+
+## 2026-12-11 运行期 Telegram 会话自愈（P1 `network.telegram_error` 根因修复）
+
+**现象**：值守 P1「Telegram 会话异常」（incident id=3，occurrences=18，first_seen
+`2026-12-11T05:15:35Z`）。会话停在 `error` 约 5 小时 38 分钟，其间 scheduler 每 2 分钟以
+`adapter_offline` 跳过全部订阅（实测 1163 条跳过 / 8 个订阅 / `05:48:58Z`–`10:39:54Z`，
+跨度 4h50m56s），只有人工 `systemctl restart` 才恢复（10:39:08Z 重启 → 10:40:31Z ready）。
+
+**根因**：不是「一次连接失败」，而是**失败之后没有任何运行期重试路径**。
+`restoreTelegramSessionOnStartup()` 只在 `server/src/index.ts` 启动时调用一次，退避用尽即彻底停下；
+`getAdapter().connect()` 全仓只有两个调用点（`routes/telegram.ts` 手动接口、启动恢复）。
+于是网络/代理恢复、页面崩溃（`page.on('crash')` → 内存 `error`）、浏览器被外部关掉
+（`context.on('close')` → 内存 `disconnected`）都不会被自动拉起。附带发现：`telegram_profile`
+是适配器状态的**镜像**，只在有人调 `refreshStatusFromAdapter()` 时更新，而这些事件只改内存，
+所以运行期掉线连镜像都不会变——值守 `network.telegram_error` 规则只看 `state==='error'`，
+`disconnected` 没有任何规则覆盖（相邻缺口，本切片不改规则）。
+
+**修复**：
+
+- 新增 `server/src/services/telegram-recovery.ts`：15 秒一拍的 tick（`arm` 之后生效），按
+  `ready → 清零` / `paused → 只复核不 connect` / `error|disconnected → 退避重连` 的顺序判定；
+  退避 1/2/5/10/15 分钟（`unsupported`/`browser_launch_failed`/`unauthorized` 直接 30 分钟）；
+  同一轮失败链只记一条 warning；成功记一条 info 并 `applyAdapterStateToSources('ready')`。
+- 新增 `server/src/workers/telegram-recovery.ts`：`registerTickHandler('telegram-recovery', …, { everyMs: 15_000 })`
+  （文件名排序落在 `scheduler.ts` 之后，不破坏 `70-media-merge` 的注册顺序断言）。
+- `server/src/index.ts`：启动恢复 promise 链尾 `.finally(armTelegramRecovery)`（成功/失败都 arm，
+  失败被 try/catch 吞掉，仍保持「先启动恢复、再 startWorkerLoop、不 await HTTP」）。
+- `server/src/routes/telegram.ts`：`POST /connect` 与 `POST /password`（到 ready）解除暂停；
+  `POST /disconnect` **先** `pauseTelegramRecovery('管理员主动断开')` **再** `disconnect()`
+  （否则下一拍 ≤15s 的自动重连会把管理员注销抵消）。
+- `server/src/services/telegram-recovery.ts` 的 `READY_RESYNC_INTERVAL_MS=5min`：`ready` 与 `paused`
+  两个分支做低频真实状态复核，把「页面崩溃/浏览器被关掉/人工扫码已恢复」写回镜像；
+  两个分支都**不 connect**。
+- `GET /api/health` 增 `telegramRecovery`（纯内存，8 字段：`armed/pausedReason/inFlight/streak/
+  attempts/nextAttemptAt/lastAttemptAt/lastError`；只增不改，适配器离线时健康检查照样 200）。
+
+**验证**（独立验收 agent 执行，M 级；证据 `artifacts/lead-acceptance/telegram-recovery-20261211/`）：
+
+| 项 | 结果 |
+| --- | --- |
+| 红（`git archive 692f266` 干净副本 + 只拷新测试） | `ERR_MODULE_NOT_FOUND` → `services/telegram-recovery.ts`，`fail 1`，exit=1（功能不存在的红） |
+| 绿（`node --test server/test/135-telegram-recovery.test.ts`） | **10/10 pass**，exit=0 |
+| 回归 `12` / `102` / `104` / `00` | 9/9、18/18、8/8、3/3，全 pass |
+| `npx tsc -p tsconfig.json --noEmit` | exit=0 |
+| 判定顺序（ready 必须先于 paused） | `telegram-recovery.ts:288` < `:295`；paused 分支（`:295-306`）与 `resyncReadySession`（`:371-386`）内 `connect(` 计数 **0** |
+| paused 死锁用例 | `135/9`（paused → 外部推回 ready → 清 pause 且 `connectCalls` 不增 → 再崩溃仍自愈）、`135/10`（管理员断开不被拉起） |
+| 健康字段集合 | `135/6` 用 `Object.keys().sort()` 钉死 8 字段，与线上返回一致 |
+| 线上 E2E（`systemctl restart` → 精确 kill 本项目 `chrome-headless-shell` 主进程 → 观察） | kill `11:54:00.267Z` → 镜像 `disconnected` `11:58:28.871Z`（**258.6s**，≤360s）→ connect `11:58:43.872Z` → `ready` `11:58:45.295Z`（镜像变 down 后 **16.4s**）；`attempts=1`、`streak=0`、`pausedReason=null`、`armed=true`；kill 后 telegram 事件 3 条 info、**0 条 warning** |
+| 节流精度 | 相邻两次复核 **300.000s**（`11:53:28.871Z` → `11:58:28.871Z`），与 `READY_RESYNC_INTERVAL_MS` 完全一致 |
+| 事故单不重开 | `network.telegram_error` 仍只有 id=3（`resolved(self_cleared)`，`resolved_at=11:29:12.110Z`，`reopen_count=0`）；`watchdog.open=0` |
+| 误伤 | 项目浏览器父进程数=1、kill 单 pid；本机另一会话浏览器（`/tmp/playwright_chromiumdev_profile-*`）存活 |
+
+**已知边界**：
+
+- `server/test/135` **没有** resync 的仓库内用例（镜像跟随/5 分钟节流/不 connect 只有仓库外探针
+  `/tmp/verify-resync.mjs` 与线上实测覆盖），建议补 `135/11`。
+- 镜像跟随依赖 5 分钟节流，`disconnected/error` 的最坏检测时延 ≈ 300s+15s，因此
+  「kill→自动恢复」最坏约 5.5 分钟；短于 5 分钟的窗口内不会有反应（若需分钟级，需在 adapter
+  事件回调里主动触发 tick，本切片未做）。
+- 「自愈重连后的新浏览器能真实读消息」这一项**待观测**：本次 E2E 窗口内 8 个订阅
+  `next_run_at` 均为 `12:41:45Z`/`12:42:20Z`（间隔 3600s，上次成功扫描 11:42），窗口里没有
+  到期订阅，所以既无 `adapter_offline` 跳过也无扫描可看。判据与结果见
+  `artifacts/lead-acceptance/telegram-recovery-20261211/phase2.md` §9（提交时状态 PENDING，
+  观测到 12:41Z 自然扫描后回填）。
+- `disconnected` 仍无值守规则（相邻缺口未修，本切片只补了「镜像会被及时刷新」，使该状态至少
+  在镜像里可见）。
+
+**提交**：`fix(telegram): 运行期会话自愈（启动恢复用尽后自动重连）`。
+
+**证据**：`artifacts/lead-acceptance/telegram-recovery-20261211/{phase1.md,phase2.md,phase2-*.log,health-before.json,health-after.json,db-before.json}`。

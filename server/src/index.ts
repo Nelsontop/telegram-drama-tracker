@@ -3,6 +3,7 @@ import { loadConfig } from './config.ts';
 import { recordEvent } from './events.ts';
 import { startWorkerLoop, stopWorkerLoop } from './workers/registry.ts';
 import { restoreTelegramSessionOnStartup } from './services/telegram-restore.ts';
+import { armTelegramRecovery } from './services/telegram-recovery.ts';
 import { startQqRuntime, stopQqRuntime } from './services/qq/runtime.ts';
 import { installProcessGuards } from './services/incident.ts';
 import {
@@ -91,13 +92,29 @@ async function main(): Promise<void> {
   // 每秒 tick；顺序反了就会在「页面还没 ready」的窗口里认领任务并按 not_connected
   // 烧掉 attempts（2026-12-05 08:11:46 重启，#168/#170/#171 就是这么失败的）。
   // 仍然不 await：恢复慢不能拖住 HTTP 监听。
-  void restoreTelegramSessionOnStartup().then((result) => {
-    if (!result.restored) {
-      app.log.info({ reason: result.reason }, 'telegram session not restored automatically');
-    } else {
-      app.log.info('telegram session restored from persisted browser profile');
-    }
-  });
+  //
+  // 恢复结算（成功或失败）后把**运行期自愈**接上：启动恢复只覆盖「进程刚启动」
+  // 那一刻，2026-12-11 的事故就是 05:01Z 恢复用尽后 5h38m 没有任何重试，只能
+  // 人工重启。arm 之后 `telegramRecoveryTick` 按退避自动拉起会话。
+  void restoreTelegramSessionOnStartup()
+    .then((result) => {
+      if (!result.restored) {
+        app.log.info({ reason: result.reason }, 'telegram session not restored automatically');
+      } else {
+        app.log.info('telegram session restored from persisted browser profile');
+      }
+    })
+    .catch((error: unknown) => {
+      app.log.error({ err: error }, 'telegram session restore threw');
+    })
+    .finally(() => {
+      try {
+        armTelegramRecovery();
+      } catch (error) {
+        // 接线失败不能影响启动：没有自愈也只是回到本切片之前的行为。
+        app.log.error({ err: error }, 'failed to arm telegram runtime recovery');
+      }
+    });
 
   if (config.workerEnabled) {
     await startWorkerLoop(config.workerIntervalMs);

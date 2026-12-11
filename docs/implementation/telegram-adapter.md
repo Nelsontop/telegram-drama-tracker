@@ -104,6 +104,113 @@ status()
 
 官方 Web 的登录二维码 token 会自动轮换，页面不会暴露过期时间。适配器按「最近一次观测到 QR dataURL 变化的时间 + TTL」给出 `expiresAt`，TTL 默认 30 秒，可用 `TELEGRAM_QR_TTL_MS`（≥5000）覆盖。这是**适配器侧近似值**，不是从页面读取的权威时间；前端应把它当作轮询提示，过期后重新 `GET /api/telegram/qr` 即可拿到新二维码。该行为属于「待验收」项。
 
+### 1.5 运行期自动恢复（会话自愈）
+
+实现文件：
+
+- [server/src/services/telegram-recovery.ts](../../server/src/services/telegram-recovery.ts)（判定/退避/tick/健康态）
+- [server/src/workers/telegram-recovery.ts](../../server/src/workers/telegram-recovery.ts)（槽位注册，`everyMs: 15_000`）
+- [server/test/135-telegram-recovery.test.ts](../../server/test/135-telegram-recovery.test.ts)
+
+#### 1.5.1 为什么需要它（2026-12-11 事故背景）
+
+运行期 P1（incident id=3，occurrences=18）时间线：
+
+| 时间（Z） | 事件 |
+| --- | --- |
+| 04:55 | 进程重启，启动恢复开始 |
+| 05:01:06 | 启动恢复 4 次尝试全部失败（`net::ERR_TIMED_OUT`），记 final error |
+| 05:01–10:39 | **5 小时 38 分钟没有任何 connect/restore 尝试**：`telegram_profile.state='error'` 一直不动，scheduler 每 2 分钟以 `adapter_offline` 跳过全部订阅 |
+| 10:39 | 人工 `systemctl restart` |
+| 10:40:31 | 回到 `ready` |
+
+根因不是「一次连接失败」，而是**失败之后没有任何运行期重试路径**：`restoreTelegramSessionOnStartup()`（§上文「服务重启后自动恢复」）只覆盖进程刚启动的那一刻，退避用尽就彻底停下。于是网络/代理恢复、页面崩溃、浏览器被外部关掉，都只能靠人工重启解决。
+
+#### 1.5.2 判定表（每 15 秒一拍，**按下列顺序**判断）
+
+| 顺序 | 条件 | 结论 |
+| --- | --- | --- |
+| 1 | `adapter.mode !== 'playwright'` | 直接返回：mock 没有持久登录，**绝不**为此启动浏览器 |
+| 2 | 未 `arm`（启动恢复还没结算） / 本轮 `inFlight` | 返回（单飞；15s 槽位自带互斥，这里再保一层） |
+| 3 | `telegram_profile.state === 'ready'` | 清零 streak / 退避 / pause / lastError，**不 connect**（人工扫码恢复也算） |
+| 4 | `pausedReason !== null` | **不 connect**，只做一次低频状态复核后返回（见 §1.5.4） |
+| 5 | `state ∈ {error, disconnected}` | 才进入重连判定 |
+| 6 | `state ∈ {starting, qr_pending, password_pending}` | 一律不碰：这三个状态需要人 |
+| 7 | `connectedAt === null`（从未授权）或 `isTelegramSessionRevoked()` | 返回（只能人工扫码） |
+| 8 | `nextAttemptAt` 未到期 | 返回（15s 拍只意味着「最多晚 15 秒尝试」） |
+
+**第 3 条必须排在第 4 条之前**（不是排版问题，是判定顺序问题）：pause 的来源之一是「connect 后落到二维码/两步验证界面」，而管理员随后在页面上扫码/输密码把会话拉回 `ready` 时**不经过 `POST /connect`**——镜像由 UI 轮询 `/api/telegram/status` 更新。若 paused 先返回，镜像永远等不到 `ready`，这次 pause 会一直留到进程重启，之后任何运行期崩溃都不再自愈（等于把切片的价值全部抵消）。
+
+#### 1.5.3 退避表与事件文案
+
+同一轮连续失败次数 `streak`：
+
+| streak | 1 | 2 | 3 | 4 | ≥5 |
+| --- | --- | --- | --- | --- | --- |
+| 下次尝试 | +1 分钟 | +2 分钟 | +5 分钟 | +10 分钟 | +15 分钟（封顶） |
+
+- 码属于 `unsupported` / `browser_launch_failed` / `unauthorized` → 改走 **30 分钟**（`HARD_FAILURE_DELAY_MS`）：等网络不会让 Chromium 变得可运行，用 1 分钟的节奏重试只会把同一个错误刷进 events。
+- `connect()` 成功但 `refreshStatusFromAdapter()` 回报的状态不是 `ready` → 记一次失败并继续退避（不当作成功）。
+- 事件（`category: 'telegram'`）：
+  - 成功：`Telegram 会话已在运行期自动恢复（第 N 次尝试）`（info，一条，N = 进程内累计尝试数）；
+  - 失败：`Telegram 会话自动重连失败：<reason>；约 X 分钟后重试`（warning，**同一轮失败链只记第一条**，后续失败只更新健康态）；
+  - 转入人工：`Telegram 会话需要人工处理：当前状态 qr_pending（需要重新扫码/两步验证），自动重连已暂停`（warning，一条）。
+- 成功恢复后 `applyAdapterStateToSources('ready')` 把来源从 `reauth_required` 恢复为 `unknown`（等下一次扫描重新判定）。
+
+#### 1.5.4 转人工与暂停
+
+| 触发 | 处理 |
+| --- | --- |
+| `connect` 后落到 `qr_pending` / `password_pending` | `pauseTelegramRecovery('需要重新扫码/两步验证')` + 一条 warning，停止自动重连，等人工扫码/两步验证 |
+| `POST /api/telegram/connect` 成功 | `armTelegramRecovery()`：解除扫码/两步验证暂停，自愈重新接管 |
+| `POST /api/telegram/password` 进入 `ready` | `armTelegramRecovery()` |
+| `POST /api/telegram/disconnect` | **先** `pauseTelegramRecovery('管理员主动断开')` **再** `disconnect()`：否则下一拍（≤15 秒）的自动重连会把管理员的注销立刻抵消 |
+| 启动恢复 promise 结算（成功或失败） | `armTelegramRecovery()`（[server/src/index.ts](../../server/src/index.ts)，仍是「先启动恢复、再 `startWorkerLoop`」且不 await HTTP） |
+
+**paused 不是「什么都不做」，而是「不 connect，只做低频状态复核」**（判定表第 4 条）：
+
+- 管理员主动断开的场景，`state` 仍是 `disconnected` → 复核只是重复写回 `disconnected`，**不会被自动拉起**；
+- 扫码/两步验证的场景，人把页面拉到 `ready` 后镜像由 UI 轮询写回，下一拍走判定表第 3 条清掉 pause，再下一拍起恢复正常自愈——pause 不会留到进程重启。
+
+#### 1.5.5 崩溃/被关掉/人工恢复的可见性（低频复核）
+
+`telegram_profile.state` 是适配器状态的**镜像**，只在有人调用 `refreshStatusFromAdapter()` 时更新：`/api/telegram/status`、`/api/diagnostics`、`/api/sources` 的同步、启动恢复。
+
+而这两条路径**只改内存态、不写库**：
+
+- 页面崩溃：`playwright.ts` 的 `attachPageEvents`（`page.on('crash')`）→ 内存 `error`；
+- 浏览器被外部关掉：`wireContextEvents` 的 `context.on('close')`（[playwright.ts:2294–2312](../../server/src/adapters/playwright.ts)）→ 内存 `disconnected` 并释放 profile 锁。
+
+没有任何 worker 周期性把适配器状态写回镜像，所以「谁都不刷新 → 库一直是 `ready`」是默认结果。因此 tick 在 `ready` 与 `paused` 两个分支都做一次 **5 分钟节流**的真实状态复核（12 次/小时，低于调度扫描本身的 `status()` 调用量）：
+
+- `ready` 分支：崩溃/被关掉 → 镜像变 `error`/`disconnected` → 下一拍进入重连路径；
+- `paused` 分支：人工扫码已恢复 → 镜像变 `ready` → 下一拍清掉 pause。
+
+复核失败只吞掉，不改变任何结论；两个分支都**不会**因此发起 `connect`。
+
+正向副作用（保留，不改规则）：镜像被及时刷新后，自愈反复失败时的 `error`/`lastError` 也会正常出现在镜像里，值守侧的 `network.telegram_error` 规则因此不会因为「库一直停在 ready」而沉默——本切片没有改动任何 watchdog 规则。
+
+#### 1.5.6 观测
+
+`GET /api/health` 新增 `telegramRecovery`（纯内存，不读库、不碰适配器，因此适配器离线时健康检查照样成功——离线正是它要报告的事实）：
+
+```json
+{
+  "telegramRecovery": {
+    "armed": true,
+    "pausedReason": null,
+    "inFlight": false,
+    "streak": 0,
+    "attempts": 3,
+    "nextAttemptAt": null,
+    "lastAttemptAt": "2026-12-11T05:41:12.000Z",
+    "lastError": null
+  }
+}
+```
+
+`armed=false` + `pausedReason=null` 表示「启动恢复还没结算」；`pausedReason` 非空表示人在接管；`streak>0` + `nextAttemptAt` 就是下一次重连时间。
+
 ---
 
 ## 2. 页面对象依据与能力探测点
