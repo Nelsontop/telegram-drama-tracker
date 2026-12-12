@@ -1,0 +1,14 @@
+[Unit]
+Description=Daily drama-tracker backup at 04:30 local (safety net for the in-process worker)
+
+[Timer]
+# 04:30 local — keep in sync with APP_BACKUP_HOUR / APP_BACKUP_MINUTE.
+OnCalendar=*-*-* 04:30:00
+# A machine that was off at 04:30 still backs up once it comes back.
+Persistent=true
+# Nothing else may start drama-backup concurrently.
+AccuracySec=1min
+RandomizedDelaySec=0
+
+[Install]
+WantedBy=timers.target

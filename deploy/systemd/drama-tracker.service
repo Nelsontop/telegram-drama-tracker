@@ -1,0 +1,42 @@
+[Unit]
+Description=Telegram Drama Tracker (Fastify + node:sqlite, single process)
+Documentation=file:///vol3/1000/workspace/telegram-drama-tracker/README.md
+Documentation=file:///vol3/1000/workspace/telegram-drama-tracker/deploy/systemd/README.md
+# tg-proxy is only needed when the Telegram adapter reached through it is enabled.
+After=network-online.target tg-proxy.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/vol3/1000/workspace/telegram-drama-tracker
+Environment=PATH=/home/jingqi/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=APP_DATA_DIR=/vol3/1000/workspace/telegram-drama-tracker/data
+Environment=APP_HOST=0.0.0.0
+Environment=APP_PORT=3000
+Environment=APP_TIMEZONE=Asia/Shanghai
+Environment=TELEGRAM_ADAPTER=playwright
+Environment=CHROMIUM_NO_SANDBOX=1
+# Build identity reported by GET /api/health as `build.commit`.
+# Without it the value comes from `git rev-parse HEAD`, which is null when the
+# deployment has no .git (a tarball, a container image): pin the commit here
+# instead of letting the health check silently report nothing.
+Environment=APP_BUILD_COMMIT=<commit>
+# Backup owner: **drama-backup.timer** (the recommended setup). Keep this 0 on
+# hosts that run the timer — one owner, one schedule. Set it to 1 only on a
+# deployment WITHOUT a systemd timer (container / another init); it then makes the
+# in-process worker run the same daily job. Both paths are safe together (the
+# `backups` row for today dedupes, so a second snapshot is never produced), but
+# a single owner is easier to reason about. The retention/hour/minute below are
+# shared by both paths and must match drama-backup.timer's OnCalendar.
+Environment=APP_BACKUP_ENABLED=0
+Environment=APP_BACKUP_RETENTION=7
+Environment=APP_BACKUP_HOUR=4
+Environment=APP_BACKUP_MINUTE=30
+ExecStart=/home/jingqi/.local/bin/node server/src/index.ts
+Restart=always
+RestartSec=5
+StandardOutput=append:/vol3/1000/workspace/telegram-drama-tracker/logs/app.log
+StandardError=append:/vol3/1000/workspace/telegram-drama-tracker/logs/app.log
+
+[Install]
+WantedBy=default.target

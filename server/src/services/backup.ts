@@ -223,7 +223,7 @@ function endMaintenance(reason: string): MaintenanceState {
 /* ------------------------------------------------------------------ */
 
 function backupRoot(): string {
-  return path.join(getConfig().dataDir, 'backups');
+  return path.resolve(getConfig().backupDir ?? path.join(getConfig().dataDir, 'backups'));
 }
 
 function profileSourceDir(): string {
@@ -632,4 +632,174 @@ export async function verifyBackup(id: number): Promise<BackupVerifyResult> {
     mismatches,
     missing,
   };
+}
+
+/* ------------------------------------------------------------------ */
+/* Automatic backup: location, same-device probe, retention           */
+/* ------------------------------------------------------------------ */
+
+/** The directory every managed backup lives in (`APP_BACKUP_DIR` or `<data>/backups`). */
+export function backupDirectory(): string {
+  return backupRoot();
+}
+
+/**
+ * "Both paths live on the same filesystem" — `st_dev` equality.
+ *
+ * Two numbers, no IO: the worker passes the stats it already read, tests inject
+ * literals. `dev` is compared as a string so a `bigint` stat (fs `{bigint:true}`
+ * callers) and a plain number stat of the same filesystem agree.
+ */
+export function sameDeviceFromStats(
+  left: { dev: number | bigint } | null | undefined,
+  right: { dev: number | bigint } | null | undefined,
+): boolean {
+  if (!left || !right) return false;
+  return String(left.dev) === String(right.dev);
+}
+
+export interface BackupDeviceProbe {
+  /** `true` when the backup directory and the database are on one device. */
+  sameDevice: boolean;
+  backupDir: string;
+  /** The business database the comparison was made against. */
+  databasePath: string;
+  backupDevice: string | null;
+  databaseDevice: string | null;
+  /** Why the probe could not conclude (`null` = both stats succeeded). */
+  reason: string | null;
+}
+
+/**
+ * Compare the backup directory with the **business database** (`<dataDir>/app.db`).
+ *
+ * A backup on the same device as the database shares its failure domain: a dead
+ * disk loses the original and every snapshot at once. The result is advisory —
+ * the daily run records it as a warning and still finishes; moving
+ * `APP_BACKUP_DIR` to another mount is the operator's call.
+ */
+export async function detectBackupSameDevice(
+  options: { backupDir?: string; dataDir?: string } = {},
+): Promise<BackupDeviceProbe> {
+  const config = getConfig();
+  const backupDir = path.resolve(options.backupDir ?? backupRoot());
+  const dataDir = path.resolve(options.dataDir ?? config.dataDir);
+  const databasePath = path.join(dataDir, 'app.db');
+  let backupStat;
+  try {
+    backupStat = await stat(backupDir);
+  } catch {
+    return {
+      sameDevice: false,
+      backupDir,
+      databasePath,
+      backupDevice: null,
+      databaseDevice: null,
+      reason: 'backup_dir_unreadable',
+    };
+  }
+  let databaseStat;
+  try {
+    databaseStat = await stat(databasePath);
+  } catch {
+    // No database file yet (fresh data dir): fall back to the directory itself.
+    try {
+      databaseStat = await stat(dataDir);
+    } catch {
+      return {
+        sameDevice: false,
+        backupDir,
+        databasePath,
+        backupDevice: String(backupStat.dev),
+        databaseDevice: null,
+        reason: 'database_unreadable',
+      };
+    }
+  }
+  return {
+    sameDevice: sameDeviceFromStats(backupStat, databaseStat),
+    backupDir,
+    databasePath,
+    backupDevice: String(backupStat.dev),
+    databaseDevice: String(databaseStat.dev),
+    reason: null,
+  };
+}
+
+export interface BackupPruneResult {
+  /** Effective retention actually applied (clamped to `>= 1`). */
+  retention: number;
+  /** Ids inside the retention window — never touched. */
+  kept: number[];
+  deleted: { id: number; path: string; reason: 'deleted' | 'row_only_missing_dir' }[];
+  /** Rows left alone, with the reason (outside the root, unexpected target, IO error). */
+  skipped: { id: number; path: string; reason: string }[];
+}
+
+interface BackupPruneRow {
+  id: number;
+  path: string;
+  created_at: string;
+}
+
+function isInside(root: string, target: string): boolean {
+  return target !== root && target.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
+}
+
+/**
+ * Keep the newest `retention` completed backups, remove the rest.
+ *
+ * Safety rules, in the order they are applied per row:
+ *  1. at least one backup always survives — the retention is clamped to `>= 1`
+ *     and the newest row is excluded from the delete set unconditionally;
+ *  2. a directory is only removed when it **exists** and resolves **inside** the
+ *     managed backup root (never the root itself, never `/`, never a path a
+ *     hand-edited `backups.path` points at);
+ *  3. a row whose directory is already gone is removed as a row only — there is
+ *     no file to lose, and leaving it behind would keep `GET /api/backups`
+ *     listing phantom entries forever;
+ *  4. any IO failure records the row as `skipped` instead of aborting the sweep.
+ *
+ * Ordering is `created_at DESC, id DESC`: `created_at` is always `nowIso()`
+ * (UTC ISO-8601), so the lexicographic order is the chronological one.
+ */
+export async function pruneBackups(
+  options: { retention?: number; root?: string } = {},
+): Promise<BackupPruneResult> {
+  const root = path.resolve(options.root ?? backupRoot());
+  const configured = options.retention ?? getConfig().backupRetention ?? 7;
+  const retention = Number.isFinite(configured) ? Math.max(1, Math.trunc(configured)) : 7;
+  const rows = getDb()
+    .prepare('SELECT id, path, created_at FROM backups ORDER BY created_at DESC, id DESC')
+    .all() as unknown as BackupPruneRow[];
+
+  const result: BackupPruneResult = { retention, kept: [], deleted: [], skipped: [] };
+  // `Math.max(1, …)` twice: the newest row is kept even for retention <= 0.
+  const keepCount = Math.min(rows.length, Math.max(1, retention));
+  for (const row of rows.slice(0, keepCount)) result.kept.push(row.id);
+
+  for (const row of rows.slice(keepCount)) {
+    const target = path.resolve(row.path);
+    if (!isInside(root, target)) {
+      result.skipped.push({ id: row.id, path: row.path, reason: 'outside_backup_root' });
+      continue;
+    }
+    if (!existsSync(target)) {
+      getDb().prepare('DELETE FROM backups WHERE id = ?').run(row.id);
+      result.deleted.push({ id: row.id, path: row.path, reason: 'row_only_missing_dir' });
+      continue;
+    }
+    try {
+      await rm(target, { recursive: true, force: false });
+      getDb().prepare('DELETE FROM backups WHERE id = ?').run(row.id);
+      result.deleted.push({ id: row.id, path: row.path, reason: 'deleted' });
+    } catch (error) {
+      result.skipped.push({
+        id: row.id,
+        path: row.path,
+        reason: `delete_failed: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
+  }
+  return result;
 }

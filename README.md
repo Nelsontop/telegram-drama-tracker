@@ -94,6 +94,11 @@ Environment=APP_TIMEZONE=Asia/Shanghai
 Environment=TELEGRAM_ADAPTER=playwright
 Environment=CHROMIUM_EXECUTABLE=/usr/bin/chromium
 Environment=CHROMIUM_NO_SANDBOX=1
+# 健康检查 build.commit 的唯一可靠来源：部署目录没有 .git 时必须显式设置，否则报 null
+Environment=APP_BUILD_COMMIT=<commit>
+# 备份 owner：有 systemd 时推荐只用 drama-backup.timer，这里保持 0；
+# 只有"没有 timer 的部署"（容器/其它 init）才改成 1，让 worker 到点跑一次
+Environment=APP_BACKUP_ENABLED=0
 ExecStart=/usr/bin/node server/src/index.ts
 Restart=always
 RestartSec=5
@@ -111,6 +116,10 @@ loginctl enable-linger "$USER"     # 未登录也常驻
 ```
 
 - 部署机需要能访问 `web.telegram.org`，并自备 Chromium（`playwright-core` 不下载浏览器）。
+- 每日备份：生产**二选一**，推荐 `deploy/systemd/drama-backup.{service,timer}` 每日 oneshot（默认 04:30，保留 7 份，
+  备份后复核 SHA-256）；`APP_BACKUP_ENABLED=1` 只给**没有 systemd timer 的部署**（容器/其它 init）用，让主进程 worker 跑同一件事。
+  两条都开也安全——靠"当天已有备份"去重，不会产出第二份。保留策略会连历史备份记录（`backups` 表行）一起清理，
+  这是设计行为。`APP_BUILD_COMMIT` 与备份 timer 的完整说明见 `deploy/systemd/README.md`。
 - 日志轮转：`deploy/systemd/drama-log-rotate.{service,timer}` + `scripts/rotate-logs.mjs`（按周 copy+truncate，运行中的服务不丢行）。
 - 健康检查：`GET /api/health`（含 schema 版本、build commit、worker 最后 tick）、`GET /api/health/ready`。
 - 浏览器 profile 首次扫码后持久化在数据目录，重启服务无需重新扫码；换机/恢复备份后可能需要重新扫码。
