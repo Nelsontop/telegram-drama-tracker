@@ -523,8 +523,22 @@ export interface CandidatePreviewResponse {
 
 export interface ConfirmCandidatePayload {
   season?: number;
-  episode: number;
+  /**
+   * Omitted for date-named variety: the server derives the synthetic episode
+   * key from the candidate's own `airDate`/`part`, so the sheet sends no
+   * episode there (`POST /api/candidates/:id/confirm` treats it as optional).
+   */
+  episode?: number;
   reviewState?: string;
+  /**
+   * Human correction of the matcher's quality guess — three states, mirroring
+   * the endpoint:
+   * - absent → leave the parsed value untouched;
+   * - `null` → clear it (empty input in the confirm sheet);
+   * - a value → validated and normalized by the server (`4K` → `2160p`); an
+   *   invalid one answers 400 and writes nothing.
+   */
+  quality?: string | null;
 }
 
 export interface DownloadCandidatePayload {

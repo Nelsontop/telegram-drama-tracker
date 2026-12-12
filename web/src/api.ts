@@ -41,6 +41,7 @@ import type {
   BotStatusDTO,
   CandidateDTO,
   CandidatePreviewResponse,
+  ConfirmCandidatePayload,
   CoverageRecomputeResponse,
   DevJobCreatePayload,
   DevJobDTO,
@@ -408,7 +409,7 @@ async function listCandidates(
 
 async function confirmCandidate(
   id: number,
-  payload: { season?: number; episode: number; reviewState?: string },
+  payload: ConfirmCandidatePayload,
 ): Promise<CandidateDTO> {
   return readObject(await request<unknown>('POST', `/api/candidates/${id}/confirm`, payload), 'candidate');
 }

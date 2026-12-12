@@ -38,6 +38,7 @@ import {
 } from '../candidate-paging.ts';
 import type {
   CandidateDTO,
+  ConfirmCandidatePayload,
   CoverageHint,
   DramaDTO,
   DramaPatchPayload,
@@ -852,17 +853,15 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
   /**
    * Commit the human 季/集 (+画质) correction.
    *
-   * 走 `request()` 而不是 `api.confirmCandidate`：endpoint 接受 `quality`，但
-   * `api.ts` 的 `ConfirmCandidatePayload` 只有 season/episode/reviewState。
-   * 切片 3 补上 `quality?` 后，这里换成
-   * `await api.confirmCandidate(candidate.id, payload)` 即可（payload 形状已对齐）。
+   * 走门面 `api.confirmCandidate`：它的 payload 类型带三态 `quality`
+   * （缺省 = 保留解析值、`null` = 清除、值 = 覆盖），与 endpoint 语义一一对应。
    */
   const handleConfirmCandidate = async () => {
     const candidate = confirmTarget;
     const form = confirmForm;
     if (!candidate || !form || confirmBusy) return;
     const isDate = candidate.airDate !== null && candidate.airDate !== undefined;
-    const payload: Record<string, unknown> = {};
+    const payload: ConfirmCandidatePayload = {};
     if (isDate) {
       // 日期型综艺的期次由候选自身的 air_date/part 决定，服务端读它自己的值。
       payload.season = 1;
@@ -889,7 +888,7 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
     setConfirmBusy(true);
     setConfirmError(null);
     try {
-      await request<unknown>('POST', `/api/candidates/${candidate.id}/confirm`, payload);
+      await api.confirmCandidate(candidate.id, payload);
       setConfirmTarget(null);
       setConfirmForm(null);
       showFlash('success', `${candidateUnitLabel(candidate, isMovie)} 已确认`);
