@@ -134,7 +134,6 @@ export interface AppSettings {
   schedulerIntervalSeconds: number;
   maxTaskAttempts: number;
   autoArchive: boolean;
-  workerConcurrency: number;
   minDownloadSizeMb: number;
   allowLanAccess: boolean;
   networkProxyEnabled?: boolean;
@@ -173,7 +172,6 @@ export interface SettingsPatch {
   schedulerIntervalSeconds?: number;
   maxTaskAttempts?: number;
   autoArchive?: boolean;
-  workerConcurrency?: number;
   minDownloadSizeMb?: number;
   allowLanAccess?: boolean;
   networkProxyEnabled?: boolean;

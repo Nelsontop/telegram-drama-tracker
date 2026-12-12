@@ -1518,6 +1518,78 @@ export function retryTask(taskId: number): CancelResult {
   return { ok: true, task: row };
 }
 
+/* ------------------------------------------------------- task priority (G2) */
+
+/**
+ * 优先级的写入边界（gap-review 2026-12-12 G2）。
+ *
+ * `download_tasks.priority` 列与两处 `ORDER BY priority DESC`（认领
+ * `claimNextTask`、列表 `listTaskRows`）从建库起就在，但全仓没有写入点 ——
+ * 排序机制一直空转。0 是历史默认值；正数先认领，负数排到队尾。范围取
+ * -10..10：够表达「置顶 / 普通 / 降级」，又不至于让一个手滑的整数把队列
+ * 顺序钉死到不可恢复的相对次序之外。
+ */
+export const TASK_PRIORITY_MIN = -10;
+export const TASK_PRIORITY_MAX = 10;
+
+export interface SetTaskPriorityResult {
+  ok: boolean;
+  task: TaskRow | null;
+  reason?: 'not_found' | 'terminal' | 'invalid';
+}
+
+/**
+ * 改一个**非终态**任务的优先级。
+ *
+ * 终态行不会再被认领（`claimNextTask` 只看 `queued` / 到期的
+ * `retry_scheduled`），改它只会让列表顺序看起来生效却没有行为，所以直接拒绝，
+ * 由路由映射成 409。
+ *
+ * 两个刻意不做的事：
+ *  - **不 bump `generation`**：优先级不是 worker 状态，`transitionTask`、
+ *    进度写库、租约续期都不碰这一列；递增 generation 会让在飞的下载失去写库权。
+ *  - **不动 `updated_at`**：值守的 `download.stalled` 用 `updated_at` +
+ *    进度判断任务是否卡死，一次改优先级不该重置那个时钟。事件行自带时间戳，
+ *    审计不受影响。
+ */
+export function setTaskPriority(taskId: number, priority: number): SetTaskPriorityResult {
+  if (
+    !Number.isInteger(priority) ||
+    priority < TASK_PRIORITY_MIN ||
+    priority > TASK_PRIORITY_MAX
+  ) {
+    return { ok: false, task: null, reason: 'invalid' };
+  }
+  const current = getTaskRow(taskId);
+  if (!current) return { ok: false, task: null, reason: 'not_found' };
+  if (isTaskTerminal(current.state)) return { ok: false, task: current, reason: 'terminal' };
+  // 幂等：同一个值不写库、不产生事件（重复点击不该刷满事件流）。
+  if (current.priority === priority) return { ok: true, task: current };
+
+  // 终态判断在 SQL 里再做一次：读与写之间任务可能刚好完成/被取消。
+  const terminalSlots = TAXONOMY_TERMINAL_STATES.map(() => '?').join(', ');
+  const result = run(
+    `UPDATE download_tasks SET priority = ?
+      WHERE id = ? AND state NOT IN (${terminalSlots})`,
+    priority,
+    taskId,
+    ...TAXONOMY_TERMINAL_STATES,
+  );
+  if (result.changes !== 1) {
+    const latest = getTaskRow(taskId);
+    if (!latest) return { ok: false, task: null, reason: 'not_found' };
+    return { ok: false, task: latest, reason: 'terminal' };
+  }
+  recordEvent({
+    category: 'task',
+    refType: 'task',
+    refId: taskId,
+    message: `任务 #${taskId} 优先级 ${current.priority} → ${priority}`,
+    data: { from: current.priority, to: priority, state: current.state },
+  });
+  return { ok: true, task: getTaskRow(taskId) ?? current };
+}
+
 export function startAttempt(taskId: number, attemptNo: number, stagedPath: string): TaskAttemptRow {
   const startedAt = nowIso();
   const result = run(

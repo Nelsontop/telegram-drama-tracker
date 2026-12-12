@@ -16,6 +16,7 @@ import { QUALITY_INPUT_HINT, normalizeQuality } from '../services/matcher.ts';
 import {
   getSettings,
   probeStorage,
+  publicSettings,
   updateSettings,
   OPS_WATCHDOG_DAILY_LIMIT_MAX,
   OPS_WATCHDOG_DAILY_LIMIT_MIN,
@@ -70,7 +71,9 @@ export function register(app: FastifyInstance): void {
   app.get('/api/settings', async () => {
     const settings = getSettings();
     const storage = await diagnoseStorage(settings);
-    return { ...settings, storage };
+    // G5: `workerConcurrency` 已停用，响应里不再出现这个键。storage 诊断要完整
+    // settings（目录字段），所以在诊断之后才剔除。
+    return { ...publicSettings(settings), storage };
   });
 
   /** Read-only system alerts for the settings page (ADR 0005). */
@@ -109,13 +112,12 @@ export function register(app: FastifyInstance): void {
     if (maxTaskAttempts !== undefined && maxTaskAttempts !== null) {
       patch.maxTaskAttempts = maxTaskAttempts;
     }
-    const workerConcurrency = optionalInt(body, 'workerConcurrency', {
-      min: 1,
-      max: 4,
-      label: '并发数',
-    });
-    if (workerConcurrency !== undefined && workerConcurrency !== null) {
-      patch.workerConcurrency = workerConcurrency;
+    // gap-review G5：下载并发数是「骗人设置」——能写能存，但下载 worker 恒单飞、
+    // 媒体车道是进程级排他闸，调 1→4 没有任何效果。这里明确拒绝（旧客户端立刻
+    // 看到原因），而不是回 200 然后什么都不做。字段与 `app_settings` 行保留，
+    // 迁移不动；GET 也不再返回它。
+    if (Object.hasOwn(body, 'workerConcurrency')) {
+      throw errors.badRequest('workerConcurrency 已停用：下载固定单车道，该项不再生效');
     }
 
     // Uniform download floor: 0 disables it, otherwise 1 MiB .. 1 TiB.
@@ -325,7 +327,7 @@ export function register(app: FastifyInstance): void {
       });
     }
     const storage = await diagnoseStorage(updated);
-    return { ...updated, storage };
+    return { ...publicSettings(updated), storage };
   });
 
   app.post('/api/settings/storage/check', async (request) => {

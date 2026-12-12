@@ -42,6 +42,10 @@ export interface WireTask {
   /** Split-期 segment (NULL/1 = single or legacy task). */
   segmentIndex: number | null;
   state: WireTaskState;
+  /**
+   * 队列优先级（`-10..10`，默认 0）：认领与列表都用 `priority DESC` 排序，
+   * 所以越大越先被认领。写入点是 `PATCH /api/tasks/:id`，只有非终态任务可改。
+   */
   priority: number;
   attempts: number;
   maxAttempts: number;

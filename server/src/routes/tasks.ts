@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { all, get } from '../db/index.ts';
 import { errors } from '../lib/errors.ts';
-import { bodyObject, idParam } from '../lib/validate.ts';
+import { bodyObject, idParam, optionalInt } from '../lib/validate.ts';
 import { findCandidate, findEpisode } from '../services/download.ts';
 import { requestDownload, refusalError } from '../services/download-intent.ts';
 import * as queue from '../services/task-queue.ts';
@@ -180,6 +180,45 @@ export function register(app: FastifyInstance): void {
       });
     }
     return { task: queue.taskToDto(result.task) };
+  });
+
+  /**
+   * PATCH /api/tasks/:id — set the queue priority (`-10..10`, higher = claimed
+   * first). This is the write point the `ORDER BY priority DESC` in
+   * `claimNextTask` / `listTaskRows` has been missing since migration 001, so the
+   * whole ordering mechanism used to be dead weight (gap-review G2).
+   *
+   * Only live rows: a terminal task will never be claimed again, so a new
+   * priority would be decoration — `queue.setTaskPriority` refuses it and this
+   * route answers 409, same shape as cancel/retry. The range check runs here so
+   * an out-of-bounds int is a field-level 400 before any row is read.
+   */
+  app.patch('/api/tasks/:id', async (request) => {
+    const taskId = idParam((request.params as { id?: string }).id);
+    const body = bodyObject(request.body ?? {});
+    const priority = optionalInt(body, 'priority', {
+      min: queue.TASK_PRIORITY_MIN,
+      max: queue.TASK_PRIORITY_MAX,
+      label: '优先级',
+    });
+    if (priority === undefined || priority === null) {
+      throw errors.badRequest(
+        `priority 必须是 ${queue.TASK_PRIORITY_MIN}..${queue.TASK_PRIORITY_MAX} 的整数`,
+      );
+    }
+    const result = queue.setTaskPriority(taskId, priority);
+    if (result.ok && result.task) return { task: queue.taskToDto(result.task) };
+    if (result.reason === 'not_found') throw errors.notFound('任务不存在');
+    // The range check above already ran; keep the refusal explicit instead of
+    // letting a future caller of the service (no route) turn it into a 404.
+    if (result.reason === 'invalid') {
+      throw errors.badRequest(
+        `priority 必须是 ${queue.TASK_PRIORITY_MIN}..${queue.TASK_PRIORITY_MAX} 的整数`,
+      );
+    }
+    throw errors.conflict(`任务处于 ${result.task?.state ?? '未知'} 状态，不能调整优先级`, {
+      state: result.task?.state ?? null,
+    });
   });
 
   /**

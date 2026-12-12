@@ -29,6 +29,17 @@ export interface AppSettings {
   schedulerIntervalSeconds: number;
   maxTaskAttempts: number;
   autoArchive: boolean;
+  /**
+   * @deprecated 已停用（gap-review 2026-12-12 G5），**没有消费方**：
+   * `workers/download-worker.ts` 的认领循环恒为单飞，`services/media-lane.ts`
+   * 是进程级排他闸，全仓没有任何代码读过这个值。字段与 `app_settings` 行保留
+   * 只为兼容既有数据库（不写迁移、不删列），`GET/PUT /api/settings` 都不再
+   * 暴露它，任何写入都会被拒。
+   *
+   * 真接线需要让媒体车道支持「N 个 download 占位、merge 仍排他」，落在
+   * `media-lane.ts` / `download.ts` 的接缝上（切片 4 的势力范围），所以本切片
+   * 选择「移除假开关」而不是「假装接线」。
+   */
   workerConcurrency: number;
   /**
    * Uniform download floor: attachments smaller than this are skipped (previews,
@@ -206,6 +217,37 @@ const TABLE_SETTING_KEYS = new Set<keyof AppSettings>([
 ]);
 
 const TRUE_SETTING_VALUES = new Set(['1', 'true', 'yes', 'on']);
+
+/**
+ * 已停用但仍留在存储里的设置键（gap-review 2026-12-12 G5）。
+ *
+ * `workerConcurrency` 能写、能存、网页上能调 1–4，但没有任何消费方：下载 worker
+ * 恒单飞，媒体车道是进程级排他闸。「可调但零效果」比没有这个开关更糟，所以
+ * 本切片把它降级为纯存储字段：
+ *  - `app_settings` 行与 `AppSettings` 字段保留（迁移不动，老库不需要迁移）；
+ *  - `publicSettings()` 把它从 `/api/settings` 的响应里剔掉；
+ *  - `updateSettings()` 拒绝再写入，路由给字段级 400。
+ *
+ * 以后真要接线（方案 A），需要先让媒体车道支持 N 个 download 占位 + merge 排他，
+ * 再把这张表删掉。
+ */
+export const DEPRECATED_SETTING_KEYS = ['workerConcurrency'] as const;
+
+export type DeprecatedSettingKey = (typeof DEPRECATED_SETTING_KEYS)[number];
+
+/** `/api/settings` 的公开形状：只包含真正会改变行为的字段。 */
+export type PublicAppSettings = Omit<AppSettings, DeprecatedSettingKey>;
+
+/**
+ * Strip the deprecated keys from a settings snapshot before it reaches the wire,
+ * so the response shape can never promise a switch that does nothing.
+ */
+export function publicSettings(settings: AppSettings = getSettings()): PublicAppSettings {
+  const { workerConcurrency, ...rest } = settings;
+  // `noUnusedLocals` counts the destructured binding as used via this statement.
+  void workerConcurrency;
+  return rest;
+}
 
 export const QQ_LLM_TIMEOUT_MIN_MS = 1000;
 export const QQ_LLM_TIMEOUT_MAX_MS = 15000;
@@ -592,6 +634,12 @@ export function minDownloadSizeBytes(settings: AppSettings = getSettings()): num
 }
 
 export function updateSettings(patch: Partial<AppSettings>): AppSettings {
+  // G5：停用键不再接受写入。`PUT /api/settings` 已经给字段级 400，这里兜住
+  // 任何直接调用方（测试、未来的 worker、恢复流程），免得再持久化一个
+  // 「能调但没效果」的并发数。字段本身仍随每次保存写回默认值 1，老库保持不变。
+  if (patch.workerConcurrency !== undefined) {
+    throw errors.badRequest('workerConcurrency 已停用：下载固定单车道，该项不再生效');
+  }
   const current = getSettings();
   const next: AppSettings = { ...current };
   for (const [key, value] of Object.entries(patch)) {

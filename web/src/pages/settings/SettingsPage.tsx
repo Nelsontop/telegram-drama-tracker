@@ -561,15 +561,6 @@ function SettingsPageContent() {
                       onChange={(event) => setBase({ maxTaskAttempts: event.target.value })}
                     />
                   </Field>
-                  <Field label="下载并发数" hint="范围 1–4，默认 1">
-                    <TextInput
-                      inputMode="numeric"
-                      value={base.workerConcurrency}
-                      onChange={(event) => setBase({ workerConcurrency: event.target.value })}
-                    />
-                  </Field>
-                </div>
-                <div className="form-grid two">
                   <Field label="最小文件体积（MB）" hint="小于该值的资源一律跳过，0 = 不限制">
                     <TextInput
                       inputMode="numeric"

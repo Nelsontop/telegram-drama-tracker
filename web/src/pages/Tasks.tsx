@@ -19,6 +19,7 @@ import {
   isTaskCancellable,
   isTaskDeletable,
   isTaskRetryable,
+  isTaskTerminal,
   type TaskState,
 } from '../taskStatus.ts';
 import { useAsyncData, useFlash, useLiveData } from '../hooks.ts';
@@ -56,6 +57,18 @@ interface TaskPageState {
 
 const EMPTY_TASKS: TaskDTO[] = [];
 const EMPTY_COUNTS: Record<string, number> = {};
+
+/**
+ * 优先级（gap-review G2）：服务端的认领与列表都用 `priority DESC` 排序，
+ * 写入点是 `PATCH /api/tasks/:id`，边界 -10..10 由服务端裁定（这里只是两个按钮
+ * 的取值）。0 = 历史默认，正数先认领，负数排到队尾。
+ *
+ * 三态交互（+10 / 0 / −10）：置顶与降级互斥，在同一侧再点一次回到 0，行内
+ * pill 显示当前态。刻意不做 ±1 步进 —— 队列里只有「这一集先下」「这一集最后下」
+ * 两种真实意图，步进只会多出一个没人校准的刻度，还让「恢复普通」失去唯一路径。
+ */
+const PRIORITY_TOP = 10;
+const PRIORITY_LOW = -10;
 
 /** One page holds 100 tasks; refreshing after SSE keeps every loaded page. */
 const PAGE_SIZE = 100;
@@ -136,7 +149,12 @@ function buildGroups(tasks: TaskDTO[]): DramaGroup[] {
     group.tasks.push(task);
   }
   for (const group of map.values()) {
-    group.tasks.sort((a, b) => taskTimestamp(b) - taskTimestamp(a));
+    // 服务端已按 `priority DESC` 排好，但这里按剧分组合并后必须把优先级放在
+    // 时间前面，否则刚"置顶"的行会被"最近更新"挤回原位，看起来像没生效。
+    group.tasks.sort((a, b) => {
+      const byPriority = (b.priority ?? 0) - (a.priority ?? 0);
+      return byPriority !== 0 ? byPriority : taskTimestamp(b) - taskTimestamp(a);
+    });
     group.counts = { active: 0, waiting: 0, failed: 0, completed: 0 };
     let activeProgress = 0;
     let activeTotal = 0;
@@ -398,6 +416,32 @@ export function TasksPage() {
     }
   };
 
+  /**
+   * 改队列优先级（置顶 +10 / 降级 -10 / 再点一次回到 0）。终态任务没有入口，
+   * 服务端也会回 409；这里只把两种失败翻译成人话。
+   */
+  const runPriority = async (task: TaskDTO, priority: number) => {
+    if (actionId !== null) return;
+    setActionId(task.id);
+    try {
+      await api.setTaskPriority(task.id, priority);
+      showFlash(
+        'success',
+        priority === 0
+          ? `任务 #${task.id} 已恢复普通优先级`
+          : priority > 0
+            ? `任务 #${task.id} 已置顶`
+            : `任务 #${task.id} 已降级`,
+      );
+      list.reload();
+    } catch (reason) {
+      const apiError = toApiError(reason);
+      showFlash('error', apiError.status === 409 ? '任务已结束，无法调整优先级' : apiError.message);
+    } finally {
+      setActionId(null);
+    }
+  };
+
   const filterOptions = [
     { value: 'all' as const, label: '全部', count: counts.all },
     { value: 'active' as const, label: '进行中', count: counts.active },
@@ -509,6 +553,7 @@ export function TasksPage() {
               onCancel={(task) => void runTaskAction(task, 'cancel')}
               onRetry={(task) => void runTaskAction(task, 'retry')}
               onDelete={setDeleteTarget}
+              onPriority={(task, priority) => void runPriority(task, priority)}
             />
           ))}
         </div>
@@ -569,6 +614,7 @@ function TaskGroupCard({
   onCancel,
   onRetry,
   onDelete,
+  onPriority,
 }: {
   group: DramaGroup;
   posterUrl: string | null;
@@ -580,6 +626,7 @@ function TaskGroupCard({
   onCancel: (task: TaskDTO) => void;
   onRetry: (task: TaskDTO) => void;
   onDelete: (task: TaskDTO) => void;
+  onPriority: (task: TaskDTO, priority: number) => void;
 }) {
   const [posterFailed, setPosterFailed] = useState(false);
   const headingId = useId();
@@ -665,6 +712,7 @@ function TaskGroupCard({
               onCancel={() => onCancel(task)}
               onRetry={() => onRetry(task)}
               onDelete={() => onDelete(task)}
+              onPriority={(priority) => onPriority(task, priority)}
             />
           ))}
         </div>
@@ -681,6 +729,7 @@ function TaskItem({
   onCancel,
   onRetry,
   onDelete,
+  onPriority,
 }: {
   task: TaskDTO;
   busy: boolean;
@@ -689,12 +738,16 @@ function TaskItem({
   onCancel: () => void;
   onRetry: () => void;
   onDelete: () => void;
+  onPriority: (priority: number) => void;
 }) {
   const detailId = useId();
   const state = taskStateMeta(task.state);
   const cancellable = isTaskCancellable(task.state);
   const retryable = isTaskRetryable(task.state);
   const deletable = isTaskDeletable(task.state);
+  // 终态任务不会再被认领，服务端拒绝改优先级（409），所以只对活任务给入口。
+  const terminal = isTaskTerminal(task.state);
+  const priority = task.priority ?? 0;
   const episode = taskEpisodeLabel(task);
   const fileName = basename(task.targetPath);
   const name = episode ?? (fileName || `任务 #${task.id}`);
@@ -746,6 +799,9 @@ function TaskItem({
 
         <div className="task-cell-state" role="cell">
           <Pill meta={state} />
+          {priority !== 0 ? (
+            <Pill meta={{ label: priority > 0 ? '置顶' : '降级', tone: priority > 0 ? 'teal' : 'gray' }} dot={false} />
+          ) : null}
           {task.resultUnknown ? <span className="pill pill-orange">结果未知</span> : null}
         </div>
         <div className="task-cell-time" role="cell">{updated}</div>
@@ -758,6 +814,28 @@ function TaskItem({
           {retryable ? (
             <Button size="sm" variant="secondary" icon="refresh" loading={busy} onClick={onRetry}>重试</Button>
           ) : null}
+          {terminal ? null : (
+            <>
+              <Button
+                size="sm"
+                variant="plain"
+                loading={busy}
+                title={priority > 0 ? '取消置顶，恢复到 0' : '置顶：优先认领（+10）'}
+                onClick={() => onPriority(priority > 0 ? 0 : PRIORITY_TOP)}
+              >
+                {priority > 0 ? '取消置顶' : '置顶'}
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                loading={busy}
+                title={priority < 0 ? '取消降级，恢复到 0' : '降级：排到队尾（-10）'}
+                onClick={() => onPriority(priority < 0 ? 0 : PRIORITY_LOW)}
+              >
+                {priority < 0 ? '取消降级' : '降级'}
+              </Button>
+            </>
+          )}
           {deletable ? (
             <Button size="sm" variant="plain" icon="trash" loading={busy} onClick={onDelete}>删除</Button>
           ) : null}
@@ -831,6 +909,16 @@ function TaskDetailPanel({ taskId }: { taskId: number }) {
                   {taskSizeLabel(detail.data.mediaFile?.sizeBytes, detail.data.task.totalBytes, detail.data.candidate?.sizeBytes)}
                 </span>
               </div>
+              {detail.data.task.priority ? (
+                <div className="kv">
+                  <span className="kv-label">优先级</span>
+                  <span className="kv-value">
+                    {detail.data.task.priority > 0
+                      ? `置顶（+${detail.data.task.priority}）`
+                      : `降级（${detail.data.task.priority}）`}
+                  </span>
+                </div>
+              ) : null}
               {detail.data.task.nextRetryAt ? (
                 <div className="kv">
                   <span className="kv-label">下次重试</span>

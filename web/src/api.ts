@@ -535,6 +535,14 @@ async function retryTask(id: number): Promise<TaskDTO> {
 }
 
 /**
+ * PATCH /api/tasks/:id — 队列优先级（-10..10，越大越先认领）。
+ * 只有非终态任务可改：服务端对已结束的任务回 409，越界回 400。
+ */
+async function setTaskPriority(id: number, priority: number): Promise<TaskDTO> {
+  return readObject(await request<unknown>('PATCH', `/api/tasks/${id}`, { priority }), 'task');
+}
+
+/**
  * DELETE /api/tasks/:id — removes the task row only; downloaded files stay on disk.
  * Terminal states only: the server answers 409 while a task is queued/running.
  */
@@ -830,6 +838,7 @@ export const api = {
   getTask,
   cancelTask,
   retryTask,
+  setTaskPriority,
   deleteTask,
   getLibrary,
   getLibraryDrama,

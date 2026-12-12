@@ -2029,7 +2029,9 @@ async function main() {
       dataDir: KEEP_DATA ? dataDir : '<temporary, removed>',
       mediaDir: KEEP_DATA ? mediaDir : '<temporary, removed>',
       staticDir: path.join(REPO_ROOT, 'public'),
-      workerConcurrency: 1,
+      // gap-review G5：`workerConcurrency` 已停用（可写却零消费方），
+      // `/api/settings` 不再返回它。汇总里改记行为事实，别再复述那个假开关。
+      downloadLane: 'single',
     },
     statuses: {
       passed: counts.passed,

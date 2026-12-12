@@ -13,7 +13,8 @@ const PASSWORD = 'test-password-123';
 
 interface SetupBody {
   admin: { id: number; username: string };
-  settings: AppSettings;
+  /** 与 `GET /api/settings` 同一个公开形状：停用项不出现。 */
+  settings: Omit<AppSettings, 'workerConcurrency'>;
   storage: { downloads: StorageDiagnosis; media: StorageDiagnosis };
 }
 
@@ -25,9 +26,10 @@ interface SetupDiagnosisDetails {
   diagnosis?: { downloads: StorageDiagnosis; media: StorageDiagnosis };
 }
 
-interface SettingsBody extends AppSettings {
+/** `/api/settings` 的公开形状：`workerConcurrency` 已停用，响应里不再有它。 */
+type SettingsBody = Omit<AppSettings, 'workerConcurrency'> & {
   storage: { downloads: StorageDiagnosis; media: StorageDiagnosis };
-}
+};
 
 function dbCount(sql: string): number {
   const row = getDb().prepare(sql).get() as { n: number } | undefined;
@@ -63,6 +65,16 @@ test('空库初始化：状态未初始化 → 创建管理员、settings 与媒
     const body = setup.body as SetupBody;
     assert.equal(body.admin.username, ADMIN);
     assert.equal(body.settings.timezone, 'Asia/Shanghai');
+    // G5：`/api/setup` 与 `/api/settings` 必须是同一个公开形状，否则初始化阶段
+    // 又会把停用的并发数交回网页。
+    assert.equal(
+      Object.hasOwn(body.settings, 'workerConcurrency'),
+      false,
+      '/api/setup 的 settings 不得包含停用项',
+    );
+    // 其余字段原样返回（没有行为回归）。
+    assert.equal(typeof body.settings.schedulerIntervalSeconds, 'number');
+    assert.equal(typeof body.settings.downloadsDir, 'string');
     assert.equal(body.storage.downloads.ok, true);
     assert.equal(body.storage.media.ok, true);
     assert.equal(typeof body.settings.mediaIdentityLabel, 'string');
@@ -178,15 +190,17 @@ test('登录失败 5 次/分钟后返回 429', async () => {
 test('未登录时受保护接口统一 401', async () => {
   const t = await createTestApp({ initialized: true });
   try {
-    const routes: [string, string][] = [
+    const routes: [('GET' | 'PATCH'), string][] = [
       ['GET', '/api/settings'],
       ['GET', '/api/diagnostics'],
       ['GET', '/api/sources'],
       ['GET', '/api/telegram/status'],
       ['GET', '/api/auth/me'],
+      // 优先级入口与其它任务写操作同门禁：未登录先 401，而不是 404/400。
+      ['PATCH', '/api/tasks/1'],
     ];
     for (const [method, url] of routes) {
-      const result = await t.client.request(method as 'GET', url);
+      const result = await t.client.request(method, url);
       assert.equal(result.status, 401, `${method} ${url}`);
     }
     const check = await t.client.post('/api/settings/storage/check', { kind: 'media' });
@@ -210,6 +224,11 @@ test('设置更新持久化：重建 app 后仍一致，非法值被拒绝', asy
     assert.equal(invalidTimezone.status, 400);
     const invalidAttempts = await t.client.put('/api/settings', { maxTaskAttempts: 99 });
     assert.equal(invalidAttempts.status, 400);
+    // G5：`workerConcurrency` 已停用 —— 旧范围里的值（2）和越界值（9）都拒绝，
+    // 不再回 200 然后什么都不做。
+    const retiredConcurrency = await t.client.put('/api/settings', { workerConcurrency: 2 });
+    assert.equal(retiredConcurrency.status, 400, JSON.stringify(retiredConcurrency.body));
+    assert.match(JSON.stringify(retiredConcurrency.body), /workerConcurrency/);
     const invalidConcurrency = await t.client.put('/api/settings', { workerConcurrency: 9 });
     assert.equal(invalidConcurrency.status, 400);
 
@@ -218,7 +237,6 @@ test('设置更新持久化：重建 app 后仍一致，非法值被拒绝', asy
       schedulerIntervalSeconds: 120,
       maxTaskAttempts: 5,
       autoArchive: false,
-      workerConcurrency: 2,
       allowLanAccess: false,
     });
     assert.equal(updated.status, 200, JSON.stringify(updated.body));
@@ -226,7 +244,11 @@ test('设置更新持久化：重建 app 后仍一致，非法值被拒绝', asy
     assert.equal(updatedBody.timezone, 'UTC');
     assert.equal(updatedBody.schedulerIntervalSeconds, 120);
     assert.equal(updatedBody.autoArchive, false);
-    assert.equal(updatedBody.workerConcurrency, 2);
+    assert.equal(
+      Object.hasOwn(updatedBody, 'workerConcurrency'),
+      false,
+      '停用项不再出现在 /api/settings 的响应里',
+    );
     assert.equal(updatedBody.storage.media.ok, true);
 
     // 模拟容器重启：同一 dataDir 重建 app。
@@ -245,7 +267,12 @@ test('设置更新持久化：重建 app 后仍一致，非法值被拒绝', asy
     assert.equal(persistedBody.schedulerIntervalSeconds, 120);
     assert.equal(persistedBody.maxTaskAttempts, 5);
     assert.equal(persistedBody.autoArchive, false);
-    assert.equal(persistedBody.workerConcurrency, 2);
+    assert.equal(Object.hasOwn(persistedBody, 'workerConcurrency'), false);
+    // 字段与库行保留（迁移不改）：仍有一行，值停在默认 1。
+    const storedConcurrency = getDb()
+      .prepare("SELECT value FROM app_settings WHERE key = 'workerConcurrency'")
+      .get() as { value: string } | undefined;
+    assert.equal(storedConcurrency?.value, '1');
     assert.equal(persistedBody.allowLanAccess, false);
     assert.equal(persistedBody.storage.downloads.ok, true);
     assert.equal(persistedBody.storage.media.ok, true);

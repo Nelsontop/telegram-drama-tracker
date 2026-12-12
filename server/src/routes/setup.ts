@@ -15,8 +15,8 @@ import {
 } from '../lib/validate.ts';
 import { getConfig } from '../runtime.ts';
 import {
-  getSettings,
   probeStorage,
+  publicSettings,
   resetSettingsCache,
   updateSettings,
 } from '../services/settings.ts';
@@ -156,7 +156,10 @@ export function register(app: FastifyInstance): void {
     reply.code(201);
     return {
       admin: { id: admin.id, username: admin.username },
-      settings: getSettings(),
+      // G5：`workerConcurrency` 已停用（可写却零消费方）。初始化响应与
+      // `GET /api/settings` 必须是同一个公开形状，否则网页会在 setup 阶段又拿到
+      // 一个"看起来能调"的并发数。
+      settings: publicSettings(),
       storage: { downloads, media },
     };
   });

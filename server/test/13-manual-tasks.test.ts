@@ -155,3 +155,101 @@ test('手动创建单集任务：幂等、自动刷新来源、拒绝已入库�
     await t.close();
   }
 });
+
+/**
+ * G2：优先级写入点。列与 `ORDER BY priority DESC` 一直存在却没有写入口，
+ * 本用例钉住 `PATCH /api/tasks/:id` 的边界语义：
+ *  - 非终态可改，返回新 DTO 并留一条 `task` 事件；
+ *  - -10..10 之外 / 非整数 / 缺字段 = 400（字段级，不读库）；
+ *  - 终态（completed/failed/cancelled） = 409，和 cancel/retry 一致；
+ *  - 不存在 = 404；
+ *  - 不 bump `generation`：优先级不是 worker 状态，在飞下载的写库权不能被作废。
+ */
+test('PATCH /api/tasks/:id：优先级边界、终态 409、事件留痕', async () => {
+  const t = await createTestApp({ initialized: true });
+  try {
+    const login = await t.client.login('admin', 'test-password-123');
+    assert.equal(login.status, 200);
+    const stamp = nowIso();
+    const insertTask = (key: string, state: string): number =>
+      Number(
+        run(
+          `INSERT INTO download_tasks
+             (idempotency_key, kind, target_path, state, priority, created_at, updated_at)
+           VALUES (?, 'download', ?, ?, 0, ?, ?)`,
+          `priority-${key}`,
+          `media/priority/${key}.mp4`,
+          state,
+          stamp,
+          stamp,
+        ).lastInsertRowid,
+      );
+
+    const queued = insertTask('queued', 'queued');
+    const completed = insertTask('completed', 'completed');
+    const failed = insertTask('failed', 'failed');
+
+    const ok = await t.client.patch(`/api/tasks/${queued}`, { priority: 7 });
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.equal((ok.body as { task: { priority: number } }).task.priority, 7);
+    const stored = get<{ priority: number; generation: number; updated_at: string }>(
+      'SELECT priority, generation, updated_at FROM download_tasks WHERE id = ?',
+      queued,
+    );
+    assert.equal(stored?.priority, 7);
+    assert.equal(stored?.generation, 0, '改优先级不得 bump generation（会作废在飞下载的写库权）');
+    assert.equal(stored?.updated_at, stamp, '改优先级不动 updated_at（值守用它判断卡死）');
+    const event = get<{ message: string; data_json: string }>(
+      `SELECT message, data_json FROM events
+        WHERE category = 'task' AND ref_type = 'task' AND ref_id = ?
+        ORDER BY id DESC LIMIT 1`,
+      String(queued),
+    );
+    assert.match(event?.message ?? '', /优先级 0 → 7/);
+    assert.equal(JSON.parse(event?.data_json ?? '{}').to, 7);
+
+    // 幂等：同值重复点不写库、不再刷事件。
+    const eventsBefore = all<{ id: number }>(
+      `SELECT id FROM events WHERE category = 'task' AND ref_id = ? ORDER BY id DESC LIMIT 1`,
+      String(queued),
+    ).length;
+    const same = await t.client.patch(`/api/tasks/${queued}`, { priority: 7 });
+    assert.equal(same.status, 200);
+    const eventsAfter = all<{ id: number }>(
+      `SELECT id FROM events WHERE category = 'task' AND ref_id = ? ORDER BY id DESC LIMIT 1`,
+      String(queued),
+    ).length;
+    assert.equal(eventsAfter, eventsBefore);
+
+    for (const bad of [11, -11, 1.5, 'high', null]) {
+      const rejected = await t.client.patch(`/api/tasks/${queued}`, { priority: bad });
+      assert.equal(rejected.status, 400, `priority=${String(bad)} 应 400`);
+    }
+    const missingField = await t.client.patch(`/api/tasks/${queued}`, {});
+    assert.equal(missingField.status, 400);
+
+    // 终态（completed / failed）都 409：`setTaskPriority` 用的是同一套 taxonomy
+    // 终态集合，不是只有「已完成」特判。
+    for (const [taskId, state] of [
+      [completed, 'completed'],
+      [failed, 'failed'],
+    ] as const) {
+      const terminal = await t.client.patch(`/api/tasks/${taskId}`, { priority: 5 });
+      assert.equal(terminal.status, 409, `${state}: ${JSON.stringify(terminal.body)}`);
+      assert.equal(
+        (terminal.body as { error: { details?: { state?: string } } }).error.details?.state,
+        state,
+      );
+      const terminalRow = get<{ priority: number }>(
+        'SELECT priority FROM download_tasks WHERE id = ?',
+        taskId,
+      );
+      assert.equal(terminalRow?.priority, 0, `${state} 行不得被改写`);
+    }
+
+    const absent = await t.client.patch('/api/tasks/999999', { priority: 5 });
+    assert.equal(absent.status, 404);
+  } finally {
+    await t.close();
+  }
+});

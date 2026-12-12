@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { run } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
+import { claimNextTask } from '../src/services/task-queue.ts';
 import { createTestApp } from '../src/testing/harness.ts';
 
 /**
@@ -141,6 +142,71 @@ test('task pagination: limit/offset/total/counts', async (t) => {
       const response = await app.client.get('/api/tasks?state=nope');
       assert.equal(response.status, 400);
     });
+  } finally {
+    await app.close();
+  }
+});
+
+/**
+ * G2：优先级不再是空转机制。列表（`listTaskRows`）与认领（`claimNextTask`）共用
+ * `ORDER BY priority DESC`，所以一次 `PATCH /api/tasks/:id` 必须同时改变两处的
+ * 先后顺序 —— 只看列表排序无法证明 worker 真的会先拿置顶任务。
+ */
+test('task priority: PATCH 后列表与认领都按 priority DESC 重排', async () => {
+  const app = await createTestApp({ initialized: true });
+  try {
+    assert.equal((await app.client.login('admin', 'test-password-123')).status, 200);
+    const stamp = nowIso();
+    const ids: number[] = [];
+    for (const key of ['a', 'b', 'c']) {
+      ids.push(
+        Number(
+          run(
+            `INSERT INTO download_tasks
+               (idempotency_key, kind, target_path, state, priority, created_at, updated_at)
+             VALUES (?, 'download', ?, 'queued', 0, ?, ?)`,
+            `priority-order-${key}`,
+            `media/priority-order/${key}.mp4`,
+            stamp,
+            stamp,
+          ).lastInsertRowid,
+        ),
+      );
+    }
+    const [a, b, c] = ids as [number, number, number];
+
+    const order = async (): Promise<number[]> => {
+      const response = await app.client.get('/api/tasks?limit=10');
+      assert.equal(response.status, 200, JSON.stringify(response.body));
+      return (response.body as TaskListBody).tasks.map((task) => task.id);
+    };
+
+    // 默认全 0 → 同优先级按 id DESC（新→旧）。
+    assert.deepEqual(await order(), [c, b, a]);
+
+    assert.equal((await app.client.patch(`/api/tasks/${a}`, { priority: 10 })).status, 200);
+    assert.deepEqual(await order(), [a, c, b], '置顶的任务升到列表首位');
+
+    assert.equal((await app.client.patch(`/api/tasks/${c}`, { priority: -10 })).status, 200);
+    assert.deepEqual(await order(), [a, b, c], '降级的任务沉到同状态末尾');
+
+    // 复位到 0（再点一次「置顶」的语义）也要生效。
+    assert.equal((await app.client.patch(`/api/tasks/${a}`, { priority: 0 })).status, 200);
+    assert.deepEqual(await order(), [b, a, c]);
+
+    // 认领顺序与列表同源：同一优先级按 id ASC（列表是 id DESC），先拿 a。
+    const firstClaim = claimNextTask('priority-order-owner', 30_000);
+    assert.equal(firstClaim?.id, a);
+    assert.equal(firstClaim?.state, 'downloading');
+
+    // 置顶 b：下一次认领必须越过 -10 的 c 先拿 b —— 这才是"机制有消费方"的证明。
+    assert.equal((await app.client.patch(`/api/tasks/${b}`, { priority: 10 })).status, 200);
+    const secondClaim = claimNextTask('priority-order-owner', 30_000);
+    assert.equal(secondClaim?.id, b, '置顶任务先被 worker 认领');
+
+    // 只剩降级行 c，最后一次认领拿到它（优先级的相对次序不影响可运行性）。
+    const thirdClaim = claimNextTask('priority-order-owner', 30_000);
+    assert.equal(thirdClaim?.id, c);
   } finally {
     await app.close();
   }

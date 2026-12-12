@@ -37,7 +37,6 @@ export interface SettingsBaseState {
   mediaDir: string;
   schedulerIntervalSeconds: string;
   maxTaskAttempts: string;
-  workerConcurrency: string;
   minDownloadSizeMb: string;
   autoArchive: boolean;
   allowLanAccess: boolean;
@@ -86,7 +85,6 @@ function baseFrom(settings: AppSettings): SettingsBaseState {
     mediaDir: settings.mediaDir ?? '',
     schedulerIntervalSeconds: String(settings.schedulerIntervalSeconds ?? 3600),
     maxTaskAttempts: String(settings.maxTaskAttempts ?? 3),
-    workerConcurrency: String(settings.workerConcurrency ?? 1),
     minDownloadSizeMb: String(settings.minDownloadSizeMb ?? 500),
     autoArchive: Boolean(settings.autoArchive),
     allowLanAccess: Boolean(settings.allowLanAccess),
@@ -231,10 +229,6 @@ export function patchFor(input: PatchInput): SettingsPatchResult {
   if (attempts === null) {
     return { ok: false, error: '最大尝试次数需要在 1–10 之间' };
   }
-  const concurrency = parseIntInRange(values.workerConcurrency, 1, 4);
-  if (concurrency === null) {
-    return { ok: false, error: '并发数需要在 1–4 之间' };
-  }
   const minSize = parseIntInRange(values.minDownloadSizeMb, 0, 1048576);
   if (minSize === null) {
     return { ok: false, error: '最小文件体积需要在 0–1048576 MB 之间（0 = 不限制）' };
@@ -246,7 +240,6 @@ export function patchFor(input: PatchInput): SettingsPatchResult {
     allowLanAccess: values.allowLanAccess,
     schedulerIntervalSeconds: interval,
     maxTaskAttempts: attempts,
-    workerConcurrency: concurrency,
     minDownloadSizeMb: minSize,
     networkProxyEnabled: values.networkProxyEnabled,
     networkProxyProtocol: values.networkProxyProtocol,
