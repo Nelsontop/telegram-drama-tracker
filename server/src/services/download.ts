@@ -1,6 +1,6 @@
 import { mkdir, rm, rmdir, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { get, run } from '../db/index.ts';
+import { all, get, run } from '../db/index.ts';
 import { recordEvent } from '../events.ts';
 import { sha256File, pathExists } from '../lib/util.ts';
 import { probeMediaFile, archiveExtensionFor } from '../lib/media.ts';
@@ -9,9 +9,13 @@ import { getAdapter } from '../runtime.ts';
 import {
   archiveTask,
   buildMediaRelativePath,
+  isStorageFullError,
+  requiredStorageBytes,
   sanitizeSegment,
+  volumeFreeBytes,
   type ArchiveOutcome,
 } from './archive.ts';
+import { getSettings } from './settings.ts';
 import * as queue from './task-queue.ts';
 import type { TaskAttemptRow, TaskRow } from './task-queue.ts';
 import { releaseMediaLane, tryAcquireMediaLane } from './media-lane.ts';
@@ -200,6 +204,10 @@ export interface ProcessOptions {
   owner: string;
   leaseMs?: number;
   now?: () => Date;
+  /** R4 预检注入（测试用）；默认 `preflightStagingStorage`。 */
+  preflight?: (options?: StoragePreflightOptions) => Promise<StoragePreflightSummary>;
+  /** `false` = 跳过认领前的剩余空间预检（测试/排障）。默认开启。 */
+  storagePreflight?: boolean;
 }
 
 export interface ProcessSummary {
@@ -397,6 +405,17 @@ interface FailureDisposition {
 }
 
 export function classifyDownloadError(error: unknown): FailureDisposition {
+  // R4：卷写满（ENOSPC）/配额用尽（EDQUOT）不是「可重试的下载失败」——空间不会
+  // 因为重试而变多，按 `retry` 走只会把 attempts / 重试预算烧到 `failed`。
+  // 归 storage，由 `finalizeFailure` 落 `waiting_storage`，空间恢复后再拉起。
+  if (isStorageFullError(error)) {
+    const detail = ((error as Error)?.message ?? String(error)).slice(0, 200);
+    return {
+      kind: 'storage',
+      code: 'storage_full',
+      message: `写入失败：磁盘空间不足或配额用尽（${detail}）`,
+    };
+  }
   if (isAdapterError(error)) {
     const message = error.message || error.code;
     switch (error.code) {
@@ -436,6 +455,187 @@ export function classifyDownloadError(error: unknown): FailureDisposition {
   return { kind: 'retry', code: 'download_failed', message: (error as Error)?.message ?? String(error) };
 }
 
+/* ------------------------------------------------- 认领前磁盘空间预检（R4） */
+
+/**
+ * 同一任务两次落 `waiting_storage` 之间至少隔这么久。
+ *
+ * 为什么要节流：`promoteWaitingTasks`（reconcile.ts）每个 tick 会把**一条**
+ * `waiting_storage` 任务拉回队列（没有暂存文件时按 `staging_missing` 重新排队）。
+ * 盘一直满的话，不节流就会变成「认领前落盘 → 下一拍被 promote 拉回 → 再落盘」
+ * 的每拍两条事件，把 `events` 表刷爆。节流窗口内直接不认领（队头都放不下，
+ * 后面的更放不下），盘恢复后窗口外的第一拍自然继续。
+ */
+const STORAGE_PARK_THROTTLE_MS = 10 * 60_000;
+
+/** taskId → 上次落 `waiting_storage` 的 Epoch-ms（只用于事件/状态抖动节流）。 */
+const parkedTaskAt = new Map<number, number>();
+
+/**
+ * 真实 statfs 的缓存窗口。
+ *
+ * 认领是每秒一次的 tick：没有缓存就是每秒一次 `statfs`。本地卷是微秒级，但
+ * 下载目录放在网络卷上时一次 statfs 可能要几十毫秒（还要走一次 RPC）。
+ * 30 秒的粒度足够「盘满后一拍内拦住」，也把 statfs 压到 2 次/分钟。
+ * 注入 `freeBytes`（测试）时不走缓存。
+ */
+const FREE_BYTES_CACHE_MS = 30_000;
+let freeBytesCache: { dir: string; at: number; bytes: number | null } | null = null;
+
+/** 测试钩子：清掉节流窗口与 statfs 缓存。 */
+export function resetStoragePreflightForTests(): void {
+  parkedTaskAt.clear();
+  freeBytesCache = null;
+}
+
+export interface StoragePreflightOptions {
+  now?: () => Date;
+  /** statfs 注入（测试用）；默认 `volumeFreeBytes`。 */
+  freeBytes?: (dir: string) => Promise<number | null>;
+  /** 一次最多检查多少个到期任务（与 `claimNextTask` 的 LIMIT 5 对齐）。 */
+  limit?: number;
+}
+
+export interface StoragePreflightSummary {
+  /** `false` = 判断不了（没有到期任务 / statfs 不可用），按原语义继续认领。 */
+  checked: boolean;
+  freeBytes: number | null;
+  /** 本轮新落 `waiting_storage` 的任务 id。 */
+  parked: number[];
+  /** `true` = 队头任务放不下（已落盘或仍在节流窗口内），本拍不得认领。 */
+  blocked: boolean;
+}
+
+interface StoragePreflightTaskRow extends queue.TaskRow {
+  candidate_size_bytes: number | null;
+}
+
+/**
+ * 认领前的剩余空间预检（R4）。
+ *
+ * 判定：`暂存卷剩余 < 候选体积 × 1.1 + 1 GiB`（常量与口径见 `archive.ts`）时，
+ * 该任务落 `waiting_storage`（`errorCode='storage_full'`），**不消耗 attempts、
+ * 不写 failed、不动 lease**——它压根没被认领过，`attempts` 只由 `claimNextTask`
+ * 增加。前面的任务都被挪走之后仍然放不下，就整拍不认领（`blocked`）。
+ *
+ * 为什么必须排在认领之前：`claimNextTask` 在同一条 UPDATE 里 `attempts + 1`，
+ * 认领后再判只能算「失败」，白烧一次重试预算，与 R4「不要白烧 attempts」的目标相反。
+ */
+/** 真实 statfs 走 30s 缓存；注入的 freeBytes 直接调用（测试要的是精确控制）。 */
+async function readFreeBytes(
+  dir: string,
+  injected: ((dir: string) => Promise<number | null>) | undefined,
+  nowMs: number,
+): Promise<number | null> {
+  if (injected) return injected(dir);
+  if (
+    freeBytesCache !== null &&
+    freeBytesCache.dir === dir &&
+    nowMs - freeBytesCache.at < FREE_BYTES_CACHE_MS
+  ) {
+    return freeBytesCache.bytes;
+  }
+  const bytes = await volumeFreeBytes(dir);
+  freeBytesCache = { dir, at: nowMs, bytes };
+  return bytes;
+}
+
+export async function preflightStagingStorage(
+  options: StoragePreflightOptions = {},
+): Promise<StoragePreflightSummary> {
+  const empty: StoragePreflightSummary = {
+    checked: false,
+    freeBytes: null,
+    parked: [],
+    blocked: false,
+  };
+  // 显式开关只用于排障（`DOWNLOAD_STORAGE_PREFLIGHT=0`）：盘满时的默认行为必须是拦住。
+  const raw = process.env.DOWNLOAD_STORAGE_PREFLIGHT;
+  if (raw !== undefined && ['0', 'false', 'off', 'no'].includes(raw.trim().toLowerCase())) {
+    return empty;
+  }
+
+  const now = options.now ?? (() => new Date());
+  const nowMs = now().getTime();
+  const limit = Math.min(Math.max(Math.trunc(options.limit ?? 5), 1), 50);
+  const nowIsoStr = new Date(nowMs).toISOString();
+
+  let dueRows: StoragePreflightTaskRow[];
+  try {
+    dueRows = all<StoragePreflightTaskRow>(
+      `SELECT t.*, c.size_bytes AS candidate_size_bytes
+         FROM download_tasks t
+         LEFT JOIN candidates c ON c.id = t.candidate_id
+        WHERE t.state = 'queued'
+           OR (t.state = 'retry_scheduled' AND (t.next_retry_at IS NULL OR t.next_retry_at <= ?))
+        ORDER BY t.priority DESC, t.id ASC
+        LIMIT ?`,
+      nowIsoStr,
+      limit,
+    );
+  } catch {
+    // 队列读不到（关闭中/单测只替换了认领器）：预检不成立时保持原语义。
+    return empty;
+  }
+  if (dueRows.length === 0) return empty;
+
+  let downloadsDir: string;
+  try {
+    downloadsDir = getSettings().downloadsDir;
+  } catch {
+    return empty;
+  }
+  const freeBytes = await readFreeBytes(downloadsDir, options.freeBytes, nowMs);
+  if (freeBytes === null) {
+    // 未知 ≠ 0：一次 statfs 失败不能让整条队列停摆。
+    return empty;
+  }
+
+  const parked: number[] = [];
+  const summary: StoragePreflightSummary = { checked: true, freeBytes, parked, blocked: false };
+  for (const row of dueRows) {
+    const requiredBytes = requiredStorageBytes(row.candidate_size_bytes);
+    if (freeBytes >= requiredBytes) {
+      parkedTaskAt.delete(row.id);
+      return summary;
+    }
+    const lastParkedAt = parkedTaskAt.get(row.id);
+    if (lastParkedAt !== undefined && nowMs - lastParkedAt < STORAGE_PARK_THROTTLE_MS) {
+      // 节流窗口内：不重复落盘、也绝不越过它去认领后面的任务（claimNextTask
+      // 认的是队头，认谁都必须先让队头有位置）。
+      summary.blocked = true;
+      return summary;
+    }
+    const row2 = queue.transitionTask(row, {
+      state: 'waiting_storage',
+      errorCode: 'storage_full',
+      errorMessage: `暂存卷剩余空间不足（剩余 ${freeBytes} 字节，需要约 ${requiredBytes} 字节），等待存储恢复`,
+      nextRetryAt: null,
+      leaseOwner: null,
+      leaseExpiresAt: null,
+    });
+    if (!row2) continue; // 并发改了这一行（generation 变了）：跳过，下一拍再说
+    parked.push(row.id);
+    parkedTaskAt.set(row.id, nowMs);
+    recordEvent({
+      category: 'storage',
+      severity: 'warning',
+      refType: 'task',
+      refId: row.id,
+      message: `任务 #${row.id} 因剩余空间不足暂停（剩余 ${freeBytes} 字节，需要约 ${requiredBytes} 字节），未消耗重试次数`,
+      data: {
+        kind: 'storage.preflight_blocked',
+        taskId: row.id,
+        freeBytes,
+        requiredBytes,
+        attempts: row.attempts,
+      },
+    });
+  }
+  summary.blocked = true;
+  return summary;
+}
+
 /**
  * Claim and fully process at most one task. Returns null when the queue is idle.
  *
@@ -448,6 +648,11 @@ export async function claimAndProcessOne(
 ): Promise<ProcessSummary | null> {
   const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
   const now = options.now ?? (() => new Date());
+  // R4：认领前先看暂存卷够不够（丢在车道之前——空间不够时不该占着媒体车道）。
+  if (options.storagePreflight !== false) {
+    const preflight = await (options.preflight ?? preflightStagingStorage)({ now });
+    if (preflight.blocked) return null;
+  }
   if (!tryAcquireMediaLane('download')) return null;
   try {
     // 全局熔断（2026-12-05 16:35）：网页连续读不到附件时，单车道会把队列里每个

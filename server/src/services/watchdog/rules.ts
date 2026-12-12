@@ -14,6 +14,7 @@
  */
 
 import { all, get } from '../../db/index.ts';
+import { telegramRecoveryPaused } from '../telegram-recovery.ts';
 import { TASK_ACTIVE_STATES } from '../../../../shared/taxonomy.ts';
 import type { AppSettings, StorageDiagnosis } from '../settings.ts';
 import type { ProbeHealth } from './probe.ts';
@@ -48,6 +49,14 @@ export interface WatchThresholds {
   adapterWindowMs: number;
   /** Telegram error 状态持续时长。 */
   telegramErrorMs: number;
+  /**
+   * Telegram `disconnected` 状态持续时长（R2）。
+   *
+   * 与 `telegramErrorMs` 分开是因为两者的语义与处置完全不同：`error` = 页面崩溃/
+   * 启动失败（需要重连），`disconnected` = 上下文被外部关闭或授权被注销
+   * （浏览器进程可能已经不在了）。阈值独立，默认 5 分钟，比 error 更早发声。
+   */
+  telegramDisconnectedMs: number;
   /** reconcile running 卡住时长。 */
   reconcileRunningMs: number;
   /** reconcile failed 的查看窗口。 */
@@ -84,6 +93,7 @@ export const DEFAULT_WATCH_THRESHOLDS: WatchThresholds = {
   gaveUpMin: 3,
   adapterWindowMs: 15 * MINUTE,
   telegramErrorMs: 10 * MINUTE,
+  telegramDisconnectedMs: 5 * MINUTE,
   reconcileRunningMs: 2 * HOUR,
   reconcileFailedWindowMs: 24 * HOUR,
   alertBacklogMin: 10,
@@ -136,6 +146,8 @@ export const EXPECTED_BY_KIND: Record<string, string> = {
   'network.egress_unreachable': '值守探测地址恢复可达，出网链路正常',
   'network.adapter_failures': '网页适配器能正常读取消息，适配失败事件不再出现',
   'network.telegram_error': 'Telegram 会话恢复 ready，任务可以正常认领与下载',
+  'network.telegram_disconnected':
+    'Telegram 浏览器会话回到 ready（重连或被人工恢复），镜像不再停在下线状态',
   'download.stalled': '活跃任务持续推进，updated_at 与进度持续更新',
   'download.failure_spike': '同一错误码的失败占比回落到阈值以下',
   'download.retry_storm': '单任务重试次数停止增长，最终下载成功或明确转人工',
@@ -244,6 +256,13 @@ export interface WatchSnapshot {
   qqStuckFinalReplies: number;
   storage: StorageLite;
   telegram: TelegramLite;
+  /**
+   * 「人工介入中」标记（R2）：管理员主动断开或正在扫码/两步验证时，
+   * `telegram_profile.state` 停在 `disconnected` 是**预期**状态，不建单。
+   * 取值来自 `services/telegram-recovery.ts` 的内存暂停态；缺失/无法读取一律
+   * 按 `false`（宁可报，不可漏）。
+   */
+  telegramPaused?: boolean;
   probes: { proxy: ProbeHealth; egress: ProbeHealth };
 }
 
@@ -614,6 +633,7 @@ export async function collectWatchSnapshot(
             lastStateAt: String(telegramRow.last_state_at ?? ''),
           }
         : null,
+    telegramPaused: telegramRecoveryPaused(),
     probes: { proxy: input.proxy, egress: input.egress },
   };
 
@@ -820,6 +840,7 @@ function normalizeSnapshot(value: WatchSnapshot): WatchSnapshot {
       media: normalizeDiagnosis(storage.media),
     },
     telegram: normalizeTelegram(source.telegram),
+    telegramPaused: source.telegramPaused === true,
     probes: {
       proxy: normalizeProbe(probes.proxy),
       egress: normalizeProbe(probes.egress),
@@ -852,7 +873,7 @@ function buildFinding(input: {
 /* ------------------------------------------------------------ 规则 */
 
 /**
- * 评估 13 条规则。纯函数：不读库、不写库、不发告警。
+ * 评估 14 条规则。纯函数：不读库、不写库、不发告警。
  * 输出顺序 = 规则表顺序；同一规则内按 state / 错误码 / 任务 id 排序。
  */
 export function evaluateRules(
@@ -995,6 +1016,53 @@ export function evaluateRules(
               state: telegram.state,
               ageMinutes: minutes(nowMs - lastStateMs),
               thresholdMinutes: minutes(t.telegramErrorMs),
+            },
+            autoFixable: false,
+          }),
+        );
+      }
+    }
+  }
+
+  /*
+   * 4b. network.telegram_disconnected（R2）
+   *
+   * 与 `network.telegram_error` 分开：`error` 是页面崩溃/启动失败（适配器还在，
+   * 等重连），`disconnected` 是浏览器上下文被外部关掉或授权被注销（进程可能
+   * 已经不在了）。两条规则的阈值独立、fingerprint 独立，处置建议也不同。
+   *
+   * `telegramPaused` = 人工介入中（管理员主动断开 / 正在扫码）：这时
+   * `disconnected` 是**预期**状态，建单等于把人自己的操作当故障反复报。
+   */
+  {
+    const telegram = snapshot.telegram;
+    if (
+      telegram &&
+      telegram.state === 'disconnected' &&
+      snapshot.telegramPaused !== true
+    ) {
+      const lastStateMs = parseIso(telegram.lastStateAt);
+      if (
+        Number.isFinite(lastStateMs) &&
+        lastStateMs < nowMs - t.telegramDisconnectedMs
+      ) {
+        findings.push(
+          buildFinding({
+            fingerprint: 'network.telegram_disconnected',
+            kind: 'network.telegram_disconnected',
+            severity: 'P1',
+            title: 'Telegram 会话已断开',
+            detail: `会话处于 disconnected 状态约 ${minutes(nowMs - lastStateMs)} 分钟（浏览器上下文被外部关闭或授权被注销），任务无法认领下载`,
+            evidence: {
+              state: telegram.state,
+              lastStateAt: telegram.lastStateAt,
+              ageMinutes: minutes(nowMs - lastStateMs),
+              thresholdMinutes: minutes(t.telegramDisconnectedMs),
+              paused: false,
+              lastError:
+                telegram.lastError === null
+                  ? null
+                  : sanitizeWatchdogText(telegram.lastError).slice(0, 200),
             },
             autoFixable: false,
           }),

@@ -25,7 +25,15 @@ import { buildMediaRelativePath, resolveMediaAbsolutePath } from '../src/service
 import { computeCoverage, dateEpisodeKey, primarySeason } from '../src/services/coverage.ts';
 import { completeEpisodes } from '../src/services/units.ts';
 import { ensureEpisode, type DramaRow } from '../src/services/download.ts';
-import { runMergeTick } from '../src/services/media-merge.ts';
+import {
+  activeChildProcessCount,
+  estimateMergeTimeoutMs,
+  DEFAULT_PROCESS_TIMEOUT_MS,
+  MAX_PROCESS_TIMEOUT_MS,
+  runMergeTick,
+  setProcessTimeoutsForTests,
+} from '../src/services/media-merge.ts';
+import { mediaLaneState } from '../src/services/media-lane.ts';
 import { missingUnits } from '../src/services/queueing.ts';
 import type { SubscriptionRow } from '../src/services/scheduler.ts';
 import { updateSettings } from '../src/services/settings.ts';
@@ -511,6 +519,98 @@ test('ffmpeg 不可用：分段保留、job failed 带退避、coverage 仍完�
   } finally {
     if (previousFfmpeg === undefined) delete process.env.FFMPEG_PATH;
     else process.env.FFMPEG_PATH = previousFfmpeg;
+    await scene.close();
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* 3b. R3: ffmpeg 挂死 → 硬超时被杀、车道释放、记 merge_slow           */
+/* ------------------------------------------------------------------ */
+
+test('ffmpeg 超时估算：默认 2h 起，按分段/体积放宽并封顶 6h', () => {
+  assert.equal(DEFAULT_PROCESS_TIMEOUT_MS, 2 * 60 * 60_000, '默认硬超时是 2 小时');
+  // 没有测试 seam 时：1 段 0 字节 = 默认值。
+  assert.equal(estimateMergeTimeoutMs({ segments: 1, bytes: 0 }), DEFAULT_PROCESS_TIMEOUT_MS);
+  assert.ok(
+    estimateMergeTimeoutMs({ segments: 3, bytes: 0 }) > DEFAULT_PROCESS_TIMEOUT_MS,
+    '多分段必须放宽',
+  );
+  assert.ok(
+    estimateMergeTimeoutMs({ segments: 1, bytes: 3 * 1024 ** 3 }) >
+      estimateMergeTimeoutMs({ segments: 1, bytes: 0 }),
+    '输入体积必须放宽',
+  );
+  assert.equal(
+    estimateMergeTimeoutMs({ segments: 10_000, bytes: 10 ** 15 }),
+    MAX_PROCESS_TIMEOUT_MS,
+    '估算必须有上限，否则挂死会被等上几天',
+  );
+});
+
+test('ffmpeg 挂死：硬超时 SIGTERM 收掉、车道释放、job 失败可重试', { skip: SKIP }, async () => {
+  const scene = await createScene();
+  const fakeDir = path.join(scene.t.dataDir, 'fake-ffmpeg');
+  const previousFfmpeg = process.env.FFMPEG_PATH;
+  const previousProbe = process.env.FFPROBE_PATH;
+  try {
+    for (const segment of [1, 2, 3]) addCandidate(scene, segment);
+    await addSegment(scene, 1);
+    await addSegment(scene, 2);
+    await addSegment(scene, 3);
+
+    // 假 ffmpeg：读到参数就跑 `exec sleep 30`（exec 让 SIGTERM 直接打到 sleep 上）。
+    await mkdir(fakeDir, { recursive: true });
+    const fakeFfmpeg = path.join(fakeDir, 'fake-ffmpeg.sh');
+    writeFileSync(fakeFfmpeg, '#!/bin/sh\nexec sleep 30\n', { mode: 0o755 });
+    process.env.FFMPEG_PATH = fakeFfmpeg;
+    // ffprobe 保持真实二进制：分段必须能被正常探测，才走得到合并这一步。
+    void previousProbe;
+
+    // 把 2 小时压到 200ms；车道告警阈值压到 0 让 merge_slow 必然记录。
+    setProcessTimeoutsForTests({ timeoutMs: 200, killGraceMs: 500, laneWarnMs: 0 });
+
+    const startedAt = Date.now();
+    const result = await runMergeTick();
+    const elapsed = Date.now() - startedAt;
+
+    assert.equal(result.processed, true, JSON.stringify(result));
+    assert.equal(result.outcome, 'failed', JSON.stringify(result));
+    assert.match(String(result.error), /ffmpeg 合并失败|超时/, JSON.stringify(result));
+    assert.match(String(result.error), /timeout|超过/, '错误文案必须点明是超时被终止');
+    assert.ok(elapsed < 10_000, `超时必须在预算内结束（实际 ${elapsed}ms）`);
+    assert.equal(activeChildProcessCount(), 0, '被收掉的子进程不得留在活动集合里');
+
+    // 车道释放（try/finally）：否则下载永久饥饿。
+    assert.equal(mediaLaneState().owner, null, '合并失败后媒体车道必须释放');
+    assert.equal(mediaLaneState().mergeRequested, false);
+
+    // 分段全部保留（不允许半成品/丢文件）。
+    assert.deepEqual(
+      (await listFileFacts(scene.mediaDir)).map((file) => file.relativePath).sort(),
+      [segmentRelativePath(1), segmentRelativePath(2), segmentRelativePath(3)].sort(),
+    );
+    const job = mergeJob(scene);
+    assert.equal(job?.state, 'failed');
+    assert.equal(job?.attempts, 1);
+    assert.ok(job?.next_retry_at, '挂死失败要能重试（不是永久失败）');
+    assert.equal(job?.last_error?.includes('timeout') || job?.last_error?.includes('超过'), true);
+
+    // R3 可观测性：占用车道超过阈值记一条 warning。
+    const slow = get<{ message: string; severity: string }>(
+      `SELECT message, severity FROM events WHERE category = 'media' AND message LIKE '%media.merge_slow%'
+        ORDER BY id DESC LIMIT 1`,
+    );
+    assert.ok(slow, '合并占用车道超过阈值必须记一条 warning');
+    assert.equal(slow?.severity, 'warning');
+
+    // 车道释放后下一次下载认领不被挡住（合并请求也撤销了）。
+    assert.equal(mediaLaneState().mergeRequested, false);
+  } finally {
+    setProcessTimeoutsForTests(null);
+    if (previousFfmpeg === undefined) delete process.env.FFMPEG_PATH;
+    else process.env.FFMPEG_PATH = previousFfmpeg;
+    if (previousProbe === undefined) delete process.env.FFPROBE_PATH;
+    else process.env.FFPROBE_PATH = previousProbe;
     await scene.close();
   }
 });

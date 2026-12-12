@@ -1,5 +1,5 @@
 import { constants, createReadStream, createWriteStream } from 'node:fs';
-import { copyFile, link, mkdir, rmdir, rm, stat } from 'node:fs/promises';
+import { copyFile, link, mkdir, rmdir, rm, stat, statfs } from 'node:fs/promises';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { TASK_ARCHIVE_OUTCOMES } from '../../../shared/taxonomy.ts';
@@ -99,6 +99,85 @@ export function setArchiveHooksForTests(hooks: ArchiveHooks | null): void {
 function errnoCode(error: unknown): string {
   return String((error as NodeJS.ErrnoException).code ?? 'unknown');
 }
+
+/* ------------------------------------------------- 磁盘满（R4）常量 / 判定 */
+
+/**
+ * 认领/归档前的剩余空间预检（R4，2026-12-12）。
+ *
+ * 常量集中在本模块（**刻意不进 `settings.ts`**：这组数字是「写入失败前就该拦住」
+ * 的工程护栏，不是运营可调策略；切片 3 拥有设置项与 `shared/wire.ts`）。
+ *
+ * 判定口径：`剩余 < 目标字节 × 1.1 + 1 GiB` 即视为空间不足。
+ *  - `× 1.1`：归档是「暂存 → 复制到媒体卷」的两份同时存在，加上文件系统元数据与
+ *    碎片，按 10% 余量估；
+ *  - `+ 1 GiB`：给正在写的其它任务、日志、SQLite WAL 留固定缓冲；
+ *  - 目标字节未知（候选没有 size_bytes）时只按固定缓冲判，宁可早停不可写爆。
+ */
+export const STORAGE_HEADROOM_RATIO = 1.1;
+export const STORAGE_HEADROOM_FLOOR_BYTES = 1024 ** 3;
+
+/** 一次写入「目标字节」→ 需要的剩余空间（字节）。 */
+export function requiredStorageBytes(totalBytes: number | null | undefined): number {
+  const size =
+    typeof totalBytes === 'number' && Number.isFinite(totalBytes) && totalBytes > 0
+      ? totalBytes
+      : 0;
+  return Math.ceil(size * STORAGE_HEADROOM_RATIO + STORAGE_HEADROOM_FLOOR_BYTES);
+}
+
+/**
+ * 目录所在卷的可用字节（`statfs` 的 `bavail × bsize`，含 SMB/NFS）。
+ *
+ * `null` = 判断不了（路径不存在、statfs 与 stat 都不可用）：调用方必须按
+ * 「未知 ≠ 0」处理，否则一次探测失败就会把整条队列误判成磁盘满。
+ */
+export async function volumeFreeBytes(target: string): Promise<number | null> {
+  try {
+    const stats = await statfs(target);
+    const available = Number(stats.bavail) * Number(stats.bsize);
+    if (Number.isFinite(available) && available >= 0) return available;
+  } catch {
+    /* fall through to the legacy stat() shape (Windows/UNC) */
+  }
+  try {
+    const stats = await stat(target);
+    const legacy = stats as unknown as { bsize?: number; blocks?: number };
+    return legacy.bsize ? legacy.bsize * (legacy.blocks ?? 0) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 写入类 errno：`ENOSPC` 卷满、`EDQUOT` 配额用尽（NFS/配额卷）。 */
+const STORAGE_FULL_CODES: ReadonlySet<string> = new Set(['ENOSPC', 'EDQUOT']);
+/** 没有 errno 时的文案兜底（跨实现/被包装层吃掉 code 的情况）。 */
+
+/**
+ * 这是一次「写不进去」的失败吗？
+ *
+ * 全仓此前没有 `ENOSPC` 分支：写失败被 `classifyDownloadError` 归成 `retry`，
+ * 每次重试白烧一次 attempts，直到 `failed`。这里覆盖三种来源：
+ *  - Node 原始 errno（`error.code`）；
+ *  - 被适配器/包装层塞进 `cause` 的 errno；
+ *  - 没有 code、但文案里带 `ENOSPC`/`No space left on device`（跨实现兜底）。
+ */
+export function isStorageFullError(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (let depth = 0; depth < 5 && current !== null && current !== undefined; depth += 1) {
+    if (seen.has(current)) break;
+    seen.add(current);
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === 'string' && STORAGE_FULL_CODES.has(code.toUpperCase())) return true;
+    const message = (current as { message?: unknown }).message;
+    if (typeof message === 'string' && STORAGE_FULL_ERROR_TEXT.test(message)) return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
+const STORAGE_FULL_ERROR_TEXT = /ENOSPC|EDQUOT|no space left on device|disk quota exceeded/i;
 
 /** Sanitise one path segment for Windows + SMB/NFS targets. */
 export function sanitizeSegment(value: string, maxLength = 80): string {
@@ -568,6 +647,28 @@ export async function archiveTask(
     };
   }
 
+  // R4：卷不可写之外还有「卷还能写但装不下」——写满再失败一次会白烧一次归档
+  // （`retry_scheduled`），并且把 SQLite 一起写爆的风险更高。这里在写意图行之前
+  // 先用 statfs 判一次：空间不足直接落 `waiting_storage`（`storage_full`），
+  // 不消耗 attempts，等 `promoteWaitingTasks` 在卷恢复后重新拉起。
+  const freeBytes = await volumeFreeBytes(mediaDir);
+  const neededBytes = requiredStorageBytes(input.expectedSize);
+  if (freeBytes !== null && freeBytes < neededBytes) {
+    recordEvent({
+      category: 'storage',
+      severity: 'warning',
+      refType: 'task',
+      refId: task.id,
+      message: `归档暂停：媒体卷剩余空间不足（剩余 ${freeBytes} 字节，需要约 ${neededBytes} 字节）`,
+      data: { freeBytes, neededBytes, kind: 'storage.archive_preflight' },
+    });
+    return {
+      kind: 'waiting_storage',
+      errorCode: 'storage_full',
+      errorMessage: `媒体卷剩余空间不足：剩余 ${freeBytes} 字节，需要约 ${neededBytes} 字节`,
+    };
+  }
+
   const targetAbs = resolveMediaAbsolutePath(input.relativeTargetPath);
   const targetDir = path.dirname(targetAbs);
   const opId = newId();
@@ -636,14 +737,26 @@ export async function archiveTask(
     const message = `复制到媒体临时文件失败：${(error as Error).message}`;
     updateArchiveOperation(opId, { state: 'failed' });
     await safeUnlink(tempAbs);
+    // R4：卷写满/配额用尽是**环境**问题，不是这一次复制的偶发失败。
+    // 归 `retry_scheduled` 只会在同一个满盘上再失败一次（还把 `updated_at` 刷新，
+    // 掩盖「已经卡了多久」）。落 `waiting_storage` 等空间恢复。
+    const storageFull = isStorageFullError(error);
     recordEvent({
       category: 'archive',
-      severity: 'error',
+      severity: storageFull ? 'warning' : 'error',
       refType: 'task',
       refId: task.id,
       message,
-      data: { archiveOpId: opId },
+      data: { archiveOpId: opId, errno: errnoCode(error), storageFull },
     });
+    if (storageFull) {
+      return {
+        kind: 'waiting_storage',
+        errorCode: 'storage_full',
+        errorMessage: `媒体卷写入失败（${errnoCode(error)}）：空间不足，等待存储恢复`,
+        archiveOpId: opId,
+      };
+    }
     return { kind: 'retry_scheduled', errorCode: 'archive_copy_failed', errorMessage: message, archiveOpId: opId };
   }
   progress.setPhase('verifying');

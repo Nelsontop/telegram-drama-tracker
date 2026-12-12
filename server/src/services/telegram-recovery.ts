@@ -76,6 +76,11 @@ export const HARD_FAILURE_DELAY_MS = 30 * 60_000;
  * 远低于调度扫描本身的 status 调用量），把「崩溃/被关掉」及时写回镜像，
  * 下一拍就进入重连路径。这是 tick 唯一会碰适配器的「healthy」分支，且**不会**
  * 因此发起 connect。
+ *
+ * 2026-12-12（R2）：只有 5 分钟一次的低频复核仍然等于「掉线后最长 5 分钟值守
+ * 完全看不见」。适配器现在会在状态真正变化时置一个信号（`consumeStateChangeSignal`），
+ * 本 tick 每拍先消费它——收到就立刻复核写库，不再等低频窗口；`telegram_error`
+ * 与新增的 `telegram_disconnected` 因此都能在一拍（≤15s）内看到真实状态。
  */
 const READY_RESYNC_INTERVAL_MS = 5 * 60_000;
 
@@ -225,6 +230,34 @@ export function resetTelegramRecoveryForTests(): void {
   state = initialState();
 }
 
+/**
+ * 是否处于「人工介入中」的暂停（管理员主动断开 / 需要重新扫码或两步验证）。
+ *
+ * 值守读它来区分「适配器掉线」和「人把会话关了」：后者是预期状态，
+ * 不该被 `network.telegram_disconnected` 反复建单（见 `watchdog/rules.ts`）。
+ * 纯内存读，不碰库、不碰适配器，随时可调用。
+ */
+export function telegramRecoveryPaused(): boolean {
+  return state.pausedReason !== null;
+}
+
+/**
+ * 适配器的可选能力：消费一次「状态动过」信号（只有 playwright 适配器实现）。
+ *
+ * 用可选能力而不是改 `WebAdapter` 契约：mock 适配器没有持久会话，不存在
+ * 「镜像落后于内存」的问题；把这条塞进共享契约会让所有实现都被迫回答一个
+ * 与自己无关的问题。
+ */
+function takeAdapterStateChangeSignal(adapter: WebAdapter): boolean {
+  const signal = (adapter as { consumeStateChangeSignal?: unknown }).consumeStateChangeSignal;
+  if (typeof signal !== 'function') return false;
+  try {
+    return signal.call(adapter) === true;
+  } catch {
+    return false;
+  }
+}
+
 /** 一条失败链只记一条 warning：后续失败只更新健康态，不刷事件。 */
 function recordFailure(reason: string, code: string | null, now: () => number): void {
   state.streak += 1;
@@ -282,7 +315,25 @@ async function runRecoveryTick(deps: TelegramRecoveryDeps): Promise<void> {
   if (!state.armed) return;
 
   const now = deps.now ?? Date.now;
-  const snapshot = (deps.snapshot ?? profileSnapshot)();
+  let snapshot = (deps.snapshot ?? profileSnapshot)();
+
+  // R2（`disconnected` 不可见）：页面崩溃 / 上下文被外部关闭只改适配器内存，
+  // `telegram_profile` 会一直停在 `ready`，值守（只读库）看不见，最长要等
+  // 5 分钟一次的低频复核。适配器在状态真正变化时置一个信号，这里消费到就
+  // **立刻**复核写库，再拿新镜像继续本拍判定（下一拍即可进入重连或建单路径）。
+  //
+  // 选「tick 收到信号后复核」而不是「setState 里直接写库」：镜像的唯一写入点
+  // 是 `services/telegram.ts`，适配器层不碰 DB；而且复核走在单线程的顺序 tick
+  // 里，天然幂等，也不会在 `context.on('close')` 的同步回调里制造 fire-and-forget
+  // 写库竞态。复核失败只吞掉——下一拍的低频复核仍然会兜住。
+  if (takeAdapterStateChangeSignal(adapter)) {
+    try {
+      await (deps.refreshStatus ?? refreshStatusFromAdapter)();
+    } catch {
+      /* 镜像刷新失败不改本拍结论：沿用库里已有的状态 */
+    }
+    snapshot = (deps.snapshot ?? profileSnapshot)();
+  }
 
   // **ready 判定必须排在 paused 之前**（否则 pause 会永久生效，见下方 paused 分支）。
   if (snapshot.state === 'ready') {
@@ -334,6 +385,9 @@ async function runRecoveryTick(deps: TelegramRecoveryDeps): Promise<void> {
     recordFailure(describeError(error), errorCode(error), now);
     return;
   }
+  // 本次 connect 期间的状态变化已由上面这次复核写进镜像：清掉信号，
+  // 免得下一拍再白写一次同样的镜像。
+  takeAdapterStateChangeSignal(adapter);
 
   if (status.state === 'ready') {
     applyAdapterStateToSources('ready');

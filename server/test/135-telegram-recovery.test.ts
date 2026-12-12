@@ -32,7 +32,7 @@ import {
   type TelegramStatus,
   type WebAdapter,
 } from '../src/adapters/types.ts';
-import { get, run } from '../src/db/index.ts';
+import { all, get, run } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
 import { setAdapterForTests } from '../src/runtime.ts';
 import {
@@ -47,6 +47,7 @@ import {
   pauseTelegramRecovery,
   resetTelegramRecoveryForTests,
   telegramRecoveryHealth,
+  telegramRecoveryPaused,
   telegramRecoveryTick,
   type TelegramRecoveryHealth,
 } from '../src/services/telegram-recovery.ts';
@@ -680,6 +681,119 @@ test('135/9 paused 后人工扫码把会话推回 ready：下一拍清 paused �
     assert.equal(adapter.connectCalls, 2, '崩溃后必须自动重连');
     assert.equal(profileState(), 'ready');
     assert.equal(telegramRecoveryHealth().streak, 0);
+  } finally {
+    cleanup();
+    await t.close();
+  }
+});
+
+/* ------------------------------------------- 11) R2：状态信号立刻刷新镜像 */
+
+interface SignallingAdapter extends RecoveryFakeAdapter {
+  /** 模拟适配器 setState/fail 里置的「状态动过」信号。 */
+  pendingStateChange: boolean;
+}
+
+function withStateSignal(adapter: RecoveryFakeAdapter): SignallingAdapter {
+  const signalling = adapter as SignallingAdapter;
+  signalling.pendingStateChange = false;
+  (signalling as unknown as { consumeStateChangeSignal: () => boolean }).consumeStateChangeSignal =
+    () => {
+      if (!signalling.pendingStateChange) return false;
+      signalling.pendingStateChange = false;
+      return true;
+    };
+  return signalling;
+}
+
+function telegramStateEvents(): Array<{ message: string }> {
+  return all<{ message: string }>(
+    `SELECT message FROM events WHERE category = 'telegram' AND message LIKE 'Telegram 状态变为%'
+      ORDER BY id ASC`,
+  );
+}
+
+test('135/11 R2：适配器状态变化信号 → 下一拍立刻把 disconnected 写进镜像（不等 5 分钟）', async () => {
+  const t = await createTestApp({ initialized: true });
+  try {
+    cleanup();
+    // 镜像停在 ready（浏览器被外部杀掉之前就是这个状态）。
+    seedProfile('ready');
+    const clock = makeClock();
+    const adapter = withStateSignal(
+      createRecoveryAdapter({
+        connect: () => {
+          throw new AdapterError('network', 'net::ERR_TIMED_OUT');
+        },
+        status: () => 'disconnected',
+      }),
+    );
+    setAdapterForTests(adapter);
+    armTelegramRecovery();
+
+    // 第一拍：ready 分支的首次低频复核照常发生（既有语义），本拍不 connect。
+    await telegramRecoveryTick({ now: clock.now });
+    assert.equal(profileState(), 'disconnected');
+    assert.equal(adapter.connectCalls, 0, 'ready 分支绝不在同一拍里 connect');
+    const afterFirstTick = telegramStateEvents().length;
+    assert.equal(afterFirstTick, 1, '首次复核写一条镜像状态事件');
+
+    // 把镜像拨回 ready，模拟「掉线刚发生、5 分钟窗口还没到」的真实窗口。
+    seedProfile('ready');
+    await telegramRecoveryTick({ now: clock.now });
+    assert.equal(profileState(), 'ready', '没有信号时，5 分钟窗口内镜像不刷新（R2 的缺口本身）');
+    assert.equal(adapter.connectCalls, 0, '镜像还停在 ready 时值守与自愈都以为一切正常');
+
+    // 适配器状态变化（setState 置信号）→ 下一拍立刻复核写库，并顺着
+    // disconnected 进入重连（connect 这里抛 network，退避 1 分钟）。
+    adapter.pendingStateChange = true;
+    await telegramRecoveryTick({ now: clock.now });
+    assert.equal(profileState(), 'disconnected', '镜像必须在一拍内写出真实状态');
+    assert.equal(adapter.connectCalls, 1, 'disconnected 之后立刻进入重连路径');
+    assert.equal(telegramRecoveryHealth().streak, 1);
+    assert.equal(
+      telegramStateEvents().length,
+      afterFirstTick + 1,
+      '一次状态变化只多写一条镜像事件',
+    );
+
+    // 信号被消费后不重复记录，后续拍回到 5 分钟低频复核节奏。
+    clock.advance(1_000);
+    await telegramRecoveryTick({ now: clock.now });
+    assert.equal(telegramStateEvents().length, afterFirstTick + 1);
+  } finally {
+    cleanup();
+    await t.close();
+  }
+});
+
+test('135/12 R2：telegramRecoveryPaused() 反映人工介入态（供值守区分预期断开）', async () => {
+  const t = await createTestApp({ initialized: true });
+  try {
+    cleanup();
+    seedProfile('disconnected');
+    const clock = makeClock();
+    const adapter = createRecoveryAdapter({ connect: () => 'qr_pending' });
+    setAdapterForTests(adapter);
+
+    assert.equal(telegramRecoveryPaused(), false, '默认未暂停');
+
+    armTelegramRecovery();
+    pauseTelegramRecovery('管理员主动断开');
+    assert.equal(telegramRecoveryPaused(), true, '管理员主动断开 → 暂停态');
+    await telegramRecoveryTick({ now: clock.now });
+    assert.equal(adapter.connectCalls, 0);
+    assert.equal(telegramRecoveryPaused(), true);
+
+    // 人工 connect（POST /connect 会 arm）后暂停解除。
+    armTelegramRecovery();
+    assert.equal(telegramRecoveryPaused(), false);
+
+    // 落到二维码界面：暂停 + 暂停态对值守可见（state 会停在 qr_pending，不建单）。
+    await telegramRecoveryTick({ now: clock.now });
+    assert.equal(adapter.connectCalls, 1);
+    assert.equal(telegramRecoveryPaused(), true);
+    assert.equal(profileState(), 'qr_pending');
   } finally {
     cleanup();
     await t.close();

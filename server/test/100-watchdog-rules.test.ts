@@ -119,6 +119,7 @@ interface SnapParts {
   qqStuckFinalReplies?: number;
   storage?: Partial<StorageLite>;
   telegram?: WatchSnapshot['telegram'];
+  telegramPaused?: boolean;
   probes?: Partial<WatchSnapshot['probes']>;
 }
 
@@ -165,6 +166,7 @@ function snap(parts: SnapParts = {}): WatchSnapshot {
     probes: { ...base.probes, ...(parts.probes ?? {}) },
     ...(parts.reconcile === undefined ? {} : { reconcile: parts.reconcile }),
     ...(parts.telegram === undefined ? {} : { telegram: parts.telegram }),
+    ...(parts.telegramPaused === undefined ? {} : { telegramPaused: parts.telegramPaused }),
   };
 }
 
@@ -185,6 +187,7 @@ test('100 阈值常量：默认值与计划 §4 一致，代码类错误码集�
     gaveUpMin: 3,
     adapterWindowMs: 15 * MIN,
     telegramErrorMs: 10 * MIN,
+    telegramDisconnectedMs: 5 * MIN,
     reconcileRunningMs: 2 * HOUR,
     reconcileFailedWindowMs: 24 * HOUR,
     alertBacklogMin: 10,
@@ -208,7 +211,7 @@ test('100 阈值常量：默认值与计划 §4 一致，代码类错误码集�
   assert.equal(isCodeFixableErrorCode(null), false);
   assert.equal(isCodeFixableErrorCode(''), false);
 
-  assert.equal(Object.keys(EXPECTED_BY_KIND).length, 13);
+  assert.equal(Object.keys(EXPECTED_BY_KIND).length, 14);
   for (const value of Object.values(EXPECTED_BY_KIND)) {
     assert.ok(value.length > 0);
   }
@@ -414,6 +417,76 @@ test('100 规则 4：telegram error 超 10 分钟才触发，9 分钟内静默',
       snap({ telegram: { state: 'ready', lastError: null, lastStateAt: iso(-HOUR) } }),
     ),
     [],
+  );
+});
+
+test('100 规则 4b：telegram disconnected 超 5 分钟触发，且与 error 分开 fingerprint', () => {
+  // 5 分钟是 disconnected 独立的阈值（error 是 10 分钟）。
+  const fresh = evaluateRules(
+    snap({
+      telegram: { state: 'disconnected', lastError: '上下文被关闭', lastStateAt: iso(-4 * MIN) },
+    }),
+  );
+  assert.deepEqual(fresh, [], '4 分钟内静默');
+
+  const stale = evaluateRules(
+    snap({
+      telegram: { state: 'disconnected', lastError: '上下文被关闭', lastStateAt: iso(-6 * MIN) },
+    }),
+  );
+  assert.equal(stale.length, 1);
+  const finding = stale[0];
+  assert.ok(finding);
+  assert.equal(finding.fingerprint, 'network.telegram_disconnected');
+  assert.equal(finding.kind, 'network.telegram_disconnected');
+  assert.equal(finding.severity, 'P1');
+  assert.equal(finding.autoFixable, false);
+  assert.equal(finding.evidence.state, 'disconnected');
+  assert.equal(finding.evidence.lastStateAt, iso(-6 * MIN));
+  assert.equal(finding.evidence.ageMinutes, 6);
+  assert.equal(finding.evidence.thresholdMinutes, 5);
+  assert.match(finding.detail, /disconnected/);
+
+  // 与 error 规则分开：一条 disconnected 不会顺带产出 telegram_error。
+  assert.deepEqual(
+    stale.map((item) => item.fingerprint).filter((fp) => fp === 'network.telegram_error'),
+    [],
+  );
+  // error 状态不产出 disconnected 单。
+  assert.deepEqual(
+    evaluateRules(
+      snap({ telegram: { state: 'error', lastError: 'boom', lastStateAt: iso(-HOUR) } }),
+    ).map((item) => item.fingerprint),
+    ['network.telegram_error'],
+  );
+  // ready 静默。
+  assert.deepEqual(
+    evaluateRules(
+      snap({ telegram: { state: 'ready', lastError: null, lastStateAt: iso(-HOUR) } }),
+    ),
+    [],
+  );
+});
+
+test('100 规则 4b：管理员主动断开（paused）时 disconnected 不建单', () => {
+  const staleDisconnected = {
+    state: 'disconnected',
+    lastError: '管理员已注销 Telegram 授权，请重新授权',
+    lastStateAt: iso(-HOUR),
+  };
+  const paused = evaluateRules(snap({ telegram: staleDisconnected, telegramPaused: true }));
+  assert.deepEqual(paused, [], '人工介入中的 disconnected 是预期状态');
+
+  const unpaused = evaluateRules(snap({ telegram: staleDisconnected, telegramPaused: false }));
+  assert.deepEqual(
+    unpaused.map((item) => item.fingerprint),
+    ['network.telegram_disconnected'],
+    '没人接手（未 pause）时同一个状态必须建单',
+  );
+  // 缺省字段按「未 pause」处理：宁可报，不可漏。
+  assert.deepEqual(
+    evaluateRules(snap({ telegram: staleDisconnected })).map((item) => item.fingerprint),
+    ['network.telegram_disconnected'],
   );
 });
 

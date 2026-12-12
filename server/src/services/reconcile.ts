@@ -10,7 +10,9 @@ import { getSettings, probeStorage } from './settings.ts';
 import {
   ensureMediaFileRecord,
   listArchiveOperations,
+  requiredStorageBytes,
   resolveMediaAbsolutePath,
+  volumeFreeBytes,
   type ArchiveOperationRow,
 } from './archive.ts';
 import * as queue from './task-queue.ts';
@@ -1040,6 +1042,50 @@ export interface PromoteSummary {
   storage: number;
   /** Package 1: waiting tasks older than 3 days escalated to awaiting_manual. */
   awaitingManual: number;
+  /**
+   * R4：因「对应卷剩余空间仍不足」而**没有**拉回的 `storage_full` 任务数。
+   * 只是本拍结论，用于诊断/用例；不写事件（盘满期间每拍一条就是事件抖动）。
+   * 可选（0 与省略等价），免得为一行诊断计数去改所有注入 `PromoteSummary` 的测试替身。
+   */
+  storageHeld?: number;
+}
+
+/** `waiting_storage` 行 + 候选体积（判断暂存卷需要多少空间）。 */
+interface StorageWaiterRow extends TaskRow {
+  candidate_size_bytes: number | null;
+}
+
+/**
+ * R4 × promote 对齐：`storage_full` 的任务**只有对应卷真的空出来了**才允许拉回。
+ *
+ * 为什么必须在这里挡：2026-12-12 的磁盘满止血（`download.preflightStagingStorage`
+ * 与 `archive.archiveTask`）把任务落在 `waiting_storage(storage_full)`，而
+ * `promoteWaitingTasks` 每 tick 会把**一条** `waiting_storage` 拉回队列——盘一直满
+ * 就会变成「落盘 → 下一拍被自己人拉回 → 再落盘」的抖动，止血等于没做。
+ *
+ * 判据（与落盘侧同一组常量，避免两处口径漂移）：
+ *  - 有已校验暂存文件的（归档期写满）：看**媒体卷**（`mediaDir`）；
+ *  - 没有暂存文件的（下载前预检写满）：看**暂存卷**（`downloadsDir`），
+ *    体积取候选的 `size_bytes`（未知时只要求固定缓冲）；
+ *  - 两类都要求 `剩余 ≥ 体积 × 1.1 + 1 GiB`（`archive.ts` 的
+ *    `requiredStorageBytes`）；`statfs` 取不到（`null`）时按「未知 ≠ 满」放行。
+ *
+ * 其它 `waiting_storage`（`storage_unavailable` / `staging_missing` / 历史行）
+ * 一律不受影响：它们等的是「卷可达」，不是「卷够大」，语义保持原样。
+ */
+async function storageFullHeadroomCleared(
+  task: StorageWaiterRow,
+  freeBytes: (dir: string) => Promise<number | null>,
+): Promise<boolean> {
+  if (task.error_code !== 'storage_full') return true;
+  const settings = getSettings();
+  const staged = queue.latestStagedAttempt(task.id);
+  if (staged && staged.bytes > 0) {
+    const free = await freeBytes(settings.mediaDir);
+    return free === null ? true : free >= requiredStorageBytes(staged.bytes);
+  }
+  const free = await freeBytes(settings.downloadsDir);
+  return free === null ? true : free >= requiredStorageBytes(task.candidate_size_bytes);
 }
 
 /**
@@ -1053,10 +1099,18 @@ export async function promoteWaitingTasks(options: {
   owner: string;
   leaseMs?: number;
   now?: Date;
+  /** `statfs` 注入（测试用）；默认 `archive.volumeFreeBytes`。 */
+  freeBytes?: (dir: string) => Promise<number | null>;
 }): Promise<PromoteSummary> {
   const now = options.now ?? new Date();
   const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
-  const summary: PromoteSummary = { network: 0, auth: 0, storage: 0, awaitingManual: 0 };
+  const summary: PromoteSummary = {
+    network: 0,
+    auth: 0,
+    storage: 0,
+    awaitingManual: 0,
+    storageHeld: 0,
+  };
   const nowIsoStr = now.toISOString();
 
   // Package 1 item 4: expire stale waiters *before* promoting, so a 3-day-old
@@ -1101,19 +1155,35 @@ export async function promoteWaitingTasks(options: {
     }
   }
 
-  const waitingStorage = all<TaskRow>(
-    "SELECT * FROM download_tasks WHERE state = 'waiting_storage' ORDER BY id ASC LIMIT 1",
+  const waitingStorage = all<StorageWaiterRow>(
+    `SELECT t.*, c.size_bytes AS candidate_size_bytes
+       FROM download_tasks t
+       LEFT JOIN candidates c ON c.id = t.candidate_id
+      WHERE t.state = 'waiting_storage'
+      ORDER BY t.id ASC
+      LIMIT 1`,
   );
   if (waitingStorage.length > 0) {
+    const task = waitingStorage[0] as StorageWaiterRow;
     const settings = getSettings();
     const diagnosis = await probeStorage('media', settings.mediaDir);
     if (diagnosis.ok) {
-      const resumed = await resumeStagedTask(waitingStorage[0] as TaskRow, {
-        owner: options.owner,
-        leaseMs,
-        now: () => now,
-      });
-      if (resumed) summary.storage += 1;
+      // R4：`storage_full` 只有在对应卷真的空出来时才拉回；不足就原样留着，
+      // 不写事件（盘满期间每拍一条就是事件抖动，值守侧另有 storage.unhealthy 报）。
+      const headroomOk = await storageFullHeadroomCleared(
+        task,
+        options.freeBytes ?? volumeFreeBytes,
+      );
+      if (!headroomOk) {
+        summary.storageHeld = (summary.storageHeld ?? 0) + 1;
+      } else {
+        const resumed = await resumeStagedTask(task, {
+          owner: options.owner,
+          leaseMs,
+          now: () => now,
+        });
+        if (resumed) summary.storage += 1;
+      }
     }
   }
 

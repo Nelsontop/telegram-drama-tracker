@@ -24,7 +24,7 @@
  * unit stays on backoff and every file is preserved.
  */
 
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdir, rename, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { all, get, run } from '../db/index.ts';
@@ -54,6 +54,91 @@ import {
 } from './media-lane.ts';
 
 const RUNNING_STALE_MS = 30 * 60 * 1000;
+
+/* ------------------------------------------------- 子进程硬超时（R3） */
+
+/**
+ * ffmpeg/ffprobe 的硬超时（R3）。改造前 `runProcess` 没有 timeout/kill：
+ * 一次挂死的 ffmpeg 会永久占住媒体车道（`media-lane.ts` 单飞），下载随之永久
+ * 饥饿，而且没有任何规则能说出原因。
+ *
+ * 取值：默认 2 小时（7 GB 级 `-c copy` 合并的正常耗时是**分钟**级，2 小时只可能
+ * 是真的挂死）；再按分段数/输入体积线性放宽，避免「大合集正常但被误杀」。
+ */
+export const DEFAULT_PROCESS_TIMEOUT_MS = 2 * 60 * 60_000;
+/** 超时后 SIGTERM → 宽限 → SIGKILL（ffmpeg 收到 SIGTERM 会自己收尾临时文件）。 */
+export const PROCESS_KILL_GRACE_MS = 5_000;
+/** 每多一个分段放宽的时长。 */
+export const MERGE_TIMEOUT_PER_SEGMENT_MS = 5 * 60_000;
+/** 每 GiB 输入放宽的时长。 */
+export const MERGE_TIMEOUT_PER_GIB_MS = 2 * 60_000;
+/** 估算上限：再慢也不该超过 6 小时，超过就是故障，让超时把它打回重试。 */
+export const MAX_PROCESS_TIMEOUT_MS = 6 * 60 * 60_000;
+/**
+ * ffprobe 的硬超时：只读文件头，正常是毫秒级，2 分钟已经是天文数字。
+ * **不跟随测试 seam**（`setProcessTimeoutsForTests` 压的是合并超时），
+ * 否则「把合并超时压到 300ms 跑用例」会把真实的 ffprobe 一起掐死。
+ */
+export const FFPROBE_TIMEOUT_MS = 2 * 60_000;
+/**
+ * 合并占用媒体车道超过这个时长就记一条 warning（R3 可观测性）。
+ * 合并期间下载是**设计上**停摆的，问题不是占用本身，而是没人知道占用了多久。
+ */
+export const MERGE_LANE_WARN_MS = 30 * 60_000;
+
+/** 测试 seam：覆盖超时/宽限/车道告警阈值（`null` = 恢复默认）。 */
+export interface ProcessTimeoutOverrides {
+  /**
+   * 合并的**最终**超时（毫秒）：一旦设置就直接生效，不再叠加分段/体积放宽项。
+   * 测试用它把「2 小时」压到几百毫秒；生产排障也可以临时把它调小。
+   */
+  timeoutMs?: number;
+  killGraceMs?: number;
+  laneWarnMs?: number;
+}
+
+let processTimeoutOverrides: ProcessTimeoutOverrides | null = null;
+
+export function setProcessTimeoutsForTests(overrides: ProcessTimeoutOverrides | null): void {
+  processTimeoutOverrides = overrides;
+}
+
+function processTimeoutMs(): number {
+  return processTimeoutOverrides?.timeoutMs ?? DEFAULT_PROCESS_TIMEOUT_MS;
+}
+
+function processKillGraceMs(): number {
+  return processTimeoutOverrides?.killGraceMs ?? PROCESS_KILL_GRACE_MS;
+}
+
+function mergeLaneWarnMs(): number {
+  return processTimeoutOverrides?.laneWarnMs ?? MERGE_LANE_WARN_MS;
+}
+
+/**
+ * 合并超时估算：`默认 2h + 每多一个分段 5min + 每 GiB 输入 2min`，封顶 6h。
+ * 只用于 ffmpeg 合并这一次调用；ffprobe 走默认值（它只读头，2h 已经是天文数字）。
+ */
+export function estimateMergeTimeoutMs(input: { segments: number; bytes: number }): number {
+  if (processTimeoutOverrides?.timeoutMs !== undefined) {
+    return Math.max(1, Math.trunc(processTimeoutOverrides.timeoutMs));
+  }
+  const segments = Number.isFinite(input.segments) ? Math.max(1, Math.trunc(input.segments)) : 1;
+  const bytes = Number.isFinite(input.bytes) && input.bytes > 0 ? input.bytes : 0;
+  const estimate =
+    processTimeoutMs() +
+    Math.max(0, segments - 1) * MERGE_TIMEOUT_PER_SEGMENT_MS +
+    (bytes / 1024 ** 3) * MERGE_TIMEOUT_PER_GIB_MS;
+  return Math.min(MAX_PROCESS_TIMEOUT_MS, Math.round(estimate));
+}
+
+/** 正在运行的重型子进程（ffmpeg/ffprobe），供关闭收尾统一发信号（R5）。 */
+const activeChildren = new Set<ChildProcess>();
+
+/** 诊断/测试：当前在跑的重型子进程数。 */
+export function activeChildProcessCount(): number {
+  return activeChildren.size;
+}
 const RETRY_BACKOFF_MS = [10 * 60 * 1000, 60 * 60 * 1000, 6 * 60 * 60 * 1000];
 /** After this many failures the job stays `failed` for manual handling. */
 const MAX_MERGE_ATTEMPTS = 4;
@@ -152,23 +237,136 @@ function segmentSuffixRelativePath(relativePath: string, segment: number): strin
   return `${stem} - seg${segment}${ext}`;
 }
 
-function runProcess(
+export interface RunProcessResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+  /** `true` = 命中硬超时，已按 SIGTERM → SIGKILL 收掉（结构化失败，不是异常）。 */
+  timedOut: boolean;
+  /** `true` = 收到了 SIGTERM/SIGKILL（超时或关闭收尾），进程可能不是正常退出。 */
+  killed: boolean;
+}
+
+/**
+ * 跑一个子进程，带**硬超时**（R3）。
+ *
+ * 语义刻意做成「超时 = 结构化失败」而不是 reject：调用方都在 `code !== 0` 上
+ * 抛带 stderr 的业务错误，超时走同一条路就能让 `media.merge_failed` 事件带上
+ * 「超时」这句话，而不是一个没人 catch 的 rejection。
+ *
+ * 超时处置：SIGTERM → 宽限 `killGraceMs`（默认 5s）→ SIGKILL。子进程挂在整个
+ * 模块的 `activeChildren` 上，关闭收尾（`terminateActiveChildProcesses`）用同一条
+ * kill 路径给它发信号（R5）。
+ */
+export function runProcess(
   command: string,
   args: readonly string[],
-): Promise<{ code: number; stdout: string; stderr: string }> {
+  options: { timeoutMs?: number; killGraceMs?: number } = {},
+): Promise<RunProcessResult> {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const timeoutMs = options.timeoutMs ?? processTimeoutMs();
+    const killGraceMs = options.killGraceMs ?? processKillGraceMs();
+    let child: ChildProcess;
+    try {
+      child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    activeChildren.add(child);
     let stdout = '';
     let stderr = '';
+    let timedOut = false;
+    let killed = false;
+    let settled = false;
+    let killTimer: NodeJS.Timeout | null = null;
+
+    const stopKillTimer = (): void => {
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+    };
+
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      killed = true;
+      child.kill('SIGTERM');
+      // ffmpeg 偶尔对 SIGTERM 无反应（卡在内核 IO 上），宽限后强杀。
+      killTimer = setTimeout(() => {
+        child.kill('SIGKILL');
+      }, Math.max(0, killGraceMs));
+      killTimer.unref?.();
+    }, Math.max(1, timeoutMs));
+    timeoutTimer.unref?.();
+
     child.stdout?.on('data', (chunk: Buffer) => {
       stdout += chunk.toString();
     });
     child.stderr?.on('data', (chunk: Buffer) => {
       stderr += chunk.toString();
     });
-    child.on('error', (error) => reject(error));
-    child.on('close', (code) => resolve({ code: code ?? -1, stdout, stderr }));
+    child.on('error', (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutTimer);
+      stopKillTimer();
+      activeChildren.delete(child);
+      reject(error);
+    });
+    child.on('close', (code, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutTimer);
+      stopKillTimer();
+      activeChildren.delete(child);
+      if (signal !== null && signal !== undefined) killed = true;
+      const note = timedOut
+        ? `\n[timeout] 子进程超过 ${Math.round(timeoutMs / 1000)}s 未结束，已终止（${signal ?? 'SIGTERM/SIGKILL'}）`
+        : '';
+      resolve({
+        code: code ?? -1,
+        stdout,
+        stderr: note ? `${stderr}${note}` : stderr,
+        timedOut,
+        killed,
+      });
+    });
   });
+}
+
+/**
+ * 关闭收尾（R5）：给所有在跑的重型子进程发信号，复用 `runProcess` 的 kill 语义。
+ *
+ * 顺序与 `runProcess` 的超时处置一致：SIGTERM → 宽限 `graceMs` → SIGKILL。
+ * 只发信号、不 await 业务结果：子进程 close 后 `runProcess` 自己 resolve，
+ * 合并 tick 会照常走 `catch`（记 `media.merge_failed`）并释放车道。
+ */
+export async function terminateActiveChildProcesses(
+  options: { graceMs?: number } = {},
+): Promise<number> {
+  const children = [...activeChildren];
+  if (children.length === 0) return 0;
+  const graceMs = Math.max(0, options.graceMs ?? PROCESS_KILL_GRACE_MS);
+  for (const child of children) {
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      /* already gone */
+    }
+  }
+  const deadline = Date.now() + graceMs;
+  while (activeChildren.size > 0 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  for (const child of [...activeChildren]) {
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      /* already gone */
+    }
+  }
+  return children.length;
 }
 
 /* ------------------------------------------------------------------ probe */
@@ -187,15 +385,11 @@ interface RawProbeJson {
 }
 
 async function probeFile(absolutePath: string): Promise<MergeProbe> {
-  const result = await runProcess(ffprobePath(), [
-    '-v',
-    'error',
-    '-print_format',
-    'json',
-    '-show_streams',
-    '-show_format',
-    absolutePath,
-  ]);
+  const result = await runProcess(
+    ffprobePath(),
+    ['-v', 'error', '-print_format', 'json', '-show_streams', '-show_format', absolutePath],
+    { timeoutMs: FFPROBE_TIMEOUT_MS },
+  );
   if (result.code !== 0) {
     throw new Error(`ffprobe 失败（${path.basename(absolutePath)}）：${result.stderr.trim().slice(0, 400)}`);
   }
@@ -829,7 +1023,10 @@ async function processUnit(unit: MergeCandidateUnit): Promise<'merged' | 'adopte
       .join('\n');
     await writeFile(listFile, `${listBody}\n`, 'utf8');
 
-    const ffmpeg = await runProcess(ffmpegPath(), [
+    // R3：硬超时按「分段数 + 输入体积」估算（默认 2h 起），挂死必被 SIGTERM/SIGKILL 收掉。
+    const ffmpeg = await runProcess(
+      ffmpegPath(),
+      [
       '-hide_banner',
       '-loglevel',
       'error',
@@ -844,7 +1041,14 @@ async function processUnit(unit: MergeCandidateUnit): Promise<'merged' | 'adopte
       '-c',
       'copy',
       tempOutput,
-    ]);
+      ],
+      {
+        timeoutMs: estimateMergeTimeoutMs({
+          segments: inputs.length,
+          bytes: inputs.reduce((sum, input) => sum + Math.max(0, input.sizeBytes), 0),
+        }),
+      },
+    );
     if (ffmpeg.code !== 0) {
       throw new Error(
         `ffmpeg 合并失败（退出码 ${ffmpeg.code}）：${ffmpeg.stderr.trim().slice(0, 500)}`,
@@ -1183,8 +1387,12 @@ export async function runMergeTick(options: { now?: Date } = {}): Promise<MediaM
       requestMergeLane();
       return { processed: false, outcome: 'busy' };
     }
+    let laneStartedAt = 0;
+    let laneOutcome: string = 'failed';
     try {
       markJobRunning(unit.episode_id);
+      laneStartedAt = Date.now();
+      laneOutcome = 'failed';
       // D3: the merge/DB write succeeded but the process died before deleting
       // the covered segment rows. Cleanup-only tick, no ffmpeg.
       if (mergedRow && appendRows.length === 0) {
@@ -1198,6 +1406,7 @@ export async function runMergeTick(options: { now?: Date } = {}): Promise<MediaM
         return { processed: true, outcome: 'cleaned', episodeId: unit.episode_id };
       }
       const outcome = await processUnit(unit);
+      laneOutcome = outcome;
       return { processed: true, outcome, episodeId: unit.episode_id };
     } catch (error) {
       const message = (error as Error).message;
@@ -1219,6 +1428,26 @@ export async function runMergeTick(options: { now?: Date } = {}): Promise<MediaM
       });
       return { processed: true, outcome: 'failed', episodeId: unit.episode_id, error: message };
     } finally {
+      // R3 可观测性：合并期间车道被占着，下载按设计停摆——真正的问题是「占了多久
+      // 没人知道」。超过阈值记一条 warning，**失败/超时也要记**（挂死时这条是唯一
+      // 能说明「谁占着车道」的证据）。每轮合并最多一条，不刷屏。
+      const laneHeldMs = laneStartedAt > 0 ? Date.now() - laneStartedAt : 0;
+      if (laneHeldMs >= mergeLaneWarnMs()) {
+        recordEvent({
+          category: 'media',
+          severity: 'warning',
+          refType: 'episode',
+          refId: unit.episode_id,
+          message: `media.merge_slow：本次合并占用媒体车道约 ${Math.round(laneHeldMs / 60_000)} 分钟（结果 ${laneOutcome}），期间下载无法认领`,
+          data: {
+            kind: 'media.merge_slow',
+            episodeId: unit.episode_id,
+            dramaId: unit.drama_id,
+            laneHeldMs,
+            outcome: laneOutcome,
+          },
+        });
+      }
       releaseMediaLane('merge');
     }
   }

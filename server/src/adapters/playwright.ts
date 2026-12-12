@@ -454,6 +454,22 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
   private teardownPromise: Promise<void> | null = null;
   private suppressCloseHandling = false;
 
+  /**
+   * 状态变更信号计数器（R2）。
+   *
+   * `setState()` 只改内存：页面崩溃（`error`）与上下文被外部关闭（`disconnected`）
+   * 之后，`telegram_profile` 这张镜像会一直停在 `ready`，值守（只读库）完全看不见。
+   * 适配器**不写库**（mock 与真实适配器共享同一套契约，镜像的唯一写入点是
+   * `services/telegram.ts`），所以这里只留一个「状态动过」的计数器，
+   * 由 `services/telegram-recovery.ts` 的 15s tick 消费后立刻复核并写镜像。
+   *
+   * 为什么不在这里直接触发一次 refresh：那会让适配器层依赖 DB 与服务层，
+   * 且崩溃路径（`context.on('close')`）回调是同步的，写库要么变成 fire-and-forget
+   * 的竞态、要么把「关上下文」这条路径拖长。信号由已有的 tick 消费则是单线程顺序
+   * 执行、天然幂等，最坏延迟一拍（≤15s），正是 R2 要的上限。
+   */
+  private stateChangeSeq = 0;
+
   private qrLastDataUrl: string | null = null;
   private qrObservedAt = 0;
 
@@ -2251,12 +2267,26 @@ export class PlaywrightTelegramAdapter implements WebAdapter {
     this.state = state;
     this.lastError = error;
     this.lastStateAt = nowIso();
+    this.stateChangeSeq += 1;
   }
 
   private fail(error: AdapterError): void {
     this.state = 'error';
     this.lastError = error.message;
     this.lastStateAt = nowIso();
+    this.stateChangeSeq += 1;
+  }
+
+  /**
+   * 消费一次「状态动过」信号（R2）：`true` = 上次调用之后状态变过。
+   *
+   * 不是 `WebAdapter` 契约的一部分（mock 适配器没有持久会话，不需要镜像刷新），
+   * 调用方按可选能力探测；这里只做同步读，永不抛错。
+   */
+  consumeStateChangeSignal(): boolean {
+    if (this.stateChangeSeq === 0) return false;
+    this.stateChangeSeq = 0;
+    return true;
   }
 
   private requirePage(): Page {
