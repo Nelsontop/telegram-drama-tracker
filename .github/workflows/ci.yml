@@ -12,7 +12,7 @@ name: ci
 # CI 只 checkout 已提交内容，所以清单必须与仓库里的文件一一对应：新增测试要在同一个
 # 提交里加进下面任一分片，否则「分片清单覆盖全部用例文件」这一步会红（见该步骤）。
 #
-# 分片计数：53 / 53 / 52 = 158（新增或删除用例时同步改这里与对应分片）。
+# 分片计数：54 / 54 / 53 = 161（新增或删除用例时同步改这里与对应分片）。
 #
 # 不装浏览器：test/10 的两个真实浏览器用例靠模块加载期的 launch 预检自动 skip，
 # 这里再把 CHROMIUM_EXECUTABLE 指到不存在的路径，让 runner 上即使预装了 chrome
@@ -94,6 +94,7 @@ jobs:
             server/test/13-manual-tasks.test.ts \
             server/test/132-live-resource.test.ts \
             server/test/135-telegram-recovery.test.ts \
+            server/test/142-webhook-notify.test.ts \
             server/test/14-qq-connector.test.ts \
             server/test/16-scan-history.test.ts \
             server/test/19-qq-permission.test.ts \
@@ -153,6 +154,7 @@ jobs:
             server/test/136-backup-schedule.test.ts \
             server/test/140-unattended-shutdown.test.ts \
             server/test/141-backup-posters.test.ts \
+            server/test/144-backup-profile-race.test.ts \
             server/test/17-coverage-feedback.test.ts \
             server/test/20-aired-boundary.test.ts \
             server/test/23-metadata-e2e.test.ts \
@@ -208,6 +210,7 @@ jobs:
             server/test/131-web-decode.test.ts \
             server/test/134-library-periods.test.ts \
             server/test/139-unattended-storage.test.ts \
+            server/test/143-media-inventory.test.ts \
             server/test/15-qq-workflow.test.ts \
             server/test/18-quality-4k.test.ts \
             server/test/21-qq-llm-intent.test.ts \

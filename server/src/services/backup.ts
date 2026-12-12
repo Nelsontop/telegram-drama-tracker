@@ -1,8 +1,8 @@
-import { copyFile, cp, mkdir, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, readdir, readlink, rename, rm, stat, symlink } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { getDb } from '../db/index.ts';
+import { getDb, isDbInitialized } from '../db/index.ts';
 import { getConfig } from '../runtime.ts';
 import { recordEvent } from '../events.ts';
 import { errors } from '../lib/errors.ts';
@@ -91,10 +91,22 @@ export interface BackupManifest {
     fileCount: number;
     skipped: string[];
     lockDetected: boolean;
+    /**
+     * Files that disappeared (ENOENT/EBUSY/EPERM) between `readdir` and the copy.
+     * Chromium keeps writing its profile while we copy it, so this is expected
+     * churn, not a failure — the backup still succeeds and the manifest says so.
+     * Optional: manifests written before this field existed simply omit it.
+     */
+    vanished?: number;
     note: string;
   };
   /** Poster bytes carried by this backup (absent in pre-slice-6 manifests). */
   posters?: PosterCopyInfo;
+  /**
+   * Files that vanished while `collectBackupFiles` was hashing the backup
+   * content. Only recorded when non-zero (additive field).
+   */
+  vanishedFiles?: number;
   runtime: { node: string; platform: string; arch: string; sqlite: string | null };
   includesMediaBytes: boolean;
   notes: string | null;
@@ -291,20 +303,143 @@ async function clearTransientSnapshotState(snapshotPath: string): Promise<void> 
   }
 }
 
-interface ProfileCopyInfo {
+/**
+ * Profile copy outcome.
+ *
+ * `skipped` are the Chromium lock entries we must not copy (by name);
+ * `vanished` are files that were gone/permission-locked *while* being copied —
+ * Chromium rewrites `Local Storage/**` continuously, so the only honest options
+ * are "retry forever" or "record and continue". The backup is a cold-best-effort
+ * copy of a live profile; the manifest note and the durable count are what keep
+ * that honest, and the restore path already tells the operator a re-scan may be
+ * needed.
+ */
+export interface ProfileCopyInfo {
   included: boolean;
   fileCount: number;
   skipped: string[];
   lockDetected: boolean;
+  /** Files that disappeared between `readdir` and the copy (never counted as copied). */
+  vanished: number;
   note: string;
 }
 
-async function copyBrowserProfile(finalDir: string): Promise<ProfileCopyInfo> {
-  const source = profileSourceDir();
+/** IO errors that mean "it moved under us", not "the backup is broken". */
+const VANISH_CODES = new Set(['ENOENT', 'EBUSY', 'EPERM', 'EACCES', 'ESTALE', 'EISDIR']);
+
+function isVanishedError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return typeof code === 'string' && VANISH_CODES.has(code);
+}
+
+function errorCode(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return typeof code === 'string' ? code : 'UNKNOWN';
+}
+
+/**
+ * When is a profile with holes worth an alert?
+ *
+ * Two independent triggers, both about *how much* is missing rather than *that*
+ * something is missing (Chromium always rotates a few `Local Storage` files):
+ *  - **absolute**: `>= 50` files gone — a big profile losing 50 files is not churn;
+ *  - **relative**: more than 10% of the profile gone — even a small profile that
+ *    loses a tenth of itself is a sign the copy raced a restart, not a rewrite.
+ *
+ * Pure so the boundary is testable: an alert is a `warning` event, never a failure.
+ */
+export const PROFILE_VANISHED_MIN_COUNT = 50;
+export const PROFILE_VANISHED_MAX_RATIO = 0.1;
+
+export interface ProfileVanishedVerdict {
+  alert: boolean;
+  /** `vanished / (fileCount + vanished)`, 0 when the profile was empty. */
+  ratio: number;
+  reason: 'count' | 'ratio' | null;
+}
+
+export function profileVanishedAlert(vanished: number, fileCount: number): ProfileVanishedVerdict {
+  const gone = Math.max(0, vanished);
+  const kept = Math.max(0, fileCount);
+  const total = gone + kept;
+  const ratio = total > 0 ? gone / total : 0;
+  if (gone >= PROFILE_VANISHED_MIN_COUNT) return { alert: true, ratio, reason: 'count' };
+  if (total > 0 && ratio > PROFILE_VANISHED_MAX_RATIO) return { alert: true, ratio, reason: 'ratio' };
+  return { alert: false, ratio, reason: null };
+}
+
+/**
+ * Record the warning for a lossy profile copy.
+ *
+ * `data` deliberately carries **numbers only** — no paths: the event stream is
+ * shown in the UI and shipped to alerts, while the profile's file names are the
+ * closest thing to session material this app keeps. The human-readable note with
+ * a few sample paths stays in the manifest, which never leaves the host.
+ * Alerting must never fail a backup, hence the swallowed catch, and no DB (unit
+ * tests drive `copyBrowserProfile` directly) simply means no event.
+ */
+function recordProfileVanishedAlert(info: ProfileCopyInfo): void {
+  const verdict = profileVanishedAlert(info.vanished, info.fileCount);
+  if (!verdict.alert || !isDbInitialized()) return;
+  try {
+    recordEvent({
+      severity: 'warning',
+      category: 'backup',
+      refType: 'backup',
+      refId: null,
+      message: `backup.profile_vanished：profile 热拷有 ${info.vanished} 个文件消失（占 ${(verdict.ratio * 100).toFixed(1)}%），恢复后可能需要重新扫码授权`,
+      data: {
+        vanished: info.vanished,
+        fileCount: info.fileCount,
+        ratio: Number(verdict.ratio.toFixed(4)),
+        reason: verdict.reason,
+      },
+    });
+  } catch {
+    /* the backup itself must not fail because an event could not be written */
+  }
+}
+
+/** Test seams: the real copy is `fs.copyFile`; a test may inject a failing one. */
+export interface ProfileCopyOptions {
+  sourceDir?: string;
+  copyFile?: (from: string, to: string) => Promise<void>;
+  readlink?: (link: string) => Promise<string>;
+  symlink?: (target: string, link: string) => Promise<void>;
+}
+
+/**
+ * Cold copy of `browser-profile/**` into `finalDir/browser-profile/`.
+ *
+ * Rewritten from a single `fs.cp()` (slice 11) because `cp` aborts the whole
+ * copy on the first `ENOENT`: Chromium rotating `Local Storage`/`SharedStorage`
+ * files during the copy turned a *profile* hiccup into "the whole backup failed",
+ * even though `app.db` — the only irreplaceable part — was already snapshotted.
+ *
+ * Per-entry policy:
+ *  - lock entries (`SingletonLock`, …) are skipped by name and reported in `skipped`;
+ *  - a directory is created and recursed into;
+ *  - a symlink is recreated as a symlink (never dereferenced);
+ *  - a regular file is copied; a **transient** error (ENOENT/EBUSY/EPERM/ESTALE/…)
+ *    counts as `vanished` and the walk continues; anything else (e.g. ENOSPC)
+ *    still throws, because that is not a race but a broken destination.
+ */
+export async function copyBrowserProfile(
+  finalDir: string,
+  options: ProfileCopyOptions = {},
+): Promise<ProfileCopyInfo> {
+  const source = path.resolve(options.sourceDir ?? profileSourceDir());
+  const root = path.join(finalDir, PROFILE_DIR_NAME);
+  const copyOne = options.copyFile ?? ((from: string, to: string) => copyFile(from, to));
+  const readLink = options.readlink ?? ((link: string) => readlink(link));
+  const makeLink = options.symlink ?? ((target: string, link: string) => symlink(target, link));
   const skipped: string[] = [];
+  const vanishedPaths: string[] = [];
   let lockDetected = false;
+  let fileCount = 0;
   const baseNote =
     '冷备：仅在确认原实例 Chromium 已停止时可信；不热拷贝正在写入的 profile。恢复后浏览器授权可能仍需重新扫码。';
+
   let sourceExists = false;
   try {
     sourceExists = (await stat(source)).isDirectory();
@@ -317,6 +452,7 @@ async function copyBrowserProfile(finalDir: string): Promise<ProfileCopyInfo> {
       fileCount: 0,
       skipped,
       lockDetected: false,
+      vanished: 0,
       note:
         '未发现 browser-profile 目录，备份不包含浏览器授权；恢复后需要在来源页重新扫码（BROWSER_REAUTH_REQUIRED）。',
     };
@@ -327,67 +463,125 @@ async function copyBrowserProfile(finalDir: string): Promise<ProfileCopyInfo> {
       skipped.push(name);
     }
   }
-  await cp(source, path.join(finalDir, PROFILE_DIR_NAME), {
-    recursive: true,
-    force: true,
-    errorOnExist: false,
-    filter: (entry) => {
-      const name = path.basename(entry);
-      if (SKIP_PROFILE_ENTRIES.has(name)) {
+
+  const recordVanished = (relative: string, error: unknown): void => {
+    vanishedPaths.push(`${relative || '.'} (${errorCode(error)})`);
+  };
+
+  async function walk(dir: string, depth: number): Promise<void> {
+    if (depth > 12) return;
+    const relativeDir = path.relative(source, dir);
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch (error) {
+      // The directory itself moved/vanished: the same class of churn as a file.
+      if (isVanishedError(error)) recordVanished(relativeDir, error);
+      else throw error;
+      return;
+    }
+    for (const entry of entries) {
+      const name = entry.name;
+      const from = path.join(dir, name);
+      const relative = path.relative(source, from);
+      if (SKIP_PROFILE_ENTRIES.has(name) || name === '.org.chromium.Chromium') {
         if (!skipped.includes(name)) skipped.push(name);
-        return false;
+        continue;
       }
-      if (name === '.org.chromium.Chromium') {
-        if (!skipped.includes(name)) skipped.push(name);
-        return false;
+      const to = path.join(root, relative);
+      if (entry.isDirectory()) {
+        try {
+          await mkdir(to, { recursive: true });
+        } catch (error) {
+          if (isVanishedError(error)) recordVanished(relative, error);
+          else throw error;
+          continue;
+        }
+        await walk(from, depth + 1);
+        continue;
       }
-      return true;
-    },
-  });
-  const fileCount = await countFiles(path.join(finalDir, PROFILE_DIR_NAME));
-  return {
+      if (entry.isSymbolicLink()) {
+        try {
+          await mkdir(path.dirname(to), { recursive: true });
+          await makeLink(await readLink(from), to);
+          fileCount += 1;
+        } catch (error) {
+          if (isVanishedError(error)) recordVanished(relative, error);
+          else throw error;
+        }
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      try {
+        await mkdir(path.dirname(to), { recursive: true });
+        await copyOne(from, to);
+        fileCount += 1;
+      } catch (error) {
+        if (isVanishedError(error)) recordVanished(relative, error);
+        else throw error;
+      }
+    }
+  }
+
+  await mkdir(root, { recursive: true });
+  await walk(source, 0);
+
+  const parts = [baseNote];
+  if (lockDetected) {
+    parts.push(`检测到可能的浏览器运行锁文件（已跳过 ${skipped.join(', ')}），请确认备份时原实例已停止。`);
+  }
+  if (vanishedPaths.length > 0) {
+    const preview = vanishedPaths.slice(0, 5).join('、');
+    parts.push(
+      `${vanishedPaths.length} 个文件在复制期间消失（Chromium 正在写入），该 profile 可能不完整${vanishedPaths.length > 0 ? `（${preview}${vanishedPaths.length > 5 ? ' …' : ''}）` : ''}。`,
+    );
+  }
+  const info: ProfileCopyInfo = {
     included: fileCount > 0,
     fileCount,
     skipped,
     lockDetected,
-    note: lockDetected
-      ? `${baseNote} 检测到可能的浏览器运行锁文件（已跳过 ${skipped.join(', ')}），请确认备份时原实例已停止。`
-      : baseNote,
+    vanished: vanishedPaths.length,
+    note: parts.join(' '),
   };
+  recordProfileVanishedAlert(info);
+  return info;
 }
 
-async function countFiles(root: string): Promise<number> {
-  let count = 0;
-  async function walk(dir: string, depth: number): Promise<void> {
-    if (depth > 12) return;
-    let entries;
-    try {
-      entries = await readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const absolute = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        await walk(absolute, depth + 1);
-      } else if (entry.isFile()) {
-        count += 1;
-      }
-    }
-  }
-  await walk(root, 0);
-  return count;
+export interface CollectedBackupFiles {
+  files: BackupManifestFile[];
+  /** Entries that disappeared while being sized/hashed (skipped, not listed). */
+  vanished: number;
 }
 
-async function collectBackupFiles(root: string): Promise<BackupManifestFile[]> {
+/**
+ * Hash every file of the backup directory into `manifest.files`.
+ *
+ * A file that disappears between `readdir` and `stat`/hash is skipped and
+ * counted instead of aborting: a skipped file is *absent from the manifest*, so
+ * `verifyBackup` keeps checking exactly the files that really are in the
+ * backup — the list stays truthful rather than claiming a file we never hashed.
+ * Non-transient errors (ENOSPC, EIO, EACCES) still throw: those mean the backup
+ * content itself is unreadable.
+ */
+export async function collectBackupFiles(
+  root: string,
+  options: { hash?: (absolute: string) => Promise<string> } = {},
+): Promise<CollectedBackupFiles> {
   const files: BackupManifestFile[] = [];
+  const hash = options.hash ?? sha256FileOf;
+  let vanished = 0;
   async function walk(dir: string, depth: number): Promise<void> {
     if (depth > 16) return;
     let entries;
     try {
       entries = await readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
+    } catch (error) {
+      if (isVanishedError(error)) {
+        vanished += 1;
+        return;
+      }
+      throw error;
     }
     for (const entry of entries) {
       const absolute = path.join(dir, entry.name);
@@ -398,12 +592,20 @@ async function collectBackupFiles(root: string): Promise<BackupManifestFile[]> {
       if (!entry.isFile()) continue;
       const relative = path.relative(root, absolute).split(path.sep).join('/');
       if (relative === 'manifest.json') continue;
-      const info = await stat(absolute);
-      files.push({ path: relative, size: info.size, sha256: await sha256FileOf(absolute) });
+      try {
+        const info = await stat(absolute);
+        files.push({ path: relative, size: info.size, sha256: await hash(absolute) });
+      } catch (error) {
+        if (isVanishedError(error)) {
+          vanished += 1;
+          continue;
+        }
+        throw error;
+      }
     }
   }
   await walk(root, 0);
-  return files.sort((a, b) => a.path.localeCompare(b.path));
+  return { files: files.sort((a, b) => a.path.localeCompare(b.path)), vanished };
 }
 
 /**
@@ -547,6 +749,30 @@ function rowToDto(row: BackupRow): BackupDTO {
   };
 }
 
+/**
+ * Remove the directory a failed backup created, unless it is registered.
+ *
+ * The invariant slice 11 establishes: a `bk-*` directory either has a `manifest.json`
+ * **and** a `backups` row, or it does not exist. A half-written directory is
+ * invisible to retention (which walks the table) and misleading to a human reading
+ * `data/backups`, so it must never survive a failure — production left 246 MB that
+ * way. Exported so the invariant is directly testable; `createBackup` is its only
+ * production caller and passes its own bookkeeping (`registered` flips the moment
+ * the row exists: from then on the directory is a real, verifiable backup).
+ */
+export async function discardUnregisteredBackupDir(
+  dir: string | null,
+  registered: boolean,
+): Promise<boolean> {
+  if (dir === null || registered) return false;
+  try {
+    await rm(dir, { recursive: true, force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function createBackup(
   options: { notes?: string | null } = {},
 ): Promise<{ backup: BackupDTO; duplicate: boolean }> {
@@ -557,6 +783,19 @@ export async function createBackup(
   }
   const root = backupRoot();
   const tempRoot = path.join(root, `.tmp-${process.pid}-${Date.now().toString(36)}`);
+  /**
+   * The `bk-*` directory this run created (slice 11).
+   *
+   * A directory without a `manifest.json` is not a backup: retention walks the
+   * `backups` table, so an unregistered half-written directory is never
+   * collected, while `ls data/backups` and any human glance suggest a usable
+   * snapshot. Production hit exactly that (246 MB of orphan `bk-*`). Everything
+   * below therefore runs with the invariant "the directory only survives if it
+   * is registered in `backups`".
+   */
+  let createdDir: string | null = null;
+  /** Set the instant the `backups` row exists, i.e. the directory is registered. */
+  let registered = false;
   beginMaintenance('backup');
   try {
     const snapshot = await createDatabaseSnapshot(tempRoot);
@@ -576,13 +815,15 @@ export async function createBackup(
 
     await rm(snapshot.finalDir, { recursive: true, force: true });
     await mkdir(snapshot.finalDir, { recursive: true });
+    createdDir = snapshot.finalDir;
     await rename(path.join(tempRoot, 'app.db'), path.join(snapshot.finalDir, 'app.db'));
     const profile = await copyBrowserProfile(snapshot.finalDir);
     // Posters after the profile: both are plain copies, and `collectBackupFiles`
     // below must see them so they land in `manifest.files` (that is what
     // `verifyBackup` hashes and what `restore-backup.mjs` copies back).
     const posters = await copyPosters(snapshot.finalDir);
-    const files = await collectBackupFiles(snapshot.finalDir);
+    const collected = await collectBackupFiles(snapshot.finalDir);
+    const files = collected.files;
     const totalBytes = files.reduce((sum, file) => sum + file.size, 0);
 
     const manifest: BackupManifest = {
@@ -602,9 +843,11 @@ export async function createBackup(
         fileCount: profile.fileCount,
         skipped: profile.skipped,
         lockDetected: profile.lockDetected,
+        vanished: profile.vanished,
         note: profile.note,
       },
       posters,
+      ...(collected.vanished > 0 ? { vanishedFiles: collected.vanished } : {}),
       runtime: {
         node: process.version,
         platform: process.platform,
@@ -636,6 +879,9 @@ export async function createBackup(
         nowIso(),
       );
     const backupId = Number(inserted.lastInsertRowid);
+    // From here the directory is referenced by a row: it must survive a later
+    // failure (a broken final UPDATE leaves a complete, verifiable backup).
+    registered = true;
     manifest.backupId = backupId;
     manifest.restore = restoreGuidance({
       backupId,
@@ -665,6 +911,11 @@ export async function createBackup(
 
     const row = getDb().prepare('SELECT * FROM backups WHERE id = ?').get(backupId) as unknown as BackupRow;
     return { backup: { ...rowToDto(row), duplicate: false }, duplicate: false };
+  } catch (error) {
+    // Nothing half-written may survive: no `manifest.json` means "not a backup",
+    // so remove the directory we created and let the original error through.
+    await discardUnregisteredBackupDir(createdDir, registered);
+    throw error;
   } finally {
     await rm(tempRoot, { recursive: true, force: true }).catch(() => undefined);
     endMaintenance('backup');
@@ -875,6 +1126,12 @@ export interface BackupPruneResult {
   deleted: { id: number; path: string; reason: 'deleted' | 'row_only_missing_dir' }[];
   /** Rows left alone, with the reason (outside the root, unexpected target, IO error). */
   skipped: { id: number; path: string; reason: string }[];
+  /**
+   * Directories inside the backup root that no `backups` row references and that
+   * carry no `manifest.json` (crashed runs from before slice 11), removed once
+   * they are older than the retention window. Never includes a registered backup.
+   */
+  orphansRemoved: string[];
 }
 
 interface BackupPruneRow {
@@ -914,7 +1171,13 @@ export async function pruneBackups(
     .prepare('SELECT id, path, created_at FROM backups ORDER BY created_at DESC, id DESC')
     .all() as unknown as BackupPruneRow[];
 
-  const result: BackupPruneResult = { retention, kept: [], deleted: [], skipped: [] };
+  const result: BackupPruneResult = {
+    retention,
+    kept: [],
+    deleted: [],
+    skipped: [],
+    orphansRemoved: [],
+  };
   // `Math.max(1, …)` twice: the newest row is kept even for retention <= 0.
   const keepCount = Math.min(rows.length, Math.max(1, retention));
   for (const row of rows.slice(0, keepCount)) result.kept.push(row.id);
@@ -942,5 +1205,60 @@ export async function pruneBackups(
       });
     }
   }
+
+  result.orphansRemoved = await removeOrphanBackupDirs({
+    root,
+    registered: new Set(rows.map((row) => path.resolve(row.path))),
+    olderThanMs: Math.max(1, retention) * 24 * 60 * 60 * 1000,
+  });
   return result;
+}
+
+/**
+ * Collect directories the table does not know about ("orphans").
+ *
+ * Before slice 11 a failed backup could leave `bk-*` behind (production: 246 MB
+ * with `app.db` + `browser-profile/` but no `manifest.json` and no row). Retention
+ * only walks `backups`, so such a directory was immortal **and** looked like a
+ * usable snapshot. The three conditions below are the ones that make removal safe,
+ * and all three must hold:
+ *
+ *  1. no `backups` row points at it (not a registered backup, whatever its state);
+ *  2. no `manifest.json` inside it (a complete backup always has one — an
+ *     interrupted run cannot);
+ *  3. its mtime is older than the retention window (default 7 days), so a run
+ *     that is in flight right now — whose directory has no row yet — is never
+ *     touched, even if two processes race.
+ *
+ * Only directories under the managed root are considered, and the root itself and
+ * non-directories are skipped.
+ */
+async function removeOrphanBackupDirs(options: {
+  root: string;
+  registered: Set<string>;
+  olderThanMs: number;
+}): Promise<string[]> {
+  let entries;
+  try {
+    entries = await readdir(options.root, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const removed: string[] = [];
+  const cutoff = Date.now() - options.olderThanMs;
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const target = path.resolve(options.root, entry.name);
+    if (target === options.root || options.registered.has(target)) continue;
+    if (existsSync(path.join(target, 'manifest.json'))) continue;
+    try {
+      const info = await stat(target);
+      if (info.mtimeMs > cutoff) continue;
+      await rm(target, { recursive: true, force: true });
+      removed.push(target);
+    } catch {
+      /* unreadable/undeletable → leave it for the next sweep */
+    }
+  }
+  return removed;
 }

@@ -381,20 +381,29 @@ export async function runBackupTick(deps: BackupTickDeps = {}): Promise<BackupTi
           kept: [],
           deleted: [],
           skipped: [{ id: -1, path: backupDirectory(), reason: describeError(error) }],
+          orphansRemoved: [],
         };
       }
       pruned = pruneResult.deleted.map((entry) => entry.path);
-      if (pruneResult.deleted.length > 0) {
+      if (pruneResult.deleted.length > 0 || pruneResult.orphansRemoved.length > 0) {
+        // Orphans are crashed runs from before slice 11: no row, no manifest,
+        // older than the retention window. Reported on the same event so an
+        // operator can see the reclaim in one place.
+        const orphanNote =
+          pruneResult.orphansRemoved.length > 0
+            ? `，清理未登记孤儿目录 ${pruneResult.orphansRemoved.length} 个`
+            : '';
         recordEvent({
           severity: 'info',
           category: 'backup',
           refType: 'backup',
           refId: backupId,
-          message: `backup.auto.retention：保留 ${pruneResult.retention} 份，删除最旧 ${pruneResult.deleted.length} 份`,
+          message: `backup.auto.retention：保留 ${pruneResult.retention} 份，删除最旧 ${pruneResult.deleted.length} 份${orphanNote}`,
           data: {
             retention: pruneResult.retention,
             deleted: pruneResult.deleted,
             skipped: pruneResult.skipped,
+            orphansRemoved: pruneResult.orphansRemoved,
           },
         });
       }
