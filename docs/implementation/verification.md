@@ -2919,3 +2919,38 @@ Caveat：备份体积随保留份数线性增长（海报 GB 级需另定保留�
 `api.confirmCandidate` 缺 `quality`（后续小切片）。
 
 **证据**：`artifacts/lead-acceptance/{backup-auto-20261212T0850Z,candidates-ui-20261212T090115Z,settings-priority-20261212T090159Z,unattended-fixes-20261212T091737Z,quality-gates-20261212T092126Z}/`。
+
+## 2026-12-12 第二批五片并行交付（api 门面 / Webhook / 库体检 / 工具链 / 备份容错）
+
+**起因**：第一批收口后按 `gap-review-2026-12-12.md` 剩余项接着开五片；同时把第一批的能力**在生产启用**并修掉启用即暴露的故障。
+
+**提交链（main，已推送）**
+
+| SHA | 切片 | 级别 |
+| --- | --- | --- |
+| `7a64643` | fix(web)：候选确认走 api 门面并补齐 quality 类型 | S |
+| `0dd6fc2` | chore(tooling)：Prettier 与 pre-commit 门禁（仅变更集） | S |
+| `7603afb` | fix(backup)：profile 热拷逐条容错、失败不留孤儿、未登记目录回收 | M |
+| `4cda643` | feat(library)：媒体库存体检与 conflict 不可用语义 | M |
+| `7f6fb07` | feat(notify)：Webhook 告警通道（HMAC 签名、退避、密钥不回显） | M |
+| `09db986` | chore(web)：重建静态产物（候选审核、库体检、通知与优先级） | — |
+| `fc54413` | docs(contract)：Webhook 设置、库体检接口与 conflict 不可用口径 | — |
+
+**逐片要点**
+
+1. **api 门面（`7a64643`）**：根因是 `api.ts` 内联了一份 `ConfirmCandidatePayload`、`types.ts` 又一份，切片 2 只改后者 → 门面静默丢 `quality`。收成单点后 `episode` 顺带放宽为可选（日期型只发 `season`；`git grep` 确认该门面零调用点、`test/64` 已覆盖）。编译期红/绿：HEAD 探针 `TS2353` ×2 → 叠片 `exit 0`。
+2. **工具链（`0dd6fc2`）**：Prettier 3.10.2 + `core.hooksPath` 的 pre-commit（`prettier --no-install` + `timeout 60 tsc`）+ CI `format gate`。全仓 **313** 文件不合规，故门禁只认**变更集三层口径**（新增必净 / 改脏变净阻断 / 改存量脏只警告；内部错误 fail-open）。修掉一个索引级坑：仓库 `core.fileMode=false`，hook 在索引里是 `100644` → `git update-index --chmod=+x` 强制 `100755`，否则 clone 出来静默失效。**正向验证**：切片 8 的新增测试被它拦下（`HOOK_EXIT=1` → 格式化 → `HOOK_EXIT=0`）。
+3. **备份容错（`7603afb`）**：生产启用当日，进程内 worker 首次自动备份因热拷 `browser-profile/Default/SharedStorage-wal` 被 Chromium 瞬删而 `ENOENT` 整次失败，并留下无 manifest 的 246 MB 孤儿目录。修法：profile 与文件清单逐条容错（`ENOENT/EBUSY/EPERM/EACCES/ESTALE/EISDIR` → `vanished`，`ENOSPC/EIO` 仍抛）、manifest 增 `browserProfile.vanished`/`vanishedFiles`、`vanished>=50` 或占比 >10% 记 `backup.profile_vanished` warning（只有数字无路径）、写 manifest 前失败即删本次 `bk-*`、`pruneBackups` 回收「无行 + 无 manifest + 超保留窗口」的孤儿。红/绿：HEAD 同场景整次失败且残留孤儿；叠片后 `backed_up`、`vanished=124`、`verifyBackup checked:672 mismatches:0`。
+4. **库体检（`4cda643`）**：`POST /api/library/verify`（逐条 `stat`，可选哈希，按行限批）+ `GET /api/library/problems`（三类型分页）。核心是**语义扩展**：`verify_state='conflict'` 纳入不可用，`units.usableMediaSql()` 由 `<> 'missing'` 改 `NOT IN ('missing','conflict')`，并把 `drama-progress` 与 `qq/workflow` 里两份自写副本改成插值（全仓只剩 `units.ts` 一处字面量）。红/绿钉住真实危害：HEAD 上一行 `conflict` 仍被算作可用（`coverage.missingEpisodes=[]`、`alreadyHave=true`），叠片后变 `[1]`/`false`，两个端点在 HEAD 上 404、叠片 200。
+5. **Webhook（`7f6fb07`）**：4 个设置键、HMAC-SHA256 `X-Drama-Signature`、5s 超时、2 次指数退避（4xx 非 429 不重试）、失败只落一条 warning（状态码/类别，无 URL/正文/密钥）、密钥 AES-256-GCM 封装且 `publicSettings()` 剔除、`GET` 只回 `webhookSecretSet`。**独立验收抓到契约级缺陷 F1**：`PUT {webhookSecret:''}` 会清掉已存密钥（`optionalString()` 把空串归一成 `null`，路由再当"清除"），网页因前端 trim 判断侥幸避开、脚本会静默丢密钥 → 改为「缺省/null/空串/非字符串 = 保持，非空=封装写入，>256 字符 400，显式 `clearWebhookSecret` 才清除」，并补断言钉死五态。
+
+**生产启用记录（2026-12-12）**：主 unit 增 `APP_BUILD_COMMIT=072d92c`、`APP_BACKUP_ENABLED` 先 1 后按"单一 owner"改 **0**；装 `drama-backup.timer`（`OnCalendar=*-*-* 04:30:00` + **06:30 重试窗口**，`Persistent=true`），timer 侧核到 `APP_BACKUP_ENABLED=1` 并补 `APP_TIMEZONE`。首份真实备份 `backups.id=1`（253 MB：`app.db` + 4,219 profile 文件 + 15 张海报，`verifyOk:true`、`quick_check=ok`），二次运行 `already_today`；热拷失败留下的 246 MB 孤儿按「无 manifest + 表无行」双证删除（释放 249,643,525 B）。`build.commit` 从 40 位 git SHA 变为 7 位 `072d92c`，是 env 生效的证据。
+
+**终态门禁（`fc54413`，161 文件，CI 命令逐字，独立 `npm ci`）**：分片 **614 / 586 / 604 用例**，合计 **1804 / pass 1801 / fail 0 / skip 3**；`tsc --noEmit` **0**；`npm audit` 与 `--omit=dev` 均 **0**（自 `0089221` 起 lock 只多 prettier 子树）；CI 清单 161 == 树内 161，`diff` 为空；`142`/`143`/`144` 三个新测试文件均真实执行。3 条 skip 与上一轮一致（`test/10` ×2 CI 无浏览器、`test/72` ×1 隔离副本无 `artifacts/implementation/dev-agent-slice2b2`）。产物完整性：`public/` 102 文件 / 96 assets、`js|css` 与 `.br/.gz` 成对、`index.html` 五个引用全在、`workerConcurrency` 在产物里 0 命中。
+
+**本轮未覆盖（不掩盖）**：真实 GitHub CI 运行（只做 yaml 解析 + `bash -n` + 隔离树等价命令）、真实 SMB/NFS 上的 `statfs` 与端到端 `ENOSPC`、真实 Playwright 适配器上的 `disconnected` 端到端、390px 浏览器视觉验收、`e2e-controlled.mjs` 复跑、webhook 端点 SSRF 限制（按"操作者自配"不设内网黑名单）、`posters/` 下非普通文件被静默跳过、备份体积随保留份数线性增长。
+
+**已接受的已知边界**：`drama-progress` 的 `availability:'all'` 历史读数仍把 `conflict` 计入；`problems` 每次请求为全部问题行 `stat`（上千行需缓存/落表）；哈希校验按行限批（一期 UI 未暴露）；库体检只盘点不自动修复（重下仍走剧集详情）；`Inventory`/`DramaDetail` 仍有裸 `request()`（`api.ts` 门面待收口）；孤儿回收有"mtime 超保留窗口"的延迟；全仓 313 个文件未格式化（门禁只约束变更集）。
+
+**证据**：`artifacts/lead-acceptance/{confirm-quality-20261212T110202Z,lint-hooks-20261212T1050Z,backup-profile-race-20261212T1110Z,media-inventory-20261212T112914Z,webhook-notify-recheck-20261212T113631Z,final-gate2-20261212T114525Z}/`、
+`artifacts/e2e/{backup-profile-race,media-inventory,webhook-notify,lint-hooks,build-artifacts}/`。
