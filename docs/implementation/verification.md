@@ -2840,3 +2840,63 @@ HEAD / 被驳回的全局 nowrap / 最终版）。
 **提交**：`fix(telegram): 运行期会话自愈（启动恢复用尽后自动重连）`。
 
 **证据**：`artifacts/lead-acceptance/telegram-recovery-20261211/{phase1.md,phase2.md,phase2-*.log,health-before.json,health-after.json,db-before.json}`。
+
+## 2026-12-12 缺口评审后的五片并行交付（备份 / 候选 UI / 设置与优先级 / 无人值守 / 质量门禁）
+
+**起因**：`docs/implementation/gap-review-2026-12-12.md`（四路只读评审）列出 R1–R12、G1–G13、E1–E10；
+用户批准「全部开始并行做」。本轮取其中 5 片，写域互斥、实现者不提交、不跑 `build:web`，
+验收者独立重跑并提交（AGENTS §2/§3.1）。
+
+**提交链（main，已推送）**
+
+| SHA | 切片 | 级别 |
+| --- | --- | --- |
+| `159a1e1` | feat(backup)：每日自动备份、保留策略与周期校验 | M |
+| `78582f4` | feat(web)：详情页候选资源区块与候选确认/排除 | M |
+| `595679f` | feat(tasks)：任务优先级入口；设置页移除未接线的并发数（含 `public/` 重建） | M |
+| `3c2930b` | fix(ops)：Telegram 断连可见、磁盘满止血、ffmpeg 超时与优雅关闭 | L |
+| `6d1b75a` | docs(contract)：workerConcurrency 废弃、confirm 的 quality、任务优先级接口 | — |
+| `07ecd81` | chore(ci)：CI 门禁、依赖审计归零与测试基线修正 | L |
+
+**逐片要点**
+
+1. **备份（`159a1e1`）**：新增 `workers/backup.ts`（默认关闭、`APP_BACKUP_ENABLED`；每天一份、`backups` 当日行去重；
+   `APP_BACKUP_RETENTION` 默认 7 且永不删最近一份；每次跑 `verifyBackup`，失败记 `degraded` 且**跳过 prune**；
+   `st_dev` 同盘只 warn）。生产 owner = `drama-backup.timer`（`*-*-* 04:30:00`），主 unit 样例 `APP_BACKUP_ENABLED=0`。
+   红/绿：纯净 HEAD 只有 `136` → `ERR_MODULE_NOT_FOUND`；叠片后 9/9。回归 `09+06` 17/17、`70` 18/18、`104` 8/8。
+   Caveat：unit 里 `APP_BUILD_COMMIT=<commit>` 是占位符需安装时替换；真实 `systemctl` 安装未验证。
+2. **候选 UI（`78582f4`）**：详情页三态分段（匹配/待审/被拦，被拦只读显示 reason）、确认弹层可改季集与画质、排除、分页
+   越 `CANDIDATE_OFFSET_MAX=5000` 自动切 `afterId`；服务端 `confirm` 新增 `quality` 三态（absent 保留 / null 清空 /
+   规范值覆盖 / 非法 400 零写入）。红：纯净 HEAD 上 `03` 22/23（quality 未生效）、`57` 整文件缺 `candidate-paging.ts`；
+   绿 `57+03+92` 48/48（新基线 50/50）。Caveat：`api.confirmCandidate` 仍会丢 `quality`（页面走 `request()`，
+   后续小切片收口）；末页确认后的空态/keyset 文案退化；无浏览器级 390px 验收。
+3. **设置诚实化 + 优先级（`595679f`）**：`workerConcurrency` 选方案 B —— 从 `GET/PUT /api/settings`、`/api/setup`
+   响应、设置页与写入校验移除（携带即 400），字段与库行保留并标 deprecated；理由是 `media-lane` 单 owner 下
+   接线只会「有消费方但假装工作」。新增 `PATCH /api/tasks/:id {priority}`（-10..10、终态 409、越界 400、同值幂等、
+   不动 `generation`/`updated_at`），任务页置顶/降级/复位。红/绿：`PATCH` 404→200、`GET` 含该键→不含、`PUT` 200→400；
+   10 文件 87/87。**发布阻断已闭合**：`public/` 同批重建（旧 `Settings-*.js` 仍带 `workerConcurrency`，否则保存整单 400）。
+4. **无人值守（`3c2930b`）**：`disconnected` 镜像即时刷新 + 新规则 `network.telegram_disconnected`（P1/5min/独立
+   fingerprint，`telegramPaused` 不建单）；认领前 `statfs` 预检 + `ENOSPC/EDQUOT` 归类到 `waiting_storage`；
+   `reconcile.promoteWaitingTasks` 对 `storage_full` 分源判卷后才拉回（其它 `waiting_storage` 语义不变）；
+   `runProcess` 硬超时 + SIGTERM→SIGKILL + 车道释放；`gracefulShutdown()` 等 download/watchdog idle 后 `app.close()`。
+   验收者自造黑证据：HEAD 上盘满任务被拉回并覆盖 `error_code`、`disconnected` 30 分钟 0 条 finding、
+   `index.ts` 无任何 await in-flight；叠片后对称翻转。ffmpeg 挂死 400ms 注入 → 464ms 收掉、车道可再取。
+   合并态复验（`git archive 3c2930b`）13 文件 165/165。Caveat：队头阻塞（`LIMIT 1` 取到被留住的 head，盘空即解）、
+   管理员注销暂停态只在内存、真实 Playwright `disconnected` 与 SMB/NFS `statfs` 未端到端验证。
+5. **质量门禁（`07ecd81`）**：`test/69` 陈旧断言改 `message_not_loaded`（红 7/1 → 8/8）；`test/10` 的 skip 改为
+   模块加载期真实 launch 预检（13 pass/2 skip/0 fail）；`dev/sandbox.ts` 修 `log.end()` 后立刻 resolve 的竞态
+   （HEAD 反证：真实 bwrap 串行 2/60、并发 3/40 缺 `# exit=`，修复后 140 次 0 异常）；`@fastify/static` 8.3.0→11
+   （`setHeaders` → `reply.header`，`test/31` 4/10 fail → 14/14），`npm audit` 4→0（含 1 high/1 critical）；
+   `.nvmrc=24`、`engines >=24 <25`、非 24 只 warn；`.github/workflows/ci.yml` 分片 53/52/52 = 157（与磁盘逐行一致）。
+
+**合并后门禁（`07ecd81` 终态，CI 命令逐字，`CHROMIUM_EXECUTABLE=/nonexistent`）**：三分片
+**1776 用例 / 0 fail / 3 skip**（`test/10` ×2 真实浏览器用例按设计 skip、`test/72` 缺 `artifacts/implementation/dev-agent-slice2b2`
+既存条件 skip）；`tsc --noEmit` **0 error**；`npm audit` 与 `--omit=dev` 均 **0**；`npm ci` 142 包成功。
+
+**本轮未覆盖（不掩盖）**：真实 `systemctl` 安装与 timer 触发、真实写满卷的端到端 `ENOSPC`、真实 SMB/NFS 的 `statfs`、
+真实 Playwright 适配器上的 `disconnected` 端到端、`scripts/e2e-controlled.mjs` 复跑、390px 视觉验收、CI 未在 GitHub 真跑。
+**已接受的已知边界**：`promoteWaitingTasks` 队头阻塞；管理员注销暂停态重启即清；`workerConcurrency` 恢复的前置契约
+（`media-lane` 需支持 download 多占位 + merge 排他 + merge 待进场阻断）；日志文案「超过 0s 未结束」；
+`api.confirmCandidate` 缺 `quality`（后续小切片）。
+
+**证据**：`artifacts/lead-acceptance/{backup-auto-20261212T0850Z,candidates-ui-20261212T090115Z,settings-priority-20261212T090159Z,unattended-fixes-20261212T091737Z,quality-gates-20261212T092126Z}/`。
