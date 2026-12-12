@@ -2857,6 +2857,8 @@ HEAD / 被驳回的全局 nowrap / 最终版）。
 | `3c2930b` | fix(ops)：Telegram 断连可见、磁盘满止血、ffmpeg 超时与优雅关闭 | L |
 | `6d1b75a` | docs(contract)：workerConcurrency 废弃、confirm 的 quality、任务优先级接口 | — |
 | `07ecd81` | chore(ci)：CI 门禁、依赖审计归零与测试基线修正 | L |
+| `ed11e97` | docs(verify)：五片并行交付验收记录与 2026-12 缺口评审报告 | — |
+| `0089221` | feat(backup)：海报纳入备份快照并补齐恢复后行为文档 | S/M |
 
 **逐片要点**
 
@@ -2892,6 +2894,23 @@ HEAD / 被驳回的全局 nowrap / 最终版）。
 **合并后门禁（`07ecd81` 终态，CI 命令逐字，`CHROMIUM_EXECUTABLE=/nonexistent`）**：三分片
 **1776 用例 / 0 fail / 3 skip**（`test/10` ×2 真实浏览器用例按设计 skip、`test/72` 缺 `artifacts/implementation/dev-agent-slice2b2`
 既存条件 skip）；`tsc --noEmit` **0 error**；`npm audit` 与 `--omit=dev` 均 **0**；`npm ci` 142 包成功。
+
+**终态门禁（`0089221`，新增切片 6 后复跑，158 文件）**：分片 **53 / 53 / 52**，用例
+**1783 / pass 1780 / fail 0 / skip 3**（1776 + 141 的 7 条，增量与计数自洽；`141` 七条全部执行）；
+`tsc --noEmit` **0 error**；`npm audit` 与 `--omit=dev` 均 **0**（依赖 192 个，`07ecd81..0089221` 不含
+`package.json`/lock 改动）；CI 清单 158 == `git ls-tree 0089221 -- server/test` 158，`diff` 为空。
+3 条 skip 与上一轮一致：`test/10` ×2（CI 无浏览器，按设计 skip）、`test/72` ×1（`git archive` 不导出被忽略的
+`artifacts/`，CI fresh checkout 同样没有，属确定性 skip）。隔离副本 `/tmp/final-gate-20261212T095352Z` 独立
+`npm ci`（142 包），`package.json`/lock 的 md5 与上一轮副本逐字节相同。
+
+**切片 6 补充（`0089221`，海报纳入备份）**：`copyPosters()` 把 `<dataDir>/posters/**` 冷拷进备份目录；manifest 增
+可选 `posters?:{included,fileCount,bytes,note}`；单文件复制失败只记 note 且**不登记** `manifest.files`（因此校验
+不会假红）；`verifyBackup`/恢复脚本未改即自动覆盖。红侧实证：纯净 HEAD 造两张海报跑真实 CLI → 备份只有
+`app.db + manifest.json`、`manifest.posters=undefined`；叠片后 `{app.db, posters/a.jpg, posters/nested/b.png}`、
+`bytes 39` 与源 `stat` 求和一致。篡改海报（保持字节数）→ `verifyBackup ok:false` 且 `mismatches[].path` 精确指向该
+海报，恢复脚本 `RESTORE_VERIFY_FAILED` + exit 1。旧 manifest 无 `posters` 字段仍可解析、恢复摘要按前缀回退统计。
+Caveat：备份体积随保留份数线性增长（海报 GB 级需另定保留策略）；`posters/` 下非普通文件被静默跳过；
+`/tmp` 不执行 mode 位，软降级证据取自 `/dev/shm`。
 
 **本轮未覆盖（不掩盖）**：真实 `systemctl` 安装与 timer 触发、真实写满卷的端到端 `ENOSPC`、真实 SMB/NFS 的 `statfs`、
 真实 Playwright 适配器上的 `disconnected` 端到端、`scripts/e2e-controlled.mjs` 复跑、390px 视觉验收、CI 未在 GitHub 真跑。
