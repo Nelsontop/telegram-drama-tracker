@@ -256,3 +256,85 @@
     display: inline-flex;
   }
 }
+/* ------------------------------------------------------------------ */
+/* 库体检（media inventory）                                           */
+/* ------------------------------------------------------------------ */
+
+/* 问题列表：一行一个文件，主信息可换行，操作右对齐后在窄屏落到下一行。 */
+.inventory-problem-list {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--sep);
+  min-width: 0;
+}
+
+.inventory-problem {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 10px 0;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.inventory-problem + .inventory-problem {
+  border-top: 1px solid var(--sep);
+}
+
+.inventory-problem-main {
+  flex: 1 1 220px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.inventory-problem-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 14px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.inventory-problem-meta {
+  font-size: 13px;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.inventory-problem-path {
+  font-size: 12px;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.inventory-problem-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
+.inventory-problem-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding-top: 8px;
+  font-size: 12px;
+  color: var(--text-3);
+  min-width: 0;
+}
+
+.inventory-problem-pager-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}

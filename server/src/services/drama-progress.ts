@@ -22,7 +22,9 @@
  *  - `'all'`      — every `media_files` row of the drama counts (the library grid's
  *                   current reading; a row reconciliation flagged `missing` is
  *                   still counted). Product decision, not a default to copy;
- *  - `'usable'`   — only rows that pass ADR-0007 (`verify_state <> 'missing'`).
+ *  - `'usable'`   — only rows that pass ADR-0007 (`units.usableMediaSql`:
+ *                   `verify_state NOT IN ('missing', 'conflict')`). The conjunct is
+ *                   interpolated from that owner below, never restated here.
  *
  * `progressOf()` defaults to `'usable'`, so a new caller gets the ADR-correct
  * answer without choosing anything. Only one of today's two call sites names a
@@ -38,6 +40,7 @@
  */
 
 import { all, get, run, transaction, getDb } from '../db/index.ts';
+import { usableMediaSql } from './units.ts';
 import { coverageFor } from './coverage.ts';
 import type { SubscriptionRow } from './subscriptions.ts';
 import { unitKey } from './units.ts';
@@ -101,7 +104,7 @@ export function progressOf(
       ? `SELECT m.drama_id AS drama_id, COUNT(DISTINCT m.episode_id) AS have,
                 MAX(m.archived_at) AS latest
            FROM media_files m
-          WHERE m.drama_id IN (${marks}) AND m.verify_state <> 'missing'
+          WHERE m.drama_id IN (${marks}) AND ${usableMediaSql('m')}
           GROUP BY m.drama_id`
       : `SELECT drama_id, COUNT(DISTINCT episode_id) AS have, MAX(archived_at) AS latest
            FROM media_files

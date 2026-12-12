@@ -21,10 +21,13 @@ import type {
   WireDrama,
   WireDramaProgress,
   WireHomeSummary,
+  WireInventoryScanResult,
   WireLibraryEpisode,
   WireLibraryGroup,
   WireLibrarySeason,
   WireMediaFile,
+  WireMediaProblem,
+  WireMediaProblemType,
   WireQqCommand,
   WireQqConfig,
   WireQqDelivery,
@@ -159,6 +162,13 @@ export interface AppSettings {
   opsWatchdogDailyJobLimit?: number;
   /** Empty = egress probe off; only http/https, no credentials. */
   opsWatchdogProbeUrl?: string;
+  /** 切片 8：webhook 通知。`webhookSecret` 是机密封装字段，只回 `webhookSecretSet`。 */
+  webhookEnabled?: boolean;
+  webhookUrl?: string | null;
+  /** 逗号分隔的事件类别串（`alert,incident`），由 `webhookEventsFrom()` 解析。 */
+  webhookEvents?: string | null;
+  /** 是否已设置签名密钥（明文永不回读）。 */
+  webhookSecretSet?: boolean;
   storage?: {
     downloads?: StorageDiagnosis;
     media?: StorageDiagnosis;
@@ -196,6 +206,14 @@ export interface SettingsPatch {
   opsWatchdogSettleMinutes?: number;
   opsWatchdogDailyJobLimit?: number;
   opsWatchdogProbeUrl?: string;
+  /** 切片 8：webhook 通知。 */
+  webhookEnabled?: boolean;
+  webhookUrl?: string;
+  webhookEvents?: WebhookEventCategory[];
+  /** 只写：明文密钥，服务端加密封存后不再回读。 */
+  webhookSecret?: string;
+  /** 只写：清除已封存的密钥。 */
+  clearWebhookSecret?: boolean;
 }
 
 export interface SystemAlertDTO {
@@ -657,6 +675,40 @@ export type LibraryGroupDTO = Omit<WireLibraryGroup, 'seasons'> & {
 
 export interface LibraryResponse {
   groups: LibraryGroupDTO[];
+}
+
+/**
+ * One webhook notification category（切片 8：webhook 通知设置）。
+ *
+ * 词表的 owner 是 `server/src/services/settings.ts` 的 `WEBHOOK_EVENT_CATEGORIES`；
+ * 浏览器端不能 import 服务端模块，所以这里镜像同一组三个值 —— 改词表时两边要一起改。
+ */
+export type WebhookEventCategory = 'alert' | 'incident' | 'daily';
+
+/* ------------------------------------------------------------------ */
+/* §5b media inventory（媒体库体检）                                   */
+/* ------------------------------------------------------------------ */
+
+export type MediaProblemType = WireMediaProblemType;
+
+/** One problem row — one declaration in `shared/wire.ts`. */
+export type MediaProblemDTO = WireMediaProblem;
+
+/** `POST /api/library/verify` — one bounded pass; `samples` holds its first problems. */
+export type InventoryScanResultDTO = WireInventoryScanResult;
+
+/**
+ * `GET /api/library/problems` envelope. The three per-kind counts ride along
+ * with every page (classification already walked the problem rows), so the tab
+ * labels never cost an extra request.
+ */
+export interface MediaProblemPageDTO {
+  problems: MediaProblemDTO[];
+  total: number;
+  limit: number;
+  offset: number;
+  truncated: boolean;
+  counts: Record<MediaProblemType, number>;
 }
 
 /** `GET /api/home/summary` — one declaration in `shared/wire.ts`. */

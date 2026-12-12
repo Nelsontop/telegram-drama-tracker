@@ -40,9 +40,14 @@
  *    products, reconciliation's audit): they interpolate it instead of
  *    restating the column.
  *
- * Rules (unchanged from the code this replaced):
- *  - archived means `media_files.verify_state <> 'missing'`; a row flagged
- *    `missing` does not count (ADR 0006);
+ * Rules (the first one was widened by the media-inventory slice: `conflict` now
+ * joins `missing` on the "not availability" side):
+ *  - archived means `media_files.verify_state NOT IN ('missing', 'conflict')`:
+ *    a row flagged `missing` (file gone, ADR 0006) and a row flagged `conflict`
+ *    (media inventory found the file truncated or its content changed — see
+ *    `services/inventory.ts`) are both audit evidence, never availability. A
+ *    `conflict` file is present but wrong, so counting it would let a broken
+ *    library read as "已收齐/已完结";
  *  - a merge product (`merged_at IS NOT NULL`) is not a segment row: it covers
  *    `1..merged_segment_count` (variety-multiseg plan §11.3), so it is folded
  *    into the archived set instead of being read as segment 1;
@@ -178,8 +183,16 @@ export function identify(
 
 /**
  * SQL conjunct of the one availability rule (ADR 0007): a media row counts only
- * while reconciliation has not flagged it `missing`. A `missing` row is audit
- * evidence, never availability.
+ * while it is not flagged `missing` **or** `conflict`.
+ *
+ *  - `missing` — reconciliation (or the media inventory) saw no file at the
+ *    recorded path;
+ *  - `conflict` — the media inventory saw a file that is *not the recorded one*
+ *    (size differs, or a hash pass proved the content differs). The bytes exist
+ *    but are not this episode, so availability must not count them either:
+ *    otherwise a truncated/replaced file still reads as "已入库/已收齐".
+ *
+ * Both are audit evidence, never availability.
  *
  * `alreadyHave()` / `archivedSnapshot()` answer for units; this form exists for
  * the few modules that need the rows themselves (which segments can be merged,
@@ -188,7 +201,7 @@ export function identify(
  * column/value pair stays here instead of being restated in six modules.
  */
 export function usableMediaSql(alias: string): string {
-  return `${alias}.verify_state <> 'missing'`;
+  return `${alias}.verify_state NOT IN ('missing', 'conflict')`;
 }
 
 /** Which units a projection read covers. */
@@ -772,8 +785,9 @@ export interface AlreadyHaveInput {
  *    segments are. That negative short-circuit used to be each caller's own
  *    `archivedByUnit.get(...).size === 0` pre-check; it lives here now.
  *
- * `verify_state = 'missing'` rows are audit evidence only: a unit whose media
- * is all `missing` is *not* had, so scan/manual/forced may download it again.
+ * `verify_state IN ('missing', 'conflict')` rows are audit evidence only: a unit
+ * whose media is all `missing`/`conflict` is *not* had, so scan/manual/forced may
+ * download it again (a truncated or replaced file is a gap, not coverage).
  *
  * Deliberately no `mode` parameter: this answers a fact. "May it become a task
  * anyway (and why not)" is queueing policy and stays in `./queueing.ts`.

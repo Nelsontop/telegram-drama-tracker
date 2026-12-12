@@ -429,6 +429,75 @@ export interface WireLibraryResponse {
   groups: WireLibraryGroup[];
 }
 
+/* ------------------------------------------------------------------ */
+/* media inventory (媒体库盘点)                                        */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The three ways a `media_files` row can disagree with the bytes on disk.
+ *
+ * `missing` is what the scan writes into `verify_state`; the two mismatch kinds
+ * are stored as `conflict` (the archive vocabulary already means "record and
+ * file disagree") and are told apart when read back, because a size difference
+ * is visible from `stat` while a hash difference is not.
+ */
+export const WIRE_MEDIA_PROBLEM_TYPES = ['missing', 'size_mismatch', 'hash_mismatch'] as const;
+
+/** Union derived from {@link WIRE_MEDIA_PROBLEM_TYPES}. */
+export type WireMediaProblemType = (typeof WIRE_MEDIA_PROBLEM_TYPES)[number];
+
+/**
+ * One problem row: a media file whose bytes no longer match its record.
+ *
+ * Served by `GET /api/library/problems` and as a scan's `samples`; never
+ * carries an absolute path (the relative one is the only path the API publishes,
+ * same rule as {@link WireMediaFile}).
+ */
+export interface WireMediaProblem {
+  mediaFileId: number;
+  dramaId: number;
+  dramaTitle: string;
+  season: number;
+  episode: number;
+  /** `YYYY-MM-DD` for date-named variety units; null for numbered episodes. */
+  airDate: string | null;
+  /** 1=上 / 2=下 / null=整期（或非日期型） */
+  part: number | null;
+  quality: string | null;
+  /** What the record claims the file weighs. */
+  sizeBytes: number;
+  /** Media-root-relative path. */
+  relativePath: string;
+  /** The `verify_state` the DB holds right now (`missing` / `conflict`). */
+  verifyState: string;
+  /** Why this row is a problem; `ok` never appears here. */
+  outcome: WireMediaProblemType;
+  archivedAt: string;
+}
+
+/**
+ * `POST /api/library/verify` — one bounded pass over a window of
+ * `media_files`, with the first problem rows of that window.
+ */
+export interface WireInventoryScanResult {
+  /** Rows inspected in this pass (a page of the table). */
+  checked: number;
+  ok: number;
+  missing: number;
+  sizeMismatch: number;
+  hashMismatch: number;
+  /** Rows that stopped being a problem in this pass (`missing`/`conflict` → `verified`). */
+  restored: number;
+  scannedAt: string;
+  /** The window actually read: `hash` passes are clamped much lower than `limit`. */
+  limit: number;
+  offset: number;
+  /** Whether file contents were hashed in this pass. */
+  hash: boolean;
+  /** Problem rows of this window, capped (healthy files are never listed). */
+  samples: WireMediaProblem[];
+}
+
 /**
  * One configured source as `sources.ts` `toDto` exposes it.
  *
@@ -1074,6 +1143,38 @@ export const WIRE_LIBRARY_GROUP_KEYS = [
   'seasons',
 ] as const satisfies readonly (keyof WireLibraryGroup)[];
 
+/** JSON keys of `GET /api/library/problems` rows, in declaration order. */
+export const WIRE_MEDIA_PROBLEM_KEYS = [
+  'mediaFileId',
+  'dramaId',
+  'dramaTitle',
+  'season',
+  'episode',
+  'airDate',
+  'part',
+  'quality',
+  'sizeBytes',
+  'relativePath',
+  'verifyState',
+  'outcome',
+  'archivedAt',
+] as const satisfies readonly (keyof WireMediaProblem)[];
+
+/** JSON keys of `POST /api/library/verify`. */
+export const WIRE_INVENTORY_SCAN_RESULT_KEYS = [
+  'checked',
+  'ok',
+  'missing',
+  'sizeMismatch',
+  'hashMismatch',
+  'restored',
+  'scannedAt',
+  'limit',
+  'offset',
+  'hash',
+  'samples',
+] as const satisfies readonly (keyof WireInventoryScanResult)[];
+
 /** JSON keys of `sources.ts` `toDto`. */
 export const WIRE_SOURCE_KEYS = [
   'id',
@@ -1200,6 +1301,11 @@ type LibraryEpisodeKeyGaps = Exclude<
   (typeof WIRE_LIBRARY_EPISODE_KEYS)[number]
 >;
 type LibraryGroupKeyGaps = Exclude<keyof WireLibraryGroup, (typeof WIRE_LIBRARY_GROUP_KEYS)[number]>;
+type MediaProblemKeyGaps = Exclude<keyof WireMediaProblem, (typeof WIRE_MEDIA_PROBLEM_KEYS)[number]>;
+type InventoryScanResultKeyGaps = Exclude<
+  keyof WireInventoryScanResult,
+  (typeof WIRE_INVENTORY_SCAN_RESULT_KEYS)[number]
+>;
 type SourceKeyGaps = Exclude<keyof WireSource, (typeof WIRE_SOURCE_KEYS)[number]>;
 type TaskItemKeyGaps = Exclude<keyof WireTaskListItem, (typeof WIRE_TASK_ITEM_KEYS)[number]>;
 type TaskPageKeyGaps = Exclude<keyof WireTaskPage, (typeof WIRE_TASK_PAGE_KEYS)[number]>;
@@ -1230,6 +1336,8 @@ void (0 as unknown as AssertNoGaps<SubscriptionKeyGaps>);
 void (0 as unknown as AssertNoGaps<MediaFileKeyGaps>);
 void (0 as unknown as AssertNoGaps<LibraryEpisodeKeyGaps>);
 void (0 as unknown as AssertNoGaps<LibraryGroupKeyGaps>);
+void (0 as unknown as AssertNoGaps<MediaProblemKeyGaps>);
+void (0 as unknown as AssertNoGaps<InventoryScanResultKeyGaps>);
 void (0 as unknown as AssertNoGaps<SourceKeyGaps>);
 void (0 as unknown as AssertNoGaps<TaskItemKeyGaps>);
 void (0 as unknown as AssertNoGaps<TaskPageKeyGaps>);

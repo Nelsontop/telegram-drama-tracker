@@ -17,6 +17,7 @@ import type { QqIncomingMessage, QqSendResult } from './transport.ts';
 import { getQqTransport } from './transport.ts';
 import { getSettings } from '../settings.ts';
 import { IN_FLIGHT_TASK_STATES } from '../task-queue.ts';
+import { usableMediaSql } from '../units.ts';
 import { computeDramaCoverage, getSubscriptionForDrama } from '../catalog.ts';
 import { getDramaById, resolveDramaTitle } from './resolve.ts';
 import type { ChoiceArgs, ChoiceCandidate, SizeAcceptArgs } from './pending.ts';
@@ -1003,7 +1004,7 @@ async function handleStatus(ctx: CommandContext, parsed: ParsedQqCommand): Promi
   }>(
     `SELECT e.season_number, e.episode_number, e.air_date, e.part, m.archived_at
      FROM media_files m JOIN episodes e ON e.id = m.episode_id
-     WHERE m.drama_id = ? AND m.verify_state != 'missing'
+     WHERE m.drama_id = ? AND ${usableMediaSql('m')}
      ORDER BY m.archived_at DESC LIMIT 1`,
     dramaId,
   );
