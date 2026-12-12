@@ -37,6 +37,9 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with:
+          # 格式门禁按 `git diff <base>...HEAD` 取变更集，浅克隆没有 merge-base。
+          fetch-depth: 0
 
       - name: 分片清单覆盖全部用例文件
         run: |
@@ -60,6 +63,15 @@ jobs:
 
       - name: typecheck (tsc --noEmit)
         run: npx tsc -p tsconfig.json --noEmit
+
+      - name: format gate (prettier --check，仅变更集)
+        run: |
+          # 全仓 prettier --check 必红（410 个可格式化文件里 319 个不符合当前配置），
+          # 所以只检查相对 base 的变更集，规则与本地 pre-commit hook 完全一致：
+          #   新增文件必须干净；原本干净的文件不许改脏；存量脏文件只告警。
+          base="origin/${{ github.base_ref }}"
+          if [ -z "${{ github.base_ref }}" ]; then base="HEAD~1"; fi
+          bash scripts/hooks/pre-commit --base "$base" --no-tsc
 
       - name: tests shard 1/3
         run: |

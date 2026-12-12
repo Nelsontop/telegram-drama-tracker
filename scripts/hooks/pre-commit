@@ -1,0 +1,172 @@
+#!/bin/sh
+# Pre-commit 门禁：格式（prettier）+ 类型（tsc）。
+#
+# 用法：
+#   bash scripts/hooks/pre-commit                                  # 检查 staged 的 .ts/.tsx（git commit 时自动跑）
+#   bash scripts/hooks/pre-commit --base origin/main --no-tsc      # CI：检查相对 base 的变更集
+#   SKIP_HOOKS=1 git commit -m "..."                               # 逃生（只跳过本 hook，不影响任何仓库状态）
+#
+# 格式策略（存量格式债的处理口径，见 .prettierrc.json / 证据 lint-hooks）：
+#   - 新增文件（A）必须符合 prettier；
+#   - 修改文件若在 base（默认 HEAD）里是**干净的**，这次也必须保持干净（不引入新漂移）；
+#   - 修改文件若在 base 里**本来就不干净**，只警告不拦——全仓 410 个可格式化文件里有 319 个
+#     不符合当前配置，如果一律拦，等于逼每个语义提交夹带一次格式重排。
+#   检查在内部错误（git 失败、找不到 base、prettier 不可用）时 fail-open：只对确认的违规拦。
+set -u
+
+ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || {
+  echo "pre-commit: 不在 git 仓库内，跳过"
+  exit 0
+}
+cd "$ROOT" || exit 0
+
+if [ "${SKIP_HOOKS:-}" = "1" ]; then
+  echo "pre-commit: SKIP_HOOKS=1，跳过格式与类型检查"
+  exit 0
+fi
+
+BASE=""
+RUN_TSC=1
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --base)
+      BASE=${2:-}
+      shift 2
+      ;;
+    --base=*)
+      BASE=${1#--base=}
+      shift
+      ;;
+    --no-tsc)
+      RUN_TSC=0
+      shift
+      ;;
+    *) shift ;;
+  esac
+done
+
+RANGE=""
+if [ -n "$BASE" ]; then
+  if git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null 2>&1; then
+    RANGE="$BASE...HEAD"
+  elif git rev-parse --verify --quiet "HEAD~1^{commit}" >/dev/null 2>&1; then
+    echo "pre-commit: 找不到 base 「$BASE」，回退到 HEAD~1" >&2
+    RANGE="HEAD~1...HEAD"
+  else
+    echo "pre-commit: 找不到 base 「$BASE」且没有 HEAD~1（浅克隆？），跳过格式检查" >&2
+    exit 0
+  fi
+  echo "pre-commit: 格式检查范围 $RANGE"
+else
+  echo "pre-commit: 格式检查范围 staged .ts/.tsx"
+fi
+
+list_changed() {
+  if [ -n "$RANGE" ]; then
+    git diff --name-only --diff-filter=ACMR "$RANGE" -- '*.ts' '*.tsx'
+  else
+    git diff --cached --name-only --diff-filter=ACMR -- '*.ts' '*.tsx'
+  fi
+}
+
+is_added() {
+  if [ -n "$RANGE" ]; then
+    [ -n "$(git diff --name-only --diff-filter=A "$RANGE" -- "$1")" ]
+  else
+    [ -n "$(git diff --cached --name-only --diff-filter=A -- "$1")" ]
+  fi
+}
+
+BASE_REF=${BASE:-HEAD}
+
+# base 里这个文件是否已符合 prettier（用于区分「新漂移」与「存量格式债」）。
+base_was_clean() {
+  file=$1
+  git cat-file -e "$BASE_REF:$file" >/dev/null 2>&1 || return 1
+  tmpdir=$(mktemp -d 2>/dev/null) || return 1
+  tmp="$tmpdir/$(basename "$file")"
+  if git show "$BASE_REF:$file" >"$tmp" 2>/dev/null; then :; else
+    rm -rf "$tmpdir"
+    return 1
+  fi
+  if NO_COLOR=1 npx --no-install prettier --config "$ROOT/.prettierrc.json" --check "$tmp" \
+    >/dev/null 2>&1; then
+    rm -rf "$tmpdir"
+    return 0
+  fi
+  rm -rf "$tmpdir"
+  return 1
+}
+
+CHANGED=$(list_changed)
+FORMAT_FAILED=0
+
+if [ -z "$CHANGED" ]; then
+  echo "pre-commit: 没有 .ts/.tsx 变更，跳过格式与类型检查"
+else
+  # shellcheck disable=SC2086
+  DIRTY=$(NO_COLOR=1 npx --no-install prettier --check $CHANGED 2>&1 |
+    sed -n 's/^\[warn\] //p' |
+    grep -v '^Code style issues' || true)
+
+  BLOCKING=""
+  LEGACY=""
+  for file in $DIRTY; do
+    [ -f "$file" ] || continue
+    if is_added "$file"; then
+      BLOCKING="$BLOCKING $file"
+    elif base_was_clean "$file"; then
+      BLOCKING="$BLOCKING $file"
+    else
+      LEGACY="$LEGACY $file"
+    fi
+  done
+
+  if [ -n "$BLOCKING" ]; then
+    FORMAT_FAILED=1
+    echo "✖ 格式门禁未通过（新增文件，或原本干净的文件被改脏）：" >&2
+    for file in $BLOCKING; do echo "    $file" >&2; done
+    echo "  修复：npx prettier --write$BLOCKING" >&2
+  fi
+  if [ -n "$LEGACY" ]; then
+    echo "… 以下文件在 ${BASE_REF} 里本来就不符合 prettier，本次只警告（存量格式债，不阻断）："
+    for file in $LEGACY; do echo "    $file"; done
+    echo "  想顺手清掉：npx prettier --write$LEGACY"
+  fi
+
+  if [ "$FORMAT_FAILED" != "0" ]; then
+    echo "" >&2
+    echo "确实要跳过这次检查：SKIP_HOOKS=1 git commit -m \"...\"" >&2
+    exit 1
+  fi
+
+  if [ "$RUN_TSC" = "1" ]; then
+    echo "pre-commit: npx tsc -p tsconfig.json --noEmit（上限 60s）"
+    START=$(date +%s)
+    if command -v timeout >/dev/null 2>&1; then
+      timeout 60 npx --no-install tsc -p tsconfig.json --noEmit
+      TSC_RC=$?
+      ELAPSED=$(( $(date +%s) - START ))
+      if [ "$TSC_RC" = "124" ]; then
+        echo "✖ 类型检查超过 60s 上限：先用 npx tsc -p tsconfig.json --noEmit 定位慢点，或 SKIP_HOOKS=1 应急" >&2
+        exit 1
+      fi
+    else
+      npx --no-install tsc -p tsconfig.json --noEmit
+      TSC_RC=$?
+      ELAPSED=$(( $(date +%s) - START ))
+      if [ "$ELAPSED" -gt 60 ]; then
+        echo "✖ 类型检查用了 ${ELAPSED}s，超过 60s 上限：先定位慢点，或 SKIP_HOOKS=1 应急" >&2
+        exit 1
+      fi
+    fi
+    if [ "$TSC_RC" != "0" ]; then
+      echo "✖ 类型检查失败（tsc 退出码 $TSC_RC）：修掉上面列出的错误再提交；应急可 SKIP_HOOKS=1 git commit -m \"...\"" >&2
+      exit 1
+    fi
+    echo "pre-commit: tsc 通过（${ELAPSED}s）"
+  fi
+fi
+
+echo "pre-commit: 通过"
+exit 0

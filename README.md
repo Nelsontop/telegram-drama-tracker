@@ -25,6 +25,7 @@
 
 ```bash
 npm ci
+npm run hooks:install    # 一次性：挂上 pre-commit 格式/类型门禁（只写本仓库 .git/config）
 npm run build:web        # 生成 public/，生产模式由后端同源提供
 npm run dev              # http://127.0.0.1:8787 ，首次打开进入初始化
 ```
@@ -123,6 +124,12 @@ loginctl enable-linger "$USER"     # 未登录也常驻
 - **备份内容** = 业务库 `app.db` + 浏览器授权 `browser-profile/` + 海报 `posters/` + `manifest.json`（逐文件 sha256 + 恢复指引）；
   **不含**媒体视频、下载暂存、`logs/`、`session-secret.key`。manifest 里的 `posters` 段记录 `included/fileCount/bytes/note`，
   海报缺目录或个别文件复制失败都不会让整次备份失败（只在 note 里留痕）。
+- **热拷语义**：`browser-profile/` 是在 Chromium 可能仍在写的情况下拷的——期间消失/被锁的文件（`ENOENT`/`EBUSY`/`EPERM`）
+  只跳过并计入 `browserProfile.vanished`（note 写明"该 profile 可能不完整"），**不会**因此否掉整次备份；
+  只有 `app.db` 快照失败才整体失败。所以恢复后浏览器**可能**需要重新扫码。
+- **失败不留半成品**：任何在写出 `manifest.json` 之前失败的备份，都会把已创建的目标 `bk-*` 目录删掉；
+  首次备份前遗留的旧孤儿（无 `manifest.json`、`backups` 表无行、且早于保留窗口）会在下次保留策略里被回收
+  （`backup.auto.retention` 事件里报 `orphansRemoved`）。
 - **恢复后行为**：`posters/` 随 `manifest.files` 逐条校验并复制回去，所以海报恢复后直接可用、不需要重新抓取
   （`poster_assets` 行随库恢复，两者一致）；`session-secret.key` 不在备份里 → 必须用备份中的管理员账号重新登录；
   媒体视频不在备份里 → `media_files` 行虽在，但需要对 `/media`、`/downloads` 重新指向正确路径并等启动对账（`media_files` 校验、租约回收）完成，

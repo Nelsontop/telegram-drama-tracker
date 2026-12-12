@@ -1,0 +1,13 @@
+# 生成物与运行时数据：不参与格式化门禁
+public/
+data/
+logs/
+artifacts/
+node_modules/
+package-lock.json
+
+# 插件维护的会话记忆（生成物，不入格式化门禁）
+.dsh-project-memory/
+
+# 文档不强制重排（13145 行存量，重排会淹没有效改动）
+*.md
