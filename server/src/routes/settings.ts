@@ -29,6 +29,7 @@ import {
   type StorageDiagnosis,
   type StorageKind,
 } from '../services/settings.ts';
+import { sealWebhookSecret } from '../services/notify/webhook.ts';
 import { loadTelegramStatus } from '../services/telegram.ts';
 import {
   buildProxyFromSettings,
@@ -73,7 +74,9 @@ export function register(app: FastifyInstance): void {
     const storage = await diagnoseStorage(settings);
     // G5: `workerConcurrency` 已停用，响应里不再出现这个键。storage 诊断要完整
     // settings（目录字段），所以在诊断之后才剔除。
-    return { ...publicSettings(settings), storage };
+    // 切片 8：`webhookSecret` 是机密封装字段（`publicSettings` 已剔出），
+    // 这里只回一个「已设置/未设置」。
+    return { ...publicSettings(settings), webhookSecretSet: settings.webhookSecret !== '', storage };
   });
 
   /** Read-only system alerts for the settings page (ADR 0005). */
@@ -231,6 +234,36 @@ export function register(app: FastifyInstance): void {
       if (value !== undefined && value !== null) patch[item.field] = value;
     }
 
+    // 通用通知渠道（切片 8）：开关 / 地址 / 事件类别 / 签名密钥。
+    // 地址与类别只做"取出来"这一步，校验与规范化在 `updateSettings`（每个写入方
+    // 都要被覆盖）；密钥在这里封装成密文，明文不进入 patch 之外的任何地方。
+    const webhookEnabled = optionalBool(body, 'webhookEnabled', '通知开关');
+    if (webhookEnabled !== undefined) patch.webhookEnabled = webhookEnabled;
+    const webhookUrl = optionalString(body, 'webhookUrl', { max: 2048, label: '通知地址' });
+    if (webhookUrl !== undefined) patch.webhookUrl = webhookUrl ?? '';
+    if (body.webhookEvents !== undefined) {
+      // 数组或逗号串都收：前端多选发数组，脚本/curl 发逗号串。
+      const raw = body.webhookEvents;
+      patch.webhookEvents = Array.isArray(raw)
+        ? raw.map((item) => String(item)).join(',')
+        : String(raw ?? '');
+    }
+    if (body.clearWebhookSecret === true) {
+      // 唯一的清除入口：显式标记。空口令绝不清除（见下）。
+      patch.webhookSecret = '';
+    } else {
+      // 直接读原值，**不能**走 `optionalString()`：它把空串归一成 `null`，
+      // 再被当成"清除"，于是 curl/脚本/e2e 传 `''` 会静默丢掉已存密钥，
+      // 对端从此只收到无签名请求（验收 F1）。口径：
+      //   缺省 / null / 空串 / 非字符串 = 保持；非空字符串 = 封装后写入。
+      const rawSecret = body.webhookSecret;
+      if (rawSecret !== undefined && rawSecret !== null) {
+        const trimmed = typeof rawSecret === 'string' ? rawSecret.trim() : '';
+        if (trimmed.length > 256) throw errors.badRequest('通知签名密钥不能超过 256 字符');
+        if (trimmed !== '') patch.webhookSecret = sealWebhookSecret(trimmed);
+      }
+    }
+
     // 常驻值守（Slice 1）：开关、节奏与探测地址。范围在服务层再校验一次，
     // 这里先给出字段级错误，避免把明显越界的值带进 updateSettings。
     for (const [field, label] of [
@@ -327,7 +360,11 @@ export function register(app: FastifyInstance): void {
       });
     }
     const storage = await diagnoseStorage(updated);
-    return { ...publicSettings(updated), storage };
+    return {
+      ...publicSettings(updated),
+      webhookSecretSet: updated.webhookSecret !== '',
+      storage,
+    };
   });
 
   app.post('/api/settings/storage/check', async (request) => {

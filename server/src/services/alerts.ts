@@ -18,6 +18,7 @@
 import { all, get, isDbInitialized, run } from '../db/index.ts';
 import { recordEvent, subscribeEvents, type AppEvent } from '../events.ts';
 import { getSettings } from './settings.ts';
+import { scheduleWebhook } from './notify/webhook.ts';
 import { sanitizeReplyText } from './qq/commands.ts';
 import { sendActiveOnce, type ActiveDeferralReason } from './qq/active-message.ts';
 import { recentGroups } from './qq/audience.ts';
@@ -396,6 +397,19 @@ let suppressedSinceLastAlert = 0;
 const pendingFlushIds = new Set<number>();
 
 /**
+ * `event_type` → webhook 事件类别（切片 8）。
+ *
+ * 只按既有前缀映射，**不新增事件表、不做第二套判断**：前缀都是本模块自己写进
+ * `event_type` 的（incident 走 `input.kind`，日报固定 `daily.summary`），所以这里
+ * 读的是自己写的数据。类别词表在 `settings.WEBHOOK_EVENT_CATEGORIES`。
+ */
+function webhookCategoryOf(eventType: string): string {
+  if (eventType.startsWith('daily.summary')) return 'daily';
+  if (eventType.startsWith('incident.')) return 'incident';
+  return 'alert';
+}
+
+/**
  * Shared dedupe + hourly-limit + INSERT path. Never delivers.
  *
  * Dedupe:
@@ -477,7 +491,21 @@ function insertPendingAlert(input: AlertInput, now: Date): AlertEnqueueResult {
     createdAt,
   );
   if (suppressed) suppressedSinceLastAlert = 0;
-  return { queued: true, id: result.lastInsertRowid };
+  const alertId = Number(result.lastInsertRowid);
+  // 通用通知渠道（切片 8）：告警**落库成功**就在这同一处 fan-out 到 webhook。
+  // 去重 / 小时上限 / 积压合并都已经在上面决定过，这里不复制任何业务判断；
+  // 也刻意不看 QQ 群是否可达 —— "最近 7 天没有群交互"正是 webhook 存在的理由。
+  // 投递是 fire-and-forget：慢或死的 endpoint 不得拖住告警入队，失败在
+  // `notify/webhook.ts` 内部收敛成一条 warning 事件。
+  scheduleWebhook({
+    event: webhookCategoryOf(input.eventType),
+    severity: input.level,
+    title,
+    detail: content,
+    at: createdAt,
+    id: alertId,
+  });
+  return { queued: true, id: alertId };
 }
 
 /**

@@ -3,7 +3,7 @@ import { api, toApiError } from '../../api.ts';
 import { formatBytes, formatInterval, formatUptime } from '../../format.ts';
 import { useAsyncData, useFlash } from '../../hooks.ts';
 import { useSession } from '../../session.ts';
-import type { StorageDiagnosis, StorageKind } from '../../types.ts';
+import type { StorageDiagnosis, StorageKind, WebhookEventCategory } from '../../types.ts';
 import {
   AsyncSection,
   Button,
@@ -221,6 +221,124 @@ function SystemPanel({
           {health.error ? <p className="diagnosis-reason">{health.error.message}</p> : null}
         </div>
       </div>
+    </Card>
+  );
+}
+
+const WEBHOOK_EVENT_OPTIONS: ReadonlyArray<{ value: WebhookEventCategory; label: string }> = [
+  { value: 'alert', label: '告警' },
+  { value: 'incident', label: '故障' },
+  { value: 'daily', label: '日报' },
+];
+
+/**
+ * 通用通知渠道（切片 8）。
+ *
+ * 只写字段：密钥永远不回显（服务端只回 `webhookSecretSet`），密码框留空 =
+ * 保持已有密钥；要撤销签名得点「清除」。保存走页面统一的主保存按钮
+ * （`patchFor('base')`），不在这里再开一条写路径。
+ */
+function WebhookNotifyCard() {
+  const { settings, base, setBase } = useSettingsForm();
+  const { flash, showFlash } = useFlash();
+  const [clearing, setClearing] = useState(false);
+  const secretSet = settings.data?.webhookSecretSet === true;
+
+  const toggleEvent = (event: WebhookEventCategory, on: boolean) => {
+    if (!base) return;
+    setBase({
+      webhookEvents: on
+        ? [...base.webhookEvents, event]
+        : base.webhookEvents.filter((value) => value !== event),
+    });
+  };
+
+  const clearSecret = async () => {
+    if (clearing) return;
+    setClearing(true);
+    try {
+      await api.updateSettings({ clearWebhookSecret: true });
+      settings.reload();
+      showFlash('success', '已清除签名密钥');
+    } catch (reason) {
+      showFlash('error', toApiError(reason).message);
+    } finally {
+      setClearing(false);
+    }
+  };
+
+  return (
+    <Card>
+      <div className="card-head">
+        <div>
+          <h2 className="card-title">通知</h2>
+        </div>
+      </div>
+      {base ? (
+        <div className="form-grid">
+          <div className="row row-static">
+            <span className="row-main">
+              <span className="row-title">推送到 Webhook</span>
+            </span>
+            <Toggle
+              checked={base.webhookEnabled}
+              onChange={(checked) => setBase({ webhookEnabled: checked })}
+              label="推送到 Webhook"
+            />
+          </div>
+
+          <Field label="地址">
+            <TextInput
+              inputMode="url"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="https://example.com/hook"
+              value={base.webhookUrl}
+              onChange={(event) => setBase({ webhookUrl: event.target.value })}
+            />
+          </Field>
+
+          <Field label="签名密钥">
+            <div className="field-inline">
+              <TextInput
+                type="password"
+                autoComplete="new-password"
+                value={base.webhookSecret}
+                placeholder={secretSet ? '留空保持不变' : '留空表示不签名'}
+                onChange={(event) => setBase({ webhookSecret: event.target.value })}
+              />
+              <Pill
+                dot={false}
+                meta={{
+                  label: secretSet ? '已设置' : '未设置',
+                  tone: secretSet ? 'green' : 'gray',
+                }}
+              />
+              {secretSet ? (
+                <Button variant="plain" loading={clearing} onClick={() => void clearSecret()}>
+                  清除
+                </Button>
+              ) : null}
+            </div>
+          </Field>
+
+          <div className="form-grid three">
+            {WEBHOOK_EVENT_OPTIONS.map((option) => (
+              <div className="row row-static" key={option.value}>
+                <span className="row-main">
+                  <span className="row-title">{option.label}</span>
+                </span>
+                <Toggle
+                  checked={base.webhookEvents.includes(option.value)}
+                  onChange={(checked) => toggleEvent(option.value, checked)}
+                  label={`推送${option.label}`}
+                />
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+      <FlashBar flash={flash} />
     </Card>
   );
 }
@@ -649,7 +767,12 @@ function SettingsPageContent() {
         className="settings-panel"
         hidden={tab !== 'alerts'}
       >
-        {visited.has('alerts') ? <SystemAlertsCard /> : null}
+        {visited.has('alerts') ? (
+          <>
+            <WebhookNotifyCard />
+            <SystemAlertsCard />
+          </>
+        ) : null}
       </div>
 
       <div

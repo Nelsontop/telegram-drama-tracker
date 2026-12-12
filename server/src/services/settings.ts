@@ -135,13 +135,34 @@ export interface AppSettings {
   opsWatchdogSettleMinutes: number;
   opsWatchdogDailyJobLimit: number;
   opsWatchdogProbeUrl: string;
+  /**
+   * 通用通知渠道（切片 8）：把告警 POST 到操作者自己的 HTTP(S) endpoint。
+   * 不用 QQ 的部署靠这条通道拿主动告警；告警的等级/去重/小时上限仍由
+   * `services/alerts.ts` 决定，这里只是「往哪发、发哪几类、要不要签名」。
+   */
+  webhookEnabled: boolean;
+  webhookUrl: string;
+  /**
+   * HMAC-SHA256 签名密钥。**存的是密文**（`notify/webhook.ts` 的
+   * `sealWebhookSecret()` 产出的 `v1:iv:tag:ciphertext` 信封，密钥由
+   * `APP_SESSION_SECRET` 经 scrypt 派生）。明文只出现在 PUT 请求体与
+   * `openWebhookSecret()` 的返回值里：`publicSettings()` 把它剔出一切响应，
+   * 事件/日志里也不出现。
+   */
+  webhookSecret: string;
+  /**
+   * 逗号分隔的事件类别白名单（`alert` / `incident` / `daily`），默认
+   * `alert,incident`。未知类别在写入时就被拒，不在投递时静默忽略。
+   */
+  webhookEvents: string;
 }
 
 type SettingKind = 'string' | 'boolean' | 'number';
 
 /**
  * Storage type per documented setting key. Unknown keys found in `app_settings`
- * (e.g. the legacy `notifyEnabled` / `notifyWebhookUrl`) are ignored.
+ * (e.g. the legacy `notifyEnabled` / `notifyWebhookUrl`) are ignored — the live
+ * notification channel uses the `webhook*` keys below, not those two.
  */
 const SETTING_KINDS: Record<keyof AppSettings, SettingKind> = {
   timezone: 'string',
@@ -195,6 +216,10 @@ const SETTING_KINDS: Record<keyof AppSettings, SettingKind> = {
   opsWatchdogSettleMinutes: 'number',
   opsWatchdogDailyJobLimit: 'number',
   opsWatchdogProbeUrl: 'string',
+  webhookEnabled: 'boolean',
+  webhookUrl: 'string',
+  webhookSecret: 'string',
+  webhookEvents: 'string',
 };
 
 /** Empty stored string means `null` for these keys. */
@@ -218,6 +243,78 @@ const TABLE_SETTING_KEYS = new Set<keyof AppSettings>([
 
 const TRUE_SETTING_VALUES = new Set(['1', 'true', 'yes', 'on']);
 
+/* ------------------------------------------------------- webhook notify (切片 8) */
+
+/**
+ * 通知渠道能推的**事件类别**。这不是告警等级，而是「这条消息属于哪个出口」：
+ *  - `alert`：告警事件（任务转人工、对账缺口、网关断开、任务永久失败…）；
+ *  - `incident`：`reportIncident()` 上报的进程/接口级故障；
+ *  - `daily`：每日追剧日报。
+ *
+ * 类别由 `services/alerts.ts` 从既有 `event_type` 前缀映射；放在这里是为了让
+ * 写入校验、投递过滤和前端多选共用同一套词表。
+ */
+export const WEBHOOK_EVENT_CATEGORIES = ['alert', 'incident', 'daily'] as const;
+
+export type WebhookEventCategory = (typeof WEBHOOK_EVENT_CATEGORIES)[number];
+
+/** 默认只推事件类与故障类：日报是每天一条的汇总，不该默认塞进告警通道。 */
+export const DEFAULT_WEBHOOK_EVENTS = 'alert,incident';
+
+function webhookCategoryList(raw: unknown): string[] {
+  const text = Array.isArray(raw) ? raw.map((item) => String(item)).join(',') : String(raw ?? '');
+  return text
+    .split(',')
+    .map((part) => part.trim().toLowerCase())
+    .filter((part) => part !== '');
+}
+
+/** `alert,incident` → `['alert','incident']`；空值回落到默认两类。 */
+export function webhookEventsList(raw: string | null | undefined): string[] {
+  const parts = webhookCategoryList(raw).filter((part) =>
+    (WEBHOOK_EVENT_CATEGORIES as readonly string[]).includes(part),
+  );
+  const unique = [...new Set(parts)];
+  return unique.length > 0 ? unique : DEFAULT_WEBHOOK_EVENTS.split(',');
+}
+
+/**
+ * 写入口径：逗号分隔或数组都接受，去重、转小写、未知类别直接拒绝
+ * （静默丢掉一个类别会让「我明明勾了 incident」变成一条查不出的空转）。
+ */
+export function normalizeWebhookEvents(raw: unknown): string {
+  const parts = webhookCategoryList(raw);
+  const unknown = parts.filter(
+    (part) => !(WEBHOOK_EVENT_CATEGORIES as readonly string[]).includes(part),
+  );
+  if (unknown.length > 0) {
+    throw errors.badRequest(
+      `通知事件类别只能是 ${WEBHOOK_EVENT_CATEGORIES.join(' / ')}（收到 ${unknown.join(', ')}）`,
+    );
+  }
+  const unique = [...new Set(parts)];
+  return unique.length > 0 ? unique.join(',') : DEFAULT_WEBHOOK_EVENTS;
+}
+
+/**
+ * 通知地址：只接受 http/https，规范化后存库；空串表示「未配置」。
+ * 非法值抛 400（字段级），而不是存进去等投递时才失败。
+ */
+export function normalizeWebhookUrl(raw: unknown): string {
+  const value = String(raw ?? '').trim();
+  if (value === '') return '';
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw errors.badRequest('通知地址必须是合法的 http/https URL');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw errors.badRequest('通知地址只支持 http/https');
+  }
+  return parsed.toString();
+}
+
 /**
  * 已停用但仍留在存储里的设置键（gap-review 2026-12-12 G5）。
  *
@@ -235,17 +332,28 @@ export const DEPRECATED_SETTING_KEYS = ['workerConcurrency'] as const;
 
 export type DeprecatedSettingKey = (typeof DEPRECATED_SETTING_KEYS)[number];
 
-/** `/api/settings` 的公开形状：只包含真正会改变行为的字段。 */
-export type PublicAppSettings = Omit<AppSettings, DeprecatedSettingKey>;
+/**
+ * 只写不读的机密封装字段（切片 8）。`webhookSecret` 在库里存的是 AES-GCM 密文，
+ * 明文只出现在 PUT 请求体与 `notify/webhook.ts` 内部；响应里用派生的
+ * `webhookSecretSet: boolean` 表达"已设置/未设置"。
+ */
+export const SECRET_SETTING_KEYS = ['webhookSecret'] as const;
+
+export type SecretSettingKey = (typeof SECRET_SETTING_KEYS)[number];
+
+/** `/api/settings` 的公开形状：只包含真正会改变行为、且可以外发的字段。 */
+export type PublicAppSettings = Omit<AppSettings, DeprecatedSettingKey | SecretSettingKey>;
 
 /**
- * Strip the deprecated keys from a settings snapshot before it reaches the wire,
- * so the response shape can never promise a switch that does nothing.
+ * Strip the deprecated and secret keys from a settings snapshot before it reaches
+ * the wire: a response must never promise a switch that does nothing, and must
+ * never echo a credential.
  */
 export function publicSettings(settings: AppSettings = getSettings()): PublicAppSettings {
-  const { workerConcurrency, ...rest } = settings;
-  // `noUnusedLocals` counts the destructured binding as used via this statement.
+  const { workerConcurrency, webhookSecret, ...rest } = settings;
+  // `noUnusedLocals` counts the destructured bindings as used via this statement.
   void workerConcurrency;
+  void webhookSecret;
   return rest;
 }
 
@@ -531,6 +639,10 @@ export function defaultSettings(): AppSettings {
     opsWatchdogSettleMinutes: 30,
     opsWatchdogDailyJobLimit: 2,
     opsWatchdogProbeUrl: '',
+    webhookEnabled: false,
+    webhookUrl: '',
+    webhookSecret: '',
+    webhookEvents: DEFAULT_WEBHOOK_EVENTS,
   };
 }
 
@@ -633,6 +745,39 @@ export function minDownloadSizeBytes(settings: AppSettings = getSettings()): num
   return Math.trunc(mb) * 1024 * 1024;
 }
 
+/**
+ * 通知渠道校验。放在服务层（而不是只放路由）的理由与 bot-query/watchdog 一致：
+ * 每个写入方都要被覆盖，一个 enabled=true + 非法 URL 的组合存进库，投递时会
+ * 变成一条永远发不出去的静默配置。
+ */
+function applyWebhookPatch(next: AppSettings, patch: Partial<AppSettings>): void {
+  if (patch.webhookEnabled !== undefined) {
+    if (typeof patch.webhookEnabled !== 'boolean') {
+      throw errors.badRequest('通知开关必须是布尔值');
+    }
+    next.webhookEnabled = patch.webhookEnabled;
+  }
+  if (patch.webhookUrl !== undefined) {
+    next.webhookUrl = normalizeWebhookUrl(patch.webhookUrl);
+  }
+  if (patch.webhookEvents !== undefined) {
+    next.webhookEvents = normalizeWebhookEvents(patch.webhookEvents);
+  }
+  if (patch.webhookSecret !== undefined) {
+    const sealed = String(patch.webhookSecret ?? '').trim();
+    // 只收 sealWebhookSecret() 的密文信封：明文直接落库会绕过"密钥不出服务端"
+    // 的不变量（本模块不持有解密能力，只能靠信封前缀挡住这条路径）。
+    if (sealed !== '' && !sealed.startsWith('v1:')) {
+      throw errors.badRequest('通知签名密钥只接受服务端封装的密文（sealWebhookSecret）');
+    }
+    next.webhookSecret = sealed;
+  }
+  // 启用即要求地址可用：判断用合并后的值，所以"先存 URL 再开开关"也成立。
+  if (next.webhookEnabled && normalizeWebhookUrl(next.webhookUrl) === '') {
+    throw errors.badRequest('启用通知必须填写合法的 http/https 地址');
+  }
+}
+
 export function updateSettings(patch: Partial<AppSettings>): AppSettings {
   // G5：停用键不再接受写入。`PUT /api/settings` 已经给字段级 400，这里兜住
   // 任何直接调用方（测试、未来的 worker、恢复流程），免得再持久化一个
@@ -648,6 +793,7 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
   }
   applyBotQueryPatch(next, patch);
   applyWatchFallbackPatch(next, patch);
+  applyWebhookPatch(next, patch);
   applyCandidateOrderPatch(next, patch);
   applyWatchdogPatch(next, patch);
   const db = getDb();

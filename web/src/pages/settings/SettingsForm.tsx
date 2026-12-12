@@ -29,6 +29,7 @@ import type {
   QqConfigPayload,
   QqStatusResponse,
   SettingsPatch,
+  WebhookEventCategory,
 } from '../../types.ts';
 
 export interface SettingsBaseState {
@@ -43,6 +44,22 @@ export interface SettingsBaseState {
   networkProxyEnabled: boolean;
   proxyAddress: string;
   networkProxyProtocol: 'socks5' | 'http';
+  /** 通知渠道（切片 8）：密钥是只写字段，保存后由服务端回填成空串。 */
+  webhookEnabled: boolean;
+  webhookUrl: string;
+  webhookEvents: WebhookEventCategory[];
+  webhookSecret: string;
+}
+
+/** 服务端存的是逗号串；空/未知值回落到默认的两类。 */
+export function webhookEventsFrom(raw?: string | null): WebhookEventCategory[] {
+  const parts = String(raw ?? '')
+    .split(',')
+    .map((part) => part.trim().toLowerCase());
+  const known = parts.filter((part): part is WebhookEventCategory =>
+    part === 'alert' || part === 'incident' || part === 'daily',
+  );
+  return known.length > 0 ? [...new Set(known)] : ['alert', 'incident'];
 }
 
 export interface DevFormState {
@@ -91,6 +108,11 @@ function baseFrom(settings: AppSettings): SettingsBaseState {
     networkProxyEnabled: Boolean(settings.networkProxyEnabled),
     proxyAddress: host && port ? `${host}:${port}` : '',
     networkProxyProtocol: settings.networkProxyProtocol === 'http' ? 'http' : 'socks5',
+    webhookEnabled: Boolean(settings.webhookEnabled),
+    webhookUrl: settings.webhookUrl ?? '',
+    webhookEvents: webhookEventsFrom(settings.webhookEvents),
+    // 只写字段：服务端只回 `webhookSecretSet`，永远不会回填明文。
+    webhookSecret: '',
   };
 }
 
@@ -233,6 +255,24 @@ export function patchFor(input: PatchInput): SettingsPatchResult {
   if (minSize === null) {
     return { ok: false, error: '最小文件体积需要在 0–1048576 MB 之间（0 = 不限制）' };
   }
+  const webhookUrl = values.webhookUrl.trim();
+  if (webhookUrl !== '') {
+    let protocol = '';
+    try {
+      protocol = new URL(webhookUrl).protocol;
+    } catch {
+      protocol = '';
+    }
+    if (protocol !== 'http:' && protocol !== 'https:') {
+      return { ok: false, error: '通知地址必须是 http/https URL' };
+    }
+  }
+  if (values.webhookEnabled && webhookUrl === '') {
+    return { ok: false, error: '启用通知必须填写通知地址' };
+  }
+  if (values.webhookEvents.length === 0) {
+    return { ok: false, error: '至少选择一个通知事件类别' };
+  }
 
   const patch: SettingsPatch = {
     timezone: values.timezone.trim() || undefined,
@@ -243,7 +283,12 @@ export function patchFor(input: PatchInput): SettingsPatchResult {
     minDownloadSizeMb: minSize,
     networkProxyEnabled: values.networkProxyEnabled,
     networkProxyProtocol: values.networkProxyProtocol,
+    webhookEnabled: values.webhookEnabled,
+    webhookUrl,
+    webhookEvents: values.webhookEvents,
   };
+  // 密码框留空 = 保持已有密钥；只有真的输入了才写。
+  if (values.webhookSecret.trim() !== '') patch.webhookSecret = values.webhookSecret.trim();
   if (values.downloadsDir.trim()) patch.downloadsDir = values.downloadsDir.trim();
   if (values.mediaDir.trim()) patch.mediaDir = values.mediaDir.trim();
 
