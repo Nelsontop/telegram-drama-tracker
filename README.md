@@ -120,6 +120,13 @@ loginctl enable-linger "$USER"     # 未登录也常驻
   备份后复核 SHA-256）；`APP_BACKUP_ENABLED=1` 只给**没有 systemd timer 的部署**（容器/其它 init）用，让主进程 worker 跑同一件事。
   两条都开也安全——靠"当天已有备份"去重，不会产出第二份。保留策略会连历史备份记录（`backups` 表行）一起清理，
   这是设计行为。`APP_BUILD_COMMIT` 与备份 timer 的完整说明见 `deploy/systemd/README.md`。
+- **备份内容** = 业务库 `app.db` + 浏览器授权 `browser-profile/` + 海报 `posters/` + `manifest.json`（逐文件 sha256 + 恢复指引）；
+  **不含**媒体视频、下载暂存、`logs/`、`session-secret.key`。manifest 里的 `posters` 段记录 `included/fileCount/bytes/note`，
+  海报缺目录或个别文件复制失败都不会让整次备份失败（只在 note 里留痕）。
+- **恢复后行为**：`posters/` 随 `manifest.files` 逐条校验并复制回去，所以海报恢复后直接可用、不需要重新抓取
+  （`poster_assets` 行随库恢复，两者一致）；`session-secret.key` 不在备份里 → 必须用备份中的管理员账号重新登录；
+  媒体视频不在备份里 → `media_files` 行虽在，但需要对 `/media`、`/downloads` 重新指向正确路径并等启动对账（`media_files` 校验、租约回收）完成，
+  再决定是否恢复自动下载。恢复脚本摘要会打印 `postersRestored` / `postersBytes`。
 - 日志轮转：`deploy/systemd/drama-log-rotate.{service,timer}` + `scripts/rotate-logs.mjs`（按周 copy+truncate，运行中的服务不丢行）。
 - 健康检查：`GET /api/health`（含 schema 版本、build commit、worker 最后 tick）、`GET /api/health/ready`。
 - 浏览器 profile 首次扫码后持久化在数据目录，重启服务无需重新扫码；换机/恢复备份后可能需要重新扫码。

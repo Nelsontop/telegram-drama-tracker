@@ -9,6 +9,14 @@
  * existing app.db as `app.db.pre-restore-<timestamp>` instead of destroying the
  * only usable copy (plan §12.3: never overwrite the only available data).
  *
+ * What a backup carries: `app.db` (VACUUM INTO snapshot), `browser-profile/`
+ * (cold copy) and `posters/` (derived poster bytes). Posters are restored from
+ * `manifest.files` like every other entry, so an old manifest without the
+ * `posters` summary field still restores them — the field is only used for the
+ * summary line below. Not restored by design: `session-secret.key` (sessions are
+ * invalid after a restore, log in again) and the media videos (reconcile the
+ * media directory instead of copying gigabytes).
+ *
  * Exit codes: 0 success, 1 verification/usage failure, 2 fatal configuration.
  */
 
@@ -301,6 +309,15 @@ async function main() {
 
   const restoredDbSha = await sha256File(targetDb);
   const profileIncluded = manifest.browserProfile?.included === true && skippedProfile === 0;
+  // Prefer the manifest's own summary; a manifest written before slice 6 has no
+  // `posters` field, so fall back to what `manifest.files` actually restored.
+  const posterFiles = manifest.files.filter((file) => file.path.startsWith('posters/'));
+  const postersRestored =
+    typeof manifest.posters?.fileCount === 'number' ? manifest.posters.fileCount : posterFiles.length;
+  const postersBytes =
+    typeof manifest.posters?.bytes === 'number'
+      ? manifest.posters.bytes
+      : posterFiles.reduce((sum, file) => sum + (Number(file.size) || 0), 0);
 
   console.log('');
   console.log(MARKER);
@@ -314,6 +331,8 @@ async function main() {
   console.log(`databaseShaMatchesManifest: ${restoredDbSha === manifest.database?.sha256}`);
   console.log(`browserProfileRestored: ${profileIncluded}`);
   console.log(`browserProfileNote: ${manifest.browserProfile?.note ?? '未记录'}`);
+  console.log(`postersRestored: ${postersRestored}`);
+  console.log(`postersBytes: ${postersBytes}`);
   console.log('');
   console.log('NEXT_STEPS:');
   console.log(`  1. 使用备份中的管理员账号登录（APP_DATA_DIR=${dataDir}）。`);

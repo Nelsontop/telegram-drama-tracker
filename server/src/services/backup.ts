@@ -1,4 +1,4 @@
-import { cp, mkdir, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
+import { copyFile, cp, mkdir, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -7,6 +7,7 @@ import { getConfig } from '../runtime.ts';
 import { recordEvent } from '../events.ts';
 import { errors } from '../lib/errors.ts';
 import { nowIso, sha256File, writeJsonAtomic } from '../lib/util.ts';
+import { POSTERS_DIR_NAME, postersDir } from './metadata/poster.ts';
 
 /**
  * VS09: backup, verify and restore (plan §10/§11, contract §7).
@@ -17,6 +18,17 @@ import { nowIso, sha256File, writeJsonAtomic } from '../lib/util.ts';
  * maintenance marker pauses worker claiming, the manifest records whether a
  * Chromium lock file was seen, and the restore script restores into an empty
  * data directory so a second instance can never write the same profile.
+ *
+ * Artifacts that travel with the backup, and the ones that deliberately do not:
+ *
+ *  - `app.db` — the business database (snapshot, not a file copy);
+ *  - `browser-profile/` — Telegram Web K session (cold copy, see above);
+ *  - `posters/` — derived poster bytes. `poster_assets` rows survive a restore,
+ *    so without these files a restored instance serves 404 posters until the
+ *    next metadata fetch. They are read-only files with no locking concerns.
+ *  - **not** included: media videos, download staging, logs, `session-secret.key`
+ *    (restoring it would make every old cookie valid again on a new host — the
+ *    restore path therefore expects a fresh login).
  *
  * Worker integration point: `isMaintenanceActive()` is exported from this
  * module (and reported by /api/backups) so the download worker / scheduler can
@@ -48,6 +60,20 @@ export interface BackupManifestFile {
   sha256: string;
 }
 
+/**
+ * What the backup holds of `<dataDir>/posters/`.
+ *
+ * Optional on the manifest (`posters?`) so a manifest written before this slice
+ * still deserialises: `parseManifestJson` only casts, and every reader treats a
+ * missing field as "not recorded", never as "included".
+ */
+export interface PosterCopyInfo {
+  included: boolean;
+  fileCount: number;
+  bytes: number;
+  note: string;
+}
+
 export interface BackupManifest {
   format: typeof BACKUP_FORMAT;
   formatVersion: number;
@@ -67,6 +93,8 @@ export interface BackupManifest {
     lockDetected: boolean;
     note: string;
   };
+  /** Poster bytes carried by this backup (absent in pre-slice-6 manifests). */
+  posters?: PosterCopyInfo;
   runtime: { node: string; platform: string; arch: string; sqlite: string | null };
   includesMediaBytes: boolean;
   notes: string | null;
@@ -378,14 +406,113 @@ async function collectBackupFiles(root: string): Promise<BackupManifestFile[]> {
   return files.sort((a, b) => a.path.localeCompare(b.path));
 }
 
+/**
+ * Cold copy of `<dataDir>/posters/**` into `finalDir/posters/`.
+ *
+ * Posters are the one *derived* artifact the database keeps pointing at:
+ * `poster_assets` rows travel with the `app.db` snapshot, so a restored instance
+ * without the bytes answers 404 for every poster until metadata is fetched
+ * again. They are content-addressed read-only files — no Chromium locks, no
+ * writes — so a plain per-file copy is enough.
+ *
+ * Failure policy is deliberately soft, because a missing poster is cosmetic
+ * while a failed backup is not:
+ *  - no directory / empty directory → `included: false`, the backup still
+ *    succeeds (a fresh install has no posters);
+ *  - one unreadable file → recorded in `note`, the rest still copied; the
+ *    skipped files never enter `manifest.files`, so `verifyBackup` keeps
+ *    checking exactly what was copied and stays truthful.
+ */
+export async function copyPosters(
+  finalDir: string,
+  options: { sourceDir?: string; copy?: (source: string, destination: string) => Promise<void> } = {},
+): Promise<PosterCopyInfo> {
+  const source = path.resolve(options.sourceDir ?? postersDir(getConfig().dataDir));
+  const target = path.join(finalDir, POSTERS_DIR_NAME);
+  const copyOne = options.copy ?? ((from: string, to: string) => copyFile(from, to));
+
+  let sourceExists = false;
+  try {
+    sourceExists = (await stat(source)).isDirectory();
+  } catch {
+    sourceExists = false;
+  }
+  if (!sourceExists) {
+    return {
+      included: false,
+      fileCount: 0,
+      bytes: 0,
+      note: `未发现 ${POSTERS_DIR_NAME} 目录：备份不含海报（下次元数据抓取会自动重建）。`,
+    };
+  }
+
+  let fileCount = 0;
+  let bytes = 0;
+  const failed: string[] = [];
+  async function walk(dir: string, depth: number): Promise<void> {
+    if (depth > 8) return;
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      failed.push(path.relative(source, dir).split(path.sep).join('/') || '.');
+      return;
+    }
+    for (const entry of entries) {
+      const absolute = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await walk(absolute, depth + 1);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      const relative = path.relative(source, absolute);
+      try {
+        const info = await stat(absolute);
+        await mkdir(path.dirname(path.join(target, relative)), { recursive: true });
+        await copyOne(absolute, path.join(target, relative));
+        fileCount += 1;
+        bytes += info.size;
+      } catch {
+        failed.push(relative.split(path.sep).join('/'));
+      }
+    }
+  }
+  await walk(source, 0);
+
+  if (fileCount === 0 && failed.length === 0) {
+    return {
+      included: false,
+      fileCount: 0,
+      bytes: 0,
+      note: `${POSTERS_DIR_NAME} 目录为空：备份不含海报（下次元数据抓取会自动重建）。`,
+    };
+  }
+  const preview = failed.slice(0, 5).join(', ');
+  return {
+    included: fileCount > 0,
+    fileCount,
+    bytes,
+    note:
+      failed.length === 0
+        ? `海报冷备：${fileCount} 个文件 ${bytes} 字节（只读派生文件，恢复后直接可用）。`
+        : `海报冷备部分失败：${fileCount} 个文件 ${bytes} 字节已备份，${failed.length} 个未能复制（${preview}${failed.length > 5 ? ' …' : ''}）；恢复后缺失的海报会在下次元数据抓取时重建。`,
+  };
+}
+
 function restoreGuidance(options: {
   backupId: number | null;
   browserProfileIncluded: boolean;
+  /** `undefined` = unknown (pre-slice-6 manifest); `false` = recorded as absent. */
+  postersIncluded?: boolean;
 }): BackupManifest['restore'] {
   const reference = options.backupId === null ? '<id|path>' : String(options.backupId);
   const reauthHint = options.browserProfileIncluded
     ? '浏览器 profile 已冷备恢复；若跨 CPU 架构、Chromium 版本变化或本地 passcode 开启，启动后仍需重新扫码授权（BROWSER_REAUTH_REQUIRED）。'
     : '备份未包含浏览器 profile，恢复后必须在来源页重新完成 Telegram 扫码授权（BROWSER_REAUTH_REQUIRED）。';
+  const postersHint =
+    options.postersIncluded === false
+      ? '本次备份不含海报（posters/ 为空或未发现）：恢复后海报会在下次元数据抓取时重建。'
+      : '海报（posters/）随备份恢复，恢复后无需重新抓取；session-secret.key 与媒体视频不在备份内——恢复后需重新登录，并按新的媒体目录重新对账 media_files。';
   return {
     steps: [
       '停止当前实例：停止 worker 认领与调度，确认后台 Chromium 已退出（备份/恢复期间不得有第二个写入者）。',
@@ -393,6 +520,7 @@ function restoreGuidance(options: {
       `运行恢复脚本：node scripts/restore-backup.mjs --backup ${reference} --data-dir <目标数据目录>`,
       '用备份中的管理员账号登录，核对剧集/订阅/库存/任务与文件映射，再决定是否重新启用调度。',
       reauthHint,
+      postersHint,
       '确认启动对账（租约回收、archive_operations 对账、media_files 校验）完成后，再恢复自动下载。',
     ],
     commands: [
@@ -450,6 +578,10 @@ export async function createBackup(
     await mkdir(snapshot.finalDir, { recursive: true });
     await rename(path.join(tempRoot, 'app.db'), path.join(snapshot.finalDir, 'app.db'));
     const profile = await copyBrowserProfile(snapshot.finalDir);
+    // Posters after the profile: both are plain copies, and `collectBackupFiles`
+    // below must see them so they land in `manifest.files` (that is what
+    // `verifyBackup` hashes and what `restore-backup.mjs` copies back).
+    const posters = await copyPosters(snapshot.finalDir);
     const files = await collectBackupFiles(snapshot.finalDir);
     const totalBytes = files.reduce((sum, file) => sum + file.size, 0);
 
@@ -472,6 +604,7 @@ export async function createBackup(
         lockDetected: profile.lockDetected,
         note: profile.note,
       },
+      posters,
       runtime: {
         node: process.version,
         platform: process.platform,
@@ -480,7 +613,11 @@ export async function createBackup(
       },
       includesMediaBytes: false,
       notes: options.notes ?? null,
-      restore: restoreGuidance({ backupId: null, browserProfileIncluded: profile.included }),
+      restore: restoreGuidance({
+        backupId: null,
+        browserProfileIncluded: profile.included,
+        postersIncluded: posters.included,
+      }),
     };
 
     await writeJsonAtomic(path.join(snapshot.finalDir, 'manifest.json'), manifest);
@@ -503,6 +640,7 @@ export async function createBackup(
     manifest.restore = restoreGuidance({
       backupId,
       browserProfileIncluded: manifest.browserProfile.included,
+      postersIncluded: posters.included,
     });
     await writeJsonAtomic(path.join(snapshot.finalDir, 'manifest.json'), manifest);
     getDb()
@@ -514,11 +652,14 @@ export async function createBackup(
       category: 'backup',
       refType: 'backup',
       refId: backupId,
-      message: `备份完成：数据库快照 ${snapshot.dbSize} 字节，profile ${profile.included ? `已冷备 ${profile.fileCount} 个文件` : '未包含'}`,
+      message: `备份完成：数据库快照 ${snapshot.dbSize} 字节，profile ${profile.included ? `已冷备 ${profile.fileCount} 个文件` : '未包含'}，海报 ${posters.included ? `${posters.fileCount} 个文件` : '未包含'}`,
       data: {
         path: snapshot.finalDir,
         databaseSha256: snapshot.dbSha,
         includesBrowserProfile: profile.included,
+        includesPosters: posters.included,
+        posterFileCount: posters.fileCount,
+        posterBytes: posters.bytes,
       },
     });
 
