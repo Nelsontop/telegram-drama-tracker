@@ -128,7 +128,8 @@ CREATE INDEX IF NOT EXISTS idx_media_episode_segment ON media_files(episode_id, 
 
 - `expectedSegments(unit)` = 该单元 matched/confirmed 候选的 `DISTINCT COALESCE(segment_index,1)`；
   没有候选时视为 `{1}`；
-- `archivedSegments(unit)` = 可用 `media_files`（`verify_state <> 'missing'`）的
+- `archivedSegments(unit)` = 可用 `media_files`（`verify_state <> 'missing'`；
+  2026-12-12 起订正为 `NOT IN ('missing','conflict')`，见 `deepening-2026-12.md` I1 的订正条）的
   `DISTINCT COALESCE(segment_index,1)`；
 - 单元完整 ⇔ `expectedSegments ⊆ archivedSegments`；
 - 缺失分段 = `expectedSegments - archivedSegments`，逐段建任务。

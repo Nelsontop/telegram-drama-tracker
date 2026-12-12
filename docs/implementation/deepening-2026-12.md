@@ -56,6 +56,10 @@ archivedSnapshot(dramaId): ArchivedSnapshot // 批量事实，内部做预筛，
 - I1 **可用性规则**（`verify_state <> 'missing'`）在 `services/**` 只出现在 `units.ts`。
   允许保留的例外：`migrations/`、`reconcile.ts` 把文件标 missing 的**写**（`SET verify_state`）、
   `daily-report.ts` 的只读统计（若无法收窄需在回报里说明理由并计入 caveat）。
+  - **2026-12-12 订正（媒体库存盘点切片）**：判据扩为 `verify_state NOT IN ('missing','conflict')`
+    —— `conflict` 是库体检发现「文件在但不是这一集」（大小截断/哈希不符）。I1 的「只出现在
+    `units.ts`」不变；`drama-progress`、`qq/workflow` 里两份自写副本已改为插值 `usableMediaSql()`。
+    本文其余小节提到的 `<> 'missing'` 请按此订正理解。
 - I2 **`archivedSegmentsByUnit` 的调用方不再自己判 `size === 0` 短路**（`scheduler.ts:291-306`、
   `size-blocked.ts:305-320` 两处必须消失，改由 `alreadyHave` 内部完成）。
 - I3 **分段维度**：`queueing.findLiveTask/hasLiveTask` 不再独立拼 SQL；`liveOwner` 与

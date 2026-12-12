@@ -44,6 +44,7 @@
 - `GET /api/settings` → `AppSettings`（`server/src/services/settings.ts`，另外暴露 `storage:{downloads:StorageDiagnosis, media:StorageDiagnosis}`）。持久化在 `app_settings` / `qq_group_allowlist` / `maintenance_state`；旧 `settings.value_json` 表已由迁移 017 删除。
 - `PUT /api/settings` body 部分字段（`timezone`, `downloadsDir`, `mediaDir`, `schedulerIntervalSeconds`(60–86400), `maxTaskAttempts`(1–10), `autoArchive`, `allowLanAccess`）→ 校验后 `updateSettings`，目录变更需重新诊断（`probeStorage`），不可写则 `422` 且不保存。
   - **`workerConcurrency` 已废弃（2026-12-12）**：该键不在 `GET /api/settings` / `POST /api/setup` 的响应里，`PUT` 携带它返回字段级 `400`（`DEPRECATED_SETTING_KEYS`）。原因见「运行期并发」：媒体车道是单 owner，调大并发数不会真的并行，只会让人以为生效。`app_settings` 里的历史行保留，等 `media-lane` 支持 download 多占位 + merge 排他后再恢复。
+  - **通知（Webhook，2026-12-12 加法字段）**：`GET` 返回 `webhookEnabled`(bool)、`webhookUrl`(string)、`webhookEvents`(`'alert'|'incident'|'daily'` 列表)、`webhookSecretSet`(bool)；**永不返回 `webhookSecret` 明文**（库里 AES-256-GCM 封装，`v1:` 前缀）。`PUT` 接受 `webhookEnabled` / `webhookUrl`（启用时必须是 `http`/`https`，否则字段级 `400`）/ `webhookEvents`（未知类别 `400`）/ `webhookSecret`（**缺省、`null`、空串一律表示"保持原密钥"**；非空值封装后写入；>256 字符 `400`）/ `clearWebhookSecret: true`（**唯一**的清除入口）。告警入队后异步投递：`POST {event,severity,title,detail,at,id}`，带 `X-Drama-Signature: sha256=<HMAC(secret, body)>`，超时 5s、失败退避 2 次（4xx 非 429 不重试），失败只记一条 warning（状态码/错误类别，不含 URL 与正文）。密钥解不开（跨机恢复且 `APP_SESSION_SECRET` 不同）时降级为无签名发送并记 `webhook.secret_unreadable`。
 - `POST /api/settings/storage/check` body `{kind:'downloads'|'media', path?}` → `StorageDiagnosis`。
 - `GET /api/diagnostics` → `{node, platform, arch, sqlite:schemaVersion, versions:{node, sqlite, playwright?}, adapter, storage, counts:{dramas,sources,tasks,mediaFiles}}`。
 
@@ -124,7 +125,7 @@
   - `EpisodeDTO`/`CandidateDTO`/`SizeBlockedResource` 增加 `airDate`/`part`；`POST /api/candidates/:id/confirm` 接受 `airDate`/`part`。
   - 日期模式不自动完结、不参与自动换源/按集 fallback。
 - `variety` 仍按「第 N 集」文案展示（无日期的期号模式）；带 `airDate` 的单元在 UI 优先显示日期。
-- **电影（`movie`）是单资源**：只要存在**可用**归档媒体（`media_files.verify_state <> 'missing'`，与覆盖率/QQ/对账同一口径），`status` 即为 `completed`（已完结）。
+- **电影（`movie`）是单资源**：只要存在**可用**归档媒体（`media_files.verify_state NOT IN ('missing','conflict')`，与覆盖率/QQ/对账同一口径；2026-12-12 起把库体检发现的 `conflict` 也排除），`status` 即为 `completed`（已完结）。
   - 写路径：`archiveTask` 成功归档电影后立即 `syncAiredCompletion`（best-effort，不影响归档结果）；调度扫描/手动重算同样幂等落库，只写 1 条「已自动识别完结：电影已入库」事件。
   - 读路径：`GET /api/dramas/:id` 由 `deriveAiredBoundary` 派生（`auto_completed` + `watching` → `completed`），不写库、不写事件。
   - 电影**不自动回退**：媒体缺失（`missing`）或删除不会把 `completed` 改回 `watching`；`paused/dropped/planned` 不被改写。
@@ -209,6 +210,9 @@
 - `POST /api/tasks/:id/retry` → 仅失败/取消/等待态；重置为 `queued`，`attempts` 递增，`network_retries/recovery_retries/hard_failures` 清零，`next_retry_at=null`。
 - `DELETE /api/tasks/:id` → 仅允许删除终态任务（`completed`/`failed`/`cancelled`/`needs_review`）：删除 `download_tasks` 行（`task_attempts`、`archive_operations` 按 FK 级联；`media_files.task_id` 置 NULL），并 best-effort 清理暂存目录 `<downloadsDir>/task-<id>`；**不删除已发布媒体文件**，不改 library。返回 `{ok:true, id}`；排队/执行/等待态 → `409`（「任务正在执行或等待中，请先取消后再删除」）；不存在 → `404`。
 - `GET /api/library` → `{groups:[{dramaId,title,seasons:[{season,episodes:[{episodeNumber,title,airDate,part,mediaFiles:[...]}]}]}]}`；`GET /api/library/dramas/:id`。`airDate` 为 `YYYY-MM-DD`（日期型综艺），`part` 为 1/2 表示上/下、`null` 为整期或非日期型；日期型综艺按 `airDate` 归并为期（`web/src/library-periods.ts`），普通剧仍一行一集。
+- **库体检（2026-12-12 新增）**：`POST /api/library/verify` body `{dramaId?, limit?(默认 200，硬上限 1000), offset?, hash?}` → `WireInventoryScanResult`：逐条 `stat`（`hash=true` 时再算 sha256，按行限批），把文件不存在/大小不符/哈希不符分别记 `missing` / `conflict`，恢复正确的行写回 `verified`；返回 `{checked, ok, missing, conflict, restored, scannedAt, problems[]}`。`GET /api/library/problems?type=missing|conflict&limit&offset` → `WireMediaProblemPage`（含 `counts` 与 `{dramaId,title,season,episode,quality,sizeBytes,relativePath,verifyState}` 行）。
+  - **`verify_state='conflict'` 是不可用状态**：`services/units.ts` 的 `usableMediaSql()` 判据已从 `<> 'missing'` 扩为 `NOT IN ('missing','conflict')`，覆盖率/是否收齐/`alreadyHave`/可下载判定/首页可用计数一律经它，因此盘点发现坏文件后该集会重新变成缺口并可重下。`drama-progress` 的 `availability:'all'` 历史读数不变。
+  - 本接口只盘点**不自动修复**：重新下载仍走剧集详情的缺集入口；单个请求会为问题行做 `stat`，问题行上千时需改为缓存/落表。
 - `GET /api/home/summary` → `{tracking, completedToday, downloading, needsAttention, storage:{mediaOk,reason}, telegram:{state}, sources:{count,healthy}, missingTotal}`（首页）。
 - `POST /api/storage/check` → 媒体/下载目录诊断（与 VS01 复用 `probeStorage`；如需独立路径返回）。
 
