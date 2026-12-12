@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "type": "module",
   "engines": {
-    "node": ">=24.0.0"
+    "node": ">=24 <25"
   },
   "scripts": {
     "dev": "node --watch server/src/index.ts",
@@ -18,7 +18,7 @@
     "e2e": "node scripts/e2e-controlled.mjs"
   },
   "dependencies": {
-    "@fastify/static": "^8.0.4",
+    "@fastify/static": "^11.0.0",
     "fastify": "^5.2.1",
     "playwright-core": "^1.49.1",
     "react": "^19.0.0",

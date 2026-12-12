@@ -389,6 +389,11 @@ export interface RunInSandboxResult {
   sandboxReason?: string | null;
   /** Best-effort tail of stdout+stderr (bounded). */
   outputTail: string;
+  /**
+   * Set only when the log file itself could not be written (open/flush failure).
+   * `logPath` may then be missing on disk even though the run finished.
+   */
+  logError?: string | null;
 }
 
 function killProcessGroup(pid: number | undefined, signal: NodeJS.Signals): void {
@@ -458,6 +463,25 @@ export async function runInSandbox(input: RunInSandboxInput): Promise<RunInSandb
   ].join('\n');
   log.write(`${header}\n`);
 
+  // `createWriteStream` 打开 fd 与落盘都是异步的：`log.end()` 会立刻返回，若此时就
+  // resolve，调用方紧接着 `readFile(result.logPath)` 会和写流竞态——高负载下读到
+  // ENOENT（test/70 的偶发红灯即此）。这里等写流真正关闭（'close'）或写失败
+  // （'error'）后再 resolve，并把写流错误挂到结果上，不静默吞掉。
+  let logError: string | null = null;
+  const logSettled = new Promise<void>((settle) => {
+    log.once('close', () => settle());
+    // 持久监听（不是 once）：写流报错后仍可能再触发一次 'error'（例如 end/flush 失败），
+    // 没有监听者的 'error' 会让进程抛未捕获异常。
+    log.on('error', (error: Error) => {
+      logError ??= error.message;
+      settle();
+    });
+  });
+  const closeLog = async (): Promise<void> => {
+    if (!log.writableEnded) log.end();
+    await logSettled;
+  };
+
   return await new Promise<RunInSandboxResult>((resolve) => {
     let stdout = '';
     let stderr = '';
@@ -466,6 +490,11 @@ export async function runInSandbox(input: RunInSandboxInput): Promise<RunInSandb
     let settled = false;
     let exitCode: number | null = null;
     let exitSignal: NodeJS.Signals | null = null;
+
+    /** Resolve 只在日志写流关闭之后发生（见上面的 logSettled），并带上写流错误。 */
+    const settle = (result: RunInSandboxResult): void => {
+      void closeLog().then(() => resolve(logError === null ? result : { ...result, logError }));
+    };
 
     let child: ReturnType<typeof spawn>;
     try {
@@ -477,8 +506,7 @@ export async function runInSandbox(input: RunInSandboxInput): Promise<RunInSandb
     } catch (error) {
       const message = (error as Error).message;
       log.write(`\nspawn error: ${message}\n`);
-      log.end();
-      resolve({
+      settle({
         ok: false,
         exitCode: null,
         signal: null,
@@ -548,8 +576,7 @@ export async function runInSandbox(input: RunInSandboxInput): Promise<RunInSandb
           `${sandboxUnavailable ? ' sandbox_unavailable' : ''}` +
           ` duration_ms=${durationMs}\n`,
       );
-      log.end();
-      resolve({
+      settle({
         ok: spawnError === null && !timedOut && !cancelled && exitCode === 0,
         exitCode,
         signal: exitSignal,

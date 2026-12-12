@@ -1,0 +1,232 @@
+name: ci
+
+# 最小质量门禁（切片「质量门禁」，gap-review E1）。
+#   1. 分片清单覆盖检查 —— 新增测试文件必须入桶，否则门禁会静默漏跑
+#   2. npm ci            —— 锁文件可复现（engines 收窄到 >=24 <25，Node 版本取 .nvmrc）
+#   3. tsc --noEmit      —— 类型闸门（含 noUnusedLocals/noUnusedParameters）
+#   4. node --test ×3    —— 全量用例按显式文件列表分 3 桶；--test-concurrency=1 保持
+#                           与本地一致的串行语义（用例共享 data/ 与 profile 锁）
+#   5. vite build        —— 前端产物可构建（只验证，不回写仓库）
+#
+# 分片清单口径 = `git ls-files server/test/*.test.ts` + 工作区里尚未跟踪的同后缀文件。
+# CI 只 checkout 已提交内容，所以清单必须与仓库里的文件一一对应：新增测试要在同一个
+# 提交里加进下面任一分片，否则「分片清单覆盖全部用例文件」这一步会红（见该步骤）。
+#
+# 不装浏览器：test/10 的两个真实浏览器用例靠模块加载期的 launch 预检自动 skip，
+# 这里再把 CHROMIUM_EXECUTABLE 指到不存在的路径，让 runner 上即使预装了 chrome
+# 也不会把环境差异记成产品回归。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CHROMIUM_EXECUTABLE: /nonexistent/chromium-for-ci
+
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 分片清单覆盖全部用例文件
+        run: |
+          # 清单口径：git ls-files server/test/*.test.ts + 工作区未跟踪的同后缀文件。
+          # CI 里两者等价（checkout 后没有未跟踪文件），所以直接与磁盘文件比对。
+          grep -hoE 'server/test/[A-Za-z0-9._-]+\.test\.ts' .github/workflows/ci.yml \
+            | sort -u > "$RUNNER_TEMP/listed.txt"
+          ls server/test/*.test.ts | sort > "$RUNNER_TEMP/actual.txt"
+          if ! diff -u "$RUNNER_TEMP/listed.txt" "$RUNNER_TEMP/actual.txt"; then
+            echo "::error::server/test 下的用例文件与 .github/workflows/ci.yml 的分片清单不一致：新增/删除测试时请同步改分片"
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: npm ci
+        run: npm ci
+
+      - name: typecheck (tsc --noEmit)
+        run: npx tsc -p tsconfig.json --noEmit
+
+      - name: tests shard 1/3
+        run: |
+          node --test --test-concurrency=1 \
+            server/test/00-smoke.test.ts \
+            server/test/03-catalog.test.ts \
+            server/test/06-recovery.test.ts \
+            server/test/10-playwright-adapter.test.ts \
+            server/test/101-browser-launch-failure.test.ts \
+            server/test/101-watchdog-store.test.ts \
+            server/test/103-watchdog-route.test.ts \
+            server/test/11-proxy-settings.test.ts \
+            server/test/112-qq-bot-fallback.test.ts \
+            server/test/114-lease-fencing.test.ts \
+            server/test/117-download-page-recycle.test.ts \
+            server/test/12-telegram-restore.test.ts \
+            server/test/122-qq-command-state-vocabulary.test.ts \
+            server/test/125-media-type-inference.test.ts \
+            server/test/127-http-contract.test.ts \
+            server/test/13-manual-tasks.test.ts \
+            server/test/132-live-resource.test.ts \
+            server/test/135-telegram-recovery.test.ts \
+            server/test/14-qq-connector.test.ts \
+            server/test/16-scan-history.test.ts \
+            server/test/19-qq-permission.test.ts \
+            server/test/22-metadata.test.ts \
+            server/test/26-metadata-extended.test.ts \
+            server/test/29-metadata-auto-apply.test.ts \
+            server/test/31-static-delivery.test.ts \
+            server/test/32-drama-progress.test.ts \
+            server/test/33-instance-lock.test.ts \
+            server/test/35-qq-chat-reply.test.ts \
+            server/test/38-initial-catchup.test.ts \
+            server/test/41-search-adapter.test.ts \
+            server/test/44-search-seed.test.ts \
+            server/test/47-json-tables-phase2.test.ts \
+            server/test/51-size-floor-accept.test.ts \
+            server/test/55-bare-episode-parse.test.ts \
+            server/test/58-cross-source-ingest.test.ts \
+            server/test/60-variety-mode.test.ts \
+            server/test/63-variety-date-parser.test.ts \
+            server/test/66-dev-jobs.test.ts \
+            server/test/68-dev-git.test.ts \
+            server/test/69-old-message-download.test.ts \
+            server/test/70-media-merge.test.ts \
+            server/test/72-dev-opencode.test.ts \
+            server/test/74-dev-finalizer.test.ts \
+            server/test/77-dev-jobs-web.test.ts \
+            server/test/80-metadata-backfill.test.ts \
+            server/test/83-scan-plan.test.ts \
+            server/test/86-dev-status-vocabulary.test.ts \
+            server/test/89-active-message.test.ts \
+            server/test/91-ingest-perf.test.ts \
+            server/test/92-unit-status.test.ts \
+            server/test/94-coverage-entry.test.ts \
+            server/test/96-download-timeout.test.ts \
+            server/test/99-scan-timeout.test.ts
+
+      - name: tests shard 2/3
+        run: |
+          node --test --test-concurrency=1 \
+            server/test/01-access.test.ts \
+            server/test/04-download.test.ts \
+            server/test/07-storage.test.ts \
+            server/test/100-browser-launch-args.test.ts \
+            server/test/101-qq-outbound-dates.test.ts \
+            server/test/102-drama-delete-cascade.test.ts \
+            server/test/104-worker-slots.test.ts \
+            server/test/110-bot-query-parse.test.ts \
+            server/test/113-bot-fallback-queue.test.ts \
+            server/test/115-adapter-failure-breaker.test.ts \
+            server/test/118-resolution-tier.test.ts \
+            server/test/120-adapter-media-meta.test.ts \
+            server/test/123-scan-order.test.ts \
+            server/test/126-adapter-failure-table.test.ts \
+            server/test/128-subscription-writes.test.ts \
+            server/test/130-download-intent.test.ts \
+            server/test/133-drama-grid.test.ts \
+            server/test/136-backup-schedule.test.ts \
+            server/test/140-unattended-shutdown.test.ts \
+            server/test/17-coverage-feedback.test.ts \
+            server/test/20-aired-boundary.test.ts \
+            server/test/23-metadata-e2e.test.ts \
+            server/test/27-media-type.test.ts \
+            server/test/30-metadata-merge.test.ts \
+            server/test/31-storage-free-bytes.test.ts \
+            server/test/32-missing-episode-governance.test.ts \
+            server/test/33-json-compression.test.ts \
+            server/test/36-initial-backfill.test.ts \
+            server/test/39-task-retirement.test.ts \
+            server/test/42-search-plan.test.ts \
+            server/test/45-completion-card.test.ts \
+            server/test/49-task-push-all-groups.test.ts \
+            server/test/53-movie-completion.test.ts \
+            server/test/56-source-change-reset-cursor.test.ts \
+            server/test/58-log-rotate.test.ts \
+            server/test/61-metadata-variety.test.ts \
+            server/test/64-variety-date-pipeline.test.ts \
+            server/test/67-dev-runner.test.ts \
+            server/test/68-variety-segment-pipeline.test.ts \
+            server/test/70-dev-sandbox.test.ts \
+            server/test/71-dev-agent.test.ts \
+            server/test/72-incident-pipeline.test.ts \
+            server/test/75-dev-automerge.test.ts \
+            server/test/78-review-redownload.test.ts \
+            server/test/81-queueing-seam.test.ts \
+            server/test/84-watch-plan.test.ts \
+            server/test/87-llm-typed-failure.test.ts \
+            server/test/90-candidates-gate.test.ts \
+            server/test/91-task-status-vocabulary.test.ts \
+            server/test/93-scan-run.test.ts \
+            server/test/95-progress-owner.test.ts \
+            server/test/97-media-lane.test.ts
+
+      - name: tests shard 3/3
+        run: |
+          node --test --test-concurrency=1 \
+            server/test/02-telegram.test.ts \
+            server/test/05-schedule.test.ts \
+            server/test/09-backup.test.ts \
+            server/test/100-watchdog-rules.test.ts \
+            server/test/101-traffic-alert.test.ts \
+            server/test/102-watchdog-tick.test.ts \
+            server/test/105-task-discard.test.ts \
+            server/test/111-bot-query-api.test.ts \
+            server/test/113-download-claim-gate.test.ts \
+            server/test/116-download-message-load.test.ts \
+            server/test/119-candidate-media-meta.test.ts \
+            server/test/121-subscription-owner.test.ts \
+            server/test/124-adapter-retry-contract.test.ts \
+            server/test/126-bot-import-media-type.test.ts \
+            server/test/129-queueing-availability-snapshot.test.ts \
+            server/test/131-web-decode.test.ts \
+            server/test/134-library-periods.test.ts \
+            server/test/139-unattended-storage.test.ts \
+            server/test/15-qq-workflow.test.ts \
+            server/test/18-quality-4k.test.ts \
+            server/test/21-qq-llm-intent.test.ts \
+            server/test/24-metadata-overwrite.test.ts \
+            server/test/28-movie-mode.test.ts \
+            server/test/30-task-delete.test.ts \
+            server/test/32-alerts.test.ts \
+            server/test/32-qq-reliability.test.ts \
+            server/test/34-task-pagination.test.ts \
+            server/test/37-coverage-downloadable.test.ts \
+            server/test/40-episode-fallback.test.ts \
+            server/test/43-search-bind.test.ts \
+            server/test/46-legacy-poster-index.test.ts \
+            server/test/50-qq-autopick-source.test.ts \
+            server/test/54-auto-switch-source.test.ts \
+            server/test/57-candidate-verdict-filter.test.ts \
+            server/test/59-size-blocked-prompt.test.ts \
+            server/test/62-drama-delete-stale-media.test.ts \
+            server/test/65-dev-intake.test.ts \
+            server/test/67-variety-segment-parser.test.ts \
+            server/test/69-dev-policy.test.ts \
+            server/test/70-incident-alerts.test.ts \
+            server/test/71-process-guards.test.ts \
+            server/test/73-dev-health.test.ts \
+            server/test/76-dev-inflight.test.ts \
+            server/test/79-archive-lease-race.test.ts \
+            server/test/82-pending-codec.test.ts \
+            server/test/85-units-projection.test.ts \
+            server/test/88-final-reply.test.ts \
+            server/test/90-db-perf.test.ts \
+            server/test/92-api-perf.test.ts \
+            server/test/93-wire-contract.test.ts \
+            server/test/95-scan-head-guard.test.ts \
+            server/test/98-head-guard-events.test.ts
+
+      - name: build web (vite)
+        run: npx vite build

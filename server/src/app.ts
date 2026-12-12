@@ -2,8 +2,16 @@ import { existsSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
-import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
-import fastifyStatic, { type SetHeadersResponse } from '@fastify/static';
+import Fastify, {
+  type FastifyBaseLogger,
+  type FastifyInstance,
+  type FastifyReply,
+  type FastifyRequest,
+} from 'fastify';
+// @fastify/static v11 dropped the `SetHeadersResponse` export: `setHeaders` now
+// receives the live `FastifyReply` (use `reply.header(...)`), not a raw
+// `http.ServerResponse`, so the callback below no longer depends on plugin types.
+import fastifyStatic from '@fastify/static';
 import { loadConfig, type AppConfig } from './config.ts';
 import { initRuntime } from './runtime.ts';
 import { closeDb, initDb, isDbInitialized } from './db/index.ts';
@@ -26,6 +34,31 @@ export interface BuiltApp {
 
 const routesDir = path.join(import.meta.dirname, 'routes');
 
+/**
+ * Node 主版本守卫（warn，不阻断）：`engines` 只在安装时提示，跑起来的进程仍可能
+ * 是 25/26。本项目依赖 `node:sqlite` 的 `DatabaseSync` 与 strip-only TS，两者都只在
+ * Node 24 上验证过，所以不匹配时在启动日志里留一条 warn，方便把「环境不对」和
+ * 「代码回归」区分开；不影响启动，也不改变任何接口行为。
+ */
+const SUPPORTED_NODE_MAJOR = 24;
+const SUPPORTED_NODE_RANGE = `>=${SUPPORTED_NODE_MAJOR} <${SUPPORTED_NODE_MAJOR + 1}`;
+let nodeVersionWarned = false;
+
+function warnOnUnsupportedNode(log: FastifyBaseLogger): void {
+  if (nodeVersionWarned) return;
+  const major = Number.parseInt(process.versions.node.split('.')[0] ?? '', 10);
+  if (major === SUPPORTED_NODE_MAJOR) return;
+  nodeVersionWarned = true;
+  log.warn(
+    {
+      node: process.versions.node,
+      expected: SUPPORTED_NODE_RANGE,
+      abi: process.versions.modules,
+    },
+    `Node 主版本超出 engines 范围（当前 ${process.versions.node}，要求 ${SUPPORTED_NODE_RANGE}）：node:sqlite 与 strip-only TS 只在 Node ${SUPPORTED_NODE_MAJOR} 上验证过，继续启动，但排查问题时先排除运行时版本差异`,
+  );
+}
+
 function isPublicApi(method: string, urlPath: string, allowTestRoutes: boolean): boolean {
   if (urlPath.startsWith('/api/_test/')) return allowTestRoutes;
   if (urlPath === '/api/health' || urlPath.startsWith('/api/health/')) return true;
@@ -40,15 +73,15 @@ function isPublicApi(method: string, urlPath: string, allowTestRoutes: boolean):
 const HASHED_ASSET_CACHE_CONTROL = 'public, max-age=31536000, immutable';
 const HTML_CACHE_CONTROL = 'no-cache';
 
-function applyStaticHeaders(res: SetHeadersResponse, filePath: string, staticRoot: string): void {
+function applyStaticHeaders(reply: FastifyReply, filePath: string, staticRoot: string): void {
   // Judge by the path relative to the static root: ancestor directories of the
   // deployment may themselves be named "assets" and must not make index.html
   // immutable. Pre-compressed siblings keep working because their paths still
   // start with "assets/".
   const rel = path.relative(staticRoot, filePath).split(path.sep).join('/');
   const hashed = rel.startsWith('assets/');
-  res.setHeader('cache-control', hashed ? HASHED_ASSET_CACHE_CONTROL : HTML_CACHE_CONTROL);
-  res.setHeader('vary', 'Accept-Encoding');
+  reply.header('cache-control', hashed ? HASHED_ASSET_CACHE_CONTROL : HTML_CACHE_CONTROL);
+  reply.header('vary', 'Accept-Encoding');
 }
 
 /** Respond to a missing static asset without falling back to the SPA document. */
@@ -78,6 +111,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
         : { level: config.logLevel, redact: ['req.headers.cookie', 'req.headers.authorization'] },
     bodyLimit: 1024 * 1024,
   });
+
+  warnOnUnsupportedNode(app.log);
 
   app.addHook('onRequest', async (request: FastifyRequest, reply: FastifyReply) => {
     const urlPath = request.url.split('?')[0] ?? '/';

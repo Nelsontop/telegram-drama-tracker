@@ -167,7 +167,12 @@ test('startDownloadInPage: getHistory 返回 {messages} 形态时直接使用消
   assert.equal(peerCalls, 1, 'messages 形态无需逐 mid 再解析');
 });
 
-test('startDownloadInPage: history 两次都找不到目标 mid → attachment_unavailable 且 reason 含 mid', async () => {
+// 码值演进（2026-12-12，切片「质量门禁」E3）：早先「历史窗口两次都找不到 mid」
+// 返回 `attachment_unavailable`，那会把一次可恢复的加载失败按终态丢弃。实现已改为
+// `message_not_loaded`（`web-state.ts:1455-1466`），适配器据此先按消息链接强制加载
+// 再重试；`attachment_unavailable` 只留给「消息读到了但没有可下载文档」。
+// `test/116-download-message-load.test.ts:68` 已钉住新语义，本断言与之对齐。
+test('startDownloadInPage: history 两次都找不到目标 mid → message_not_loaded（可重试，不是终态）且 reason 含 mid', async () => {
   const mid = 777;
   const offsets: number[] = [];
   const managers = {
@@ -186,7 +191,7 @@ test('startDownloadInPage: history 两次都找不到目标 mid → attachment_u
 
   assert.equal(result.ok, false);
   if (result.ok) return;
-  assert.equal(result.code, 'attachment_unavailable');
+  assert.equal(result.code, 'message_not_loaded');
   assert.match(result.reason, new RegExp(`mid=${mid}`));
   assert.match(result.reason, new RegExp(`offsetId=${mid + 1}`));
   assert.deepEqual(offsets, [mid + 1, mid], '两次 offsetId 都尝试过');

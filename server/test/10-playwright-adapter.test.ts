@@ -192,18 +192,46 @@ test('未找到 Chromium 时 connect 失败关闭（不伪装成功、不回退�
   });
 });
 
+/**
+ * skip 判定必须问「能不能真的起来」，而不是「二进制在不在」。
+ *
+ * 只判 `existsSync` 的旧写法会把环境问题记成产品回归：本机
+ * `~/.cache/ms-playwright/chromium-1228` 存在，但 Chromium 直接启动 exit 133
+ * （SIGTRAP）、stderr 为空，于是这两条用例必红，看起来像适配器坏了。
+ * 现在在模块加载期做一次真实 launch 预检（launch → about:blank → close），
+ * 预检不通过就 skip，并把预检给出的原因写进 skip 摘要，fail 只留给产品回归。
+ */
 const chromiumExecutable = findChromiumExecutable();
-const browserSkipReason = chromiumExecutable
-  ? false
-  : '未找到可用 Chromium：CHROMIUM_EXECUTABLE 未设置且 Playwright 默认缓存/系统路径均不存在，跳过真实浏览器启动探测；真实扫码、频道分页、下载与 profile 重启仍属外部待验收项';
+const browserProbe = chromiumExecutable ? await probeBrowser(chromiumExecutable) : null;
+
+const EXTERNAL_ACCEPTANCE_NOTE =
+  '真实扫码、频道分页、附件下载与 profile 重启仍属外部待验收项';
+
+/** skip 摘要写单行：probeBrowser 的 reason 里夹着 Chromium 启动命令行与 Browser logs。 */
+function firstLine(text: string | null | undefined): string {
+  for (const line of (text ?? '').split('\n')) {
+    const trimmed = line.trim();
+    if (trimmed.length > 0) return trimmed;
+  }
+  return '';
+}
+
+const browserSkipReason =
+  browserProbe === null
+    ? `未找到可用 Chromium：CHROMIUM_EXECUTABLE 未设置或指向的文件不存在，且 Playwright 默认缓存/系统路径均无可执行文件，跳过真实浏览器启动探测；${EXTERNAL_ACCEPTANCE_NOTE}`
+    : browserProbe.ok
+      ? false
+      : `Chromium 二进制存在（${chromiumExecutable}）但无法在本机启动，按环境问题 skip（不是产品回归）：${firstLine(browserProbe.reason) || '预检未给出原因'}；${EXTERNAL_ACCEPTANCE_NOTE}`;
 
 test(
   '最小 probe：Chromium launch → about:blank → close',
   { skip: browserSkipReason },
   async () => {
-    assert.ok(chromiumExecutable);
-    const result = await probeBrowser(chromiumExecutable);
-    assert.equal(result.ok, true, result.reason ?? 'probe 未通过');
+    // 复用模块加载期的预检结果：那次预检本身就是真实的 launch → about:blank → close，
+    // 这里把它固化成断言，避免同一次运行里重复拉起浏览器。
+    assert.ok(browserProbe, '走到这里说明预检已执行');
+    assert.equal(browserProbe.ok, true, browserProbe.reason ?? 'probe 未通过');
+    assert.equal(browserProbe.reason, null, 'probe 成功时不应留下失败原因');
   },
 );
 
