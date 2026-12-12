@@ -1171,6 +1171,82 @@ test('确认候选幂等创建 episode 与 season 行，非法参数被拒绝', 
   }
 });
 
+/**
+ * `quality` on confirm is the human correction of the matcher's guess — the
+ * detail page's confirm sheet edits exactly this field besides 季/集. Contract:
+ * absent keeps the stored value, `null`/`''` clears it, a canonical value
+ * (incl. the `4K` input alias) overwrites it, anything else is a 400 that
+ * confirms nothing.
+ */
+test('确认候选可修正画质（absent=保留 / null=清空 / 非法=400 且不确认）', async () => {
+  const harness = await setupCatalog();
+  const { t } = harness;
+  try {
+    const result = await preview(harness, { limit: 50 });
+    const candidate = findCandidate(result.candidates, 'm002');
+    assert.equal(candidate.quality, '1080p', '前置：解析出的画质是 1080p');
+    const storedQuality = (): string | null =>
+      get<{ quality: string | null }>('SELECT quality FROM candidates WHERE id = ?', candidate.id)
+        ?.quality ?? null;
+
+    // 1) 带画质确认：响应与库都改成修正值。
+    const corrected = await t.client.post(`/api/candidates/${candidate.id}/confirm`, {
+      season: 2,
+      episode: 2,
+      quality: '480p',
+    });
+    assert.equal(corrected.status, 200, JSON.stringify(corrected.body));
+    const correctedBody = corrected.body as { candidate: CandidateDTO };
+    assert.equal(correctedBody.candidate.quality, '480p');
+    assert.equal(correctedBody.candidate.reviewState, 'confirmed');
+    assert.equal(storedQuality(), '480p');
+
+    // 2) 不带画质再确认（幂等）：不得抹掉人工修正值。
+    const again = await t.client.post(`/api/candidates/${candidate.id}/confirm`, {
+      season: 2,
+      episode: 2,
+    });
+    assert.equal(again.status, 200);
+    assert.equal((again.body as { candidate: CandidateDTO }).candidate.quality, '480p');
+    assert.equal(storedQuality(), '480p');
+
+    // 3) `4K` 是输入别名，落库为 2160p。
+    const alias = await t.client.post(`/api/candidates/${candidate.id}/confirm`, {
+      season: 2,
+      episode: 2,
+      quality: '4K',
+    });
+    assert.equal(alias.status, 200);
+    assert.equal((alias.body as { candidate: CandidateDTO }).candidate.quality, '2160p');
+    assert.equal(storedQuality(), '2160p');
+
+    // 4) 非法画质：400，且候选行一个字节都不动（解析发生在确认之前）。
+    const invalid = await t.client.post(`/api/candidates/${candidate.id}/confirm`, {
+      season: 2,
+      episode: 2,
+      quality: '8K',
+    });
+    assert.equal(invalid.status, 400);
+    assert.equal(storedQuality(), '2160p');
+    assert.equal(
+      dbCount("SELECT COUNT(*) AS total FROM candidates WHERE id = ? AND review_state = 'confirmed'", candidate.id),
+      1,
+    );
+
+    // 5) 空串 = 清空画质。
+    const cleared = await t.client.post(`/api/candidates/${candidate.id}/confirm`, {
+      season: 2,
+      episode: 2,
+      quality: '',
+    });
+    assert.equal(cleared.status, 200);
+    assert.equal((cleared.body as { candidate: CandidateDTO }).candidate.quality, null);
+    assert.equal(storedQuality(), null);
+  } finally {
+    await t.close();
+  }
+});
+
 test('排除候选后可按 reviewState 过滤列表', async () => {
   const harness = await setupCatalog();
   const { t, dramaId } = harness;

@@ -684,15 +684,33 @@ export function register(app: FastifyInstance): void {
     // `airDate`/`part` may be omitted entirely: a date candidate reads its own.
     const airDate = optionalString(body, 'airDate', { max: 20, label: '播出日期' });
     const part = optionalInt(body, 'part', { min: 1, max: 2, label: '上/下部分' });
+    // Optional human correction of the matcher's quality guess. `quality` is the
+    // one candidate field the confirm sheet edits besides 季/集 (the parsed value
+    // is a guess from the file name); absent = keep it, `null`/`''` = clear it.
+    // Parsed *before* the mutation so an invalid value answers 400 without
+    // confirming anything.
+    const qualityGiven = body.quality !== undefined;
+    const quality = qualityGiven ? parseQualityInput(body, 'quality', '画质') : null;
     const reviewState =
       oneOf(body, 'reviewState', CONFIRM_REVIEW_STATES, '审核状态') ?? 'confirmed';
-    return confirmCandidate(candidateId, {
+    const confirmed = confirmCandidate(candidateId, {
       season,
       ...(episode !== undefined && episode !== null ? { episode } : {}),
       ...(airDate !== undefined && airDate !== null ? { airDate } : {}),
       ...(part !== undefined && part !== null ? { part } : {}),
       reviewState,
     });
+    if (!qualityGiven) return confirmed;
+    // `catalog.confirmCandidate` owns the row's identity (季/集/日期) and does not
+    // touch quality, so the correction is written here — the same place the route
+    // already writes facts `catalog` has no setter for (`writeDramaMediaType`).
+    run(
+      'UPDATE candidates SET quality = ?, updated_at = ? WHERE id = ?',
+      quality,
+      nowIso(),
+      candidateId,
+    );
+    return { ...confirmed, candidate: { ...confirmed.candidate, quality } };
   });
 
   app.post('/api/candidates/:id/reject', async (request) => {

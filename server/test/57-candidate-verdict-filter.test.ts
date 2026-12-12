@@ -20,7 +20,18 @@ import {
 } from '../src/testing/harness.ts';
 import { getDb, run } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
-import { listCandidates, type CandidateDTO } from '../src/services/catalog.ts';
+import {
+  CANDIDATE_OFFSET_MAX,
+  listCandidates,
+  type CandidateDTO,
+} from '../src/services/catalog.ts';
+// 前端翻页窗口是 `.ts`（`web/src/candidate-paging.ts`），与 `133-drama-grid` /
+// `134-library-periods` 一样直接被 node --test 加载：测的就是页面真正用的那份实现。
+import {
+  CANDIDATE_OFFSET_MAX as WEB_CANDIDATE_OFFSET_MAX,
+  FIRST_CANDIDATE_WINDOW,
+  nextCandidateWindow,
+} from '../../web/src/candidate-paging.ts';
 
 /* ------------------------------------------------------------------ */
 /* fixtures                                                           */
@@ -315,4 +326,154 @@ test('listCandidates() applies verdict and reviewState, and stays full without t
   } finally {
     await harness.t.close();
   }
+});
+
+/**
+ * 详情页候选区块（`web/src/pages/DramaDetail.tsx`）只发三种读：
+ *
+ *  1. `?verdict=X&limit=1`               —— 分段上的三态计数（只读 `total`）；
+ *  2. `?verdict=X&limit=N&offset=k`      —— 当前页，offset 按「本页实际行数」推进；
+ *  3. `?verdict=X&limit=N&afterId=<last>` —— 越过 `CANDIDATE_OFFSET_MAX` 后继续翻页。
+ *
+ * 前端的翻页窗口是纯函数 `nextCandidateWindow()`；本用例按同样的规则走一遍服务端，
+ * 钉住它依赖的三条事实：计数=列表长度、offset 走满不重不漏、keyset 与 offset 等价。
+ */
+test('详情页候选读法：三态计数=列表长度，offset 不重不漏，afterId 接续', async () => {
+  const harness = await setupVerdictHarness();
+  try {
+    const verdicts = ['matched', 'needs_review', 'excluded'] as const;
+    for (const verdict of verdicts) {
+      const expected = CANDIDATE_SPECS.filter((spec) => spec.verdict === verdict).length;
+
+      // 1) 分段计数：`limit=1` 只买一次 COUNT，UI 读的是 `total`。
+      const countPage = (await fetchCandidates(harness, `?verdict=${verdict}&limit=1`)).body as {
+        candidates: CandidateDTO[];
+        total: number;
+        limit: number;
+        truncated: boolean;
+      };
+      assert.equal(countPage.limit, 1);
+      assert.equal(countPage.total, expected, `${verdict}：分段计数必须等于该判定的行数`);
+      assert.equal(
+        countPage.truncated,
+        expected > countPage.candidates.length,
+        `${verdict}：truncated 必须按本页是否还有后续回答`,
+      );
+
+      // 2) offset 推进：规则与 `nextCandidateWindow()` 一致（按实际行数推进）。
+      const walked: number[] = [];
+      let offset = 0;
+      for (;;) {
+        const page = (await fetchCandidates(harness, `?verdict=${verdict}&limit=2&offset=${offset}`))
+          .body as { candidates: CandidateDTO[]; total: number; offset: number; truncated: boolean };
+        assert.equal(page.offset, offset, `${verdict}：响应必须回显请求的 offset`);
+        assert.equal(page.total, expected, `${verdict}：每页的 total 都是过滤后的真实总数`);
+        walked.push(...page.candidates.map((candidate) => candidate.id));
+        if (!page.truncated) break;
+        offset += page.candidates.length;
+        assert.ok(offset <= 5000, '本用例的数据量不该触发 offset 上限');
+      }
+      const whole = (await fetchCandidates(harness, `?verdict=${verdict}`)).body as {
+        candidates: CandidateDTO[];
+      };
+      assert.deepEqual(
+        walked,
+        whole.candidates.map((candidate) => candidate.id),
+        `${verdict}：逐页走完的结果必须与整表一致（不重不漏，顺序相同）`,
+      );
+    }
+
+    // 3) keyset 接续：首页最后一行的 id 作为游标时，答案与「下一页 offset」相同。
+    const firstPage = (await fetchCandidates(harness, '?limit=2')).body as {
+      candidates: CandidateDTO[];
+      truncated: boolean;
+    };
+    assert.equal(firstPage.truncated, true);
+    const afterPage = (await fetchCandidates(harness, `?limit=2&offset=2`)).body as {
+      candidates: CandidateDTO[];
+    };
+    const cursorPage = (
+      await fetchCandidates(harness, `?limit=2&afterId=${firstPage.candidates[1]!.id}`)
+    ).body as { candidates: CandidateDTO[] };
+    assert.deepEqual(
+      cursorPage.candidates.map((candidate) => candidate.id),
+      afterPage.candidates.map((candidate) => candidate.id),
+      'afterId 与 offset 窗口必须返回同一批行',
+    );
+
+    // 4) 越过上限是 400 且指路 afterId；两个窗口参数只能二选一（UI 永不两个都发）。
+    const tooFar = await fetchCandidates(harness, '?offset=5001');
+    assert.equal(tooFar.status, 400);
+    assert.match((tooFar.body as ErrorBody).error.message, /afterId/);
+    const bothWindows = await fetchCandidates(harness, '?offset=1&afterId=1');
+    assert.equal(bothWindows.status, 400);
+  } finally {
+    await harness.t.close();
+  }
+});
+/* ------------------------------------------------------------------ */
+/* 前端翻页窗口（纯函数）                                              */
+/* ------------------------------------------------------------------ */
+
+test('翻页窗口：按实际行数推进、末页停止、越上限切 afterId（常量与服务端一致）', () => {
+  // 0) 页面镜像的 offset 上限必须就是服务端那个常量，否则「何时换游标」会漂。
+  assert.equal(
+    WEB_CANDIDATE_OFFSET_MAX,
+    CANDIDATE_OFFSET_MAX,
+    'web/src/candidate-paging.ts 的 CANDIDATE_OFFSET_MAX 必须等于 services/catalog.ts',
+  );
+  assert.deepEqual(FIRST_CANDIDATE_WINDOW, { mode: 'offset', offset: 0, afterId: null });
+
+  // 1) 常规推进：offset 加的是本页实际行数，不是请求的 limit。
+  assert.deepEqual(
+    nextCandidateWindow(FIRST_CANDIDATE_WINDOW, { count: 20, truncated: true, lastId: 20 }),
+    { next: { mode: 'offset', offset: 20, afterId: null }, blocked: null },
+  );
+  // 短页（服务端 truncated=false）就是末页，即使 total 看起来还有剩余。
+  assert.deepEqual(
+    nextCandidateWindow({ mode: 'offset', offset: 20, afterId: null }, { count: 20, truncated: false, lastId: 40 }),
+    { next: null, blocked: null },
+  );
+
+  // 2) 恰好落在上限：offset=5000 服务端允许（>5000 才 400），所以仍然走 offset。
+  assert.deepEqual(
+    nextCandidateWindow(
+      { mode: 'offset', offset: CANDIDATE_OFFSET_MAX - 20, afterId: null },
+      { count: 20, truncated: true, lastId: 5000 },
+    ),
+    { next: { mode: 'offset', offset: CANDIDATE_OFFSET_MAX, afterId: null }, blocked: null },
+  );
+
+  // 3) 越过上限：换成 keyset，游标是当前页最后一行 id（服务端 400 文案指的就是这条路）。
+  assert.deepEqual(
+    nextCandidateWindow(
+      { mode: 'offset', offset: CANDIDATE_OFFSET_MAX - 10, afterId: null },
+      { count: 20, truncated: true, lastId: 5020 },
+    ),
+    { next: { mode: 'keyset', offset: 0, afterId: 5020 }, blocked: null },
+  );
+
+  // 4) keyset 模式继续走，直到服务端说没有后续。
+  assert.deepEqual(
+    nextCandidateWindow({ mode: 'keyset', offset: 0, afterId: 5020 }, { count: 20, truncated: true, lastId: 5040 }),
+    { next: { mode: 'keyset', offset: 0, afterId: 5040 }, blocked: null },
+  );
+  assert.deepEqual(
+    nextCandidateWindow({ mode: 'keyset', offset: 0, afterId: 5040 }, { count: 3, truncated: false, lastId: 5043 }),
+    { next: null, blocked: null },
+  );
+
+  // 5) 空页永不推进（防死循环）。
+  assert.deepEqual(
+    nextCandidateWindow({ mode: 'offset', offset: 0, afterId: null }, { count: 0, truncated: true, lastId: null }),
+    { next: null, blocked: null },
+  );
+
+  // 6) 越界且没有游标锚点：停下来并说清楚，不假装到底。
+  const stuck = nextCandidateWindow(
+    { mode: 'offset', offset: CANDIDATE_OFFSET_MAX - 10, afterId: null },
+    { count: 20, truncated: true, lastId: null },
+  );
+  assert.equal(stuck.next, null);
+  assert.match(stuck.blocked ?? '', /5000/);
 });

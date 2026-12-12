@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { api, dramaPosterSrc, toApiError } from '../api.ts';
+import { api, dramaPosterSrc, request, toApiError } from '../api.ts';
 import {
   coverageTotal,
   libraryFileRefs,
@@ -24,11 +24,20 @@ import {
   initialOf,
   qualityLabel,
   qualityOptionLabel,
+  truncate,
 } from '../format.ts';
 import { useAsyncData, useFlash } from '../hooks.ts';
-import { dramaStatusMeta, verifyStateMeta } from '../labels.ts';
+import { dramaStatusMeta, reviewStateMeta, verifyStateMeta } from '../labels.ts';
 import { Link, useRouter } from '../router.tsx';
+import { readList } from '../decode.ts';
+import { buildQuery } from '../urls.ts';
+import {
+  FIRST_CANDIDATE_WINDOW,
+  nextCandidateWindow,
+  type CandidateWindow,
+} from '../candidate-paging.ts';
 import type {
+  CandidateDTO,
   CoverageHint,
   DramaDTO,
   DramaPatchPayload,
@@ -46,11 +55,14 @@ import {
   Group,
   IconButton,
   InfoTip,
+  KeyValue,
+  ListSkeleton,
   Notice,
   PageHeader,
   Pill,
   Row,
   RowIcon,
+  SegmentedControl,
   Select,
   Sheet,
   Spinner,
@@ -234,6 +246,87 @@ function sizeBlockedEpisodeKey(item: SizeBlockedResource): number | null {
   return label ? episodeKeyFromDateLabel(label) : null;
 }
 
+/* ------------------------------------------------------------------ */
+/* candidates                                                         */
+/* ------------------------------------------------------------------ */
+
+/** Rows per candidate page (the server clamps `limit`, so this is a request, not a rule). */
+const CANDIDATE_PAGE_SIZE = 20;
+
+const CANDIDATE_TABS = ['matched', 'needs_review', 'excluded'] as const;
+type CandidateTab = (typeof CANDIDATE_TABS)[number];
+
+const CANDIDATE_TAB_LABELS: Record<CandidateTab, string> = {
+  matched: '匹配',
+  needs_review: '待审',
+  excluded: '被拦',
+};
+
+/** One candidate page, as both outlets answer it (`{ candidates, total, limit, offset, truncated }`). */
+interface CandidatePage {
+  candidates: CandidateDTO[];
+  total: number;
+  limit: number;
+  offset: number;
+  truncated: boolean;
+}
+
+/** 窗口类型与「下一窗口」规则在 `../candidate-paging.ts`（DOM-free，被 server/test/57 单测）。 */
+
+/** One page of one verdict tab; `api.listCandidates` cannot page, this can. */
+async function fetchCandidatePage(
+  dramaId: number,
+  verdict: CandidateTab,
+  limit: number,
+  window: CandidateWindow,
+): Promise<CandidatePage> {
+  const query = buildQuery({
+    verdict,
+    limit,
+    offset: window.mode === 'offset' ? window.offset : null,
+    afterId: window.mode === 'keyset' ? window.afterId : null,
+  });
+  const data = await request<unknown>('GET', `/api/dramas/${dramaId}/candidates${query}`);
+  const record = (typeof data === 'object' && data !== null ? data : {}) as Record<string, unknown>;
+  const rows = readList(data, 'candidates');
+  const count = (value: unknown, fallback: number): number =>
+    typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+  return {
+    candidates: rows,
+    total: count(record.total, rows.length),
+    limit: count(record.limit, limit),
+    offset: count(record.offset, window.offset),
+    truncated: record.truncated === true,
+  };
+}
+
+/** The one identity a row shows: 集号, 期 (date-named variety) or the movie resource. */
+function candidateUnitLabel(candidate: CandidateDTO, isMovie: boolean): string {
+  if (isMovie) return '电影资源';
+  if (candidate.airDate) return formatDateCellLabel(candidate.airDate, candidate.part);
+  const season = candidate.season ?? candidate.parsed?.season ?? 1;
+  const episode =
+    candidate.episode ?? candidate.parsed?.episode ?? candidate.parsed?.episodeRange?.to ?? null;
+  return episode === null ? '未识别集号' : episodeLabel(season, episode);
+}
+
+interface ConfirmFormState {
+  season: string;
+  episode: string;
+  quality: string;
+}
+
+/** Confirm sheet defaults: the matcher's parsing, editable before it is committed. */
+function confirmFormFrom(candidate: CandidateDTO): ConfirmFormState {
+  return {
+    season: String(candidate.season ?? candidate.parsed?.season ?? 1),
+    episode: String(
+      candidate.episode ?? candidate.parsed?.episode ?? candidate.parsed?.episodeRange?.to ?? '',
+    ),
+    quality: candidate.quality ?? '',
+  };
+}
+
 export function DramaDetailPage({ dramaId }: { dramaId: number }) {
   const { navigate } = useRouter();
   const detail = useAsyncData(() => api.getDrama(dramaId), [dramaId]);
@@ -278,6 +371,26 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
   const [botOpen, setBotOpen] = useState(false);
   /** Off by default: deleting the record never touches archived bytes unless asked. */
   const [deleteFiles, setDeleteFiles] = useState(false);
+  // Candidate section: one verdict tab, a window stack for prev/next, and the
+  // three-count snapshot read together with the rows (so tabs and list agree).
+  const [candTab, setCandTab] = useState<CandidateTab>('matched');
+  const [candWindows, setCandWindows] = useState<CandidateWindow[]>([FIRST_CANDIDATE_WINDOW]);
+  const [candIndex, setCandIndex] = useState(0);
+  const [candPage, setCandPage] = useState<CandidatePage | null>(null);
+  const [candCounts, setCandCounts] = useState<Record<CandidateTab, number> | null>(null);
+  const [candLoading, setCandLoading] = useState(true);
+  const [candError, setCandError] = useState<string | null>(null);
+  const [candNotice, setCandNotice] = useState<string | null>(null);
+  const [candNonce, setCandNonce] = useState(0);
+  const [previewing, setPreviewing] = useState(false);
+  const [confirmTarget, setConfirmTarget] = useState<CandidateDTO | null>(null);
+  const [confirmForm, setConfirmForm] = useState<ConfirmFormState | null>(null);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const [rejectTarget, setRejectTarget] = useState<CandidateDTO | null>(null);
+  const [rejectReason, setRejectReason] = useState('');
+  const [rejectError, setRejectError] = useState<string | null>(null);
+  const [rejectBusy, setRejectBusy] = useState(false);
 
   useEffect(() => {
     if (!drama) return;
@@ -288,6 +401,43 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
   useEffect(() => {
     setPosterFailed(false);
   }, [drama?.posterUrl]);
+
+  /**
+   * One page + the three tab counts, read together: the counts and the rows are
+   * then the same snapshot, so a tab can never claim rows its list does not show.
+   */
+  useEffect(() => {
+    let cancelled = false;
+    const window = candWindows[candIndex] ?? FIRST_CANDIDATE_WINDOW;
+    setCandLoading(true);
+    setCandError(null);
+    const pageRequest = fetchCandidatePage(dramaId, candTab, CANDIDATE_PAGE_SIZE, window);
+    const countsRequest = Promise.all(
+      CANDIDATE_TABS.map(
+        async (tab) =>
+          (await fetchCandidatePage(dramaId, tab, 1, FIRST_CANDIDATE_WINDOW)).total,
+      ),
+    );
+    void Promise.all([pageRequest, countsRequest])
+      .then(([page, totals]) => {
+        if (cancelled) return;
+        setCandPage(page);
+        setCandCounts({
+          matched: totals[0],
+          needs_review: totals[1],
+          excluded: totals[2],
+        });
+        setCandLoading(false);
+      })
+      .catch((reason: unknown) => {
+        if (cancelled) return;
+        setCandError(toApiError(reason).message);
+        setCandLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [dramaId, candTab, candWindows, candIndex, candNonce]);
 
   const fileRefs = useMemo(() => libraryFileRefs(library.data), [library.data]);
 
@@ -640,6 +790,151 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
   };
 
   const subscription = subscriptionOf(drama);
+
+  /* ------------------------------------------------------------ candidates */
+
+  /** Re-read the current candidate window and the three tab counts. */
+  const reloadCandidates = () => setCandNonce((value) => value + 1);
+
+  const changeCandidateTab = (tab: CandidateTab) => {
+    if (tab === candTab) return;
+    setCandTab(tab);
+    setCandWindows([FIRST_CANDIDATE_WINDOW]);
+    setCandIndex(0);
+    setCandNotice(null);
+    setCandPage(null);
+  };
+
+  const goPrevCandidatePage = () => {
+    setCandNotice(null);
+    setCandIndex((value) => Math.max(0, value - 1));
+  };
+
+  const goNextCandidatePage = () => {
+    if (!candPage) return;
+    const step = nextCandidateWindow(candWindows[candIndex] ?? FIRST_CANDIDATE_WINDOW, {
+      count: candPage.candidates.length,
+      truncated: candPage.truncated,
+      lastId: candPage.candidates[candPage.candidates.length - 1]?.id ?? null,
+    });
+    setCandNotice(step.blocked);
+    const next = step.next;
+    if (!next) return;
+    setCandWindows((windows) => [...windows.slice(0, candIndex + 1), next]);
+    setCandIndex(candIndex + 1);
+  };
+
+  /** 抓取资源: re-read the source through the adapter, then merge into the list. */
+  const handlePreviewCandidates = async () => {
+    if (previewing) return;
+    setPreviewing(true);
+    try {
+      const result = await api.previewDrama(dramaId);
+      const messages = result.scanned?.messages ?? 0;
+      const found = result.candidates?.length ?? 0;
+      showFlash('success', `抓取完成：扫描 ${messages} 条消息，候选 ${found} 条`);
+      reloadCandidates();
+      // 新候选会改变「可补集数」（它由候选推出来），所以宫格也要重读。
+      detail.reload();
+    } catch (reason) {
+      showFlash('error', toApiError(reason).message);
+    } finally {
+      setPreviewing(false);
+    }
+  };
+
+  const openConfirmCandidate = (candidate: CandidateDTO) => {
+    setConfirmForm(confirmFormFrom(candidate));
+    setConfirmError(null);
+    setConfirmTarget(candidate);
+  };
+
+  /**
+   * Commit the human 季/集 (+画质) correction.
+   *
+   * 走 `request()` 而不是 `api.confirmCandidate`：endpoint 接受 `quality`，但
+   * `api.ts` 的 `ConfirmCandidatePayload` 只有 season/episode/reviewState。
+   * 切片 3 补上 `quality?` 后，这里换成
+   * `await api.confirmCandidate(candidate.id, payload)` 即可（payload 形状已对齐）。
+   */
+  const handleConfirmCandidate = async () => {
+    const candidate = confirmTarget;
+    const form = confirmForm;
+    if (!candidate || !form || confirmBusy) return;
+    const isDate = candidate.airDate !== null && candidate.airDate !== undefined;
+    const payload: Record<string, unknown> = {};
+    if (isDate) {
+      // 日期型综艺的期次由候选自身的 air_date/part 决定，服务端读它自己的值。
+      payload.season = 1;
+    } else if (isMovie) {
+      // 电影是单资源，集数恒为 1（服务端不接受空集号）。
+      payload.season = 1;
+      payload.episode = 1;
+    } else {
+      const season = intOrNull(form.season);
+      const episode = intOrNull(form.episode);
+      if (season === null || season < 1 || season > 99) {
+        setConfirmError('季号需为 1–99 的整数');
+        return;
+      }
+      if (episode === null || episode < 1 || episode > 9999) {
+        setConfirmError('集号需为 1–9999 的整数');
+        return;
+      }
+      payload.season = season;
+      payload.episode = episode;
+    }
+    // 画质留空 = 清除解析值；未改动时表单里就是原值，等于保持不变。
+    payload.quality = form.quality === '' ? null : form.quality;
+    setConfirmBusy(true);
+    setConfirmError(null);
+    try {
+      await request<unknown>('POST', `/api/candidates/${candidate.id}/confirm`, payload);
+      setConfirmTarget(null);
+      setConfirmForm(null);
+      showFlash('success', `${candidateUnitLabel(candidate, isMovie)} 已确认`);
+      reloadCandidates();
+      detail.reload();
+    } catch (reason) {
+      setConfirmError(toApiError(reason).message);
+    } finally {
+      setConfirmBusy(false);
+    }
+  };
+
+  const openRejectCandidate = (candidate: CandidateDTO) => {
+    setRejectReason('');
+    setRejectError(null);
+    setRejectTarget(candidate);
+  };
+
+  const handleRejectCandidate = async () => {
+    const candidate = rejectTarget;
+    if (!candidate || rejectBusy) return;
+    setRejectBusy(true);
+    setRejectError(null);
+    try {
+      await api.rejectCandidate(candidate.id, rejectReason.trim() || undefined);
+      setRejectTarget(null);
+      setRejectReason('');
+      showFlash('success', `${candidateUnitLabel(candidate, isMovie)} 已排除`);
+      reloadCandidates();
+      detail.reload();
+    } catch (reason) {
+      setRejectError(toApiError(reason).message);
+    } finally {
+      setRejectBusy(false);
+    }
+  };
+
+  const focusRuleSource = () => {
+    const control = document.getElementById('drama-rule-source');
+    if (control instanceof HTMLElement) {
+      control.focus();
+      control.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
+  };
+
   const coverage = drama?.coverage ?? null;
   const total = coverageTotal(drama);
   const missing = missingCount(coverage);
@@ -734,6 +1029,36 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
           ? 'total'
           : null
     : null;
+
+  // Candidate section: the page just rendered decides whether a successor exists,
+  // so the pager never guesses (see `nextCandidateWindow`).
+  const candidateRows = candPage?.candidates ?? [];
+  const candidateTotalCount = candCounts
+    ? candCounts.matched + candCounts.needs_review + candCounts.excluded
+    : 0;
+  const candidateTabOptions = CANDIDATE_TABS.map((tab) => ({
+    value: tab,
+    label: CANDIDATE_TAB_LABELS[tab],
+    count: candCounts?.[tab],
+  }));
+  const candidateStep = candPage
+    ? nextCandidateWindow(candWindows[candIndex] ?? FIRST_CANDIDATE_WINDOW, {
+        count: candPage.candidates.length,
+        truncated: candPage.truncated,
+        lastId: candPage.candidates[candPage.candidates.length - 1]?.id ?? null,
+      })
+    : { next: null, blocked: null };
+  const candidateCanNext = candidateStep.next !== null;
+  const candidatePagerLabel = !candPage
+    ? ''
+    : candPage.candidates.length === 0
+      ? `共 ${candPage.total} 条`
+      : candPage.offset > 0
+        ? `第 ${candPage.offset + 1}–${candPage.offset + candPage.candidates.length} 条 / 共 ${candPage.total} 条`
+        : `${candPage.candidates.length} 条 / 共 ${candPage.total} 条`;
+  const confirmIsDate = Boolean(confirmTarget?.airDate);
+  const confirmUnit = confirmTarget ? candidateUnitLabel(confirmTarget, isMovie) : '';
+  const rejectUnit = rejectTarget ? candidateUnitLabel(rejectTarget, isMovie) : '';
 
   return (
     <>
@@ -891,6 +1216,121 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                 </button>
               </Card>
             ) : null}
+
+            <Card>
+              <div className="card-head">
+                <div>
+                  <h2 className="card-title">订阅规则</h2>
+                </div>
+                <div className="card-head-actions">
+                  {subscription ? (
+                    <Pill
+                      meta={ruleEnabled ? { label: '自动追更已开启', tone: 'green' } : { label: '自动追更已关闭', tone: 'gray' }}
+                    />
+                  ) : null}
+                  {ruleForm ? (
+                    <Toggle
+                      checked={ruleForm.enabled}
+                      onChange={(checked) => {
+                        setRuleForm({ ...ruleForm, enabled: checked });
+                        void handleSaveRule({ enabled: checked });
+                      }}
+                      disabled={ruleSaving}
+                      label="启用自动追更"
+                    />
+                  ) : null}
+                </div>
+              </div>
+
+              {ruleForm ? (
+                <div className="form-grid rule-grid">
+                  <Field label="订阅来源" hint={sources.data && sources.data.length === 0 ? '还没有来源，请先到来源页添加频道' : undefined}>
+                    <Select
+                      id="drama-rule-source"
+                      value={ruleForm.sourceId}
+                      onChange={(event) => setRuleForm({ ...ruleForm, sourceId: event.target.value })}
+                    >
+                      <option value="">选择来源</option>
+                      {(sources.data ?? []).map((source) => (
+                        <option key={source.id} value={source.id}>
+                          {source.title}
+                          {source.username ? ` · @${source.username.replace(/^@/, '')}` : ''}
+                        </option>
+                      ))}
+                    </Select>
+                  </Field>
+                  <div className="form-grid two">
+                    <Field label="包含词">
+                      <TextInput
+                        id="drama-rule-include"
+                        value={ruleForm.include}
+                        onChange={(event) => setRuleForm({ ...ruleForm, include: event.target.value })}
+                        placeholder="例如 4K, 完结"
+                      />
+                    </Field>
+                    <Field
+                      label="排除词"
+                      hint={
+                        <InfoTip
+                          label="排除词说明"
+                          tip="排除优先于包含：命中排除词的资源会被跳过。"
+                        />
+                      }
+                    >
+                      <TextInput
+                        value={ruleForm.exclude}
+                        onChange={(event) => setRuleForm({ ...ruleForm, exclude: event.target.value })}
+                        placeholder="例如 预告, 花絮"
+                      />
+                    </Field>
+                  </div>
+                  <div className="form-grid three">
+                    <Field label="画质偏好">
+                      <Select
+                        value={ruleForm.qualityPref}
+                        onChange={(event) => setRuleForm({ ...ruleForm, qualityPref: event.target.value })}
+                      >
+                        <option value="">不限制</option>
+                        {QUALITY_OPTIONS.map((quality) => (
+                          <option key={quality} value={quality}>
+                            {qualityOptionLabel(quality)}
+                          </option>
+                        ))}
+                      </Select>
+                    </Field>
+                    <Field label="起始集">
+                      <TextInput
+                        inputMode="numeric"
+                        value={ruleForm.startEpisode}
+                        onChange={(event) => setRuleForm({ ...ruleForm, startEpisode: event.target.value })}
+                        placeholder="可选"
+                      />
+                    </Field>
+                    <Field label="调度间隔（秒）" hint={`当前：${formatInterval(intOrNull(ruleForm.scheduleIntervalSeconds))}`}>
+                      <TextInput
+                        inputMode="numeric"
+                        value={ruleForm.scheduleIntervalSeconds}
+                        onChange={(event) => setRuleForm({ ...ruleForm, scheduleIntervalSeconds: event.target.value })}
+                      />
+                    </Field>
+                  </div>
+                  <Field label="时区">
+                    <TextInput
+                      value={ruleForm.timezone}
+                      onChange={(event) => setRuleForm({ ...ruleForm, timezone: event.target.value })}
+                      placeholder="Asia/Shanghai"
+                    />
+                  </Field>
+                  <div className="card-foot">
+                    <Button variant="primary" loading={ruleSaving} onClick={() => void handleSaveRule()}>
+                      保存规则
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                <p className="muted">正在加载订阅规则…</p>
+              )}
+            </Card>
 
             {!isMovie ? (
               <Card className="coverage-card">
@@ -1216,118 +1656,186 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
               </Card>
             ) : null}
 
-            <Card>
+            <Card className="candidate-card">
               <div className="card-head">
                 <div>
-                  <h2 className="card-title">订阅规则</h2>
+                  <h2 className="card-title">
+                    候选资源
+                    <InfoTip
+                      label="候选资源说明"
+                      tip="「匹配」可直接确认入库；「待审」是匹配器未能判定的资源；「被拦」保留只读，用于核对体积/画质门槛。确认会写入集数记录，排除只改审核状态。"
+                    />
+                  </h2>
                 </div>
                 <div className="card-head-actions">
                   {subscription ? (
-                    <Pill
-                      meta={ruleEnabled ? { label: '自动追更已开启', tone: 'green' } : { label: '自动追更已关闭', tone: 'gray' }}
-                    />
+                    <Button
+                      variant="primary"
+                      icon="search"
+                      loading={previewing}
+                      onClick={() => void handlePreviewCandidates()}
+                    >
+                      抓取资源
+                    </Button>
                   ) : null}
-                  {ruleForm ? (
-                    <Toggle
-                      checked={ruleForm.enabled}
-                      onChange={(checked) => {
-                        setRuleForm({ ...ruleForm, enabled: checked });
-                        void handleSaveRule({ enabled: checked });
-                      }}
-                      disabled={ruleSaving}
-                      label="启用自动追更"
-                    />
-                  ) : null}
+                  <Button variant="plain" icon="refresh" loading={candLoading} onClick={reloadCandidates}>
+                    刷新
+                  </Button>
                 </div>
               </div>
 
-              {ruleForm ? (
-                <div className="form-grid rule-grid">
-                  <Field label="订阅来源" hint={sources.data && sources.data.length === 0 ? '还没有来源，请先到来源页添加频道' : undefined}>
-                    <Select
-                      value={ruleForm.sourceId}
-                      onChange={(event) => setRuleForm({ ...ruleForm, sourceId: event.target.value })}
-                    >
-                      <option value="">选择来源</option>
-                      {(sources.data ?? []).map((source) => (
-                        <option key={source.id} value={source.id}>
-                          {source.title}
-                          {source.username ? ` · @${source.username.replace(/^@/, '')}` : ''}
-                        </option>
-                      ))}
-                    </Select>
-                  </Field>
-                  <div className="form-grid two">
-                    <Field label="包含词">
-                      <TextInput
-                        id="drama-rule-include"
-                        value={ruleForm.include}
-                        onChange={(event) => setRuleForm({ ...ruleForm, include: event.target.value })}
-                        placeholder="例如 4K, 完结"
-                      />
-                    </Field>
-                    <Field
-                      label="排除词"
-                      hint={
-                        <InfoTip
-                          label="排除词说明"
-                          tip="排除优先于包含：命中排除词的资源会被跳过。"
-                        />
-                      }
-                    >
-                      <TextInput
-                        value={ruleForm.exclude}
-                        onChange={(event) => setRuleForm({ ...ruleForm, exclude: event.target.value })}
-                        placeholder="例如 预告, 花絮"
-                      />
-                    </Field>
-                  </div>
-                  <div className="form-grid three">
-                    <Field label="画质偏好">
-                      <Select
-                        value={ruleForm.qualityPref}
-                        onChange={(event) => setRuleForm({ ...ruleForm, qualityPref: event.target.value })}
-                      >
-                        <option value="">不限制</option>
-                        {QUALITY_OPTIONS.map((quality) => (
-                          <option key={quality} value={quality}>
-                            {qualityOptionLabel(quality)}
-                          </option>
-                        ))}
-                      </Select>
-                    </Field>
-                    <Field label="起始集">
-                      <TextInput
-                        inputMode="numeric"
-                        value={ruleForm.startEpisode}
-                        onChange={(event) => setRuleForm({ ...ruleForm, startEpisode: event.target.value })}
-                        placeholder="可选"
-                      />
-                    </Field>
-                    <Field label="调度间隔（秒）" hint={`当前：${formatInterval(intOrNull(ruleForm.scheduleIntervalSeconds))}`}>
-                      <TextInput
-                        inputMode="numeric"
-                        value={ruleForm.scheduleIntervalSeconds}
-                        onChange={(event) => setRuleForm({ ...ruleForm, scheduleIntervalSeconds: event.target.value })}
-                      />
-                    </Field>
-                  </div>
-                  <Field label="时区">
-                    <TextInput
-                      value={ruleForm.timezone}
-                      onChange={(event) => setRuleForm({ ...ruleForm, timezone: event.target.value })}
-                      placeholder="Asia/Shanghai"
-                    />
-                  </Field>
-                  <div className="card-foot">
-                    <Button variant="primary" loading={ruleSaving} onClick={() => void handleSaveRule()}>
-                      保存规则
+              <SegmentedControl
+                ariaLabel="候选判定"
+                options={candidateTabOptions}
+                value={candTab}
+                onChange={changeCandidateTab}
+              />
+
+              {candNotice ? (
+                <Notice tone="warning" onDismiss={() => setCandNotice(null)}>
+                  {candNotice}
+                </Notice>
+              ) : null}
+
+              {candError ? (
+                <Notice tone="error" title="候选列表加载失败">
+                  <p>{candError}</p>
+                  <div style={{ marginTop: 8 }}>
+                    <Button size="sm" variant="secondary" onClick={reloadCandidates}>
+                      重试
                     </Button>
                   </div>
-                </div>
-              ) : (
-                <p className="muted">正在加载订阅规则…</p>
-              )}
+                </Notice>
+              ) : null}
+
+              {candLoading && candidateRows.length === 0 ? <ListSkeleton rows={3} /> : null}
+
+              {!candError && !candLoading && candidateRows.length === 0 ? (
+                subscription ? (
+                  <EmptyState
+                    icon="film"
+                    title={
+                      candidateTotalCount === 0
+                        ? '还没有候选资源'
+                        : `没有${CANDIDATE_TAB_LABELS[candTab]}候选`
+                    }
+                    description={
+                      candidateTotalCount === 0 ? '点「抓取资源」扫描来源消息，结果会并入列表。' : undefined
+                    }
+                  />
+                ) : (
+                  <EmptyState
+                    icon="film"
+                    title="还没有候选资源"
+                    action={
+                      <Button variant="primary" onClick={focusRuleSource}>
+                        去配置订阅规则
+                      </Button>
+                    }
+                  />
+                )
+              ) : null}
+
+              {candidateRows.length > 0 ? (
+                <>
+                  <div className="candidate-list">
+                    {candidateRows.map((candidate) => {
+                      // 被拦的资源只读：它们是体积/画质门槛的解释，不是待办。
+                      const readOnly = candTab === 'excluded';
+                      const unit = candidateUnitLabel(candidate, isMovie);
+                      const meta = [
+                        qualityLabel(candidate.quality),
+                        formatBytes(candidate.sizeBytes),
+                        formatRelative(candidate.firstSeenAt),
+                      ].join(' · ');
+                      return (
+                        <Row
+                          key={candidate.id}
+                          leading={
+                            <RowIcon name={readOnly ? 'alert' : 'film'} tone={readOnly ? 'orange' : 'blue'} />
+                          }
+                          title={
+                            <span className="candidate-unit">
+                              {unit}
+                              {candidate.reviewState !== 'auto' ? (
+                                <Pill meta={reviewStateMeta(candidate.reviewState)} dot={false} />
+                              ) : null}
+                            </span>
+                          }
+                          subtitle={
+                            <span className="candidate-meta">
+                              <span>{meta}</span>
+                              {candidate.messageLink ? (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <a
+                                    className="inline-link"
+                                    href={candidate.messageLink}
+                                    target="_blank"
+                                    rel="noreferrer noopener"
+                                    aria-label={`查看原消息（${unit}）`}
+                                  >
+                                    原消息
+                                  </a>
+                                </>
+                              ) : null}
+                              {readOnly && candidate.reason ? (
+                                <span className="candidate-reason" title={candidate.reason}>
+                                  {truncate(candidate.reason, 80)}
+                                </span>
+                              ) : null}
+                            </span>
+                          }
+                          trailing={
+                            readOnly ? undefined : (
+                              <span className="candidate-actions">
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  aria-label={`确认候选 ${unit}`}
+                                  onClick={() => openConfirmCandidate(candidate)}
+                                >
+                                  确认
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="plain"
+                                  aria-label={`排除候选 ${unit}`}
+                                  onClick={() => openRejectCandidate(candidate)}
+                                >
+                                  排除
+                                </Button>
+                              </span>
+                            )
+                          }
+                        />
+                      );
+                    })}
+                  </div>
+                  <div className="candidate-pager">
+                    <span className="muted">{candidatePagerLabel}</span>
+                    <div className="candidate-pager-actions">
+                      <Button
+                        size="sm"
+                        variant="plain"
+                        icon="chevronLeft"
+                        disabled={candIndex === 0 || candLoading || candError !== null}
+                        onClick={goPrevCandidatePage}
+                      >
+                        上一页
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="plain"
+                        disabled={!candidateCanNext || candLoading || candError !== null}
+                        onClick={goNextCandidatePage}
+                      >
+                        下一页
+                      </Button>
+                    </div>
+                  </div>
+                </>
+              ) : null}
             </Card>
           </>
         ) : null}
@@ -1507,6 +2015,94 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
         {deleteFiles ? (
           <Notice tone="warning">媒体文件将从磁盘永久删除，无法恢复。</Notice>
         ) : null}
+      </Sheet>
+
+      <Sheet
+        open={confirmTarget !== null}
+        onClose={() => {
+          if (!confirmBusy) setConfirmTarget(null);
+        }}
+        title={`确认候选 · ${confirmUnit}`}
+        footer={
+          <>
+            <Button variant="plain" onClick={() => setConfirmTarget(null)} disabled={confirmBusy}>
+              取消
+            </Button>
+            <Button variant="primary" loading={confirmBusy} onClick={() => void handleConfirmCandidate()}>
+              确认入库
+            </Button>
+          </>
+        }
+      >
+        {confirmError ? <Notice tone="error">{confirmError}</Notice> : null}
+        {confirmTarget && confirmForm ? (
+          <div className="form-grid">
+            {confirmIsDate ? (
+              <KeyValue label="期" value={confirmUnit} />
+            ) : isMovie ? null : (
+              <div className="form-grid two">
+                <Field label="季">
+                  <TextInput
+                    inputMode="numeric"
+                    value={confirmForm.season}
+                    onChange={(event) => setConfirmForm({ ...confirmForm, season: event.target.value })}
+                  />
+                </Field>
+                <Field label="集">
+                  <TextInput
+                    inputMode="numeric"
+                    value={confirmForm.episode}
+                    onChange={(event) => setConfirmForm({ ...confirmForm, episode: event.target.value })}
+                  />
+                </Field>
+              </div>
+            )}
+            <Field label="画质">
+              <Select
+                value={confirmForm.quality}
+                onChange={(event) => setConfirmForm({ ...confirmForm, quality: event.target.value })}
+              >
+                <option value="">不指定</option>
+                {QUALITY_OPTIONS.map((quality) => (
+                  <option key={quality} value={quality}>
+                    {qualityOptionLabel(quality)}
+                  </option>
+                ))}
+                {confirmForm.quality !== '' && !QUALITY_OPTIONS.includes(confirmForm.quality) ? (
+                  <option value={confirmForm.quality}>{confirmForm.quality}</option>
+                ) : null}
+              </Select>
+            </Field>
+          </div>
+        ) : null}
+      </Sheet>
+
+      <Sheet
+        open={rejectTarget !== null}
+        onClose={() => {
+          if (!rejectBusy) setRejectTarget(null);
+        }}
+        title={`排除候选 · ${rejectUnit}`}
+        footer={
+          <>
+            <Button variant="plain" onClick={() => setRejectTarget(null)} disabled={rejectBusy}>
+              取消
+            </Button>
+            <Button variant="destructive" loading={rejectBusy} onClick={() => void handleRejectCandidate()}>
+              排除
+            </Button>
+          </>
+        }
+      >
+        {rejectError ? <Notice tone="error">{rejectError}</Notice> : null}
+        <Field label="原因（可选）">
+          <TextArea
+            value={rejectReason}
+            rows={3}
+            maxLength={500}
+            onChange={(event) => setRejectReason(event.target.value)}
+          />
+        </Field>
       </Sheet>
 
       <BotQueryPanel

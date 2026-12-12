@@ -260,3 +260,69 @@
     min-height: 44px;
   }
 }
+
+
+/* ------------------------------------------------------------------ */
+/* candidates (candidate section of the detail page)                  */
+/* ------------------------------------------------------------------ */
+
+/* Rows are stacked cards-free: `.row + .row` already draws the separators. */
+.candidate-list {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+
+.candidate-unit {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+
+/* Space-between lines so 画质/体积/time wrap instead of widening the page. */
+.candidate-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 6px;
+  min-width: 0;
+}
+
+
+/* 被拦 reason: its own line, breaking anywhere rather than pushing the row. */
+.candidate-reason {
+  flex: 1 1 100%;
+  min-width: 0;
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
+
+
+.candidate-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+
+.candidate-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+
+.candidate-pager-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
