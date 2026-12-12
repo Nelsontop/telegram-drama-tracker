@@ -42,7 +42,8 @@
 - `POST /api/auth/logout`（公共）→ `200 {ok:true}` 并清 Cookie。
 - `GET /api/auth/me` → `{admin:{id,username,createdAt}}`；未登录 `401`。
 - `GET /api/settings` → `AppSettings`（`server/src/services/settings.ts`，另外暴露 `storage:{downloads:StorageDiagnosis, media:StorageDiagnosis}`）。持久化在 `app_settings` / `qq_group_allowlist` / `maintenance_state`；旧 `settings.value_json` 表已由迁移 017 删除。
-- `PUT /api/settings` body 部分字段（`timezone`, `downloadsDir`, `mediaDir`, `schedulerIntervalSeconds`(60–86400), `maxTaskAttempts`(1–10), `autoArchive`, `workerConcurrency`(1–4), `allowLanAccess`）→ 校验后 `updateSettings`，目录变更需重新诊断（`probeStorage`），不可写则 `422` 且不保存。
+- `PUT /api/settings` body 部分字段（`timezone`, `downloadsDir`, `mediaDir`, `schedulerIntervalSeconds`(60–86400), `maxTaskAttempts`(1–10), `autoArchive`, `allowLanAccess`）→ 校验后 `updateSettings`，目录变更需重新诊断（`probeStorage`），不可写则 `422` 且不保存。
+  - **`workerConcurrency` 已废弃（2026-12-12）**：该键不在 `GET /api/settings` / `POST /api/setup` 的响应里，`PUT` 携带它返回字段级 `400`（`DEPRECATED_SETTING_KEYS`）。原因见「运行期并发」：媒体车道是单 owner，调大并发数不会真的并行，只会让人以为生效。`app_settings` 里的历史行保留，等 `media-lane` 支持 download 多占位 + merge 排他后再恢复。
 - `POST /api/settings/storage/check` body `{kind:'downloads'|'media', path?}` → `StorageDiagnosis`。
 - `GET /api/diagnostics` → `{node, platform, arch, sqlite:schemaVersion, versions:{node, sqlite, playwright?}, adapter, storage, counts:{dramas,sources,tasks,mediaFiles}}`。
 
@@ -86,7 +87,7 @@
 1. `POST /api/dramas` 建剧（title 必填，别名数组、年份、总集数、状态）。
 2. `PUT /api/dramas/:id/subscription` 保存订阅规则草稿（sourceId 必填、include/exclude、qualityPref、startEpisode、scheduleIntervalSeconds、timezone、enabled 默认 false）。
 3. `POST /api/dramas/:id/preview` → 用 `getAdapter().scan()` 读该来源（可用 body 覆盖 `{limit, cursor}` 做跨页），对每条消息的每个附件跑 `services/matcher.ts`，结果落 `candidates` 表（幂等 upsert），返回 `{candidates:[CandidateDTO], scanned:{pages,messages,cursor}, buildFingerprint}`。**不产生下载任务。**
-4. `POST /api/candidates/:id/confirm` body `{season?:number, episode:number, reviewState?}` → 写 `candidates.season_number/episode_number/review_state='confirmed'` 并 `ensureEpisode(dramaId, season, episode)`（创建 episodes 行）。`POST /api/candidates/:id/reject` body `{reason?}` → `review_state='rejected'`。
+4. `POST /api/candidates/:id/confirm` body `{season?:number, episode:number, reviewState?, quality?:string|null}` → 写 `candidates.season_number/episode_number/review_state='confirmed'` 并 `ensureEpisode(dramaId, season, episode)`（创建 episodes 行）。`quality` 三态：`absent` 保留原值、`null`/`''` 清空、规范值（含 `4K`→`2160p` 归一）覆盖；非法值 `400` 且不产生任何写入。`POST /api/candidates/:id/reject` body `{reason?}` → `review_state='rejected'`。
 
 ### 解析规则（`services/matcher.ts`，纯函数 + 测试）
 
@@ -204,6 +205,7 @@
 - `POST /api/candidates/:id/download` body `{episode?:number, season?:number, quality?}` → `201 {task}`；candidate 需为 confirmed 或 matched（needs_review 未确认 → `409`）；重复请求返回同一任务 `{task, duplicate:true}`。
 - `GET /api/tasks?state=&kind=&limit=&offset=` → `{tasks:[TaskDTO], total, counts:{[state]:number}}`（`limit` 1–1000，`offset` ≥0；`total` 受 state+kind 过滤，`counts` 仅受 kind 过滤）；`GET /api/tasks/:id` → `{task, attempts, candidate?, episode?, mediaFile?}`（`episode` 统一为 `{id, dramaId, season, episode, title}`；用户授权后由 S6.5 把旧字段名 `seasonNumber`/`episodeNumber` 改为 `season`/`episode`，与 `GET /api/dramas/:id/episodes`、下载 body `{season, episode}` 对齐；仓库内唯一消费者 web 已同步）
 - `POST /api/tasks/:id/cancel` → `202 {task}`；不可取消状态 `409`。
+- `PATCH /api/tasks/:id` body `{priority: number}` → 仅非终态可改（终态 `completed`/`failed`/`cancelled`/`needs_review`/`awaiting_manual` → `409`，行不改写）；`priority` 取 `-10..10`（越界/非整数 → `400`），同值重复幂等、不刷事件；**不动 `generation`**（避免作废在飞下载的写库权）与 `updated_at`（值守 `download.stalled` 的时钟）。列表排序与 `claimNextTask` 认领同源（都以 `priority DESC` 打头，平局时认领 `id ASC`、列表 `id DESC`）。
 - `POST /api/tasks/:id/retry` → 仅失败/取消/等待态；重置为 `queued`，`attempts` 递增，`network_retries/recovery_retries/hard_failures` 清零，`next_retry_at=null`。
 - `DELETE /api/tasks/:id` → 仅允许删除终态任务（`completed`/`failed`/`cancelled`/`needs_review`）：删除 `download_tasks` 行（`task_attempts`、`archive_operations` 按 FK 级联；`media_files.task_id` 置 NULL），并 best-effort 清理暂存目录 `<downloadsDir>/task-<id>`；**不删除已发布媒体文件**，不改 library。返回 `{ok:true, id}`；排队/执行/等待态 → `409`（「任务正在执行或等待中，请先取消后再删除」）；不存在 → `404`。
 - `GET /api/library` → `{groups:[{dramaId,title,seasons:[{season,episodes:[{episodeNumber,title,airDate,part,mediaFiles:[...]}]}]}]}`；`GET /api/library/dramas/:id`。`airDate` 为 `YYYY-MM-DD`（日期型综艺），`part` 为 1/2 表示上/下、`null` 为整期或非日期型；日期型综艺按 `airDate` 归并为期（`web/src/library-periods.ts`），普通剧仍一行一集。
@@ -218,7 +220,7 @@
    先关闭悬挂 attempt、清理死执行的暂存目录与未发布归档 intent/temp（避免重下 'wx'/EEXIST 冲突），
    再按 `recovery_retries+1` 重新排队为 `retry_scheduled`（事件「任务 #N 在中断后重新排队（第 k 次恢复）」）；
    只有 `recovery_retries` 超过上限（默认 10）才 `failed(lease_expired)`。不再用 `attempts` 判死。
-2. 认领 `queued` 或到期 `retry_scheduled` 的 1 个任务（单路并发，`workerConcurrency` 可调但默认 1）。
+2. 认领 `queued` 或到期 `retry_scheduled` 的 1 个任务（单路并发；媒体车道单 owner，下载与 ffmpeg 合并互斥，`workerConcurrency` 已废弃并从设置接口移除）。
 3. 下载：解析 candidate → `adapter.download({channelKey,messageKey,attachmentKey,destPath:<staging>,signal,onProgress})`；进度写 `progress_bytes`（节流）。
 4. 校验：`stat` 大小 == 下载字节且 > 媒体头阈值（≥ 1024），MP4 `ftyp` 探测（`lib/media.ts`：offset 4 'ftyp' 或 MKV/WebM EBML 头），失败 → 可重试失败；文件头与扩展名冲突 → `needs_review`。
 5. 归档（`services/archive.ts`）：`probeStorage('media')` 失败 → `waiting_storage` + 事件，不创建本地回退目录；写 `archive_operations(state='intent')` → 复制到 `<targetDir>/.drama-tmp-<opId>` → 校验大小+SHA-256 → 发布（见下）→ 写 `media_files` → `archive_operations(state='published')` → 清理暂存 → `completed`。
