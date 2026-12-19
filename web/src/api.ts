@@ -102,7 +102,7 @@ import {
   type HttpCallResult,
   type HttpMethod,
 } from '../../shared/http-contract.ts';
-import { readList, readObject, readPage } from './decode.ts';
+import { readList, readObject, readPage, type CandidatePageDTO } from './decode.ts';
 import { buildQuery, dramaPosterSrc } from './urls.ts';
 
 export { dramaPosterSrc } from './urls.ts';
@@ -405,6 +405,30 @@ async function listCandidates(
     `/api/dramas/${id}/candidates${buildQuery({ reviewState, verdict })}`,
   );
   return readList(data, 'candidates');
+}
+
+/** One verdict tab page: rows, filtered total, window echo, and whether more follow. */
+export interface ListCandidatesPageQuery {
+  verdict: CandidateVerdict;
+  limit: number;
+  offset?: number | null;
+  afterId?: number | null;
+}
+
+async function listCandidatesPage(
+  id: number,
+  query: ListCandidatesPageQuery,
+): Promise<CandidatePageDTO> {
+  const data = await request<unknown>(
+    'GET',
+    `/api/dramas/${id}/candidates${buildQuery({
+      verdict: query.verdict,
+      limit: query.limit,
+      offset: query.offset,
+      afterId: query.afterId,
+    })}`,
+  );
+  return readObject(data, 'candidatePage', { limit: query.limit, offset: query.offset ?? 0 });
 }
 
 async function confirmCandidate(
@@ -820,6 +844,7 @@ export const api = {
   saveSubscription,
   previewDrama,
   listCandidates,
+  listCandidatesPage,
   confirmCandidate,
   rejectCandidate,
   downloadCandidate,

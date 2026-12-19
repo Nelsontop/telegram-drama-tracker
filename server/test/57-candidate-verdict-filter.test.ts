@@ -32,6 +32,16 @@ import {
   FIRST_CANDIDATE_WINDOW,
   nextCandidateWindow,
 } from '../../web/src/candidate-paging.ts';
+// 详情页候选区块现在的状态 owner（标签页/窗口栈/同快照读取/写后重读）：
+// 下面的集成用例用真实 TestClient 喂它的 adapter，驱动页面真正用的那份实现。
+import {
+  createCandidateReviewSession,
+  type CandidateReviewAdapters,
+  type CandidateReviewSession,
+  type CandidateReviewSnapshot,
+} from '../../web/src/candidate-review.ts';
+import { readObject } from '../../web/src/decode.ts';
+import { buildQuery } from '../../web/src/urls.ts';
 
 /* ------------------------------------------------------------------ */
 /* fixtures                                                           */
@@ -329,14 +339,16 @@ test('listCandidates() applies verdict and reviewState, and stays full without t
 });
 
 /**
- * 详情页候选区块（`web/src/pages/DramaDetail.tsx`）只发三种读：
+ * 详情页候选区块（会话 owner：`web/src/candidate-review.ts`）只发三种读：
  *
  *  1. `?verdict=X&limit=1`               —— 分段上的三态计数（只读 `total`）；
  *  2. `?verdict=X&limit=N&offset=k`      —— 当前页，offset 按「本页实际行数」推进；
  *  3. `?verdict=X&limit=N&afterId=<last>` —— 越过 `CANDIDATE_OFFSET_MAX` 后继续翻页。
  *
- * 前端的翻页窗口是纯函数 `nextCandidateWindow()`；本用例按同样的规则走一遍服务端，
- * 钉住它依赖的三条事实：计数=列表长度、offset 走满不重不漏、keyset 与 offset 等价。
+ * 前端的翻页窗口是纯函数 `nextCandidateWindow()`（会话只调用它一次并缓存结果）；
+ * 本用例按同样的规则走一遍服务端，钉住它依赖的三条事实：计数=列表长度、offset
+ * 走满不重不漏、keyset 与 offset 等价。紧跟的用例则直接驱动候选审核会话，验证
+ * 真实路由 + decode 形状 + 写后重读。
  */
 test('详情页候选读法：三态计数=列表长度，offset 不重不漏，afterId 接续', async () => {
   const harness = await setupVerdictHarness();
@@ -407,6 +419,154 @@ test('详情页候选读法：三态计数=列表长度，offset 不重不漏，
     assert.match((tooFar.body as ErrorBody).error.message, /afterId/);
     const bothWindows = await fetchCandidates(harness, '?offset=1&afterId=1');
     assert.equal(bothWindows.status, 400);
+  } finally {
+    await harness.t.close();
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* 候选审核会话 × 真实路由                                              */
+/* ------------------------------------------------------------------ */
+
+/** 会话 adapter 直接绑到 TestClient（与页面一样经 `api.ts` 语义 + decode 形状）。 */
+function reviewSessionFor(harness: VerdictHarness): {
+  session: CandidateReviewSession;
+  reads: string[];
+  state: { detailInvalidations: number };
+} {
+  const reads: string[] = [];
+  const state = { detailInvalidations: 0 };
+  const adapters: CandidateReviewAdapters = {
+    readPage: async (query) => {
+      const url = `/api/dramas/${harness.dramaId}/candidates${buildQuery({
+        verdict: query.verdict,
+        limit: query.limit,
+        offset: query.offset,
+        afterId: query.afterId,
+      })}`;
+      reads.push(url);
+      const response = await harness.t.client.get(url);
+      assert.equal(response.status, 200, JSON.stringify(response.body));
+      return readObject(response.body, 'candidatePage', {
+        limit: query.limit,
+        offset: query.offset ?? 0,
+      });
+    },
+    confirm: async (candidateId, payload) => {
+      const response = await harness.t.client.post(
+        `/api/candidates/${candidateId}/confirm`,
+        payload,
+      );
+      assert.equal(response.status, 200, JSON.stringify(response.body));
+      return readObject(response.body, 'candidate');
+    },
+    reject: async (candidateId, reason) => {
+      const response = await harness.t.client.post(
+        `/api/candidates/${candidateId}/reject`,
+        reason === undefined ? {} : { reason },
+      );
+      assert.equal(response.status, 200, JSON.stringify(response.body));
+      return readObject(response.body, 'candidate');
+    },
+    preview: async () => {
+      throw new Error('本用例不驱动抓取');
+    },
+    invalidateDetail: () => {
+      state.detailInvalidations += 1;
+    },
+  };
+  return { session: createCandidateReviewSession(adapters), reads, state };
+}
+
+function waitForSnapshot(
+  session: CandidateReviewSession,
+  predicate: (snapshot: CandidateReviewSnapshot) => boolean,
+): Promise<void> {
+  if (predicate(session.getSnapshot())) return Promise.resolve();
+  return new Promise((resolve) => {
+    const unsubscribe = session.subscribe(() => {
+      if (!predicate(session.getSnapshot())) return;
+      unsubscribe();
+      resolve();
+    });
+  });
+}
+
+test('候选审核会话：真实路由下首载同快照、切 tab 重置、确认/排除后重读当前 tab', async () => {
+  const harness = await setupVerdictHarness();
+  try {
+    const { session, reads, state } = reviewSessionFor(harness);
+
+    await session.reload();
+    let snapshot = session.getSnapshot();
+    assert.equal(snapshot.tab, 'matched');
+    assert.deepEqual(
+      snapshot.rows.map((candidate) => candidate.messageKey).sort(),
+      ['vm001', 'vm004'],
+    );
+    assert.deepEqual(snapshot.counts, { matched: 2, needs_review: 1, excluded: 2 });
+    assert.equal(snapshot.totalCount, 5);
+    assert.equal(snapshot.loading, false);
+    // 一次读取 = 当前页（limit=20）+ 三张 limit=1 计数页；decode 回显 offset/limit。
+    assert.equal(reads.length, 4);
+    assert.match(reads[0]!, /\/candidates\?verdict=matched&limit=20&offset=0$/);
+    assert.deepEqual(reads.slice(1), [
+      `/api/dramas/${harness.dramaId}/candidates?verdict=matched&limit=1&offset=0`,
+      `/api/dramas/${harness.dramaId}/candidates?verdict=needs_review&limit=1&offset=0`,
+      `/api/dramas/${harness.dramaId}/candidates?verdict=excluded&limit=1&offset=0`,
+    ]);
+
+    await session.setTab('excluded');
+    snapshot = session.getSnapshot();
+    assert.equal(snapshot.tab, 'excluded');
+    assert.equal(snapshot.canPrev, false);
+    assert.deepEqual(
+      snapshot.rows.map((candidate) => candidate.messageKey).sort(),
+      ['vm003', 'vm005'],
+    );
+    assert.deepEqual(snapshot.counts, { matched: 2, needs_review: 1, excluded: 2 });
+    assert.equal(snapshot.totalCount, 5);
+
+    // 确认（走真实 POST /api/candidates/:id/confirm）：同一 tab/窗口重读 + 详情失效。
+    await session.setTab('matched');
+    snapshot = session.getSnapshot();
+    const matchedTarget = snapshot.rows.find((candidate) => candidate.messageKey === 'vm001');
+    assert.ok(matchedTarget, 'vm001 必须在 matched 页');
+    const readsBeforeConfirm = reads.length;
+    await session.confirm(matchedTarget.id, { season: 1, episode: 1, quality: null });
+    assert.equal(state.detailInvalidations, 1);
+    assert.equal(reads.length, readsBeforeConfirm + 4);
+    assert.match(reads[readsBeforeConfirm]!, /verdict=matched&limit=20&offset=0$/);
+    await waitForSnapshot(
+      session,
+      (current) =>
+        !current.loading &&
+        current.rows.some(
+          (candidate) => candidate.messageKey === 'vm001' && candidate.reviewState === 'confirmed',
+        ),
+    );
+
+    // 排除（走真实 POST /api/candidates/:id/reject）：原因 trim，成功后同窗口重读。
+    await session.setTab('needs_review');
+    snapshot = session.getSnapshot();
+    const reviewTarget = snapshot.rows.find((candidate) => candidate.messageKey === 'vm002');
+    assert.ok(reviewTarget, 'vm002 必须在 needs_review 页');
+    const readsBeforeReject = reads.length;
+    await session.reject(reviewTarget.id, '  重复资源  ');
+    assert.equal(state.detailInvalidations, 2);
+    assert.equal(reads.length, readsBeforeReject + 4);
+    assert.match(reads[readsBeforeReject]!, /verdict=needs_review&limit=20&offset=0$/);
+    await waitForSnapshot(
+      session,
+      (current) =>
+        !current.loading &&
+        current.rows.some(
+          (candidate) => candidate.messageKey === 'vm002' && candidate.reviewState === 'rejected',
+        ),
+    );
+    const final = session.getSnapshot();
+    assert.equal(final.tab, 'needs_review');
+    assert.deepEqual(final.counts, { matched: 2, needs_review: 1, excluded: 2 });
   } finally {
     await harness.t.close();
   }

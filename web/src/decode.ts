@@ -100,6 +100,9 @@ interface ReadContext {
   readonly jobId?: number;
   readonly id?: number;
   readonly message?: string;
+  /** 窗口回显缺失时的请求事实（候选分页读）。 */
+  readonly limit?: number;
+  readonly offset?: number;
 }
 
 /* ------------------------------------------------------------------ */
@@ -371,6 +374,31 @@ const decodeCandidatePreview: Decoder<CandidatePreviewResponse> = (raw) => {
 };
 
 const decodeCandidate: Decoder<CandidateDTO> = (raw) => unwrap(raw, ['candidate']) as CandidateDTO;
+
+/** One verdict-tab page (`GET /api/dramas/:id/candidates`): rows + window echo. */
+export interface CandidatePageDTO {
+  candidates: CandidateDTO[];
+  total: number;
+  limit: number;
+  offset: number;
+  truncated: boolean;
+}
+
+const decodeCandidatePage: CtxDecoder<CandidatePageDTO> = (raw, ctx) => {
+  const record = asRecord(raw);
+  // Same tolerance as the old `readList(data, 'candidates')`: bare array or
+  // `{ candidates }`, and a null row is dropped rather than rendered.
+  const candidates = unwrapArray(raw, ['candidates']).filter(
+    (item) => item !== null,
+  ) as CandidateDTO[];
+  return {
+    candidates,
+    total: spot(record.total) ?? candidates.length,
+    limit: spot(record.limit) ?? ctx.limit ?? candidates.length,
+    offset: spot(record.offset) ?? ctx.offset ?? 0,
+    truncated: record.truncated === true,
+  };
+};
 
 const decodeCandidateDownload: Decoder<{ task: TaskDTO | null; duplicate: boolean }> = (raw) => {
   const record = asRecord(raw);
@@ -861,6 +889,7 @@ interface ObjectShapes {
   subscription: SubscriptionDTO | null;
   candidatePreview: CandidatePreviewResponse;
   candidate: CandidateDTO;
+  candidatePage: CandidatePageDTO;
   candidateDownload: { task: TaskDTO | null; duplicate: boolean };
   coverageRecompute: CoverageRecomputeResponse;
   manualScan: ManualScanResponse;
@@ -929,6 +958,7 @@ const objects: { [K in keyof ObjectShapes]: CtxDecoder<ObjectShapes[K]> } = {
   subscription: decodeSubscription,
   candidatePreview: decodeCandidatePreview,
   candidate: decodeCandidate,
+  candidatePage: decodeCandidatePage,
   candidateDownload: decodeCandidateDownload,
   coverageRecompute: decodeCoverageRecompute,
   manualScan: decodeManualScan,

@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
-import { api, dramaPosterSrc, request, toApiError } from '../api.ts';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { api, dramaPosterSrc, toApiError } from '../api.ts';
 import {
   coverageTotal,
   libraryFileRefs,
@@ -29,16 +29,16 @@ import {
 import { useAsyncData, useFlash } from '../hooks.ts';
 import { dramaStatusMeta, reviewStateMeta, verifyStateMeta } from '../labels.ts';
 import { Link, useRouter } from '../router.tsx';
-import { readList } from '../decode.ts';
-import { buildQuery } from '../urls.ts';
 import {
-  FIRST_CANDIDATE_WINDOW,
-  nextCandidateWindow,
-  type CandidateWindow,
-} from '../candidate-paging.ts';
+  CANDIDATE_TAB_LABELS,
+  buildConfirmPayload,
+  candidateUnitLabel,
+  confirmFormFrom,
+  createCandidateReviewSession,
+  type ConfirmFormState,
+} from '../candidate-review.ts';
 import type {
   CandidateDTO,
-  ConfirmCandidatePayload,
   CoverageHint,
   DramaDTO,
   DramaPatchPayload,
@@ -247,87 +247,6 @@ function sizeBlockedEpisodeKey(item: SizeBlockedResource): number | null {
   return label ? episodeKeyFromDateLabel(label) : null;
 }
 
-/* ------------------------------------------------------------------ */
-/* candidates                                                         */
-/* ------------------------------------------------------------------ */
-
-/** Rows per candidate page (the server clamps `limit`, so this is a request, not a rule). */
-const CANDIDATE_PAGE_SIZE = 20;
-
-const CANDIDATE_TABS = ['matched', 'needs_review', 'excluded'] as const;
-type CandidateTab = (typeof CANDIDATE_TABS)[number];
-
-const CANDIDATE_TAB_LABELS: Record<CandidateTab, string> = {
-  matched: '匹配',
-  needs_review: '待审',
-  excluded: '被拦',
-};
-
-/** One candidate page, as both outlets answer it (`{ candidates, total, limit, offset, truncated }`). */
-interface CandidatePage {
-  candidates: CandidateDTO[];
-  total: number;
-  limit: number;
-  offset: number;
-  truncated: boolean;
-}
-
-/** 窗口类型与「下一窗口」规则在 `../candidate-paging.ts`（DOM-free，被 server/test/57 单测）。 */
-
-/** One page of one verdict tab; `api.listCandidates` cannot page, this can. */
-async function fetchCandidatePage(
-  dramaId: number,
-  verdict: CandidateTab,
-  limit: number,
-  window: CandidateWindow,
-): Promise<CandidatePage> {
-  const query = buildQuery({
-    verdict,
-    limit,
-    offset: window.mode === 'offset' ? window.offset : null,
-    afterId: window.mode === 'keyset' ? window.afterId : null,
-  });
-  const data = await request<unknown>('GET', `/api/dramas/${dramaId}/candidates${query}`);
-  const record = (typeof data === 'object' && data !== null ? data : {}) as Record<string, unknown>;
-  const rows = readList(data, 'candidates');
-  const count = (value: unknown, fallback: number): number =>
-    typeof value === 'number' && Number.isFinite(value) ? value : fallback;
-  return {
-    candidates: rows,
-    total: count(record.total, rows.length),
-    limit: count(record.limit, limit),
-    offset: count(record.offset, window.offset),
-    truncated: record.truncated === true,
-  };
-}
-
-/** The one identity a row shows: 集号, 期 (date-named variety) or the movie resource. */
-function candidateUnitLabel(candidate: CandidateDTO, isMovie: boolean): string {
-  if (isMovie) return '电影资源';
-  if (candidate.airDate) return formatDateCellLabel(candidate.airDate, candidate.part);
-  const season = candidate.season ?? candidate.parsed?.season ?? 1;
-  const episode =
-    candidate.episode ?? candidate.parsed?.episode ?? candidate.parsed?.episodeRange?.to ?? null;
-  return episode === null ? '未识别集号' : episodeLabel(season, episode);
-}
-
-interface ConfirmFormState {
-  season: string;
-  episode: string;
-  quality: string;
-}
-
-/** Confirm sheet defaults: the matcher's parsing, editable before it is committed. */
-function confirmFormFrom(candidate: CandidateDTO): ConfirmFormState {
-  return {
-    season: String(candidate.season ?? candidate.parsed?.season ?? 1),
-    episode: String(
-      candidate.episode ?? candidate.parsed?.episode ?? candidate.parsed?.episodeRange?.to ?? '',
-    ),
-    quality: candidate.quality ?? '',
-  };
-}
-
 export function DramaDetailPage({ dramaId }: { dramaId: number }) {
   const { navigate } = useRouter();
   const detail = useAsyncData(() => api.getDrama(dramaId), [dramaId]);
@@ -341,6 +260,24 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
   const { flash, showFlash, clearFlash } = useFlash();
 
   const drama = detail.data;
+  // Candidate review session: one owner for tab/window/page/counts; the page
+  // renders its snapshot and forwards actions. Adapters read the latest dramaId.
+  const dramaIdRef = useRef(dramaId);
+  dramaIdRef.current = dramaId;
+  const [candidateReviewSession] = useState(() =>
+    createCandidateReviewSession({
+      readPage: (query) => api.listCandidatesPage(dramaIdRef.current, query),
+      confirm: (candidateId, payload) => api.confirmCandidate(candidateId, payload),
+      reject: (candidateId, reason) => api.rejectCandidate(candidateId, reason),
+      preview: () => api.previewDrama(dramaIdRef.current),
+      invalidateDetail: () => detail.reload(),
+    }),
+  );
+  const candidateReview = useSyncExternalStore(
+    candidateReviewSession.subscribe,
+    candidateReviewSession.getSnapshot,
+    candidateReviewSession.getSnapshot,
+  );
   const [ruleForm, setRuleForm] = useState<RuleFormState | null>(null);
   const [ruleSaving, setRuleSaving] = useState(false);
   const [recomputing, setRecomputing] = useState(false);
@@ -372,17 +309,6 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
   const [botOpen, setBotOpen] = useState(false);
   /** Off by default: deleting the record never touches archived bytes unless asked. */
   const [deleteFiles, setDeleteFiles] = useState(false);
-  // Candidate section: one verdict tab, a window stack for prev/next, and the
-  // three-count snapshot read together with the rows (so tabs and list agree).
-  const [candTab, setCandTab] = useState<CandidateTab>('matched');
-  const [candWindows, setCandWindows] = useState<CandidateWindow[]>([FIRST_CANDIDATE_WINDOW]);
-  const [candIndex, setCandIndex] = useState(0);
-  const [candPage, setCandPage] = useState<CandidatePage | null>(null);
-  const [candCounts, setCandCounts] = useState<Record<CandidateTab, number> | null>(null);
-  const [candLoading, setCandLoading] = useState(true);
-  const [candError, setCandError] = useState<string | null>(null);
-  const [candNotice, setCandNotice] = useState<string | null>(null);
-  const [candNonce, setCandNonce] = useState(0);
   const [previewing, setPreviewing] = useState(false);
   const [confirmTarget, setConfirmTarget] = useState<CandidateDTO | null>(null);
   const [confirmForm, setConfirmForm] = useState<ConfirmFormState | null>(null);
@@ -403,42 +329,11 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
     setPosterFailed(false);
   }, [drama?.posterUrl]);
 
-  /**
-   * One page + the three tab counts, read together: the counts and the rows are
-   * then the same snapshot, so a tab can never claim rows its list does not show.
-   */
+  // Mount / dramaId change: re-read the current candidate window. Stale answers
+  // (including those from a previous tab or drama) are dropped by the session.
   useEffect(() => {
-    let cancelled = false;
-    const window = candWindows[candIndex] ?? FIRST_CANDIDATE_WINDOW;
-    setCandLoading(true);
-    setCandError(null);
-    const pageRequest = fetchCandidatePage(dramaId, candTab, CANDIDATE_PAGE_SIZE, window);
-    const countsRequest = Promise.all(
-      CANDIDATE_TABS.map(
-        async (tab) =>
-          (await fetchCandidatePage(dramaId, tab, 1, FIRST_CANDIDATE_WINDOW)).total,
-      ),
-    );
-    void Promise.all([pageRequest, countsRequest])
-      .then(([page, totals]) => {
-        if (cancelled) return;
-        setCandPage(page);
-        setCandCounts({
-          matched: totals[0],
-          needs_review: totals[1],
-          excluded: totals[2],
-        });
-        setCandLoading(false);
-      })
-      .catch((reason: unknown) => {
-        if (cancelled) return;
-        setCandError(toApiError(reason).message);
-        setCandLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [dramaId, candTab, candWindows, candIndex, candNonce]);
+    void candidateReviewSession.reload();
+  }, [candidateReviewSession, dramaId]);
 
   const fileRefs = useMemo(() => libraryFileRefs(library.data), [library.data]);
 
@@ -794,49 +689,15 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
 
   /* ------------------------------------------------------------ candidates */
 
-  /** Re-read the current candidate window and the three tab counts. */
-  const reloadCandidates = () => setCandNonce((value) => value + 1);
-
-  const changeCandidateTab = (tab: CandidateTab) => {
-    if (tab === candTab) return;
-    setCandTab(tab);
-    setCandWindows([FIRST_CANDIDATE_WINDOW]);
-    setCandIndex(0);
-    setCandNotice(null);
-    setCandPage(null);
-  };
-
-  const goPrevCandidatePage = () => {
-    setCandNotice(null);
-    setCandIndex((value) => Math.max(0, value - 1));
-  };
-
-  const goNextCandidatePage = () => {
-    if (!candPage) return;
-    const step = nextCandidateWindow(candWindows[candIndex] ?? FIRST_CANDIDATE_WINDOW, {
-      count: candPage.candidates.length,
-      truncated: candPage.truncated,
-      lastId: candPage.candidates[candPage.candidates.length - 1]?.id ?? null,
-    });
-    setCandNotice(step.blocked);
-    const next = step.next;
-    if (!next) return;
-    setCandWindows((windows) => [...windows.slice(0, candIndex + 1), next]);
-    setCandIndex(candIndex + 1);
-  };
-
   /** 抓取资源: re-read the source through the adapter, then merge into the list. */
   const handlePreviewCandidates = async () => {
     if (previewing) return;
     setPreviewing(true);
     try {
-      const result = await api.previewDrama(dramaId);
+      const result = await candidateReviewSession.preview();
       const messages = result.scanned?.messages ?? 0;
       const found = result.candidates?.length ?? 0;
       showFlash('success', `抓取完成：扫描 ${messages} 条消息，候选 ${found} 条`);
-      reloadCandidates();
-      // 新候选会改变「可补集数」（它由候选推出来），所以宫格也要重读。
-      detail.reload();
     } catch (reason) {
       showFlash('error', toApiError(reason).message);
     } finally {
@@ -853,47 +714,25 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
   /**
    * Commit the human 季/集 (+画质) correction.
    *
-   * 走门面 `api.confirmCandidate`：它的 payload 类型带三态 `quality`
-   * （缺省 = 保留解析值、`null` = 清除、值 = 覆盖），与 endpoint 语义一一对应。
+   * 会话的 confirm 写 adapter 走门面 `api.confirmCandidate`：payload 的三态
+   * `quality`（缺省 = 保留解析值、`null` = 清除、值 = 覆盖）与 endpoint 一一对应。
    */
   const handleConfirmCandidate = async () => {
     const candidate = confirmTarget;
     const form = confirmForm;
     if (!candidate || !form || confirmBusy) return;
-    const isDate = candidate.airDate !== null && candidate.airDate !== undefined;
-    const payload: ConfirmCandidatePayload = {};
-    if (isDate) {
-      // 日期型综艺的期次由候选自身的 air_date/part 决定，服务端读它自己的值。
-      payload.season = 1;
-    } else if (isMovie) {
-      // 电影是单资源，集数恒为 1（服务端不接受空集号）。
-      payload.season = 1;
-      payload.episode = 1;
-    } else {
-      const season = intOrNull(form.season);
-      const episode = intOrNull(form.episode);
-      if (season === null || season < 1 || season > 99) {
-        setConfirmError('季号需为 1–99 的整数');
-        return;
-      }
-      if (episode === null || episode < 1 || episode > 9999) {
-        setConfirmError('集号需为 1–9999 的整数');
-        return;
-      }
-      payload.season = season;
-      payload.episode = episode;
+    const built = buildConfirmPayload(candidate, form, isMovie);
+    if (built.error !== null) {
+      setConfirmError(built.error);
+      return;
     }
-    // 画质留空 = 清除解析值；未改动时表单里就是原值，等于保持不变。
-    payload.quality = form.quality === '' ? null : form.quality;
     setConfirmBusy(true);
     setConfirmError(null);
     try {
-      await api.confirmCandidate(candidate.id, payload);
+      await candidateReviewSession.confirm(candidate.id, built.payload);
       setConfirmTarget(null);
       setConfirmForm(null);
       showFlash('success', `${candidateUnitLabel(candidate, isMovie)} 已确认`);
-      reloadCandidates();
-      detail.reload();
     } catch (reason) {
       setConfirmError(toApiError(reason).message);
     } finally {
@@ -913,12 +752,10 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
     setRejectBusy(true);
     setRejectError(null);
     try {
-      await api.rejectCandidate(candidate.id, rejectReason.trim() || undefined);
+      await candidateReviewSession.reject(candidate.id, rejectReason);
       setRejectTarget(null);
       setRejectReason('');
       showFlash('success', `${candidateUnitLabel(candidate, isMovie)} 已排除`);
-      reloadCandidates();
-      detail.reload();
     } catch (reason) {
       setRejectError(toApiError(reason).message);
     } finally {
@@ -1029,32 +866,6 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
           : null
     : null;
 
-  // Candidate section: the page just rendered decides whether a successor exists,
-  // so the pager never guesses (see `nextCandidateWindow`).
-  const candidateRows = candPage?.candidates ?? [];
-  const candidateTotalCount = candCounts
-    ? candCounts.matched + candCounts.needs_review + candCounts.excluded
-    : 0;
-  const candidateTabOptions = CANDIDATE_TABS.map((tab) => ({
-    value: tab,
-    label: CANDIDATE_TAB_LABELS[tab],
-    count: candCounts?.[tab],
-  }));
-  const candidateStep = candPage
-    ? nextCandidateWindow(candWindows[candIndex] ?? FIRST_CANDIDATE_WINDOW, {
-        count: candPage.candidates.length,
-        truncated: candPage.truncated,
-        lastId: candPage.candidates[candPage.candidates.length - 1]?.id ?? null,
-      })
-    : { next: null, blocked: null };
-  const candidateCanNext = candidateStep.next !== null;
-  const candidatePagerLabel = !candPage
-    ? ''
-    : candPage.candidates.length === 0
-      ? `共 ${candPage.total} 条`
-      : candPage.offset > 0
-        ? `第 ${candPage.offset + 1}–${candPage.offset + candPage.candidates.length} 条 / 共 ${candPage.total} 条`
-        : `${candPage.candidates.length} 条 / 共 ${candPage.total} 条`;
   const confirmIsDate = Boolean(confirmTarget?.airDate);
   const confirmUnit = confirmTarget ? candidateUnitLabel(confirmTarget, isMovie) : '';
   const rejectUnit = rejectTarget ? candidateUnitLabel(rejectTarget, isMovie) : '';
@@ -1677,7 +1488,12 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                       抓取资源
                     </Button>
                   ) : null}
-                  <Button variant="plain" icon="refresh" loading={candLoading} onClick={reloadCandidates}>
+                  <Button
+                    variant="plain"
+                    icon="refresh"
+                    loading={candidateReview.loading}
+                    onClick={() => void candidateReviewSession.reload()}
+                  >
                     刷新
                   </Button>
                 </div>
@@ -1685,41 +1501,49 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
 
               <SegmentedControl
                 ariaLabel="候选判定"
-                options={candidateTabOptions}
-                value={candTab}
-                onChange={changeCandidateTab}
+                options={candidateReview.tabOptions}
+                value={candidateReview.tab}
+                onChange={(tab) => void candidateReviewSession.setTab(tab)}
               />
 
-              {candNotice ? (
-                <Notice tone="warning" onDismiss={() => setCandNotice(null)}>
-                  {candNotice}
+              {candidateReview.notice ? (
+                <Notice tone="warning" onDismiss={() => candidateReviewSession.dismissNotice()}>
+                  {candidateReview.notice}
                 </Notice>
               ) : null}
 
-              {candError ? (
+              {candidateReview.error ? (
                 <Notice tone="error" title="候选列表加载失败">
-                  <p>{candError}</p>
+                  <p>{candidateReview.error}</p>
                   <div style={{ marginTop: 8 }}>
-                    <Button size="sm" variant="secondary" onClick={reloadCandidates}>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => void candidateReviewSession.reload()}
+                    >
                       重试
                     </Button>
                   </div>
                 </Notice>
               ) : null}
 
-              {candLoading && candidateRows.length === 0 ? <ListSkeleton rows={3} /> : null}
+              {candidateReview.loading && candidateReview.rows.length === 0 ? (
+                <ListSkeleton rows={3} />
+              ) : null}
 
-              {!candError && !candLoading && candidateRows.length === 0 ? (
+              {!candidateReview.error && !candidateReview.loading && candidateReview.rows.length === 0 ? (
                 subscription ? (
                   <EmptyState
                     icon="film"
                     title={
-                      candidateTotalCount === 0
+                      candidateReview.totalCount === 0
                         ? '还没有候选资源'
-                        : `没有${CANDIDATE_TAB_LABELS[candTab]}候选`
+                        : `没有${CANDIDATE_TAB_LABELS[candidateReview.tab]}候选`
                     }
                     description={
-                      candidateTotalCount === 0 ? '点「抓取资源」扫描来源消息，结果会并入列表。' : undefined
+                      candidateReview.totalCount === 0
+                        ? '点「抓取资源」扫描来源消息，结果会并入列表。'
+                        : undefined
                     }
                   />
                 ) : (
@@ -1735,12 +1559,12 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                 )
               ) : null}
 
-              {candidateRows.length > 0 ? (
+              {candidateReview.rows.length > 0 ? (
                 <>
                   <div className="candidate-list">
-                    {candidateRows.map((candidate) => {
+                    {candidateReview.rows.map((candidate) => {
                       // 被拦的资源只读：它们是体积/画质门槛的解释，不是待办。
-                      const readOnly = candTab === 'excluded';
+                      const readOnly = candidateReview.tab === 'excluded';
                       const unit = candidateUnitLabel(candidate, isMovie);
                       const meta = [
                         qualityLabel(candidate.quality),
@@ -1812,22 +1636,30 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                     })}
                   </div>
                   <div className="candidate-pager">
-                    <span className="muted">{candidatePagerLabel}</span>
+                    <span className="muted">{candidateReview.pagerLabel}</span>
                     <div className="candidate-pager-actions">
                       <Button
                         size="sm"
                         variant="plain"
                         icon="chevronLeft"
-                        disabled={candIndex === 0 || candLoading || candError !== null}
-                        onClick={goPrevCandidatePage}
+                        disabled={
+                          !candidateReview.canPrev ||
+                          candidateReview.loading ||
+                          candidateReview.error !== null
+                        }
+                        onClick={() => void candidateReviewSession.prevPage()}
                       >
                         上一页
                       </Button>
                       <Button
                         size="sm"
                         variant="plain"
-                        disabled={!candidateCanNext || candLoading || candError !== null}
-                        onClick={goNextCandidatePage}
+                        disabled={
+                          !candidateReview.canNext ||
+                          candidateReview.loading ||
+                          candidateReview.error !== null
+                        }
+                        onClick={() => void candidateReviewSession.nextPage()}
                       >
                         下一页
                       </Button>
