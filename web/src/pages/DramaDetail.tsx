@@ -8,12 +8,7 @@ import {
   airedBoundary,
   upcomingCount,
 } from '../dto.ts';
-import {
-  dateLabelFromEpisodeKey,
-  dramaGrid,
-  episodeKeyFromDateLabel,
-  formatDateCellLabel,
-} from '../drama-grid.ts';
+import { dramaGrid } from '../drama-grid.ts';
 import {
   basename,
   episodeLabel,
@@ -37,13 +32,17 @@ import {
   createCandidateReviewSession,
   type ConfirmFormState,
 } from '../candidate-review.ts';
+import {
+  createSizeBlockedSession,
+  sizeBlockedMetaLabel,
+  sizeBlockedTitle,
+} from '../size-blocked.ts';
 import type {
   CandidateDTO,
   CoverageHint,
   DramaDTO,
   DramaPatchPayload,
   ScanHint,
-  SizeBlockedResource,
   SubscriptionDTO,
 } from '../types.ts';
 import {
@@ -122,36 +121,6 @@ function intOrNull(text: string): number | null {
   return Number.isFinite(value) ? value : null;
 }
 
-/** Rebuild the blocked-resource row from a 409 `size_floor` error payload. */
-function sizeBlockedFromError(
-  details: unknown,
-  mediaType: 'tv' | 'variety' | 'movie',
-): SizeBlockedResource | null {
-  if (typeof details !== 'object' || details === null) return null;
-  const record = details as Record<string, unknown>;
-  if (record.reason !== 'size_floor') return null;
-  const candidateId = typeof record.candidateId === 'number' ? record.candidateId : null;
-  if (candidateId === null) return null;
-  return {
-    candidateId,
-    mediaType,
-    season: typeof record.season === 'number' ? record.season : null,
-    episode: typeof record.episode === 'number' ? record.episode : null,
-    airDate:
-      typeof record.airDate === 'string'
-        ? record.airDate
-        : typeof record.air_date === 'string'
-          ? record.air_date
-          : null,
-    part: typeof record.part === 'number' ? record.part : null,
-    sizeBytes: typeof record.sizeBytes === 'number' ? record.sizeBytes : 0,
-    minSizeBytes: typeof record.minSizeBytes === 'number' ? record.minSizeBytes : 0,
-    quality: typeof record.quality === 'string' ? record.quality : null,
-    fileName: typeof record.fileName === 'string' ? record.fileName : null,
-    messageLink: typeof record.messageLink === 'string' ? record.messageLink : null,
-  };
-}
-
 function ruleFormFrom(subscription: SubscriptionDTO | null): RuleFormState {
   return {
     sourceId: subscription?.sourceId != null ? String(subscription.sourceId) : '',
@@ -228,25 +197,6 @@ function formatConfidence(value?: number | null): string | null {
   return value.toFixed(2);
 }
 
-function resourceDateLabel(item: SizeBlockedResource): string | null {
-  const value = item.airDate?.trim();
-  if (value) return formatDateCellLabel(value, item.part);
-  return dateLabelFromEpisodeKey(item.episode);
-}
-
-/** Air date wins over the episode number whenever the backend provides one. */
-function sizeBlockedTitle(item: SizeBlockedResource): string {
-  if (item.mediaType === 'movie') return '电影资源';
-  return resourceDateLabel(item) ?? `第 ${item.episode ?? 0} 集`;
-}
-
-/** Prefer the backend's synthetic key; otherwise derive it from the date label. */
-function sizeBlockedEpisodeKey(item: SizeBlockedResource): number | null {
-  if (typeof item.episode === 'number' && item.episode > 0) return item.episode;
-  const label = resourceDateLabel(item);
-  return label ? episodeKeyFromDateLabel(label) : null;
-}
-
 export function DramaDetailPage({ dramaId }: { dramaId: number }) {
   const { navigate } = useRouter();
   const detail = useAsyncData(() => api.getDrama(dramaId), [dramaId]);
@@ -278,6 +228,24 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
     candidateReviewSession.getSnapshot,
     candidateReviewSession.getSnapshot,
   );
+  // Size-blocked rescue flow: one session for the three entries, the sheet/notice
+  // lifecycle, and sequential forced downloads; the page renders its snapshot.
+  const [sizeBlockedSession] = useState(() =>
+    createSizeBlockedSession({
+      downloadMovie: (candidateId) =>
+        api.downloadMovieResource(dramaIdRef.current, { candidateId, ignoreSizeFloor: true }),
+      downloadEpisode: (season, episode, options) =>
+        api.downloadEpisode(dramaIdRef.current, season, episode, options),
+      reloadDetail: () => detail.reload(),
+      reloadLibrary: () => library.reload(),
+      notifySuccess: (message) => showFlash('success', message),
+    }),
+  );
+  const sizeBlocked = useSyncExternalStore(
+    sizeBlockedSession.subscribe,
+    sizeBlockedSession.getSnapshot,
+    sizeBlockedSession.getSnapshot,
+  );
   const [ruleForm, setRuleForm] = useState<RuleFormState | null>(null);
   const [ruleSaving, setRuleSaving] = useState(false);
   const [recomputing, setRecomputing] = useState(false);
@@ -295,10 +263,6 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
     text: string;
   } | null>(null);
   const [queueingEpisode, setQueueingEpisode] = useState<string | null>(null);
-  const [sizeBlockedPrompt, setSizeBlockedPrompt] = useState<SizeBlockedResource[] | null>(null);
-  const [sizeBlockedNotice, setSizeBlockedNotice] = useState<SizeBlockedResource[] | null>(null);
-  const [sizeBlockedError, setSizeBlockedError] = useState<string | null>(null);
-  const [sizeBlockedBusy, setSizeBlockedBusy] = useState<string | null>(null);
   const [editOpen, setEditOpen] = useState(false);
   const [editForm, setEditForm] = useState<EditFormState | null>(null);
   const [editError, setEditError] = useState<string | null>(null);
@@ -426,14 +390,7 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
         }
         showFlash('success', parts.join('，'));
       }
-      if (result.sizeBlocked && result.sizeBlocked.length > 0) {
-        setSizeBlockedError(null);
-        setSizeBlockedPrompt(result.sizeBlocked);
-      } else {
-        setSizeBlockedPrompt(null);
-        setSizeBlockedNotice(null);
-        setSizeBlockedError(null);
-      }
+      sizeBlockedSession.showScan(result.sizeBlocked ?? []);
       detail.reload();
     } catch (reason) {
       showFlash('error', toApiError(reason).message);
@@ -459,82 +416,15 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
       detail.reload();
     } catch (reason) {
       const error = toApiError(reason);
-      const blocked = sizeBlockedFromError(
+      const handled = sizeBlockedSession.showBlockedError(
         error.details,
         drama?.mediaType === 'variety' ? 'variety' : 'tv',
       );
-      if (blocked) {
-        setSizeBlockedError(null);
-        setSizeBlockedPrompt([blocked]);
-      } else {
+      if (!handled) {
         showFlash('error', error.message);
       }
     } finally {
       setQueueingEpisode(null);
-    }
-  };
-
-  /** Close the size-floor sheet without queueing: keep the rows as a re-openable notice. */
-  const closeSizeBlocked = () => {
-    if (sizeBlockedBusy) return;
-    const items = sizeBlockedPrompt;
-    setSizeBlockedPrompt(null);
-    setSizeBlockedError(null);
-    if (items && items.length > 0) setSizeBlockedNotice(items);
-  };
-
-  const reopenSizeBlocked = () => {
-    if (!sizeBlockedNotice || sizeBlockedNotice.length === 0) return;
-    setSizeBlockedError(null);
-    setSizeBlockedPrompt(sizeBlockedNotice);
-  };
-
-  /** Download size-floor resources sequentially; one failure must not stop the rest. */
-  const handleDownloadSizeBlocked = async (items: SizeBlockedResource[], bulk = false) => {
-    if (sizeBlockedBusy || items.length === 0) return;
-    setSizeBlockedError(null);
-    let remaining = sizeBlockedPrompt ?? items;
-    let lastError: string | null = null;
-    for (const item of items) {
-      setSizeBlockedBusy(bulk ? 'all' : String(item.candidateId));
-      try {
-        if (item.mediaType === 'movie') {
-          await api.downloadMovieResource(dramaId, {
-            candidateId: item.candidateId,
-            ignoreSizeFloor: true,
-          });
-          setSizeBlockedPrompt(null);
-          setSizeBlockedNotice(null);
-        } else {
-          const episodeKey = sizeBlockedEpisodeKey(item);
-          if (episodeKey === null) {
-            lastError = '缺少期次标识，无法创建下载任务';
-            continue;
-          }
-          await api.downloadEpisode(dramaId, item.season ?? 1, episodeKey, {
-            candidateId: item.candidateId,
-            ignoreSizeFloor: true,
-            scan: false,
-          });
-          remaining = remaining.filter((entry) => entry.candidateId !== item.candidateId);
-          setSizeBlockedPrompt(remaining.length > 0 ? remaining : null);
-          setSizeBlockedNotice((prev) =>
-            prev ? prev.filter((entry) => entry.candidateId !== item.candidateId) : prev,
-          );
-        }
-        detail.reload();
-        library.reload();
-      } catch (reason) {
-        lastError = toApiError(reason).message;
-      }
-    }
-    setSizeBlockedBusy(null);
-    if (lastError) {
-      setSizeBlockedError(lastError);
-    } else {
-      setSizeBlockedPrompt(null);
-      setSizeBlockedNotice(null);
-      showFlash('success', items.length > 1 ? `已创建 ${items.length} 个下载任务` : '已创建下载任务');
     }
   };
 
@@ -666,11 +556,7 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
       library.reload();
     } catch (reason) {
       const error = toApiError(reason);
-      const blocked = sizeBlockedFromError(error.details, 'movie');
-      if (blocked) {
-        setSizeBlockedError(null);
-        setSizeBlockedPrompt([blocked]);
-      } else {
+      if (!sizeBlockedSession.showBlockedError(error.details, 'movie')) {
         const notReady =
           error.status === 404 || error.status === 501 || error.code === 'not_implemented';
         setMovieDownloadHint({
@@ -1237,13 +1123,13 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                 </Notice>
               ) : null}
 
-              {sizeBlockedNotice && sizeBlockedNotice.length > 0 ? (
+              {sizeBlocked.notice && sizeBlocked.notice.length > 0 ? (
                 <Notice
                   tone="warning"
-                  title={`${sizeBlockedNotice.length} ${dateMode ? '期' : '集'}仅有小体积资源`}
-                  onDismiss={() => setSizeBlockedNotice(null)}
+                  title={`${sizeBlocked.notice.length} ${dateMode ? '期' : '集'}仅有小体积资源`}
+                  onDismiss={() => sizeBlockedSession.dismissNotice()}
                 >
-                  <Button size="sm" variant="secondary" onClick={reopenSizeBlocked}>
+                  <Button size="sm" variant="secondary" onClick={() => sizeBlockedSession.reopen()}>
                     查看
                   </Button>
                 </Notice>
@@ -1428,13 +1314,17 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                   </Notice>
                 ) : null}
 
-                {sizeBlockedNotice && sizeBlockedNotice.length > 0 ? (
+                {sizeBlocked.notice && sizeBlocked.notice.length > 0 ? (
                   <Notice
                     tone="warning"
                     title="电影资源体积偏小"
-                    onDismiss={() => setSizeBlockedNotice(null)}
+                    onDismiss={() => sizeBlockedSession.dismissNotice()}
                   >
-                    <Button size="sm" variant="secondary" onClick={reopenSizeBlocked}>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => sizeBlockedSession.reopen()}
+                    >
                       查看
                     </Button>
                   </Notice>
@@ -1673,19 +1563,24 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
       </AsyncSection>
 
       <Sheet
-        open={sizeBlockedPrompt !== null}
-        onClose={closeSizeBlocked}
+        open={sizeBlocked.prompt !== null}
+        onClose={() => sizeBlockedSession.close()}
         title="发现小体积资源"
         footer={
           <>
-            <Button variant="plain" onClick={closeSizeBlocked} disabled={sizeBlockedBusy !== null}>
+            <Button
+              variant="plain"
+              onClick={() => sizeBlockedSession.close()}
+              disabled={sizeBlocked.busy !== null}
+            >
               跳过
             </Button>
-            {!isMovie && ((sizeBlockedPrompt?.length ?? 0) > 1 || sizeBlockedBusy === 'all') ? (
+            {!isMovie &&
+            ((sizeBlocked.prompt?.length ?? 0) > 1 || sizeBlocked.busy === 'all') ? (
               <Button
                 variant="primary"
-                loading={sizeBlockedBusy === 'all'}
-                onClick={() => void handleDownloadSizeBlocked(sizeBlockedPrompt ?? [], true)}
+                loading={sizeBlocked.busy === 'all'}
+                onClick={() => void sizeBlockedSession.forceDownloadAll()}
               >
                 全部下载
               </Button>
@@ -1693,16 +1588,15 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
           </>
         }
       >
-        {sizeBlockedError ? <Notice tone="error">{sizeBlockedError}</Notice> : null}
-        {(sizeBlockedPrompt ?? []).map((item) => (
+        {sizeBlocked.error ? <Notice tone="error">{sizeBlocked.error}</Notice> : null}
+        {(sizeBlocked.prompt ?? []).map((item) => (
           <Row
             key={`${item.mediaType}-${item.candidateId}`}
             leading={<RowIcon name="download" tone="blue" />}
             title={sizeBlockedTitle(item)}
             subtitle={
               <>
-                {`${formatBytes(item.sizeBytes)} / 下限 ${formatBytes(item.minSizeBytes)}`}
-                {item.quality ? ` · ${qualityLabel(item.quality)}` : ''}
+                {sizeBlockedMetaLabel(item)}
                 {item.messageLink ? (
                   <>
                     {' · '}
@@ -1718,9 +1612,9 @@ export function DramaDetailPage({ dramaId }: { dramaId: number }) {
                 size="sm"
                 variant="secondary"
                 icon="download"
-                loading={sizeBlockedBusy === String(item.candidateId)}
-                disabled={sizeBlockedBusy !== null && sizeBlockedBusy !== String(item.candidateId)}
-                onClick={() => void handleDownloadSizeBlocked([item])}
+                loading={sizeBlocked.busy === String(item.candidateId)}
+                disabled={sizeBlocked.busy !== null && sizeBlocked.busy !== String(item.candidateId)}
+                onClick={() => void sizeBlockedSession.forceDownload(item)}
               >
                 下载
               </Button>
