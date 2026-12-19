@@ -268,6 +268,91 @@ test('libraryDrama: group/library/裸对象/回退成 groups 首项，四种回�
   assert.equal(readObject({}, 'libraryDrama'), null);
 });
 
+test('mediaProblemPage: 问题行保留、坏行丢弃，counts 缺省 0，窗口回显走 ctx/页面口径', () => {
+  const decoded = readObject(
+    {
+      problems: [{ mediaFileId: 7, outcome: 'missing', relativePath: 'a.mp4' }, null, 'bad'],
+      total: '9',
+      truncated: 1,
+      counts: { missing: 3, size_mismatch: '2', hash_mismatch: 4, other: 9 },
+    },
+    'mediaProblemPage',
+  );
+  assert.equal(decoded.problems.length, 1);
+  assert.equal(decoded.problems[0]!.mediaFileId, 7);
+  assert.equal(decoded.problems[0]!.relativePath, 'a.mp4');
+  assert.equal(decoded.total, 1, '非数字 total 回退为有效行数');
+  assert.equal(decoded.limit, 20);
+  assert.equal(decoded.offset, 0);
+  assert.equal(decoded.truncated, false, '只有严格 true 才是 truncated');
+  assert.deepEqual(decoded.counts, { missing: 3, size_mismatch: 0, hash_mismatch: 4 });
+
+  const full = readObject(
+    {
+      problems: [],
+      total: 45,
+      limit: 20,
+      offset: 20,
+      truncated: true,
+      counts: { missing: 45 },
+    },
+    'mediaProblemPage',
+  );
+  assert.equal(full.total, 45);
+  assert.equal(full.offset, 20);
+  assert.equal(full.truncated, true);
+  assert.equal(full.counts.missing, 45);
+  assert.equal(full.counts.size_mismatch, 0);
+  assert.equal(full.counts.hash_mismatch, 0);
+
+  const fromCtx = readObject({ problems: [] }, 'mediaProblemPage', { limit: 20, offset: 40 });
+  assert.equal(fromCtx.limit, 20);
+  assert.equal(fromCtx.offset, 40);
+  assert.equal(readObject({}, 'mediaProblemPage').total, 0);
+});
+
+test('inventoryScanResult: 计数缺省 0、limit 走 ctx/200、hash 严格布尔、samples 过滤坏行', () => {
+  const decoded = readObject(
+    {
+      checked: 200,
+      ok: '180',
+      restored: 3,
+      scannedAt: '2026-12-19T00:00:00.000Z',
+      hash: 'yes',
+      samples: [{ mediaFileId: 1, outcome: 'missing' }, null],
+    },
+    'inventoryScanResult',
+  );
+  assert.equal(decoded.checked, 200);
+  assert.equal(decoded.ok, 0, '数字字符串不修复');
+  assert.equal(decoded.restored, 3);
+  assert.equal(decoded.limit, 200);
+  assert.equal(decoded.offset, 0);
+  assert.equal(decoded.hash, false);
+  assert.equal(decoded.samples.length, 1);
+  assert.equal(decoded.samples[0]!.mediaFileId, 1);
+
+  const echoed = readObject(
+    { checked: 5, limit: 20, offset: 40, hash: true, scannedAt: 'now', samples: [] },
+    'inventoryScanResult',
+    { limit: 200, offset: 0 },
+  );
+  assert.equal(echoed.limit, 20);
+  assert.equal(echoed.offset, 40);
+  assert.equal(echoed.hash, true);
+  assert.equal(echoed.scannedAt, 'now');
+
+  const empty = readObject({}, 'inventoryScanResult', { limit: 50, offset: 10 });
+  assert.equal(empty.checked, 0);
+  assert.equal(empty.ok, 0);
+  assert.equal(empty.limit, 50);
+  assert.equal(empty.offset, 10);
+  assert.equal(empty.hash, false);
+  assert.deepEqual(empty.samples, []);
+  assert.equal(typeof empty.scannedAt, 'string');
+  assert.ok(empty.scannedAt.length > 0);
+});
+
 /* ------------------------------------------------------------------ */
 /* broken envelopes keep their failure facts                           */
 /* ------------------------------------------------------------------ */

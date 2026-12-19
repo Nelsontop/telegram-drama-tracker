@@ -45,9 +45,12 @@ import type {
   DramaMetadataApplied,
   DramaMetadataSuggestion,
   EpisodeDTO,
+  InventoryScanResultDTO,
   LibraryGroupDTO,
   ManualScanResponse,
   ManualTaskResponse,
+  MediaProblemDTO,
+  MediaProblemPageDTO,
   MetadataRefreshResponse,
   QqConfigDTO,
   QqDeliveryDTO,
@@ -616,6 +619,76 @@ const decodeLibraryDrama: Decoder<LibraryGroupDTO | null> = (raw) => {
   return groups.length > 0 ? (groups[0] ?? null) : null;
 };
 
+/* ------------------------------------------------------------------ */
+/* media inventory (库体检读协议)                                     */
+/* ------------------------------------------------------------------ */
+
+/**
+ * One problem row. The wire owns its keys (`WIRE_MEDIA_PROBLEM_KEYS`), so the
+ * row passes through; a non-object entry is dropped instead of crashing every
+ * consumer that reads `problem.mediaFileId`.
+ */
+const decodeMediaProblem: Decoder<MediaProblemDTO | null> = (raw) => {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  return raw as MediaProblemDTO;
+};
+
+function decodeMediaProblems(value: unknown): MediaProblemDTO[] {
+  const rows: MediaProblemDTO[] = [];
+  for (const item of asArray(value)) {
+    const row = decodeMediaProblem(item);
+    if (row !== null) rows.push(row);
+  }
+  return rows;
+}
+
+/**
+ * `GET /api/library/problems`: one page plus the three per-kind counters.
+ * Same tolerance as the page-local decoder this replaced: missing counters are
+ * 0, a missing `total` is the row count, and the window echo falls back to the
+ * request facts (then to the page's own 20-row window).
+ */
+const decodeMediaProblemPage: CtxDecoder<MediaProblemPageDTO> = (raw, ctx) => {
+  const record = asRecord(raw);
+  const problems = decodeMediaProblems(record.problems);
+  const counts = asRecord(record.counts);
+  return {
+    problems,
+    total: spot(record.total) ?? problems.length,
+    limit: spot(record.limit) ?? ctx.limit ?? 20,
+    offset: spot(record.offset) ?? ctx.offset ?? 0,
+    truncated: record.truncated === true,
+    counts: {
+      missing: spot(counts.missing) ?? 0,
+      size_mismatch: spot(counts.size_mismatch) ?? 0,
+      hash_mismatch: spot(counts.hash_mismatch) ?? 0,
+    },
+  };
+};
+
+/**
+ * `POST /api/library/verify`: one bounded pass. Counters default to 0, the
+ * timestamp falls back to "now" (the old decoder's rule), `hash` is strictly
+ * boolean, `samples` holds problem rows, and the window echo falls back to the
+ * request facts (then to the scan page's own 200-row window).
+ */
+const decodeInventoryScanResult: CtxDecoder<InventoryScanResultDTO> = (raw, ctx) => {
+  const record = asRecord(raw);
+  return {
+    checked: spot(record.checked) ?? 0,
+    ok: spot(record.ok) ?? 0,
+    missing: spot(record.missing) ?? 0,
+    sizeMismatch: spot(record.sizeMismatch) ?? 0,
+    hashMismatch: spot(record.hashMismatch) ?? 0,
+    restored: spot(record.restored) ?? 0,
+    scannedAt: text(record.scannedAt) ?? new Date().toISOString(),
+    limit: spot(record.limit) ?? ctx.limit ?? 200,
+    offset: spot(record.offset) ?? ctx.offset ?? 0,
+    hash: record.hash === true,
+    samples: decodeMediaProblems(record.samples),
+  };
+};
+
 const decodeBackup: Decoder<BackupDTO> = (raw) => unwrap(raw, ['backup']) as BackupDTO;
 
 const decodeBackupVerify: Decoder<Record<string, unknown>> = (raw) =>
@@ -903,6 +976,8 @@ interface ObjectShapes {
   task: TaskDTO;
   taskDelete: TaskDeleteResult;
   libraryDrama: LibraryGroupDTO | null;
+  mediaProblemPage: MediaProblemPageDTO;
+  inventoryScanResult: InventoryScanResultDTO;
   backup: BackupDTO;
   backupVerify: Record<string, unknown>;
   qqStatus: QqStatusResponse;
@@ -972,6 +1047,8 @@ const objects: { [K in keyof ObjectShapes]: CtxDecoder<ObjectShapes[K]> } = {
   task: decodeTask,
   taskDelete: decodeTaskDelete,
   libraryDrama: decodeLibraryDrama,
+  mediaProblemPage: decodeMediaProblemPage,
+  inventoryScanResult: decodeInventoryScanResult,
   backup: decodeBackup,
   backupVerify: decodeBackupVerify,
   qqStatus: decodeQqStatusResponse,

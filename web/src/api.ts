@@ -57,10 +57,13 @@ import type {
   HealthDTO,
   HealthReadyDTO,
   HomeSummary,
+  InventoryScanResultDTO,
   LibraryGroupDTO,
   ManualScanResponse,
   ManualTaskResponse,
   MediaFileDTO,
+  MediaProblemPageDTO,
+  MediaProblemType,
   MetadataRefreshResponse,
   QqConfigPayload,
   QqGroupDTO,
@@ -583,6 +586,42 @@ async function getLibraryDrama(id: number): Promise<LibraryGroupDTO | null> {
   return readObject(await request<unknown>('GET', `/api/library/dramas/${id}`), 'libraryDrama');
 }
 
+/** `GET /api/library/problems` 的一次读：问题页 + 三类计数。 */
+export interface ListMediaProblemsQuery {
+  type: MediaProblemType;
+  limit: number;
+  offset: number;
+}
+
+async function listMediaProblems(query: ListMediaProblemsQuery): Promise<MediaProblemPageDTO> {
+  const data = await request<unknown>(
+    'GET',
+    `/api/library/problems${buildQuery({
+      type: query.type,
+      limit: query.limit,
+      offset: query.offset,
+    })}`,
+  );
+  return readObject(data, 'mediaProblemPage', { limit: query.limit, offset: query.offset });
+}
+
+/** `POST /api/library/verify` 的一个窗口；`hash` 只在显式要求时带上。 */
+export interface ScanMediaInventoryQuery {
+  limit: number;
+  offset: number;
+  hash?: boolean;
+}
+
+async function scanMediaInventory(query: ScanMediaInventoryQuery): Promise<InventoryScanResultDTO> {
+  const body: { limit: number; offset: number; hash?: boolean } = {
+    limit: query.limit,
+    offset: query.offset,
+  };
+  if (query.hash !== undefined) body.hash = query.hash;
+  const data = await request<unknown>('POST', '/api/library/verify', body);
+  return readObject(data, 'inventoryScanResult', { limit: query.limit, offset: query.offset });
+}
+
 async function getHomeSummary(): Promise<HomeSummary> {
   return request<HomeSummary>('GET', '/api/home/summary');
 }
@@ -868,6 +907,8 @@ export const api = {
   deleteTask,
   getLibrary,
   getLibraryDrama,
+  listMediaProblems,
+  scanMediaInventory,
   getHomeSummary,
   getRecentEvents,
   // backup
