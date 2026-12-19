@@ -50,6 +50,39 @@
 - **drama-progress**：`progressOf` / `refreshProgress` / `primarySubscriptionOf` 拥有「这部剧到哪儿了」。
   读入口批量、写入口唯一；口径用 `availability: 'usable' | 'all'` 显式表达（列表卡片走 `all`，默认 `usable`）。
 
+## 架构（2026-12-19 收深新增 module）
+
+- **media-files**：`server/src/services/media-files.ts`，`media_files` 行形状、`verify_state` 词表（verified /
+  missing / conflict）与不可用集合的唯一 owner；`classifyMediaFile` 是「row × 磁盘 → ok / missing /
+  size_mismatch / hash_mismatch」的唯一分类 ladder，`auditMediaFile` / `classifyFlaggedMediaFile` /
+  `markMediaFileMissing(ByPath)` 是具名迁移/读取入口。可用性判定仍由 `units.alreadyHave` / `usableMediaSql` 回答。
+- **publication**：`server/src/services/publication.ts`，独占 `archive_operations` 行形状/状态词表与发布判定
+  （`publishArchivedTarget` / `adoptPublishedTarget` / `resolveArchiveIntent` /
+  `finalizePublishedOperation`、`applyArchiveOutcome`），正常归档与启动对账共用。
+- **secret-envelope / webhook-config**：`secret-envelope.ts` 独占版本化 AES-256-GCM 信封
+  （`v1:iv:tag:ciphertext`，QQ 与 webhook 两个独立 key scope）；`webhook-config.ts` 独占 webhook URL/事件词表/
+  密文前缀归一化。
+- **maintenance**：`server/src/services/maintenance.ts`，maintenance marker 读写与 `isMaintenanceActive` 的唯一 owner；
+  `task-queue.ts` 的 `CLAIMABLE_WHERE` 是唯一 claim 条件（`claimNextTask` / `hasClaimableTask` /
+  `parkTasksBlockedByAuth` 共用）。
+- **media-file-read**：`server/src/services/media-file-read.ts`，独占 `media_files` 列投影、`WireMediaFile` 序列化、
+  库分组与任务媒体读取；路由不再互引。
+- **候选池（candidates）**：`server/src/services/candidates.ts` 独占 `CandidateRow`、可用性 gate
+  （`verdict='matched' OR review_state='confirmed'`）、订阅 size floor 与候选写入/人工决定 CAS 意图。
+- **task transitions（具名迁移）**：`task-queue.ts` 的具名迁移（`completeTask` / `waitTaskForStorage` /
+  `waitTaskForAuth` / `markTaskNeedsReview` 等）独占目标状态字段、`AttemptResult` attempt 收尾与 archive
+  进度清理；调用方不再拼 `TaskPatch`。
+- **candidate-review**（web）：`web/src/candidate-review.ts` 是候选审核会话 owner（分页窗口/三态计数同快照/
+  过期响应保护/确认排除后失效重读）；`candidate-paging.ts` 的 `nextCandidateWindow` 仍是唯一窗口规则。
+- **task-list**（web）：`web/src/task-list.ts` 拥有任务列表加载窗口（首载/加载更多/实时重读合并、generation
+  竞态守卫、筛选/分组/优先级/进度/tab 计数投影）。
+- **size-blocked**（web）：`web/src/size-blocked.ts` 拥有小体积阻断流程（扫描结果与 409 details 归一化、
+  顺序强制下载、部分失败与 prompt/notice 生命周期）。
+- **inventory-protocol**（web）：`web/src/inventory-protocol.ts` 拥有库体检读协议（问题页分页/代次、
+  扫描循环与聚合、扫描成功失效）。
+- **settings wire**：`shared/wire.ts` 的 `WireSettingsResponse` 是 `/api/settings` 唯一公开形状与 key 守卫；
+  服务端 `publicSettingsResponse` 唯一投影，web 类型与 decode 从它派生。
+
 ## 反例（避免的说法）
 
 - 不用 component / service / API / boundary 指代上述边界，用 module / interface / seam。

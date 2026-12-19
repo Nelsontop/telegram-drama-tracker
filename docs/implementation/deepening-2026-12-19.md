@@ -157,4 +157,32 @@
 
 ## 4. Lead 判定记录
 
-（随各片验收追加。）
+全部 12 片实现 + 独立验收完成；判决与提交如下（main，逐片提交；public 产物统一在
+`1bfdaf3` 重建，docs 在随后提交）。
+
+| 片 | 提交 | 验收判定 | 证据目录 |
+| --- | --- | --- | --- |
+| D3 media-file facts | `95e9ed8` | PASS WITH CAVEATS（接受：越界/目录路径统一判 missing；archive↔media-files 循环） | `artifacts/lead-acceptance/20261219-d3/` |
+| D6 secret envelope | `b9eb535` | PASS | `artifacts/lead-acceptance/20261219-d6/` |
+| D9 任务列表窗口 | `4478040` | PASS WITH CAVEATS（接受：反向交错/刷新失败收缩窗口/旧 loadMore 悬挂为既有边界） | `artifacts/lead-acceptance/20261219-d9/` |
+| D7 候选审核会话 | `7e8fc9b` | PASS | `artifacts/lead-acceptance/20261219-d7/` |
+| D11 media_files 读模型 | `b502d2c` | PASS WITH CAVEATS（接受：路径解析仍单点在 archive；路由级旧导出无仓内消费者） | `artifacts/lead-acceptance/20261219-d11/` |
+| D1 Task transitions | `37c389c` | PASS WITH CAVEATS（接受：崩溃窄窗口 attempt 终态标签差异；attempt 收尾/进度清理已折叠） | `artifacts/lead-acceptance/20261219-d1/`、`artifacts/lead-acceptance/20261219-d1-followup/` |
+| D8 小体积阻断 | `65b2df9` | PASS | `artifacts/lead-acceptance/20261219-d8/` |
+| D10 库体检读协议 | `78d10da` | PASS | `artifacts/lead-acceptance/20261219-d10/` |
+| D4 Publication resolver | `1cd4c49` | PASS WITH CAVEATS（接受：publication↔task-queue 循环 import，运行时已验证；顺序统一为 created_at ASC 无结果差异） | `artifacts/lead-acceptance/20261219-d4/` |
+| D2 候选池 owner | `4e64f22` | PASS（两项允许行为变化已钉住：confirmed 计入 candidateStats；pinned 用订阅 floor） | `artifacts/lead-acceptance/20261219-d2/` |
+| D5 claimability/maintenance | `08b2aea` | PASS WITH CAVEATS（接受：dirty live-lease 行按 claimer 谓词同答；park 无 maintenance 早退保持 HEAD） | `artifacts/lead-acceptance/20261219-d5/` |
+| D12 settings wire | `7709861` | PASS | `artifacts/lead-acceptance/20261219-d12/` |
+| 终态门禁 | `1bfdaf3`（统一 public 构建） | PASS：tsc 0；全量 1884 tests / 1882 pass / 2 skip（Chromium 环境）；e2e 9/9（221 断言） | `artifacts/lead-acceptance/20261219-final-gate/` |
+
+**已接受的已知边界/遗留**：
+
+1. D3 的 `archive.ts` 与 `media-files.ts` 互相引用尚未解开（D11 按边界决策未迁移 `resolveMediaAbsolutePath`）。
+2. D4/D1 引入/保留的任务/归档 module 循环 import（`publication` ↔ `task-queue`、`archive` ↔ `media-files`、`task-queue` ↔ `publication`）均经过运行时 import 验证与全量测试，但属结构性债务，后续可拆 leaf module。
+3. D1 崩溃窄窗口：media_invalid / resume corrupted / finalizeFailure 在 async 清理后、具名迁移前崩溃时 attempt 终态标签与 HEAD 不同（任务最终恢复路径相同）；无自动化测试。
+4. D9 反向交错（reload 先发、loadMore 后发先回）与 `refresh()` 失败后窗口收缩为既有边界，未在本次修复；旧 generation 的 `pendingLoadMores` 可能短暂禁用「加载更多」。
+5. D5 dirty 行（queued/到期 retry + 未过期 lease）现在 gate/claimer/park 同答 true（HEAD 旧 gate/park 有防御 lease 过滤）；正常状态机不产生该状态，154 用例钉住。`parkTasksBlockedByAuth` 无 maintenance 早退（与 HEAD 一致）。
+6. D2 候选读取 SQL 仍分布于 size-blocked/catalog/scan-run（读模型不在本片目标）；`candidates.ts` 头部注释仍为旧 read-only 描述（注释漂移）。
+7. 12 片均未在真实 Telegram/NAS/线上 DB 上复验；e2e 为受控应用级（mock Telegram），全量 2 条 Chromium 启动环境 skip 未消除。
+8. 未新增/修改 DB schema 或依赖。

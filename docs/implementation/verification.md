@@ -2954,3 +2954,74 @@ Caveat：备份体积随保留份数线性增长（海报 GB 级需另定保留�
 
 **证据**：`artifacts/lead-acceptance/{confirm-quality-20261212T110202Z,lint-hooks-20261212T1050Z,backup-profile-race-20261212T1110Z,media-inventory-20261212T112914Z,webhook-notify-recheck-20261212T113631Z,final-gate2-20261212T114525Z}/`、
 `artifacts/e2e/{backup-profile-race,media-inventory,webhook-notify,lint-hooks,build-artifacts}/`。
+
+## 2026-12-19 架构收深 12 片（D1–D12）
+
+**起因**：2026-12-19 `improve-codebase-architecture` 评审给出 12 个 deepening 候选，用户要求全部做完。契约
+`docs/implementation/deepening-2026-12-19.md`（含每片写域、硬性不变量、允许的行为变化与验收判定）。
+
+**提交链（main）**
+
+| SHA | 切片 | 级别 |
+| --- | --- | --- |
+| `95e9ed8` | refactor(media)：D3 media-file facts 收成一个 module | L |
+| `b9eb535` | refactor(secrets)：D6 secret 信封与 webhook 配置归一化 | M |
+| `4478040` | refactor(web)：D9 任务列表加载窗口与实时重读 module | M |
+| `7e8fc9b` | refactor(web)：D7 候选审核会话 module | M |
+| `b502d2c` | refactor(media)：D11 media_files 读模型 module | M |
+| `37c389c` | refactor(tasks)：D1 task transitions 具名迁移 | L |
+| `65b2df9` | refactor(web)：D8 小体积阻断流程 module | M |
+| `78d10da` | refactor(web)：D10 库体检读协议 module | M |
+| `1cd4c49` | refactor(archive)：D4 publication outcome resolver | L |
+| `4e64f22` | refactor(candidates)：D2 candidates 候选池 owner | L |
+| `08b2aea` | refactor(queue)：D5 claimability + maintenance owner | M |
+| `7709861` | refactor(settings)：D12 settings 公开 wire 形状 | M |
+| `1bfdaf3` | chore(web)：重建静态产物（统一构建） | — |
+
+**逐片要点**
+
+1. **D3（`95e9ed8`）**：新 `services/media-files.ts` 独占 media_files 行形状、verify_state 词表与磁盘分类
+   ladder；inventory 盘点/问题页与 reconcile.sync 统一调用；`units.usableMediaSql` 仍是可用性唯一入口。
+2. **D6（`b9eb535`）**：`secret-envelope.ts` 两个 scope（QQ/webhook）共享信封，盐与 `v1:iv:tag:ciphertext`
+   逐字节兼容旧数据；`webhook-config.ts` 独占 URL/事件/密文前缀归一化。
+3. **D9（`4478040`）**：`web/src/task-list.ts` DOM-free，generation 守卫修复旧 loadMore 拼到刷新后一页的竞态；
+   Tasks 页复用 `useLiveData` 转移表。
+4. **D7（`7e8fc9b`）**：`web/src/candidate-review.ts` 独占候选分页/计数同快照/过期保护/写后失效；
+   新增 `api.listCandidatesPage` 与 `candidatePage` decode，页面不再直调 `request`。
+5. **D11（`b502d2c`）**：`services/media-file-read.ts` 独占列投影/序列化/库分组/任务读取；tasks 路由不再
+   反向 import library 路由。
+6. **D1（`37c389c`）**：`task-queue` 具名迁移（含 AttemptResult 折叠 attempt 收尾与 archive 进度清理）；
+   生产调用方零 `TaskPatch` 拼装、零直接 `finishAttempt`/`clearTaskArchiveProgress`（archive reporter 除外）。
+7. **D8（`65b2df9`）**：`web/src/size-blocked.ts` 统一扫描结果/单集 409/电影 409 三入口与顺序强制下载/部分失败/
+   提示生命周期。
+8. **D10（`78d10da`）**：`web/src/inventory-protocol.ts` 独占问题页分页/代次、扫描循环与聚合、扫描成功失效；
+   `api.listMediaProblems`/`scanMediaInventory` + decode 形状，页面本地解码删除。
+9. **D4（`1cd4c49`）**：`services/publication.ts` 独占 archive_operations 行形状/状态词表与发布判定；正常归档与
+   reconcile 的 adopt/resolve/finalize、applyArchiveOutcome、task-queue 的 intent 失败读写都走它。
+10. **D2（`4e64f22`）**：`services/candidates.ts` 独占 CandidateRow/gate/订阅 size floor/候选写入与人工决定 CAS；
+    允许变化：watch-plan 计入 confirmed 候选、pinned 用订阅口径 floor。
+11. **D5（`08b2aea`）**：`services/maintenance.ts` 独占 maintenance marker/`isMaintenanceActive`；task-queue 唯一
+    `CLAIMABLE_WHERE` 供 claim/hasClaimable/park 共用；download-gate 只保留 adapter readiness。
+12. **D12（`7709861`）**：`shared/wire.ts` 的 `WireSettingsResponse`（55 键）+ key 守卫；服务端
+    `publicSettingsResponse` 唯一投影，web 类型派生、`decodeSettings` 严格校验且接入 `api.getSettings`。
+
+**逐片独立验收**：每片由实现子代理编码+测试、另一子代理跑权威命令并出报告，详见
+`docs/implementation/deepening-2026-12-19.md` §4 与 `artifacts/lead-acceptance/20261219-d*/`。
+
+**终态门禁（`1bfdaf3` 之前源树，HEAD `08b2aea`）**：`npx tsc -p tsconfig.json --noEmit` **0**；全量
+**1884 tests / 1882 pass / 0 fail / 2 skip**（2 条既有 Chromium 启动环境 skip，~383s）；`npm run build:web`
+通过（32 files / 64 rewritten / 0 stale，precompress 恢复）；`e2e-controlled.mjs` **9/9 片、221/221 断言**。
+结构核对：candidates/archive_operations/verify_state/maintenance_state 单一 owner；transitionTask/TaskPatch 只在
+task-queue；web pages 无 `request<unknown>`；settings wire 在 shared/wire.ts。证据
+`artifacts/lead-acceptance/20261219-final-gate/`。
+
+**已接受的已知边界**：D3 的 archive↔media-files 与 D4/D1 的 publication↔task-queue 循环 import（运行时已验证）；
+D1 崩溃窄窗口 attempt 终态标签差异（任务最终恢复路径相同）；D9 反向交错与 refresh 失败窗口收缩为既有边界；
+D5 dirty live-lease 行统一按 claimer 谓词处理、park 无 maintenance 早退（保持 HEAD）；D2 候选读取 SQL 仍分布于
+size-blocked/catalog/scan-run；全量 2 条 Chromium skip 未消除。
+
+**本轮未覆盖（不掩盖）**：真实 Telegram/NAS/线上 `data/app.db` 复验、真实浏览器 UI 断言（web 切片靠 DOM-free
+单测 + 受控 e2e）、崩溃/进程 kill 注入（靠 fixture 与逐段代码对照）、真实 Docker/原生平台 E2E。
+
+**证据**：`artifacts/lead-acceptance/20261219-{d3,d6,d7,d8,d9,d10,d11,d12,d1,d1-followup,d4,d2,d5,final-gate}/`、
+`artifacts/e2e/{d3-media-files,d6-secret-envelope,d7-candidate-review,d8-size-blocked,d9-task-list,d10-inventory-protocol,d11-media-read-model,d1-task-transitions,d4-publication,d2-candidate-pool,d5-claimability,d12-settings-wire}/`。
