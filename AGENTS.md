@@ -119,3 +119,38 @@
 - 提交到 main 前：S/M 由实现者与验收者各跑一次选定集合；L 需要全量。
 - 回报模板固定为：`影响面 → 级别(S/M/L) → 命令与实际 pass/fail → 未覆盖风险`。
 
+## 8. 上下文效率规则（强制，避免重复读码与 token 浪费）
+
+### 8.1 读码顺序
+
+1. 新会话/新切片先读：`AGENTS.md` → `GLOSSARY.md` → `docs/implementation/module-map.md` → 相关 ADR 与最近的
+   `docs/implementation/verification.md` 条目。
+2. 先查项目记忆（`query_memory` / `session_search`）与已有契约（`docs/implementation/deepening-*.md`）。
+3. 之后才进源码：先用 `grep` 定位符号，再用 `read` 带 `offset/limit` 只读相关函数区间；先读 module 头注释。
+4. 不整文件 `cat` 大文件；命令/测试/日志输出落 `artifacts/`，回报只带摘要与路径，不把全量日志搬进对话。
+5. 同一会话内已读过的文件/结论不重复全量复读；只读变更区间与受影响调用点。
+
+### 8.2 探索一次，结果落文件
+
+- 探索子代理把 `path:line` 证据写到候选/证据文件（如 `artifacts/review-*/` 或契约附录）；
+  实现者与验收者只读这些文件与契约，不再各自全仓扫描。
+- 每片收尾由 Lead 更新 `docs/implementation/module-map.md` 与 `verification.md` 变更笔记
+  （模板见 module-map §4），下一轮重构先读这两处。
+- 新增/删除 module 名先更新 `GLOSSARY.md`。
+
+### 8.3 子代理派单必须带 Context Pack
+
+派单消息必须自包含：目标、契约位置、必读文件（含行范围）、禁止重读/禁改范围、写域白名单、必须保持的不变量、
+允许变化、验收命令、证据路径、回报格式（模块见 `module-map.md` §5）。缺 Context Pack 的派单视为不合格。
+
+### 8.4 测试与构建批处理
+
+- 同写域切片串行；写域互斥切片可并行。权威验收命令只由验收代理串行执行，实现者只跑定向集合。
+- 全量 `npm test` 只在 L 级终态门禁跑一次；web 改动的 `npm run build:web` 与 `public/` 产物在全部 web 切片
+  提交后统一重建一次（commit `chore(web)`），避免每个切片重复构建与产物互相夹带。
+- `tsc --noEmit` 只在实现完成/验收时各跑一次；并行半成品导致的失败先判断归属，不反复全量重跑。
+
+### 8.5 结构约束同样服务 context 效率
+
+- 同一规则/字面量只留一个 owner module；新增调用方问 owner，不在调用点复制 SQL/词表/判定（参见 `module-map.md`）。
+- 深 module 把复杂度留在 implementation，调用方与测试只看小 interface；避免为测试拆 pass-through 小壳。
