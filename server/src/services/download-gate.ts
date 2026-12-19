@@ -71,8 +71,7 @@ export function resetDownloadReadinessCacheForTests(): void {
 
 /** Test seam: force a TTL (`0` = no caching, `null` = back to env/default). */
 export function setDownloadReadinessCacheTtlForTests(ms: number | null): void {
-  cacheTtlOverrideMs =
-    ms === null ? null : Math.min(MAX_CACHE_TTL_MS, Math.max(0, Math.trunc(ms)));
+  cacheTtlOverrideMs = ms === null ? null : Math.min(MAX_CACHE_TTL_MS, Math.max(0, Math.trunc(ms)));
 }
 
 function describeError(error: unknown): string {
@@ -164,18 +163,11 @@ export async function parkTasksBlockedByAuth(now: Date = new Date()): Promise<nu
   );
   let parked = 0;
   for (const task of rows) {
-    const row = queue.transitionTask(
-      task,
-      {
-        state: 'waiting_auth',
-        errorCode: NOT_CONNECTED_CODE,
-        errorMessage: NOT_CONNECTED_MESSAGE,
-        nextRetryAt: null,
-        leaseOwner: null,
-        leaseExpiresAt: null,
-      },
-      { eventMessage: `任务 #${task.id} 等待 Telegram 授权后自动重试` },
-    );
+    const row = queue.waitTaskForAuth(task, {
+      errorCode: NOT_CONNECTED_CODE,
+      errorMessage: NOT_CONNECTED_MESSAGE,
+      eventMessage: `任务 #${task.id} 等待 Telegram 授权后自动重试`,
+    });
     if (row) parked += 1;
   }
   return parked;

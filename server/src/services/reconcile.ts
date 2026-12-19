@@ -17,13 +17,7 @@ import {
 } from './archive.ts';
 import * as queue from './task-queue.ts';
 import type { TaskRow } from './task-queue.ts';
-import {
-  findDrama,
-  findSource,
-  resumeStagedTask,
-  DEFAULT_LEASE_MS,
-  type CandidateRow,
-} from './download.ts';
+import { findDrama, findSource, resumeStagedTask, DEFAULT_LEASE_MS, type CandidateRow } from './download.ts';
 import { ingestCandidateMessages } from './scheduler.ts';
 import type { SubscriptionRow } from './subscriptions.ts';
 import { matchContextFor } from './match-context.ts';
@@ -171,13 +165,9 @@ async function adoptPublishedTarget(task: TaskRow): Promise<'completed' | 'confl
   const sha = await sha256File(targetAbs);
   if (size !== expectedSize || sha !== expectedSha) {
     if (intent) updateArchiveState(intent.id, 'conflict');
-    queue.transitionTask(task, {
-      state: 'needs_review',
+    queue.markTaskNeedsReview(task, {
       errorCode: 'archive_conflict',
       errorMessage: '启动对账发现同名目标内容不一致，保留暂存待核对',
-      resultUnknown: false,
-      leaseOwner: null,
-      leaseExpiresAt: null,
     });
     recordEvent({
       category: 'recovery',
@@ -207,25 +197,13 @@ async function adoptPublishedTarget(task: TaskRow): Promise<'completed' | 'confl
   });
   if (record.conflict) {
     if (intent) updateArchiveState(intent.id, 'conflict');
-    queue.transitionTask(task, {
-      state: 'needs_review',
+    queue.markTaskNeedsReview(task, {
       errorCode: 'archive_conflict',
       errorMessage: '启动对账发现媒体记录与已发布目标哈希不一致',
-      resultUnknown: false,
-      leaseOwner: null,
-      leaseExpiresAt: null,
     });
     return 'conflict';
   }
   if (intent) updateArchiveState(intent.id, 'published');
-  if (attempt) {
-    queue.finishAttempt(attempt.id, {
-      state: 'completed',
-      bytes: expectedSize,
-      totalBytes: expectedSize,
-      sha256: expectedSha,
-    });
-  }
   if (attempt?.staged_path) {
     // Remove the whole task staging tree (attempt dir + empty task dir).
     await rm(path.dirname(path.dirname(attempt.staged_path)), { recursive: true, force: true }).catch(
@@ -233,15 +211,17 @@ async function adoptPublishedTarget(task: TaskRow): Promise<'completed' | 'confl
     );
   }
   for (const op of ops) await safeUnlink(op.temp_path);
-  queue.transitionTask(task, {
-    state: 'completed',
-    errorCode: null,
-    errorMessage: null,
-    resultUnknown: false,
-    nextRetryAt: null,
-    leaseOwner: null,
-    leaseExpiresAt: null,
+  queue.completeTask(task, {
     progressBytes: expectedSize,
+    attempt: attempt
+      ? {
+          id: attempt.id,
+          state: 'completed',
+          bytes: expectedSize,
+          totalBytes: expectedSize,
+          sha256: expectedSha,
+        }
+      : undefined,
   });
   recordEvent({
     category: 'recovery',
@@ -285,13 +265,9 @@ async function resolveArchiveIntent(
       if (actualSha !== op.expected_sha256 || size !== op.expected_size) {
         updateArchiveState(op.id, 'conflict');
         if (task) {
-          queue.transitionTask(task, {
-            state: 'needs_review',
+          queue.markTaskNeedsReview(task, {
             errorCode: 'archive_conflict',
             errorMessage: '目标文件已存在且与预期内容不同，保留双方副本待核对',
-            resultUnknown: false,
-            leaseOwner: null,
-            leaseExpiresAt: null,
           });
         }
         recordEvent({
@@ -333,16 +309,7 @@ async function resolveArchiveIntent(
       }
       await safeUnlink(op.temp_path);
       if (task) {
-        queue.transitionTask(task, {
-          state: 'completed',
-          errorCode: null,
-          errorMessage: null,
-          resultUnknown: false,
-          nextRetryAt: null,
-          leaseOwner: null,
-          leaseExpiresAt: null,
-          progressBytes: op.expected_size,
-        });
+        queue.completeTask(task, { progressBytes: op.expected_size });
       }
       recordEvent({
         category: 'recovery',
@@ -359,16 +326,9 @@ async function resolveArchiveIntent(
     await safeUnlink(op.temp_path);
     if (task) {
       const exhausted = task.attempts >= task.max_attempts;
-      queue.transitionTask(task, {
-        state: exhausted ? 'failed' : 'retry_scheduled',
-        errorCode: 'archive_target_missing',
-        errorMessage: exhausted
-          ? '归档目标缺失且重试次数用尽'
-          : '归档目标文件不存在，已删除意图并重新排队',
-        nextRetryAt: exhausted ? null : new Date().toISOString(),
-        resultUnknown: false,
-        leaseOwner: null,
-        leaseExpiresAt: null,
+      queue.settleMissingArchiveTarget(task, {
+        exhausted,
+        retryAt: new Date().toISOString(),
       });
     }
     recordEvent({
@@ -394,10 +354,7 @@ async function resolveArchiveIntent(
 }
 
 /** The op says published; make sure the DB rows and task state agree. */
-async function finalizePublishedOperation(
-  op: ArchiveOperationRow,
-  task: TaskRow,
-): Promise<boolean> {
+async function finalizePublishedOperation(op: ArchiveOperationRow, task: TaskRow): Promise<boolean> {
   const episode = get<{ id: number; drama_id: number }>(
     'SELECT id, drama_id FROM episodes WHERE id = ?',
     op.episode_id,
@@ -406,13 +363,10 @@ async function finalizePublishedOperation(
   if (!(await pathExists(op.target_path))) {
     updateArchiveState(op.id, 'failed');
     markMediaFileMissingByPath(toMediaRelativePath(op.target_path));
-    queue.transitionTask(task, {
-      state: 'needs_review',
+    queue.markTaskNeedsReview(task, {
       errorCode: 'published_file_missing',
       errorMessage: '发布记录存在但目标文件缺失，需人工核对',
       resultUnknown: true,
-      leaseOwner: null,
-      leaseExpiresAt: null,
     });
     return false;
   }
@@ -428,13 +382,9 @@ async function finalizePublishedOperation(
   });
   if (record.conflict) {
     updateArchiveState(op.id, 'conflict');
-    queue.transitionTask(task, {
-      state: 'needs_review',
+    queue.markTaskNeedsReview(task, {
       errorCode: 'archive_conflict',
       errorMessage: '媒体记录与目标文件哈希不一致',
-      resultUnknown: false,
-      leaseOwner: null,
-      leaseExpiresAt: null,
     });
     return false;
   }
@@ -442,14 +392,7 @@ async function finalizePublishedOperation(
     await rm(path.dirname(op.staged_path), { recursive: true, force: true }).catch(() => undefined);
   }
   await safeUnlink(op.temp_path);
-  const completed = queue.transitionTask(task, {
-    state: 'completed',
-    errorCode: null,
-    errorMessage: null,
-    resultUnknown: false,
-    leaseOwner: null,
-    leaseExpiresAt: null,
-  });
+  const completed = queue.completeTask(task);
   if (completed) {
     recordEvent({
       category: 'recovery',
@@ -463,7 +406,12 @@ async function finalizePublishedOperation(
 }
 
 function updateArchiveState(opId: string, state: string): void {
-  run('UPDATE archive_operations SET state = ?, updated_at = ? WHERE id = ?', state, new Date().toISOString(), opId);
+  run(
+    'UPDATE archive_operations SET state = ?, updated_at = ? WHERE id = ?',
+    state,
+    new Date().toISOString(),
+    opId,
+  );
 }
 
 function toMediaRelativePath(absolutePath: string): string {
@@ -603,11 +551,20 @@ export async function maybeRunDailyReconcile(
   reconcileInFlight = true;
   const lookbackDays = Math.min(
     90,
-    Math.max(1, Math.trunc(options.lookbackDays ?? envPositiveInt('RECONCILE_LOOKBACK_DAYS', DEFAULT_RECONCILE_LOOKBACK_DAYS, 90))),
+    Math.max(
+      1,
+      Math.trunc(
+        options.lookbackDays ??
+          envPositiveInt('RECONCILE_LOOKBACK_DAYS', DEFAULT_RECONCILE_LOOKBACK_DAYS, 90),
+      ),
+    ),
   );
   const maxPages = Math.min(
     200,
-    Math.max(1, Math.trunc(options.maxPages ?? envPositiveInt('RECONCILE_MAX_PAGES', DEFAULT_RECONCILE_MAX_PAGES, 200))),
+    Math.max(
+      1,
+      Math.trunc(options.maxPages ?? envPositiveInt('RECONCILE_MAX_PAGES', DEFAULT_RECONCILE_MAX_PAGES, 200)),
+    ),
   );
   const startedAt = now.toISOString();
   const runResult = run(
@@ -852,8 +809,7 @@ function reconcileSubscriptionWindow(
   // Split-期 variety units are completed by the scheduler tick, which knows how
   // to fan out one task per segment. The reconcile loop must not create a
   // legacy segment-free task for such a unit (plan §5.4).
-  const splitUnits =
-    drama.media_type === 'variety' ? multiSegmentUnits(drama.id) : new Set<string>();
+  const splitUnits = drama.media_type === 'variety' ? multiSegmentUnits(drama.id) : new Set<string>();
   const seen = new Set<string>();
   let movieHandled = false;
   // Gap accounting: a unit is a gap unless a task (or the archive) already owns
@@ -1000,11 +956,7 @@ export function expireStaleWaitingTasks(now: Date = new Date()): number {
   );
   let escalated = 0;
   for (const task of rows) {
-    const row = queue.transitionTask(task, {
-      state: 'awaiting_manual',
-      nextRetryAt: null,
-      leaseOwner: null,
-      leaseExpiresAt: null,
+    const row = queue.escalateTaskToManual(task, {
       errorCode: task.error_code ?? 'waiting_timeout',
       errorMessage: `任务等待超过 3 天（原状态 ${task.state}），转人工处理`,
     });
@@ -1122,12 +1074,7 @@ export async function promoteWaitingTasks(options: {
      LIMIT 5`,
     nowIsoStr,
   )) {
-    const row = queue.transitionTask(task, {
-      state: 'retry_scheduled',
-      nextRetryAt: null,
-      leaseOwner: null,
-      leaseExpiresAt: null,
-    });
+    const row = queue.resumeWaitingTask(task, { reason: 'network' });
     if (row) summary.network += 1;
   }
 
@@ -1141,14 +1088,7 @@ export async function promoteWaitingTasks(options: {
     }
     if (ready) {
       for (const task of waitingAuth) {
-        const row = queue.transitionTask(task, {
-          state: 'retry_scheduled',
-          nextRetryAt: null,
-          errorCode: null,
-          errorMessage: null,
-          leaseOwner: null,
-          leaseExpiresAt: null,
-        });
+        const row = queue.resumeWaitingTask(task, { reason: 'auth' });
         if (row) summary.auth += 1;
       }
     }
@@ -1169,10 +1109,7 @@ export async function promoteWaitingTasks(options: {
     if (diagnosis.ok) {
       // R4：`storage_full` 只有在对应卷真的空出来时才拉回；不足就原样留着，
       // 不写事件（盘满期间每拍一条就是事件抖动，值守侧另有 storage.unhealthy 报）。
-      const headroomOk = await storageFullHeadroomCleared(
-        task,
-        options.freeBytes ?? volumeFreeBytes,
-      );
+      const headroomOk = await storageFullHeadroomCleared(task, options.freeBytes ?? volumeFreeBytes);
       if (!headroomOk) {
         summary.storageHeld = (summary.storageHeld ?? 0) + 1;
       } else {
@@ -1196,8 +1133,6 @@ export async function promoteWaitingTasks(options: {
 
 /** Exposed for diagnostics route / tests. */
 export function pendingArchiveIntentCount(): number {
-  const row = get<{ n: number }>(
-    "SELECT COUNT(*) AS n FROM archive_operations WHERE state = 'intent'",
-  );
+  const row = get<{ n: number }>("SELECT COUNT(*) AS n FROM archive_operations WHERE state = 'intent'");
   return Number(row?.n ?? 0);
 }

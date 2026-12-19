@@ -361,13 +361,11 @@ export function attemptToDto(row: TaskAttemptRow): WireTaskAttempt {
 }
 
 export function getTaskRow(id: number): TaskRow | null {
-  return (get<TaskRow>('SELECT * FROM download_tasks WHERE id = ?', id) ?? null);
+  return get<TaskRow>('SELECT * FROM download_tasks WHERE id = ?', id) ?? null;
 }
 
 export function getTaskByIdempotencyKey(key: string): TaskRow | null {
-  return (
-    get<TaskRow>('SELECT * FROM download_tasks WHERE idempotency_key = ?', key) ?? null
-  );
+  return get<TaskRow>('SELECT * FROM download_tasks WHERE idempotency_key = ?', key) ?? null;
 }
 
 function taskFilter(filter: { state?: TaskState | null; kind?: string | null }): {
@@ -465,8 +463,7 @@ function reviveTerminalTask(task: TaskRow, input: CreateTaskInput): TaskRow | nu
   const candidateId = input.candidateId === undefined ? task.candidate_id : input.candidateId;
   const episodeId = input.episodeId === undefined ? task.episode_id : input.episodeId;
   const dramaId = input.dramaId === undefined ? task.drama_id : input.dramaId;
-  const targetQuality =
-    input.targetQuality === undefined ? task.target_quality : input.targetQuality;
+  const targetQuality = input.targetQuality === undefined ? task.target_quality : input.targetQuality;
   const segmentIndex = input.segmentIndex === undefined ? task.segment_index : input.segmentIndex;
   // A different candidate or target must not reuse bytes verified for the old
   // resource (`findReusableStagedAttempt`). Same target keeps the staging so an
@@ -504,7 +501,8 @@ function reviveTerminalTask(task: TaskRow, input: CreateTaskInput): TaskRow | nu
     category: 'task',
     refType: 'task',
     refId: task.id,
-    message: `任务 #${task.id} 已重新排队（重新下载，原状态 ${task.state}` +
+    message:
+      `任务 #${task.id} 已重新排队（重新下载，原状态 ${task.state}` +
       `${task.error_code ? `/${task.error_code}` : ''}）`,
     data: {
       from: task.state,
@@ -695,9 +693,7 @@ export function transitionTask(
   }
   if (patch.archiveTotalBytes !== undefined) {
     sets.push('archive_total_bytes = ?');
-    params.push(
-      patch.archiveTotalBytes === null ? null : Math.max(0, Math.trunc(patch.archiveTotalBytes)),
-    );
+    params.push(patch.archiveTotalBytes === null ? null : Math.max(0, Math.trunc(patch.archiveTotalBytes)));
   }
   // Fencing: a takeover advances the generation in this very UPDATE, so the
   // previous owner's queued writes (which still carry the old value) all miss.
@@ -716,9 +712,7 @@ export function transitionTask(
       category: 'task',
       refType: 'task',
       refId: task.id,
-      message:
-        options.eventMessage ??
-        `任务 #${task.id} 状态 ${task.state} → ${patch.state}`,
+      message: options.eventMessage ?? `任务 #${task.id} 状态 ${task.state} → ${patch.state}`,
       data: {
         from: task.state,
         to: patch.state,
@@ -727,6 +721,485 @@ export function transitionTask(
     });
   }
   return row;
+}
+
+/* --------------------------------------------------- named task transitions */
+
+/**
+ * Named transitions over the raw conditional update above.
+ *
+ * Callers name the outcome they observed; the implementation owns every field
+ * that outcome implies (error / lease / retry / result_unknown / archive
+ * progress cleanup / fencing) and the state event. `transitionTask` stays the
+ * low-level primitive for these wrappers and for interface tests.
+ */
+
+/**
+ * The terminal facts of one worker attempt. A named transition closes the
+ * attempt row first (HEAD's order) and then applies the conditional task
+ * UPDATE, so callers no longer assemble attempt/transition patches themselves.
+ */
+export interface AttemptResult {
+  id: number;
+  state: string;
+  bytes?: number;
+  totalBytes?: number | null;
+  sha256?: string | null;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+}
+
+function settleAttempt(attempt: AttemptResult | undefined): void {
+  if (!attempt) return;
+  finishAttempt(attempt.id, {
+    state: attempt.state,
+    bytes: attempt.bytes,
+    totalBytes: attempt.totalBytes,
+    sha256: attempt.sha256,
+    errorCode: attempt.errorCode,
+    errorMessage: attempt.errorMessage,
+  });
+}
+
+function settleArchiveProgress(
+  task: TaskRow,
+  row: TaskRow | null,
+  clear: boolean | undefined,
+): TaskRow | null {
+  if (clear !== true) return row;
+  clearTaskArchiveProgress(task.id, task.generation);
+  return row === null ? null : getTaskRow(task.id);
+}
+
+export interface CompleteTaskInput {
+  /** Bytes recorded as final progress; omitted keeps the row's current progress. */
+  progressBytes?: number;
+  /** Attempt row closed just before the task UPDATE. */
+  attempt?: AttemptResult;
+}
+
+/** Terminal success: clear error/retry/lease bookkeeping and settle progress. */
+export function completeTask(task: TaskRow, input: CompleteTaskInput = {}): TaskRow | null {
+  settleAttempt(input.attempt);
+  return transitionTask(task, {
+    state: 'completed',
+    errorCode: null,
+    errorMessage: null,
+    resultUnknown: false,
+    nextRetryAt: null,
+    leaseOwner: null,
+    leaseExpiresAt: null,
+    progressBytes: input.progressBytes,
+  });
+}
+
+export interface StartTaskVerifyingInput {
+  bytes: number;
+  leaseOwner: string;
+  leaseExpiresAt: string;
+}
+
+/** Download finished: record verified bytes and take the verifying lease. */
+export function startTaskVerifying(task: TaskRow, input: StartTaskVerifyingInput): TaskRow | null {
+  return transitionTask(task, {
+    state: 'verifying',
+    progressBytes: input.bytes,
+    totalBytes: input.bytes,
+    leaseOwner: input.leaseOwner,
+    leaseExpiresAt: input.leaseExpiresAt,
+  });
+}
+
+export interface StartTaskArchivingInput {
+  totalBytes: number;
+  /** Attempt row closed just before the task UPDATE (download verified it). */
+  attempt?: AttemptResult;
+}
+
+/**
+ * Enter (or re-arm) the archiving stage: result is unknown from here on, a
+ * stale archive error is cleared, and progress restarts at zero.
+ */
+export function startTaskArchiving(task: TaskRow, input: StartTaskArchivingInput): TaskRow | null {
+  settleAttempt(input.attempt);
+  return transitionTask(task, {
+    state: 'archiving',
+    resultUnknown: true,
+    errorCode: null,
+    errorMessage: null,
+    archivePhase: 'copying',
+    archiveProgressBytes: 0,
+    archiveTotalBytes: input.totalBytes,
+  });
+}
+
+export interface NeedsReviewInput {
+  errorCode: string;
+  errorMessage: string;
+  /** The publication outcome is unknown (a published record lost its target). */
+  resultUnknown?: boolean;
+  /** Attempt row closed just before the task UPDATE. */
+  attempt?: AttemptResult;
+  /** Archive outcome settled the attempt: clear archive progress after the UPDATE. */
+  clearArchiveProgress?: boolean;
+}
+
+/** Park the task for a human decision; releases the lease. */
+export function markTaskNeedsReview(task: TaskRow, input: NeedsReviewInput): TaskRow | null {
+  settleAttempt(input.attempt);
+  const row = transitionTask(task, {
+    state: 'needs_review',
+    errorCode: input.errorCode,
+    errorMessage: input.errorMessage,
+    resultUnknown: input.resultUnknown === true,
+    leaseOwner: null,
+    leaseExpiresAt: null,
+  });
+  return settleArchiveProgress(task, row, input.clearArchiveProgress);
+}
+
+export interface RequeueTaskInput {
+  errorCode: string;
+  errorMessage: string;
+  /** Attempt row closed just before the task UPDATE. */
+  attempt?: AttemptResult;
+}
+
+/** Send the task back to the head of the queue (staging unusable/missing). */
+export function requeueTask(task: TaskRow, input: RequeueTaskInput): TaskRow | null {
+  settleAttempt(input.attempt);
+  return transitionTask(task, {
+    state: 'queued',
+    leaseOwner: null,
+    leaseExpiresAt: null,
+    resultUnknown: false,
+    errorCode: input.errorCode,
+    errorMessage: input.errorMessage,
+  });
+}
+
+export interface WaitForStorageInput {
+  errorCode: string;
+  errorMessage: string;
+  /** Attempt row closed just before the task UPDATE. */
+  attempt?: AttemptResult;
+  /** Archive outcome settled the attempt: clear archive progress after the UPDATE. */
+  clearArchiveProgress?: boolean;
+}
+
+/** Park until storage is available again; keeps retry budgets untouched. */
+export function waitTaskForStorage(task: TaskRow, input: WaitForStorageInput): TaskRow | null {
+  settleAttempt(input.attempt);
+  const row = transitionTask(task, {
+    state: 'waiting_storage',
+    errorCode: input.errorCode,
+    errorMessage: input.errorMessage,
+    nextRetryAt: null,
+    resultUnknown: false,
+    leaseOwner: null,
+    leaseExpiresAt: null,
+  });
+  return settleArchiveProgress(task, row, input.clearArchiveProgress);
+}
+
+export interface WaitForNetworkInput {
+  errorCode: string;
+  errorMessage: string;
+  retryAt: string;
+  retries: number;
+  /** Attempt row closed just before the task UPDATE. */
+  attempt?: AttemptResult;
+}
+
+/** Park until the retry time; the network budget has its own counter. */
+export function waitTaskForNetwork(task: TaskRow, input: WaitForNetworkInput): TaskRow | null {
+  settleAttempt(input.attempt);
+  return transitionTask(task, {
+    state: 'waiting_network',
+    errorCode: input.errorCode,
+    errorMessage: input.errorMessage,
+    nextRetryAt: input.retryAt,
+    resultUnknown: false,
+    networkRetries: input.retries,
+    leaseOwner: null,
+    leaseExpiresAt: null,
+  });
+}
+
+export interface WaitForAuthInput {
+  errorCode: string;
+  errorMessage: string;
+  /** Overrides the default state-transition event text. */
+  eventMessage?: string;
+  /** Attempt row closed just before the task UPDATE. */
+  attempt?: AttemptResult;
+}
+
+/** Park until Telegram authorization is restored; keeps retry budgets untouched. */
+export function waitTaskForAuth(task: TaskRow, input: WaitForAuthInput): TaskRow | null {
+  settleAttempt(input.attempt);
+  return transitionTask(
+    task,
+    {
+      state: 'waiting_auth',
+      errorCode: input.errorCode,
+      errorMessage: input.errorMessage,
+      nextRetryAt: null,
+      resultUnknown: false,
+      leaseOwner: null,
+      leaseExpiresAt: null,
+    },
+    input.eventMessage === undefined ? {} : { eventMessage: input.eventMessage },
+  );
+}
+
+export interface HardFailureRetryInput {
+  errorCode: string;
+  errorMessage: string;
+  retryAt: string;
+  hardFailures: number;
+  /** Attempt row closed just before the task UPDATE. */
+  attempt?: AttemptResult;
+  /** Archive outcome settled the attempt: clear archive progress after the UPDATE. */
+  clearArchiveProgress?: boolean;
+}
+
+/** Hard failure below budget: schedule the next attempt. */
+export function retryTaskAfterHardFailure(task: TaskRow, input: HardFailureRetryInput): TaskRow | null {
+  settleAttempt(input.attempt);
+  const row = transitionTask(task, {
+    state: 'retry_scheduled',
+    errorCode: input.errorCode,
+    errorMessage: input.errorMessage,
+    nextRetryAt: input.retryAt,
+    resultUnknown: false,
+    hardFailures: input.hardFailures,
+    leaseOwner: null,
+    leaseExpiresAt: null,
+  });
+  return settleArchiveProgress(task, row, input.clearArchiveProgress);
+}
+
+export interface NetworkExhaustedInput {
+  errorMessage: string;
+  networkRetries: number;
+  /** Attempt row closed just before the task UPDATE. */
+  attempt?: AttemptResult;
+}
+
+/** Network retry budget exhausted: terminal `failed(attempts_exhausted)`. */
+export function failTaskAfterNetworkExhausted(task: TaskRow, input: NetworkExhaustedInput): TaskRow | null {
+  settleAttempt(input.attempt);
+  return transitionTask(task, {
+    state: 'failed',
+    errorCode: 'attempts_exhausted',
+    errorMessage: input.errorMessage,
+    nextRetryAt: null,
+    resultUnknown: false,
+    networkRetries: input.networkRetries,
+    leaseOwner: null,
+    leaseExpiresAt: null,
+  });
+}
+
+export interface HardExhaustedInput {
+  errorMessage: string;
+  hardFailures: number;
+  /** Attempt row closed just before the task UPDATE. */
+  attempt?: AttemptResult;
+  /** Archive outcome settled the attempt: clear archive progress after the UPDATE. */
+  clearArchiveProgress?: boolean;
+}
+
+/** Hard failure budget exhausted: terminal `failed(attempts_exhausted)`. */
+export function failTaskAfterHardExhausted(task: TaskRow, input: HardExhaustedInput): TaskRow | null {
+  settleAttempt(input.attempt);
+  const row = transitionTask(task, {
+    state: 'failed',
+    errorCode: 'attempts_exhausted',
+    errorMessage: input.errorMessage,
+    nextRetryAt: null,
+    resultUnknown: false,
+    hardFailures: input.hardFailures,
+    leaseOwner: null,
+    leaseExpiresAt: null,
+  });
+  return settleArchiveProgress(task, row, input.clearArchiveProgress);
+}
+
+export interface RecoveryExhaustedInput {
+  errorMessage: string;
+  recoveryRetries: number;
+}
+
+/** Recovery budget exhausted: terminal `failed(lease_expired)` (fenced takeover). */
+export function failTaskAfterRecoveryExhausted(task: TaskRow, input: RecoveryExhaustedInput): TaskRow | null {
+  return transitionTask(task, {
+    state: 'failed',
+    errorCode: 'lease_expired',
+    errorMessage: input.errorMessage,
+    nextRetryAt: null,
+    resultUnknown: false,
+    recoveryRetries: input.recoveryRetries,
+    archivePhase: null,
+    archiveProgressBytes: 0,
+    archiveTotalBytes: null,
+    leaseOwner: null,
+    leaseExpiresAt: null,
+    // Fencing covers the terminal takeover too: an owner that was frozen
+    // (SIGSTOP / long stall) and wakes up still carries the old generation,
+    // and must not be able to write `failed(lease_expired)` back to a live
+    // state such as `verifying`.
+    bumpGeneration: true,
+  });
+}
+
+export interface LeaseExpiryRequeueInput {
+  errorMessage: string;
+  retryAt: string;
+  recoveryRetries: number;
+  eventMessage: string;
+}
+
+/** Interrupted attempt requeued: recovery counter + fencing generation bump. */
+export function requeueTaskAfterLeaseExpiry(task: TaskRow, input: LeaseExpiryRequeueInput): TaskRow | null {
+  return transitionTask(
+    task,
+    {
+      state: 'retry_scheduled',
+      errorCode: 'lease_expired',
+      errorMessage: input.errorMessage,
+      nextRetryAt: input.retryAt,
+      resultUnknown: false,
+      recoveryRetries: input.recoveryRetries,
+      archivePhase: null,
+      archiveProgressBytes: 0,
+      archiveTotalBytes: null,
+      leaseOwner: null,
+      leaseExpiresAt: null,
+      // Fencing: the old owner's in-flight attempt keeps using the old
+      // generation, so its later writes are rejected instead of overwriting
+      // this requeue (2026-12-05: it wrote `verifying` back and lost staging).
+      bumpGeneration: true,
+    },
+    { eventMessage: input.eventMessage },
+  );
+}
+
+export interface TaskRebuildInput {
+  nextRetryAt: string;
+  schedulerRebuilds: number;
+}
+
+/** Scheduler-driven rebuild: fresh per-attempt failure budgets + backoff. */
+export function scheduleTaskRebuild(task: TaskRow, input: TaskRebuildInput): TaskRow | null {
+  return transitionTask(task, {
+    state: 'retry_scheduled',
+    nextRetryAt: input.nextRetryAt,
+    // A rebuild gets a fresh per-attempt failure budget; the rebuild counter is
+    // the outer hard cap. The previous attempt's error no longer applies.
+    errorCode: null,
+    errorMessage: null,
+    hardFailures: 0,
+    networkRetries: 0,
+    recoveryRetries: 0,
+    schedulerRebuilds: input.schedulerRebuilds,
+    leaseOwner: null,
+    leaseExpiresAt: null,
+  });
+}
+
+export interface EscalateManualInput {
+  errorCode: string;
+  errorMessage: string;
+}
+
+/** Park the task for human handling; with a cause, records the error it timed out on. */
+export function escalateTaskToManual(task: TaskRow, input?: EscalateManualInput): TaskRow | null {
+  return transitionTask(task, {
+    state: 'awaiting_manual',
+    nextRetryAt: null,
+    leaseOwner: null,
+    leaseExpiresAt: null,
+    ...(input === undefined ? {} : { errorCode: input.errorCode, errorMessage: input.errorMessage }),
+  });
+}
+
+export interface ResumeWaitingInput {
+  /** `auth` means the auth blocker cleared, so its stale error is cleared too. */
+  reason: 'network' | 'auth';
+}
+
+/** A waiting task becomes runnable again (network due / authorization restored). */
+export function resumeWaitingTask(task: TaskRow, input: ResumeWaitingInput): TaskRow | null {
+  return transitionTask(task, {
+    state: 'retry_scheduled',
+    nextRetryAt: null,
+    leaseOwner: null,
+    leaseExpiresAt: null,
+    ...(input.reason === 'auth' ? { errorCode: null, errorMessage: null } : {}),
+  });
+}
+
+export interface MissingArchiveTargetInput {
+  /** Attempts are used up: terminal failure instead of another retry. */
+  exhausted: boolean;
+  /** Retry timestamp for the non-exhausted branch. */
+  retryAt: string;
+}
+
+/** The publication target vanished: drop the intent and requeue, or fail once exhausted. */
+export function settleMissingArchiveTarget(task: TaskRow, input: MissingArchiveTargetInput): TaskRow | null {
+  if (input.exhausted) {
+    return transitionTask(task, {
+      state: 'failed',
+      errorCode: 'archive_target_missing',
+      errorMessage: '归档目标缺失且重试次数用尽',
+      nextRetryAt: null,
+      resultUnknown: false,
+      leaseOwner: null,
+      leaseExpiresAt: null,
+    });
+  }
+  return transitionTask(task, {
+    state: 'retry_scheduled',
+    errorCode: 'archive_target_missing',
+    errorMessage: '归档目标文件不存在，已删除意图并重新排队',
+    nextRetryAt: input.retryAt,
+    resultUnknown: false,
+    leaseOwner: null,
+    leaseExpiresAt: null,
+  });
+}
+
+/**
+ * Close the single attempt a user cancellation interrupted. The task row is
+ * already `cancelled` (cancelTask), so this is not a state transition; it only
+ * owns the attempt row's terminal fields.
+ */
+export function closeCancelledAttempt(attemptId: number): void {
+  finishAttempt(attemptId, { state: 'cancelled', errorCode: 'cancelled', errorMessage: '用户取消' });
+}
+
+/**
+ * Close an attempt whose worker lost ownership (stale generation): the task
+ * row has already been cancelled or taken over, only the attempt is settled.
+ */
+export function closeLostLeaseAttempt(attemptId: number): void {
+  finishAttempt(attemptId, {
+    state: 'lost_lease',
+    errorCode: 'stale_generation',
+    errorMessage: '任务状态已被取消或由新执行者接管',
+  });
+}
+
+/**
+ * An archive outcome found the task already cancelled: release its lease and
+ * clear the archived progress in HEAD's order (lease first, progress second).
+ */
+export function releaseCancelledArchiveTask(task: TaskRow): void {
+  releaseLease(task);
+  clearTaskArchiveProgress(task.id, task.generation);
 }
 
 /* --------------------------------------------- retry / retire lifecycle policy */
@@ -933,12 +1406,7 @@ export function rebuildOrEscalate(
   if (rebuilds >= REBUILD_HARD_CAP) {
     if (retireExhausted(task, now, onRetired)) return 'retired';
     const ref = taskEpisodeRef(task);
-    const row = transitionTask(task, {
-      state: 'awaiting_manual',
-      nextRetryAt: null,
-      leaseOwner: null,
-      leaseExpiresAt: null,
-    });
+    const row = escalateTaskToManual(task);
     if (!row) return 'skipped';
     recordEvent({
       category: 'task.awaiting_manual',
@@ -959,20 +1427,7 @@ export function rebuildOrEscalate(
   }
   const delayMs = REBUILD_BACKOFF_MS[rebuilds] as number;
   const nextRetryAt = new Date(now.getTime() + delayMs).toISOString();
-  const row = transitionTask(task, {
-    state: 'retry_scheduled',
-    nextRetryAt,
-    // A rebuild gets a fresh per-attempt failure budget; the rebuild counter is
-    // the outer hard cap. The previous attempt's error no longer applies.
-    errorCode: null,
-    errorMessage: null,
-    hardFailures: 0,
-    networkRetries: 0,
-    recoveryRetries: 0,
-    schedulerRebuilds: rebuilds + 1,
-    leaseOwner: null,
-    leaseExpiresAt: null,
-  });
+  const row = scheduleTaskRebuild(task, { nextRetryAt, schedulerRebuilds: rebuilds + 1 });
   if (!row) return 'skipped';
   recordEvent({
     category: 'scheduler',
@@ -1137,11 +1592,7 @@ export function clearTaskArchiveProgress(taskId: number, generation: number): vo
  * Claim the next runnable task. Single worker path: one task per tick.
  * Runnable = `queued`, or `retry_scheduled` whose next_retry_at is due.
  */
-export function claimNextTask(
-  owner: string,
-  leaseMs: number,
-  now: Date = new Date(),
-): TaskRow | null {
+export function claimNextTask(owner: string, leaseMs: number, now: Date = new Date()): TaskRow | null {
   if (isMaintenanceActive()) return null;
   const nowIsoStr = now.toISOString();
   const expiry = new Date(now.getTime() + leaseMs).toISOString();
@@ -1254,10 +1705,7 @@ export interface ExpiredLeaseOptions {
   excludeOwner?: string | null;
 }
 
-export function expiredLeaseTasks(
-  now: Date = new Date(),
-  options: ExpiredLeaseOptions = {},
-): TaskRow[] {
+export function expiredLeaseTasks(now: Date = new Date(), options: ExpiredLeaseOptions = {}): TaskRow[] {
   const excludeOwner = options.excludeOwner ?? null;
   const exclude = excludeOwner !== null && excludeOwner !== '';
   return all<TaskRow>(
@@ -1321,23 +1769,9 @@ export async function requeueExpiredLeases(
     const retries = (current.recovery_retries ?? 0) + 1;
     const limit = maxRecoveryRetries();
     if (retries > limit) {
-      const row = transitionTask(current, {
-        state: 'failed',
-        errorCode: 'lease_expired',
+      const row = failTaskAfterRecoveryExhausted(current, {
         errorMessage: `任务在中断后已恢复 ${limit} 次仍失败（第 ${retries} 次超过恢复上限）`,
-        nextRetryAt: null,
-        resultUnknown: false,
         recoveryRetries: retries,
-        archivePhase: null,
-        archiveProgressBytes: 0,
-        archiveTotalBytes: null,
-        leaseOwner: null,
-        leaseExpiresAt: null,
-        // Fencing covers the terminal takeover too: an owner that was frozen
-        // (SIGSTOP / long stall) and wakes up still carries the old generation,
-        // and must not be able to write `failed(lease_expired)` back to a live
-        // state such as `verifying`.
-        bumpGeneration: true,
       });
       if (row) {
         requeued += 1;
@@ -1352,29 +1786,12 @@ export async function requeueExpiredLeases(
       }
       continue;
     }
-    const row = transitionTask(
-      current,
-      {
-        state: 'retry_scheduled',
-        errorCode: 'lease_expired',
-        errorMessage: `执行者中断（租约过期），第 ${retries} 次恢复重新排队`,
-        nextRetryAt: now.toISOString(),
-        resultUnknown: false,
-        recoveryRetries: retries,
-        archivePhase: null,
-        archiveProgressBytes: 0,
-        archiveTotalBytes: null,
-        leaseOwner: null,
-        leaseExpiresAt: null,
-        // Fencing: the old owner's in-flight attempt keeps using the old
-        // generation, so its later writes are rejected instead of overwriting
-        // this requeue (2026-12-05: it wrote `verifying` back and lost staging).
-        bumpGeneration: true,
-      },
-      {
-        eventMessage: `任务 #${current.id} 在中断后重新排队（第 ${retries} 次恢复）`,
-      },
-    );
+    const row = requeueTaskAfterLeaseExpiry(current, {
+      errorMessage: `执行者中断（租约过期），第 ${retries} 次恢复重新排队`,
+      retryAt: now.toISOString(),
+      recoveryRetries: retries,
+      eventMessage: `任务 #${current.id} 在中断后重新排队（第 ${retries} 次恢复）`,
+    });
     if (row) {
       requeued += 1;
       recordEvent({
@@ -1553,11 +1970,7 @@ export interface SetTaskPriorityResult {
  *    审计不受影响。
  */
 export function setTaskPriority(taskId: number, priority: number): SetTaskPriorityResult {
-  if (
-    !Number.isInteger(priority) ||
-    priority < TASK_PRIORITY_MIN ||
-    priority > TASK_PRIORITY_MAX
-  ) {
+  if (!Number.isInteger(priority) || priority < TASK_PRIORITY_MIN || priority > TASK_PRIORITY_MAX) {
     return { ok: false, task: null, reason: 'invalid' };
   }
   const current = getTaskRow(taskId);

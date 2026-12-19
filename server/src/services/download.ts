@@ -17,7 +17,7 @@ import {
 } from './archive.ts';
 import { getSettings } from './settings.ts';
 import * as queue from './task-queue.ts';
-import type { TaskAttemptRow, TaskRow } from './task-queue.ts';
+import type { AttemptResult, TaskAttemptRow, TaskRow } from './task-queue.ts';
 import { releaseMediaLane, tryAcquireMediaLane } from './media-lane.ts';
 import {
   adapterQueuePausedUntil,
@@ -216,21 +216,21 @@ export interface ProcessSummary {
 }
 
 export function findCandidate(candidateId: number): CandidateRow | null {
-  return (get<CandidateRow>('SELECT * FROM candidates WHERE id = ?', candidateId) ?? null);
+  return get<CandidateRow>('SELECT * FROM candidates WHERE id = ?', candidateId) ?? null;
 }
 
 export function findSource(sourceId: number): SourceRow | null {
   // `SELECT *` 已带上 `kind`（migration 029，旧行默认 'channel'）：下载链路靠它
   // 决定 peerKind，bot 来源不能用频道路径解析。
-  return (get<SourceRow>('SELECT * FROM sources WHERE id = ?', sourceId) ?? null);
+  return get<SourceRow>('SELECT * FROM sources WHERE id = ?', sourceId) ?? null;
 }
 
 export function findDrama(dramaId: number): DramaRow | null {
-  return (get<DramaRow>('SELECT * FROM dramas WHERE id = ?', dramaId) ?? null);
+  return get<DramaRow>('SELECT * FROM dramas WHERE id = ?', dramaId) ?? null;
 }
 
 export function findEpisode(episodeId: number): EpisodeRow | null {
-  return (get<EpisodeRow>('SELECT * FROM episodes WHERE id = ?', episodeId) ?? null);
+  return get<EpisodeRow>('SELECT * FROM episodes WHERE id = ?', episodeId) ?? null;
 }
 
 /**
@@ -308,11 +308,7 @@ export function candidateRelativeTargetPath(
   // tv/movie candidate, e.g. rows written before the ingest guard).
   const dateIdentity = drama.media_type === 'variety';
   const airDate = dateIdentity ? (override.airDate ?? candidate.air_date ?? null) : null;
-  const part = dateIdentity
-    ? override.part !== undefined
-      ? override.part
-      : (candidate.part ?? null)
-    : null;
+  const part = dateIdentity ? (override.part !== undefined ? override.part : (candidate.part ?? null)) : null;
   // Segments are variety-only; tv/movie stay single-file even if a row carried
   // a stale value from an earlier scan.
   const segment = dateIdentity
@@ -606,13 +602,9 @@ export async function preflightStagingStorage(
       summary.blocked = true;
       return summary;
     }
-    const row2 = queue.transitionTask(row, {
-      state: 'waiting_storage',
+    const row2 = queue.waitTaskForStorage(row, {
       errorCode: 'storage_full',
       errorMessage: `暂存卷剩余空间不足（剩余 ${freeBytes} 字节，需要约 ${requiredBytes} 字节），等待存储恢复`,
-      nextRetryAt: null,
-      leaseOwner: null,
-      leaseExpiresAt: null,
     });
     if (!row2) continue; // 并发改了这一行（generation 变了）：跳过，下一拍再说
     parked.push(row.id);
@@ -643,9 +635,7 @@ export async function preflightStagingStorage(
  * 重媒体作业。抢不到车道就本轮不认领（返回 `null`），worker 语义不变，下一次
  * tick 再来；车道的释放放在 `finally`，认领失败/处理抛错都不会泄漏占用。
  */
-export async function claimAndProcessOne(
-  options: ProcessOptions,
-): Promise<ProcessSummary | null> {
+export async function claimAndProcessOne(options: ProcessOptions): Promise<ProcessSummary | null> {
   const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
   const now = options.now ?? (() => new Date());
   // R4：认领前先看暂存卷够不够（丢在车道之前——空间不够时不该占着媒体车道）。
@@ -757,7 +747,11 @@ async function processTaskInner(task: TaskRow, options: ProcessOptions): Promise
       await mkdir(stagingDir, { recursive: true });
     } catch (error) {
       const message = `无法创建暂存目录: ${(error as Error).message}`;
-      await finalizeFailure(task, null, stagedFile, { kind: 'storage', code: 'staging_unavailable', message });
+      await finalizeFailure(task, null, stagedFile, {
+        kind: 'storage',
+        code: 'staging_unavailable',
+        message,
+      });
       return;
     }
     // A fresh attempt always starts from an empty staging directory.
@@ -796,7 +790,7 @@ async function processTaskInner(task: TaskRow, options: ProcessOptions): Promise
       noteAdapterSuccess();
     } catch (error) {
       if (isTaskCancelled(task.id)) {
-        queue.finishAttempt(attempt.id, { state: 'cancelled', errorCode: 'cancelled', errorMessage: '用户取消' });
+        queue.closeCancelledAttempt(attempt.id);
         await cleanupStaging(stagedFile);
         queue.releaseLease(task);
         recordEvent({
@@ -813,10 +807,8 @@ async function processTaskInner(task: TaskRow, options: ProcessOptions): Promise
     }
   }
 
-  const verifying = queue.transitionTask(task, {
-    state: 'verifying',
-    progressBytes: download.bytes,
-    totalBytes: download.bytes,
+  const verifying = queue.startTaskVerifying(task, {
+    bytes: download.bytes,
     leaseOwner: options.owner,
     leaseExpiresAt: new Date(Date.now() + leaseMs).toISOString(),
   });
@@ -829,12 +821,11 @@ async function processTaskInner(task: TaskRow, options: ProcessOptions): Promise
   try {
     stagedSize = (await stat(stagedFile)).size;
   } catch (error) {
-    await finalizeFailure(
-      verifying,
-      attempt.id,
-      stagedFile,
-      { kind: 'retry', code: 'staging_missing', message: `暂存文件不可读: ${(error as Error).message}` },
-    );
+    await finalizeFailure(verifying, attempt.id, stagedFile, {
+      kind: 'retry',
+      code: 'staging_missing',
+      message: `暂存文件不可读: ${(error as Error).message}`,
+    });
     return;
   }
   const stagedSha = await sha256File(stagedFile);
@@ -870,22 +861,19 @@ async function processTaskInner(task: TaskRow, options: ProcessOptions): Promise
       });
       return;
     }
-    queue.finishAttempt(attempt.id, {
-      state: 'needs_review',
-      bytes: stagedSize,
-      totalBytes: download.bytes,
-      sha256: stagedSha,
-      errorCode: 'media_invalid',
-      errorMessage: mediaProbe.reason ?? '媒体头校验失败',
-    });
     await cleanupStaging(stagedFile);
-    const reviewed = queue.transitionTask(verifying, {
-      state: 'needs_review',
+    const reviewed = queue.markTaskNeedsReview(verifying, {
       errorCode: 'media_invalid',
       errorMessage: `媒体校验失败：${mediaProbe.reason ?? '未知原因'}`,
-      resultUnknown: false,
-      leaseOwner: null,
-      leaseExpiresAt: null,
+      attempt: {
+        id: attempt.id,
+        state: 'needs_review',
+        bytes: stagedSize,
+        totalBytes: download.bytes,
+        sha256: stagedSha,
+        errorCode: 'media_invalid',
+        errorMessage: mediaProbe.reason ?? '媒体头校验失败',
+      },
     });
     if (reviewed) {
       recordEvent({
@@ -899,21 +887,15 @@ async function processTaskInner(task: TaskRow, options: ProcessOptions): Promise
     }
     return;
   }
-  queue.finishAttempt(attempt.id, {
-    state: 'verified',
-    bytes: stagedSize,
-    totalBytes: download.bytes,
-    sha256: stagedSha,
-  });
-
-  const archiving = queue.transitionTask(verifying, {
-    state: 'archiving',
-    resultUnknown: true,
-    errorCode: null,
-    errorMessage: null,
-    archivePhase: 'copying',
-    archiveProgressBytes: 0,
-    archiveTotalBytes: stagedSize,
+  const archiving = queue.startTaskArchiving(verifying, {
+    totalBytes: stagedSize,
+    attempt: {
+      id: attempt.id,
+      state: 'verified',
+      bytes: stagedSize,
+      totalBytes: download.bytes,
+      sha256: stagedSha,
+    },
   });
   if (!archiving) {
     await finishLostOwnership(verifying, attempt.id, stagedFile);
@@ -957,11 +939,7 @@ export async function resumeStagedTask(
   const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
   const attempt = queue.latestStagedAttempt(task.id);
   if (!attempt || !attempt.staged_path || !(await pathExists(attempt.staged_path))) {
-    const requeued = queue.transitionTask(task, {
-      state: 'queued',
-      leaseOwner: null,
-      leaseExpiresAt: null,
-      resultUnknown: false,
+    const requeued = queue.requeueTask(task, {
       errorCode: 'staging_missing',
       errorMessage: '暂存文件已不存在，重新下载',
     });
@@ -976,36 +954,33 @@ export async function resumeStagedTask(
     }
     return null;
   }
-  const claimed = queue.claimWaitingTask(task.id, 'waiting_storage', 'archiving', options.owner, leaseMs, (options.now ?? (() => new Date()))());
+  const claimed = queue.claimWaitingTask(
+    task.id,
+    'waiting_storage',
+    'archiving',
+    options.owner,
+    leaseMs,
+    (options.now ?? (() => new Date()))(),
+  );
   if (!claimed) return null;
   const keepAlive = startLeaseKeepAlive(claimed.id, claimed.generation, leaseMs);
   try {
-    const withFlag = queue.transitionTask(claimed, {
-      resultUnknown: true,
-      errorCode: null,
-      errorMessage: null,
-      archivePhase: 'copying',
-      archiveProgressBytes: 0,
-      archiveTotalBytes: attempt.bytes,
-    });
+    const withFlag = queue.startTaskArchiving(claimed, { totalBytes: attempt.bytes });
     const archiving = withFlag ?? claimed;
     try {
       const size = (await stat(attempt.staged_path)).size;
       const sha = await sha256File(attempt.staged_path);
       if (size !== attempt.bytes || sha !== attempt.sha256) {
-        queue.finishAttempt(attempt.id, {
-          state: 'failed',
-          errorCode: 'staging_corrupted',
-          errorMessage: '恢复归档时暂存文件校验失败',
-        });
         await cleanupStaging(attempt.staged_path);
-        const requeued = queue.transitionTask(archiving, {
-          state: 'queued',
-          leaseOwner: null,
-          leaseExpiresAt: null,
-          resultUnknown: false,
+        const requeued = queue.requeueTask(archiving, {
           errorCode: 'staging_corrupted',
           errorMessage: '暂存文件校验失败，重新下载',
+          attempt: {
+            id: attempt.id,
+            state: 'failed',
+            errorCode: 'staging_corrupted',
+            errorMessage: '恢复归档时暂存文件校验失败',
+          },
         });
         return requeued ? { taskId: task.id, finalState: 'queued' } : null;
       }
@@ -1035,15 +1010,11 @@ export async function resumeStagedTask(
         refId: task.id,
         message: `恢复归档失败: ${(error as Error).message}`,
       });
-      queue.transitionTask(archiving, {
-        state: 'waiting_storage',
+      queue.waitTaskForStorage(archiving, {
         errorCode: 'storage_unavailable',
         errorMessage: `恢复归档失败: ${(error as Error).message}`,
-        leaseOwner: null,
-        leaseExpiresAt: null,
-        resultUnknown: false,
+        clearArchiveProgress: true,
       });
-      queue.clearTaskArchiveProgress(archiving.id, archiving.generation);
       return null;
     }
   } finally {
@@ -1078,22 +1049,16 @@ export async function applyArchiveOutcome(
   }
   switch (outcome.kind) {
     case 'completed': {
-      if (input.attemptId) {
-        queue.finishAttempt(input.attemptId, {
-          state: 'completed',
-          bytes: current.total_bytes ?? current.progress_bytes,
-          totalBytes: current.total_bytes,
-        });
-      }
-      const completed = queue.transitionTask(current, {
-        state: 'completed',
-        errorCode: null,
-        errorMessage: null,
-        resultUnknown: false,
-        nextRetryAt: null,
-        leaseOwner: null,
-        leaseExpiresAt: null,
+      const completed = queue.completeTask(current, {
         progressBytes: current.total_bytes ?? current.progress_bytes,
+        attempt: input.attemptId
+          ? {
+              id: input.attemptId,
+              state: 'completed',
+              bytes: current.total_bytes ?? current.progress_bytes,
+              totalBytes: current.total_bytes,
+            }
+          : undefined,
       });
       if (completed) {
         recordEvent({
@@ -1107,73 +1072,57 @@ export async function applyArchiveOutcome(
       return;
     }
     case 'waiting_storage': {
-      if (input.attemptId) {
-        queue.finishAttempt(input.attemptId, {
-          state: 'waiting_storage',
-          errorCode: outcome.errorCode ?? 'storage_unavailable',
-          errorMessage: outcome.errorMessage ?? '媒体目录不可用',
-        });
-      }
-      queue.transitionTask(current, {
-        state: 'waiting_storage',
-        errorCode: outcome.errorCode ?? 'storage_unavailable',
-        errorMessage: outcome.errorMessage ?? '媒体目录不可用',
-        resultUnknown: false,
-        leaseOwner: null,
-        leaseExpiresAt: null,
+      const errorCode = outcome.errorCode ?? 'storage_unavailable';
+      const errorMessage = outcome.errorMessage ?? '媒体目录不可用';
+      queue.waitTaskForStorage(current, {
+        errorCode,
+        errorMessage,
+        clearArchiveProgress: true,
+        attempt: input.attemptId
+          ? { id: input.attemptId, state: 'waiting_storage', errorCode, errorMessage }
+          : undefined,
       });
-      queue.clearTaskArchiveProgress(current.id, current.generation);
       return;
     }
     case 'needs_review': {
-      if (input.attemptId) {
-        queue.finishAttempt(input.attemptId, {
-          state: 'needs_review',
-          errorCode: outcome.errorCode ?? 'needs_review',
-          errorMessage: outcome.errorMessage ?? '需要人工核对',
-        });
-      }
-      queue.transitionTask(current, {
-        state: 'needs_review',
-        errorCode: outcome.errorCode ?? 'needs_review',
-        errorMessage: outcome.errorMessage ?? '需要人工核对',
-        resultUnknown: false,
-        leaseOwner: null,
-        leaseExpiresAt: null,
+      const errorCode = outcome.errorCode ?? 'needs_review';
+      const errorMessage = outcome.errorMessage ?? '需要人工核对';
+      queue.markTaskNeedsReview(current, {
+        errorCode,
+        errorMessage,
+        clearArchiveProgress: true,
+        attempt: input.attemptId
+          ? { id: input.attemptId, state: 'needs_review', errorCode, errorMessage }
+          : undefined,
       });
-      queue.clearTaskArchiveProgress(current.id, current.generation);
       return;
     }
     case 'retry_scheduled': {
-      if (input.attemptId) {
-        queue.finishAttempt(input.attemptId, {
-          state: 'failed',
-          errorCode: outcome.errorCode ?? 'archive_failed',
-          errorMessage: outcome.errorMessage ?? '归档失败',
-        });
-      }
+      const errorCode = outcome.errorCode ?? 'archive_failed';
+      const errorMessage = outcome.errorMessage ?? '归档失败';
       // task-21: keep the verified staged file so the retry re-archives it
       // instead of downloading it again (archive copy failures are transient).
-      await scheduleRetryOrFail(current, {
-        kind: 'retry',
-        code: outcome.errorCode ?? 'archive_failed',
-        message: outcome.errorMessage ?? '归档失败',
-        retryAfterMs: outcome.nextRetryAt ? 0 : DEFAULT_RETRY_BACKOFF_MS,
-      });
-      queue.clearTaskArchiveProgress(current.id, current.generation);
+      await scheduleRetryOrFail(
+        current,
+        {
+          kind: 'retry',
+          code: errorCode,
+          message: errorMessage,
+          retryAfterMs: outcome.nextRetryAt ? 0 : DEFAULT_RETRY_BACKOFF_MS,
+        },
+        {
+          attempt: input.attemptId
+            ? { id: input.attemptId, state: 'failed', errorCode, errorMessage }
+            : undefined,
+          clearArchiveProgress: true,
+        },
+      );
       return;
     }
     case 'cancelled': {
-      if (input.attemptId) {
-        queue.finishAttempt(input.attemptId, {
-          state: 'cancelled',
-          errorCode: 'cancelled',
-          errorMessage: '用户取消',
-        });
-      }
+      if (input.attemptId) queue.closeCancelledAttempt(input.attemptId);
       await cleanupStaging(input.stagedPath);
-      queue.releaseLease(current);
-      queue.clearTaskArchiveProgress(current.id, current.generation);
+      queue.releaseCancelledArchiveTask(current);
       return;
     }
     default:
@@ -1187,13 +1136,14 @@ async function finalizeFailure(
   stagedPath: string,
   disposition: FailureDisposition,
 ): Promise<void> {
-  if (attemptId) {
-    queue.finishAttempt(attemptId, {
-      state: 'failed',
-      errorCode: disposition.code,
-      errorMessage: disposition.message,
-    });
-  }
+  const attemptResult: AttemptResult | undefined = attemptId
+    ? {
+        id: attemptId,
+        state: 'failed',
+        errorCode: disposition.code,
+        errorMessage: disposition.message,
+      }
+    : undefined;
   // task-21: review states keep the verified staged bytes for a later
   // archive/manual follow-up; invalid or partial staging is discarded.
   if (disposition.kind !== 'review') await cleanupStaging(stagedPath);
@@ -1204,15 +1154,10 @@ async function finalizeFailure(
     const retries = (current.network_retries ?? 0) + 1;
     const limit = queue.maxNetworkRetries();
     if (retries > limit) {
-      const row = queue.transitionTask(current, {
-        state: 'failed',
-        errorCode: 'attempts_exhausted',
+      const row = queue.failTaskAfterNetworkExhausted(current, {
         errorMessage: `${disposition.message}（网络重试 ${retries} 次超过上限 ${limit}）`,
-        nextRetryAt: null,
-        resultUnknown: false,
         networkRetries: retries,
-        leaseOwner: null,
-        leaseExpiresAt: null,
+        attempt: attemptResult,
       });
       if (row) {
         recordEvent({
@@ -1227,15 +1172,12 @@ async function finalizeFailure(
       return;
     }
     const nextRetryAt = nextRetryIso(disposition.retryAfterMs ?? DEFAULT_RETRY_BACKOFF_MS);
-    const row = queue.transitionTask(current, {
-      state: 'waiting_network',
+    const row = queue.waitTaskForNetwork(current, {
       errorCode: disposition.code,
       errorMessage: `${disposition.message}（网络重试第 ${retries}/${limit} 次）`,
-      nextRetryAt,
-      resultUnknown: false,
-      networkRetries: retries,
-      leaseOwner: null,
-      leaseExpiresAt: null,
+      retryAt: nextRetryAt,
+      retries,
+      attempt: attemptResult,
     });
     if (row) {
       recordEvent({
@@ -1250,14 +1192,10 @@ async function finalizeFailure(
     return;
   }
   if (disposition.kind === 'auth') {
-    const row = queue.transitionTask(task, {
-      state: 'waiting_auth',
+    const row = queue.waitTaskForAuth(task, {
       errorCode: disposition.code,
       errorMessage: disposition.message,
-      nextRetryAt: null,
-      resultUnknown: false,
-      leaseOwner: null,
-      leaseExpiresAt: null,
+      attempt: attemptResult,
     });
     if (row) {
       recordEvent({
@@ -1271,14 +1209,10 @@ async function finalizeFailure(
     return;
   }
   if (disposition.kind === 'storage') {
-    const row = queue.transitionTask(task, {
-      state: 'waiting_storage',
+    const row = queue.waitTaskForStorage(task, {
       errorCode: disposition.code,
       errorMessage: disposition.message,
-      nextRetryAt: null,
-      resultUnknown: false,
-      leaseOwner: null,
-      leaseExpiresAt: null,
+      attempt: attemptResult,
     });
     if (row) {
       recordEvent({
@@ -1305,15 +1239,10 @@ async function finalizeFailure(
     if (hard === 1) noteAdapterFailure(disposition.code);
     const limit = Math.max(1, current.max_attempts);
     if (hard >= limit) {
-      const row = queue.transitionTask(current, {
-        state: 'failed',
-        errorCode: 'attempts_exhausted',
+      const row = queue.failTaskAfterHardExhausted(current, {
         errorMessage: `${disposition.message}（硬失败 ${hard}/${limit} 次）`,
-        nextRetryAt: null,
-        resultUnknown: false,
         hardFailures: hard,
-        leaseOwner: null,
-        leaseExpiresAt: null,
+        attempt: attemptResult,
       });
       if (row) {
         recordEvent({
@@ -1328,15 +1257,12 @@ async function finalizeFailure(
       return;
     }
     const nextRetryAt = nextRetryIso(fatalBackoffMs(disposition.code, hard));
-    const row = queue.transitionTask(current, {
-      state: 'retry_scheduled',
+    const row = queue.retryTaskAfterHardFailure(current, {
       errorCode: disposition.code,
       errorMessage: `${disposition.message}（硬失败第 ${hard}/${limit} 次）`,
-      nextRetryAt,
-      resultUnknown: false,
+      retryAt: nextRetryAt,
       hardFailures: hard,
-      leaseOwner: null,
-      leaseExpiresAt: null,
+      attempt: attemptResult,
     });
     if (row) {
       recordEvent({
@@ -1351,13 +1277,10 @@ async function finalizeFailure(
     return;
   }
   if (disposition.kind === 'review') {
-    const row = queue.transitionTask(task, {
-      state: 'needs_review',
+    const row = queue.markTaskNeedsReview(task, {
       errorCode: disposition.code,
       errorMessage: disposition.message,
-      resultUnknown: false,
-      leaseOwner: null,
-      leaseExpiresAt: null,
+      attempt: attemptResult,
     });
     if (row) {
       recordEvent({
@@ -1371,15 +1294,16 @@ async function finalizeFailure(
     return;
   }
   if (disposition.kind === 'flood') {
-    await scheduleRetryOrFail(task, disposition);
+    await scheduleRetryOrFail(task, disposition, { attempt: attemptResult });
     return;
   }
-  await scheduleRetryOrFail(task, disposition);
+  await scheduleRetryOrFail(task, disposition, { attempt: attemptResult });
 }
 
 async function scheduleRetryOrFail(
   task: TaskRow,
   disposition: FailureDisposition,
+  options: { attempt?: AttemptResult; clearArchiveProgress?: boolean } = {},
 ): Promise<void> {
   // task-14: "other" failures (unknown errors, flood waits, truncation retries)
   // are hard failures and only exhaust `max_attempts` when hard_failures does.
@@ -1387,15 +1311,11 @@ async function scheduleRetryOrFail(
   const hard = (current.hard_failures ?? 0) + 1;
   const limit = Math.max(1, current.max_attempts);
   if (hard >= limit) {
-    const row = queue.transitionTask(current, {
-      state: 'failed',
-      errorCode: 'attempts_exhausted',
+    const row = queue.failTaskAfterHardExhausted(current, {
       errorMessage: `${disposition.message}（硬失败 ${hard}/${limit} 次）`,
-      nextRetryAt: null,
-      resultUnknown: false,
       hardFailures: hard,
-      leaseOwner: null,
-      leaseExpiresAt: null,
+      attempt: options.attempt,
+      clearArchiveProgress: options.clearArchiveProgress,
     });
     if (row) {
       recordEvent({
@@ -1410,15 +1330,13 @@ async function scheduleRetryOrFail(
     return;
   }
   const nextRetryAt = nextRetryIso(disposition.retryAfterMs ?? DEFAULT_RETRY_BACKOFF_MS);
-  const row = queue.transitionTask(current, {
-    state: 'retry_scheduled',
+  const row = queue.retryTaskAfterHardFailure(current, {
     errorCode: disposition.code,
     errorMessage: disposition.message,
-    nextRetryAt,
-    resultUnknown: false,
+    retryAt: nextRetryAt,
     hardFailures: hard,
-    leaseOwner: null,
-    leaseExpiresAt: null,
+    attempt: options.attempt,
+    clearArchiveProgress: options.clearArchiveProgress,
   });
   if (row) {
     recordEvent({
@@ -1432,16 +1350,8 @@ async function scheduleRetryOrFail(
   }
 }
 
-async function finishLostOwnership(
-  task: TaskRow,
-  attemptId: number,
-  stagedPath: string,
-): Promise<void> {
-  queue.finishAttempt(attemptId, {
-    state: 'lost_lease',
-    errorCode: 'stale_generation',
-    errorMessage: '任务状态已被取消或由新执行者接管',
-  });
+async function finishLostOwnership(task: TaskRow, attemptId: number, stagedPath: string): Promise<void> {
+  queue.closeLostLeaseAttempt(attemptId);
   await cleanupStaging(stagedPath);
   queue.releaseLease(task);
 }
