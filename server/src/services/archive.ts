@@ -1,17 +1,22 @@
-import { constants, createReadStream, createWriteStream } from 'node:fs';
-import { copyFile, link, mkdir, rmdir, rm, stat, statfs } from 'node:fs/promises';
+import { createReadStream, createWriteStream } from 'node:fs';
+import { mkdir, stat, statfs } from 'node:fs/promises';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { TASK_ARCHIVE_OUTCOMES } from '../../../shared/taxonomy.ts';
-import { all, get, run } from '../db/index.ts';
+import { get } from '../db/index.ts';
 import { recordEvent } from '../events.ts';
-import { nowIso, newId, sha256File, safeUnlink } from '../lib/util.ts';
+import { newId, sha256File, safeUnlink } from '../lib/util.ts';
 import { archiveExtensionFor, probeMediaFile, resolvePathUnder } from '../lib/media.ts';
 import { syncAiredCompletion } from './coverage.ts';
 import { primarySubscriptionOf, refreshProgress } from './drama-progress.ts';
 import { getSettings, probeStorage } from './settings.ts';
 import { normalizeSegmentIndex } from './units.ts';
-import { VERIFY_STATES, type MediaFileRow } from './media-files.ts';
+import {
+  cancelArchiveOperation,
+  createArchiveIntent,
+  failArchiveOperation,
+  publishArchivedTarget,
+} from './publication.ts';
 import {
   clearTaskArchiveProgress,
   setTaskArchiveProgress,
@@ -58,31 +63,6 @@ export interface ArchiveOutcome {
   archiveOpId?: string;
 }
 
-export interface ArchiveOperationRow {
-  id: string;
-  task_id: number;
-  episode_id: number;
-  target_path: string;
-  temp_path: string;
-  staged_path: string | null;
-  expected_size: number;
-  expected_sha256: string;
-  state: string;
-  created_at: string;
-  updated_at: string;
-}
-
-export type PublishOutcome = 'new' | 'copied' | 'claimed' | 'conflict' | 'unsupported';
-
-export interface PublishResult {
-  outcome: PublishOutcome;
-  reason?: string;
-  targetSha256?: string;
-  bytes?: number;
-}
-
-const LINK_FALLBACK_ERRORS = new Set(['EXDEV', 'EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EACCES']);
-
 /**
  * Test seam: runs after the copy hash verifies and before the media-header probe.
  * Production default is `null`; tests must reset it in a `finally`.
@@ -121,9 +101,7 @@ export const STORAGE_HEADROOM_FLOOR_BYTES = 1024 ** 3;
 /** 一次写入「目标字节」→ 需要的剩余空间（字节）。 */
 export function requiredStorageBytes(totalBytes: number | null | undefined): number {
   const size =
-    typeof totalBytes === 'number' && Number.isFinite(totalBytes) && totalBytes > 0
-      ? totalBytes
-      : 0;
+    typeof totalBytes === 'number' && Number.isFinite(totalBytes) && totalBytes > 0 ? totalBytes : 0;
   return Math.ceil(size * STORAGE_HEADROOM_RATIO + STORAGE_HEADROOM_FLOOR_BYTES);
 }
 
@@ -242,9 +220,10 @@ export function buildMediaRelativePath(input: TargetPathInput): string {
   }
   const episodeNumber = Math.max(1, Math.trunc(input.episode));
   const qualityTag = input.quality ? ` - ${sanitizeSegment(input.quality, 24)}` : '';
-  const fileName = `S${String(seasonNumber).padStart(2, '0')}E${String(
-    episodeNumber,
-  ).padStart(2, '0')}${qualityTag}${segmentSuffix}.${format}`;
+  const fileName = `S${String(seasonNumber).padStart(2, '0')}E${String(episodeNumber).padStart(
+    2,
+    '0',
+  )}${qualityTag}${segmentSuffix}.${format}`;
   return path.posix.join(folder, seasonFolder, fileName);
 }
 
@@ -253,173 +232,17 @@ export function resolveMediaAbsolutePath(relativeOrAbsolute: string): string {
   return resolvePathUnder(getSettings().mediaDir, relativeOrAbsolute);
 }
 
-export function getArchiveOperation(opId: string): ArchiveOperationRow | null {
-  return (get<ArchiveOperationRow>('SELECT * FROM archive_operations WHERE id = ?', opId) ?? null);
-}
-
-export function listArchiveOperations(options: { state?: string; taskId?: number } = {}): ArchiveOperationRow[] {
-  const clauses: string[] = [];
-  const params: (string | number | null)[] = [];
-  if (options.state) {
-    clauses.push('state = ?');
-    params.push(options.state);
-  }
-  if (options.taskId !== undefined) {
-    clauses.push('task_id = ?');
-    params.push(options.taskId);
-  }
-  const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-  return all<ArchiveOperationRow>(
-    `SELECT * FROM archive_operations ${where} ORDER BY created_at ASC`,
-    ...params,
-  );
-}
-
-function updateArchiveOperation(
-  opId: string,
-  patch: {
-    state?: string;
-    tempPath?: string;
-    stagedPath?: string | null;
-    expectedSize?: number;
-    expectedSha256?: string;
-  },
-): void {
-  const sets: string[] = [];
-  const params: (string | number | null)[] = [];
-  if (patch.state !== undefined) {
-    sets.push('state = ?');
-    params.push(patch.state);
-  }
-  if (patch.tempPath !== undefined) {
-    sets.push('temp_path = ?');
-    params.push(patch.tempPath);
-  }
-  if (patch.stagedPath !== undefined) {
-    sets.push('staged_path = ?');
-    params.push(patch.stagedPath);
-  }
-  if (patch.expectedSize !== undefined) {
-    sets.push('expected_size = ?');
-    params.push(patch.expectedSize);
-  }
-  if (patch.expectedSha256 !== undefined) {
-    sets.push('expected_sha256 = ?');
-    params.push(patch.expectedSha256);
-  }
-  sets.push('updated_at = ?');
-  params.push(nowIso());
-  params.push(opId);
-  run(`UPDATE archive_operations SET ${sets.join(', ')} WHERE id = ?`, ...params);
-}
-
-/**
- * Exclusive publish primitive:
- *  1. `link(temp, target)` — same volume, atomic, never overwrites.
- *  2. EEXIST → compare target hash: same = claim, different = conflict.
- *  3. EXDEV/EPERM/ENOTSUP → `copyFile(temp, target, COPYFILE_EXCL)`.
- *  4. Any other failure = storage does not support no-overwrite publishing →
- *     the caller must stop with needs_review, never silently downgrade.
- */
-export async function publishExclusive(
-  tempPath: string,
-  targetPath: string,
-  expectedSha256: string,
-): Promise<PublishResult> {
-  try {
-    await link(tempPath, targetPath);
-    return { outcome: 'new' };
-  } catch (error) {
-    const code = errnoCode(error);
-    if (code === 'EEXIST') return compareExistingTarget(tempPath, targetPath, expectedSha256);
-    if (!LINK_FALLBACK_ERRORS.has(code)) {
-      return {
-        outcome: 'unsupported',
-        reason: `无法建立防覆盖发布（link 失败: ${code}），已保留暂存文件`,
-      };
-    }
-  }
-  try {
-    await copyFile(tempPath, targetPath, constants.COPYFILE_EXCL);
-    const info = await stat(targetPath);
-    return { outcome: 'copied', bytes: info.size };
-  } catch (error) {
-    const code = errnoCode(error);
-    if (code === 'EEXIST') return compareExistingTarget(tempPath, targetPath, expectedSha256);
-    return {
-      outcome: 'unsupported',
-      reason: `存储不支持防覆盖发布（独占复制失败: ${code}），已保留暂存文件`,
-    };
-  }
-}
-
-async function compareExistingTarget(
-  tempPath: string,
-  targetPath: string,
-  expectedSha256: string,
-): Promise<PublishResult> {
-  const targetSha256 = await sha256File(targetPath);
-  if (targetSha256 === expectedSha256) {
-    await safeUnlink(tempPath);
-    return { outcome: 'claimed', targetSha256 };
-  }
-  return {
-    outcome: 'conflict',
-    targetSha256,
-    reason: `目标文件已存在且内容不同（目标 sha256 ${targetSha256.slice(0, 12)}…，期望 ${expectedSha256.slice(0, 12)}…）`,
-  };
-}
+export {
+  archiveOperationDto,
+  ensureMediaFileRecord,
+  getArchiveOperation,
+  listArchiveOperations,
+  publishExclusive,
+} from './publication.ts';
+export type { ArchiveOperationRow, PublishOutcome, PublishResult } from './publication.ts';
 
 /** The row shape's owner is `media-files.ts`; re-exported for existing importers. */
 export type { MediaFileRow } from './media-files.ts';
-
-/**
- * Idempotently write the media_files row for a published target.
- * Returns `conflict` when the path is already recorded with other content.
- */
-export function ensureMediaFileRecord(input: {
-  dramaId: number;
-  episodeId: number;
-  taskId: number | null;
-  quality: string | null;
-  relativePath: string;
-  sizeBytes: number;
-  sha256: string;
-  segmentIndex?: number | null;
-  mergedAt?: string | null;
-  mergedSegmentCount?: number | null;
-  durationSeconds?: number | null;
-}): { mediaFile: MediaFileRow; conflict: boolean } {
-  const existing = get<MediaFileRow>('SELECT * FROM media_files WHERE path = ?', input.relativePath);
-  if (existing) {
-    return { mediaFile: existing, conflict: existing.sha256 !== input.sha256 };
-  }
-  const createdAt = nowIso();
-  run(
-    `INSERT INTO media_files
-       (drama_id, episode_id, task_id, quality, path, size_bytes, sha256, verify_state,
-        segment_index, merged_at, merged_segment_count, duration_seconds, archived_at, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(path) DO NOTHING`,
-    input.dramaId,
-    input.episodeId,
-    input.taskId,
-    input.quality,
-    input.relativePath,
-    input.sizeBytes,
-    input.sha256,
-    VERIFY_STATES.verified,
-    input.segmentIndex ?? null,
-    input.mergedAt ?? null,
-    input.mergedSegmentCount ?? null,
-    input.durationSeconds ?? null,
-    createdAt,
-    createdAt,
-  );
-  const row = get<MediaFileRow>('SELECT * FROM media_files WHERE path = ?', input.relativePath);
-  if (!row) throw new Error(`failed to persist media file ${input.relativePath}`);
-  return { mediaFile: row, conflict: row.sha256 !== input.sha256 };
-}
 
 const ARCHIVE_UPDATE_THROTTLE_MS = 2_000;
 const ARCHIVE_HEARTBEAT_MS = 30_000;
@@ -456,9 +279,7 @@ export interface ArchiveProgressReporter {
  * multi-GB NAS copy does not hammer SQLite, while a 30s heartbeat event makes a
  * genuinely stuck copy visible. Phases: copying → verifying → publishing.
  */
-export function createArchiveProgressReporter(
-  input: ArchiveProgressReporterInput,
-): ArchiveProgressReporter {
+export function createArchiveProgressReporter(input: ArchiveProgressReporterInput): ArchiveProgressReporter {
   const clock = input.clock ?? (() => Date.now());
   const updateMs = input.updateMs ?? ARCHIVE_UPDATE_THROTTLE_MS;
   const heartbeatMs = input.heartbeatMs ?? ARCHIVE_HEARTBEAT_MS;
@@ -548,12 +369,6 @@ async function copyWithProgress(
   return { bytes };
 }
 
-async function cleanupStaging(stagedPath: string): Promise<void> {
-  const attemptDir = path.dirname(stagedPath);
-  await rm(attemptDir, { recursive: true, force: true });
-  await rmdir(path.dirname(attemptDir)).catch(() => undefined);
-}
-
 /**
  * Keep `subscription_missing` in step with the media set right after an archive.
  * Before this, the coverage rows kept whatever the last scan wrote, so the web
@@ -588,10 +403,7 @@ function refreshPrimarySubscriptionMissing(dramaId: number): void {
  */
 function syncMovieCompletionAfterArchive(dramaId: number): void {
   try {
-    const drama = get<{ media_type: string | null }>(
-      'SELECT media_type FROM dramas WHERE id = ?',
-      dramaId,
-    );
+    const drama = get<{ media_type: string | null }>('SELECT media_type FROM dramas WHERE id = ?', dramaId);
     if (drama?.media_type !== 'movie') return;
     syncAiredCompletion(dramaId);
   } catch {
@@ -682,23 +494,16 @@ export async function archiveTask(
   }
 
   // Publication intent is durable *before* the media volume is touched.
-  const createdAt = nowIso();
-  run(
-    `INSERT INTO archive_operations
-       (id, task_id, episode_id, target_path, temp_path, staged_path, expected_size,
-        expected_sha256, state, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'intent', ?, ?)`,
-    opId,
-    task.id,
-    input.episodeId,
-    targetAbs,
-    tempAbs,
-    input.stagedPath,
-    input.expectedSize,
-    input.expectedSha256,
-    createdAt,
-    createdAt,
-  );
+  createArchiveIntent({
+    id: opId,
+    taskId: task.id,
+    episodeId: input.episodeId,
+    targetPath: targetAbs,
+    tempPath: tempAbs,
+    stagedPath: input.stagedPath,
+    expectedSize: input.expectedSize,
+    expectedSha256: input.expectedSha256,
+  });
   recordEvent({
     category: 'archive',
     refType: 'task',
@@ -718,7 +523,7 @@ export async function archiveTask(
   } catch (error) {
     progress.fail();
     const message = `复制到媒体临时文件失败：${(error as Error).message}`;
-    updateArchiveOperation(opId, { state: 'failed' });
+    failArchiveOperation(opId);
     await safeUnlink(tempAbs);
     // R4：卷写满/配额用尽是**环境**问题，不是这一次复制的偶发失败。
     // 归 `retry_scheduled` 只会在同一个满盘上再失败一次（还把 `updated_at` 刷新，
@@ -740,14 +545,19 @@ export async function archiveTask(
         archiveOpId: opId,
       };
     }
-    return { kind: 'retry_scheduled', errorCode: 'archive_copy_failed', errorMessage: message, archiveOpId: opId };
+    return {
+      kind: 'retry_scheduled',
+      errorCode: 'archive_copy_failed',
+      errorMessage: message,
+      archiveOpId: opId,
+    };
   }
   progress.setPhase('verifying');
 
   const verify = await verifyCopy(tempAbs, input.expectedSize, input.expectedSha256);
   if (!verify.ok) {
     progress.fail();
-    updateArchiveOperation(opId, { state: 'failed' });
+    failArchiveOperation(opId);
     await safeUnlink(tempAbs);
     recordEvent({
       category: 'archive',
@@ -771,7 +581,7 @@ export async function archiveTask(
   const mediaProbe = await probeMediaFile(tempAbs, input.relativeTargetPath);
   if (!mediaProbe.ok) {
     progress.fail();
-    updateArchiveOperation(opId, { state: 'failed' });
+    failArchiveOperation(opId);
     await safeUnlink(tempAbs);
     if (mediaProbe.unreadable) {
       // The copied temp vanished or is not stat-able. That is not evidence the
@@ -809,102 +619,36 @@ export async function archiveTask(
   );
   if (current && (current.state === 'cancelled' || current.generation !== task.generation)) {
     progress.fail();
-    updateArchiveOperation(opId, { state: 'cancelled' });
+    cancelArchiveOperation(opId);
     await safeUnlink(tempAbs);
     return { kind: 'cancelled', errorCode: 'cancelled', archiveOpId: opId };
   }
 
   progress.setPhase('publishing');
-  const published = await publishExclusive(tempAbs, targetAbs, input.expectedSha256);
-  if (published.outcome === 'conflict') {
-    progress.fail();
-    updateArchiveOperation(opId, { state: 'conflict' });
-    await safeUnlink(tempAbs);
-    recordEvent({
-      category: 'archive',
-      severity: 'warning',
-      refType: 'task',
-      refId: task.id,
-      message: `同名文件内容冲突，保留原件与暂存：${input.relativeTargetPath}`,
-      data: { archiveOpId: opId, targetSha256: published.targetSha256 },
-    });
-    return {
-      kind: 'needs_review',
-      errorCode: 'archive_conflict',
-      errorMessage: published.reason ?? '目标文件已存在且内容不同',
-      archiveOpId: opId,
-    };
-  }
-  if (published.outcome === 'unsupported') {
-    progress.fail();
-    updateArchiveOperation(opId, { state: 'failed' });
-    await safeUnlink(tempAbs);
-    recordEvent({
-      category: 'archive',
-      severity: 'error',
-      refType: 'task',
-      refId: task.id,
-      message: published.reason ?? '存储不支持防覆盖发布',
-      data: { archiveOpId: opId },
-    });
-    return {
-      kind: 'needs_review',
-      errorCode: 'publish_unsupported',
-      errorMessage: published.reason ?? '存储不支持防覆盖发布，已保留暂存文件，禁止静默覆盖',
-      archiveOpId: opId,
-    };
-  }
-
-  if (published.outcome !== 'claimed') {
-    await safeUnlink(tempAbs);
-  }
-  const record = ensureMediaFileRecord({
-    dramaId: episode.drama_id,
-    episodeId: input.episodeId,
-    taskId: task.id,
-    quality: input.quality ?? task.target_quality,
-    relativePath: input.relativeTargetPath,
-    sizeBytes: input.expectedSize,
-    sha256: input.expectedSha256,
-    segmentIndex: task.segment_index,
-  });
-  if (record.conflict) {
-    progress.fail();
-    updateArchiveOperation(opId, { state: 'conflict' });
-    return {
-      kind: 'needs_review',
-      errorCode: 'archive_conflict',
-      errorMessage: `媒体记录已存在且哈希不同（${record.mediaFile.sha256.slice(0, 12)}…）`,
-      archiveOpId: opId,
-    };
-  }
-  updateArchiveOperation(opId, { state: 'published' });
-  progress.finish();
-  await cleanupStaging(input.stagedPath);
-  recordEvent({
-    category: 'archive',
-    refType: 'task',
-    refId: task.id,
-    message: `任务 #${task.id} 已入库：${input.relativeTargetPath}`,
-    data: {
-      archiveOpId: opId,
-      mediaFileId: record.mediaFile.id,
-      outcome: published.outcome,
-      sha256: input.expectedSha256,
-    },
-  });
-  // Web「缺集」and the QQ completion card must agree immediately after archiving.
-  refreshPrimarySubscriptionMissing(episode.drama_id);
-  // task-37: a movie is a single resource — the first archived file completes it.
-  // Best-effort: status bookkeeping must never turn a successful archive into an
-  // error nor change the returned outcome.
-  syncMovieCompletionAfterArchive(episode.drama_id);
-
-  return {
-    kind: 'completed',
-    mediaFileId: record.mediaFile.id,
+  const outcome = await publishArchivedTarget({
+    task,
     archiveOpId: opId,
-  };
+    episodeId: input.episodeId,
+    dramaId: episode.drama_id,
+    relativeTargetPath: input.relativeTargetPath,
+    targetPath: targetAbs,
+    tempPath: tempAbs,
+    stagedPath: input.stagedPath,
+    expectedSize: input.expectedSize,
+    expectedSha256: input.expectedSha256,
+    quality: input.quality ?? task.target_quality,
+    segmentIndex: task.segment_index,
+    hooks: { failProgress: () => progress.fail(), finishProgress: () => progress.finish() },
+  });
+  if (outcome.kind === 'completed') {
+    // Web「缺集」and the QQ completion card must agree immediately after archiving.
+    refreshPrimarySubscriptionMissing(episode.drama_id);
+    // task-37: a movie is a single resource — the first archived file completes it.
+    // Best-effort: status bookkeeping must never turn a successful archive into an
+    // error nor change the returned outcome.
+    syncMovieCompletionAfterArchive(episode.drama_id);
+  }
+  return outcome;
 }
 
 async function verifyCopy(
@@ -925,21 +669,4 @@ async function verifyCopy(
     return { ok: false, reason: 'SHA-256 不一致' };
   }
   return { ok: true, reason: '' };
-}
-
-/** Exported for tests / diagnostics. */
-export function archiveOperationDto(row: ArchiveOperationRow): Record<string, unknown> {
-  return {
-    id: row.id,
-    taskId: row.task_id,
-    episodeId: row.episode_id,
-    targetPath: row.target_path,
-    tempPath: row.temp_path,
-    stagedPath: row.staged_path,
-    expectedSize: row.expected_size,
-    expectedSha256: row.expected_sha256,
-    state: row.state,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
 }

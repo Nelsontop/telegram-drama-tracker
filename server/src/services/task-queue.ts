@@ -6,6 +6,7 @@ import { publishEvent, recordEvent } from '../events.ts';
 import { nowIso, pathExists, safeUnlink } from '../lib/util.ts';
 import type { CandidateRow } from './download.ts';
 import { getSettings } from './settings.ts';
+import { failArchiveOperation, listArchiveOperations } from './publication.ts';
 import type { WireTask, WireTaskAttempt } from '../../../shared/wire.ts';
 import {
   TASK_ACTIVE_STATES as TAXONOMY_ACTIVE_STATES,
@@ -1850,14 +1851,11 @@ async function prepareInterruptedTask(task: TaskRow): Promise<RequeuePreparation
   }
   // Archiving interrupted before publish: drop the pending intent + its temp
   // file. Published targets are untouched (publish is link/EEXIST-guarded).
-  const ops = all<{ id: string; temp_path: string; state: string }>(
-    'SELECT id, temp_path, state FROM archive_operations WHERE task_id = ?',
-    task.id,
-  );
+  const ops = listArchiveOperations({ taskId: task.id });
   for (const op of ops) {
     if (op.state !== 'intent') continue;
     await safeUnlink(op.temp_path);
-    run("UPDATE archive_operations SET state = 'failed', updated_at = ? WHERE id = ?", now, op.id);
+    failArchiveOperation(op.id, now);
   }
   return { preservedStaging, stagedPath: latest?.staged_path ?? null };
 }

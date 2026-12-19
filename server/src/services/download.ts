@@ -13,11 +13,11 @@ import {
   requiredStorageBytes,
   sanitizeSegment,
   volumeFreeBytes,
-  type ArchiveOutcome,
 } from './archive.ts';
 import { getSettings } from './settings.ts';
 import * as queue from './task-queue.ts';
 import type { AttemptResult, TaskAttemptRow, TaskRow } from './task-queue.ts';
+import { DEFAULT_RETRY_BACKOFF_MS, applyArchiveOutcome, scheduleRetryOrFail } from './publication.ts';
 import { releaseMediaLane, tryAcquireMediaLane } from './media-lane.ts';
 import {
   adapterQueuePausedUntil,
@@ -32,7 +32,7 @@ import {
  */
 
 export const DEFAULT_LEASE_MS = 60_000;
-export const DEFAULT_RETRY_BACKOFF_MS = 10_000;
+export { DEFAULT_RETRY_BACKOFF_MS, applyArchiveOutcome };
 /**
  * 网页类 fatal 错误的退避阶梯（2026-12-05 16:35 事故）：页面级瞬时不可读时，
  * 固定 10s 退避会让单车道在 30 秒内把一条任务判死（8 条任务 31 秒刷出 24 条失败）。
@@ -1022,114 +1022,6 @@ export async function resumeStagedTask(
   }
 }
 
-export async function applyArchiveOutcome(
-  task: TaskRow,
-  outcome: ArchiveOutcome,
-  input: { attemptId: number | null; stagedPath: string; leaseMs: number },
-): Promise<void> {
-  const current = currentTaskRow(task.id);
-  if (!current) return;
-  // A lease reclaim may have requeued/handed the task to a new owner while the
-  // archive was still running. The stale outcome must not overwrite that state,
-  // bump the attempt or delete the staged file the retry depends on.
-  if (current.generation !== task.generation || current.state !== 'archiving') {
-    recordEvent({
-      category: 'recovery',
-      refType: 'task',
-      refId: task.id,
-      message: `任务 #${task.id} 归档结果已丢弃：任务已被重新排队/接管`,
-      data: {
-        outcome: outcome.kind,
-        staleGeneration: task.generation,
-        currentGeneration: current.generation,
-        currentState: current.state,
-      },
-    });
-    return;
-  }
-  switch (outcome.kind) {
-    case 'completed': {
-      const completed = queue.completeTask(current, {
-        progressBytes: current.total_bytes ?? current.progress_bytes,
-        attempt: input.attemptId
-          ? {
-              id: input.attemptId,
-              state: 'completed',
-              bytes: current.total_bytes ?? current.progress_bytes,
-              totalBytes: current.total_bytes,
-            }
-          : undefined,
-      });
-      if (completed) {
-        recordEvent({
-          category: 'task',
-          refType: 'task',
-          refId: task.id,
-          message: `任务 #${task.id} 已完成入库`,
-          data: { mediaFileId: outcome.mediaFileId },
-        });
-      }
-      return;
-    }
-    case 'waiting_storage': {
-      const errorCode = outcome.errorCode ?? 'storage_unavailable';
-      const errorMessage = outcome.errorMessage ?? '媒体目录不可用';
-      queue.waitTaskForStorage(current, {
-        errorCode,
-        errorMessage,
-        clearArchiveProgress: true,
-        attempt: input.attemptId
-          ? { id: input.attemptId, state: 'waiting_storage', errorCode, errorMessage }
-          : undefined,
-      });
-      return;
-    }
-    case 'needs_review': {
-      const errorCode = outcome.errorCode ?? 'needs_review';
-      const errorMessage = outcome.errorMessage ?? '需要人工核对';
-      queue.markTaskNeedsReview(current, {
-        errorCode,
-        errorMessage,
-        clearArchiveProgress: true,
-        attempt: input.attemptId
-          ? { id: input.attemptId, state: 'needs_review', errorCode, errorMessage }
-          : undefined,
-      });
-      return;
-    }
-    case 'retry_scheduled': {
-      const errorCode = outcome.errorCode ?? 'archive_failed';
-      const errorMessage = outcome.errorMessage ?? '归档失败';
-      // task-21: keep the verified staged file so the retry re-archives it
-      // instead of downloading it again (archive copy failures are transient).
-      await scheduleRetryOrFail(
-        current,
-        {
-          kind: 'retry',
-          code: errorCode,
-          message: errorMessage,
-          retryAfterMs: outcome.nextRetryAt ? 0 : DEFAULT_RETRY_BACKOFF_MS,
-        },
-        {
-          attempt: input.attemptId
-            ? { id: input.attemptId, state: 'failed', errorCode, errorMessage }
-            : undefined,
-          clearArchiveProgress: true,
-        },
-      );
-      return;
-    }
-    case 'cancelled': {
-      if (input.attemptId) queue.closeCancelledAttempt(input.attemptId);
-      await cleanupStaging(input.stagedPath);
-      queue.releaseCancelledArchiveTask(current);
-      return;
-    }
-    default:
-      return;
-  }
-}
-
 async function finalizeFailure(
   task: TaskRow,
   attemptId: number | null,
@@ -1298,56 +1190,6 @@ async function finalizeFailure(
     return;
   }
   await scheduleRetryOrFail(task, disposition, { attempt: attemptResult });
-}
-
-async function scheduleRetryOrFail(
-  task: TaskRow,
-  disposition: FailureDisposition,
-  options: { attempt?: AttemptResult; clearArchiveProgress?: boolean } = {},
-): Promise<void> {
-  // task-14: "other" failures (unknown errors, flood waits, truncation retries)
-  // are hard failures and only exhaust `max_attempts` when hard_failures does.
-  const current = currentTaskRow(task.id) ?? task;
-  const hard = (current.hard_failures ?? 0) + 1;
-  const limit = Math.max(1, current.max_attempts);
-  if (hard >= limit) {
-    const row = queue.failTaskAfterHardExhausted(current, {
-      errorMessage: `${disposition.message}（硬失败 ${hard}/${limit} 次）`,
-      hardFailures: hard,
-      attempt: options.attempt,
-      clearArchiveProgress: options.clearArchiveProgress,
-    });
-    if (row) {
-      recordEvent({
-        category: 'task.failed_permanently',
-        severity: 'error',
-        refType: 'task',
-        refId: task.id,
-        message: `任务 #${task.id} 硬失败次数用尽（${hard}/${limit}），失败：${disposition.message}`,
-        data: { hardFailures: hard },
-      });
-    }
-    return;
-  }
-  const nextRetryAt = nextRetryIso(disposition.retryAfterMs ?? DEFAULT_RETRY_BACKOFF_MS);
-  const row = queue.retryTaskAfterHardFailure(current, {
-    errorCode: disposition.code,
-    errorMessage: disposition.message,
-    retryAt: nextRetryAt,
-    hardFailures: hard,
-    attempt: options.attempt,
-    clearArchiveProgress: options.clearArchiveProgress,
-  });
-  if (row) {
-    recordEvent({
-      category: 'task',
-      severity: 'warning',
-      refType: 'task',
-      refId: task.id,
-      message: `任务 #${task.id} 计划于 ${nextRetryAt} 重试（${disposition.code}，硬失败第 ${hard}/${limit} 次）`,
-      data: { hardFailures: hard },
-    });
-  }
 }
 
 async function finishLostOwnership(task: TaskRow, attemptId: number, stagedPath: string): Promise<void> {

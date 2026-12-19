@@ -1,20 +1,17 @@
-import path from 'node:path';
-import { rm, stat } from 'node:fs/promises';
 import { all, get, run } from '../db/index.ts';
 import { recordEvent } from '../events.ts';
-import { pathExists, safeUnlink, sha256File } from '../lib/util.ts';
+import { pathExists, safeUnlink } from '../lib/util.ts';
 import { getAdapter, getRuntime } from '../runtime.ts';
 import type { WebAdapter, WebMessage } from '../adapters/types.ts';
 import { getDb } from '../db/index.ts';
 import { getSettings, probeStorage } from './settings.ts';
+import { requiredStorageBytes, resolveMediaAbsolutePath, volumeFreeBytes } from './archive.ts';
 import {
-  ensureMediaFileRecord,
+  adoptPublishedTarget,
+  finalizePublishedOperation,
   listArchiveOperations,
-  requiredStorageBytes,
-  resolveMediaAbsolutePath,
-  volumeFreeBytes,
-  type ArchiveOperationRow,
-} from './archive.ts';
+  resolveArchiveIntent,
+} from './publication.ts';
 import * as queue from './task-queue.ts';
 import type { TaskRow } from './task-queue.ts';
 import { findDrama, findSource, resumeStagedTask, DEFAULT_LEASE_MS, type CandidateRow } from './download.ts';
@@ -24,12 +21,7 @@ import { matchContextFor } from './match-context.ts';
 import { requestMovie, requestUnits } from './queueing.ts';
 import { identify, multiSegmentUnits, unitKey, usableMediaSql } from './units.ts';
 import { matchMessage } from './matcher.ts';
-import {
-  classifyMediaFile,
-  markMediaFileMissing,
-  markMediaFileMissingByPath,
-  type MediaFileRow,
-} from './media-files.ts';
+import { classifyMediaFile, markMediaFileMissing, type MediaFileRow } from './media-files.ts';
 
 /**
  * Startup / tick reconciliation between SQLite and the media volume
@@ -104,7 +96,7 @@ export async function reconcileOnStartup(now: Date = new Date()): Promise<Reconc
   // as a download (and marked the intent failed), losing a 2.8GB publication.
   // Checking the target first makes a finished publication win over a retry.
   for (const task of queue.expiredLeaseTasks(now, { excludeOwner: currentLeaseOwner() })) {
-    const adopted = await adoptPublishedTarget(task);
+    const adopted = await adoptPublishedTarget(task, resolveMediaAbsolutePath(task.target_path));
     if (adopted === 'completed') summary.completedFromArchive += 1;
     else if (adopted === 'conflict') summary.archiveConflicts += 1;
   }
@@ -151,88 +143,6 @@ export async function reconcileOnStartup(now: Date = new Date()): Promise<Reconc
  * the task directly: write media_files, close the attempt, drop staging/temp and
  * mark completed. Never requeue over an already-published publication.
  */
-async function adoptPublishedTarget(task: TaskRow): Promise<'completed' | 'conflict' | 'none'> {
-  const targetAbs = resolveMediaAbsolutePath(task.target_path);
-  if (!(await pathExists(targetAbs))) return 'none';
-  const ops = listArchiveOperations({ taskId: task.id });
-  const intent = [...ops].reverse().find((op) => op.state === 'intent') ?? null;
-  const attempt = queue.latestStagedAttempt(task.id);
-  const expectedSize = intent?.expected_size ?? attempt?.bytes ?? null;
-  const expectedSha = intent?.expected_sha256 ?? attempt?.sha256 ?? null;
-  if (expectedSize === null || expectedSha === null || !task.episode_id) return 'none';
-
-  const size = (await stat(targetAbs)).size;
-  const sha = await sha256File(targetAbs);
-  if (size !== expectedSize || sha !== expectedSha) {
-    if (intent) updateArchiveState(intent.id, 'conflict');
-    queue.markTaskNeedsReview(task, {
-      errorCode: 'archive_conflict',
-      errorMessage: '启动对账发现同名目标内容不一致，保留暂存待核对',
-    });
-    recordEvent({
-      category: 'recovery',
-      severity: 'warning',
-      refType: 'task',
-      refId: task.id,
-      message: `任务 #${task.id} 启动对账发现同名目标内容不一致，保留暂存并转人工核对`,
-      data: { targetPathPresent: true, expectedSize, actualSize: size },
-    });
-    return 'conflict';
-  }
-
-  const episode = get<{ id: number; drama_id: number }>(
-    'SELECT id, drama_id FROM episodes WHERE id = ?',
-    task.episode_id,
-  );
-  if (!episode) return 'none';
-  const record = ensureMediaFileRecord({
-    dramaId: episode.drama_id,
-    episodeId: task.episode_id,
-    taskId: task.id,
-    quality: task.target_quality,
-    relativePath: toMediaRelativePath(targetAbs),
-    sizeBytes: expectedSize,
-    sha256: expectedSha,
-    segmentIndex: task.segment_index,
-  });
-  if (record.conflict) {
-    if (intent) updateArchiveState(intent.id, 'conflict');
-    queue.markTaskNeedsReview(task, {
-      errorCode: 'archive_conflict',
-      errorMessage: '启动对账发现媒体记录与已发布目标哈希不一致',
-    });
-    return 'conflict';
-  }
-  if (intent) updateArchiveState(intent.id, 'published');
-  if (attempt?.staged_path) {
-    // Remove the whole task staging tree (attempt dir + empty task dir).
-    await rm(path.dirname(path.dirname(attempt.staged_path)), { recursive: true, force: true }).catch(
-      () => undefined,
-    );
-  }
-  for (const op of ops) await safeUnlink(op.temp_path);
-  queue.completeTask(task, {
-    progressBytes: expectedSize,
-    attempt: attempt
-      ? {
-          id: attempt.id,
-          state: 'completed',
-          bytes: expectedSize,
-          totalBytes: expectedSize,
-          sha256: expectedSha,
-        }
-      : undefined,
-  });
-  recordEvent({
-    category: 'recovery',
-    refType: 'task',
-    refId: task.id,
-    message: `任务 #${task.id} 启动对账发现已发布目标，直接完成（不重新下载）`,
-    data: { mediaFileId: record.mediaFile.id, sizeBytes: expectedSize },
-  });
-  return 'completed';
-}
-
 /**
  * Handle expired leases. task-14: implementation moved into
  * `task-queue.requeueExpiredLeases()` so the download worker and startup
@@ -246,180 +156,6 @@ async function adoptPublishedTarget(task: TaskRow): Promise<'completed' | 'confl
  */
 export async function reclaimExpiredLeases(now: Date = new Date()): Promise<number> {
   return queue.requeueExpiredLeases(now, { owner: currentLeaseOwner() });
-}
-
-/**
- * Resolve one publication intent against the file system.
- * - target exists with expected size+hash → write media_files, mark published;
- * - target exists with other content → conflict (keep both copies, needs_review);
- * - target missing → drop the intent and retry the task.
- */
-async function resolveArchiveIntent(
-  op: ArchiveOperationRow,
-  task: TaskRow | null,
-): Promise<'published' | 'dropped' | 'conflict' | 'unresolved'> {
-  try {
-    if (await pathExists(op.target_path)) {
-      const actualSha = await sha256File(op.target_path);
-      const size = (await stat(op.target_path)).size;
-      if (actualSha !== op.expected_sha256 || size !== op.expected_size) {
-        updateArchiveState(op.id, 'conflict');
-        if (task) {
-          queue.markTaskNeedsReview(task, {
-            errorCode: 'archive_conflict',
-            errorMessage: '目标文件已存在且与预期内容不同，保留双方副本待核对',
-          });
-        }
-        recordEvent({
-          category: 'recovery',
-          severity: 'warning',
-          refType: 'task',
-          refId: op.task_id,
-          message: `归档对账发现同名冲突：${op.target_path}`,
-          data: { archiveOpId: op.id },
-        });
-        return 'conflict';
-      }
-      const episode = get<{ id: number; drama_id: number }>(
-        'SELECT id, drama_id FROM episodes WHERE id = ?',
-        op.episode_id,
-      );
-      if (!episode) {
-        updateArchiveState(op.id, 'failed');
-        return 'unresolved';
-      }
-      const relativePath = toMediaRelativePath(op.target_path);
-      const record = ensureMediaFileRecord({
-        dramaId: episode.drama_id,
-        episodeId: op.episode_id,
-        taskId: op.task_id,
-        quality: task?.target_quality ?? null,
-        relativePath,
-        sizeBytes: op.expected_size,
-        sha256: op.expected_sha256,
-        segmentIndex: task?.segment_index ?? null,
-      });
-      if (record.conflict) {
-        updateArchiveState(op.id, 'conflict');
-        return 'conflict';
-      }
-      updateArchiveState(op.id, 'published');
-      if (op.staged_path) {
-        await rm(path.dirname(op.staged_path), { recursive: true, force: true }).catch(() => undefined);
-      }
-      await safeUnlink(op.temp_path);
-      if (task) {
-        queue.completeTask(task, { progressBytes: op.expected_size });
-      }
-      recordEvent({
-        category: 'recovery',
-        refType: 'task',
-        refId: op.task_id,
-        message: `归档对账完成：目标文件存在且哈希匹配，已补写媒体记录（${relativePath}）`,
-        data: { archiveOpId: op.id, mediaFileId: record.mediaFile.id },
-      });
-      return 'published';
-    }
-
-    // Target does not exist: drop the intent and retry from staging.
-    run('DELETE FROM archive_operations WHERE id = ?', op.id);
-    await safeUnlink(op.temp_path);
-    if (task) {
-      const exhausted = task.attempts >= task.max_attempts;
-      queue.settleMissingArchiveTarget(task, {
-        exhausted,
-        retryAt: new Date().toISOString(),
-      });
-    }
-    recordEvent({
-      category: 'recovery',
-      severity: 'warning',
-      refType: 'task',
-      refId: op.task_id,
-      message: '归档对账：目标文件不存在，删除发布意图并重新排队',
-      data: { archiveOpId: op.id },
-    });
-    return 'dropped';
-  } catch (error) {
-    recordEvent({
-      category: 'recovery',
-      severity: 'error',
-      refType: 'task',
-      refId: op.task_id,
-      message: `归档对账失败: ${(error as Error).message}`,
-      data: { archiveOpId: op.id },
-    });
-    return 'unresolved';
-  }
-}
-
-/** The op says published; make sure the DB rows and task state agree. */
-async function finalizePublishedOperation(op: ArchiveOperationRow, task: TaskRow): Promise<boolean> {
-  const episode = get<{ id: number; drama_id: number }>(
-    'SELECT id, drama_id FROM episodes WHERE id = ?',
-    op.episode_id,
-  );
-  if (!episode) return false;
-  if (!(await pathExists(op.target_path))) {
-    updateArchiveState(op.id, 'failed');
-    markMediaFileMissingByPath(toMediaRelativePath(op.target_path));
-    queue.markTaskNeedsReview(task, {
-      errorCode: 'published_file_missing',
-      errorMessage: '发布记录存在但目标文件缺失，需人工核对',
-      resultUnknown: true,
-    });
-    return false;
-  }
-  const record = ensureMediaFileRecord({
-    dramaId: episode.drama_id,
-    episodeId: op.episode_id,
-    taskId: op.task_id,
-    quality: task.target_quality,
-    relativePath: toMediaRelativePath(op.target_path),
-    sizeBytes: op.expected_size,
-    sha256: op.expected_sha256,
-    segmentIndex: task.segment_index,
-  });
-  if (record.conflict) {
-    updateArchiveState(op.id, 'conflict');
-    queue.markTaskNeedsReview(task, {
-      errorCode: 'archive_conflict',
-      errorMessage: '媒体记录与目标文件哈希不一致',
-    });
-    return false;
-  }
-  if (op.staged_path) {
-    await rm(path.dirname(op.staged_path), { recursive: true, force: true }).catch(() => undefined);
-  }
-  await safeUnlink(op.temp_path);
-  const completed = queue.completeTask(task);
-  if (completed) {
-    recordEvent({
-      category: 'recovery',
-      refType: 'task',
-      refId: task.id,
-      message: `归档崩溃窗口对账：任务 #${task.id} 已补记媒体并完成`,
-      data: { archiveOpId: op.id, mediaFileId: record.mediaFile.id },
-    });
-  }
-  return completed !== null;
-}
-
-function updateArchiveState(opId: string, state: string): void {
-  run(
-    'UPDATE archive_operations SET state = ?, updated_at = ? WHERE id = ?',
-    state,
-    new Date().toISOString(),
-    opId,
-  );
-}
-
-function toMediaRelativePath(absolutePath: string): string {
-  const mediaDir = path.resolve(getSettings().mediaDir);
-  const absolute = path.resolve(absolutePath);
-  const relative = path.relative(mediaDir, absolute);
-  if (relative.startsWith('..') || path.isAbsolute(relative)) return absolute;
-  return relative.split(path.sep).join('/');
 }
 
 /** Flag media rows whose file is no longer visible; never delete the row. */
@@ -1132,7 +868,4 @@ export async function promoteWaitingTasks(options: {
 }
 
 /** Exposed for diagnostics route / tests. */
-export function pendingArchiveIntentCount(): number {
-  const row = get<{ n: number }>("SELECT COUNT(*) AS n FROM archive_operations WHERE state = 'intent'");
-  return Number(row?.n ?? 0);
-}
+export { pendingArchiveIntentCount } from './publication.ts';
