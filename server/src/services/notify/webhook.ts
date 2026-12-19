@@ -13,23 +13,26 @@
  *  - **失败不影响主流程**：所有投递都是 fire-and-forget，异常在内部吞掉，
  *    只在最终失败时记一条 warning 事件（状态码/错误类别，不含 URL、body 明文、
  *    密钥）。
- *  - **密钥**：`webhookSecret` 在 `app_settings` 里只以 AES-256-GCM 密文存在
- *    （`sealWebhookSecret()` 产出，密钥由 `APP_SESSION_SECRET` 经 scrypt 派生）。
- *    明文只出现在 PUT 请求体与 `openWebhookSecret()` 的返回值里，绝不进
- *    响应、事件或日志。
+ *  - **密钥**：`webhookSecret` 在 `app_settings` 里只以版本化 AES-256-GCM 信封
+ *    存在（`webhook-config.sealWebhookSecret()` 产出，`secret-envelope` 按
+ *    webhook scope 派生密钥）。明文只出现在 PUT 请求体与 `openWebhookSecret()`
+ *    的返回值里，绝不进响应、事件或日志。
  *  - **超时/重试**：单次 5s（`AbortSignal.timeout`），失败重试 2 次指数退避
  *    （0.5s、1.5s），总预算 5×3 + 2 ≈ 17s < 30s。4xx（429 除外）是配置错误，
  *    重试没有意义，直接放弃。
  *
- * 与 QQ 凭据的关系：同样是 AES-256-GCM + 版本化信封，但**独立派生密钥**
+ * 与 QQ 凭据的关系：共享 `secret-envelope` 的加密实现，但使用**独立 scope**
  * （不同 salt），不写 `qq_credentials` 表，也不 import `qq/credentials.ts` ——
  * 通知渠道不该因为 QQ 模块的重构而失效。
  */
 
-import { createCipheriv, createDecipheriv, createHmac, randomBytes, scryptSync } from 'node:crypto';
+import { createHmac } from 'node:crypto';
 import { recordEvent } from '../../events.ts';
-import { getConfig } from '../../runtime.ts';
-import { getSettings, webhookEventsList, type AppSettings } from '../settings.ts';
+import { openSecret } from '../secret-envelope.ts';
+import { getSettings, type AppSettings } from '../settings.ts';
+import { webhookEndpoint, webhookEventsList } from '../webhook-config.ts';
+
+export { sealWebhookSecret } from '../webhook-config.ts';
 
 /** 单次 POST 的硬超时（验收要求 ≤5s）。 */
 export const WEBHOOK_TIMEOUT_MS = 5000;
@@ -41,11 +44,6 @@ export const WEBHOOK_RETRY_DELAYS_MS = [500, 1500] as const;
 export const WEBHOOK_FAILURE_EVENT = 'webhook.delivery_failed';
 
 const SIGNATURE_PREFIX = 'sha256=';
-const SECRET_ALGORITHM = 'aes-256-gcm';
-const SECRET_ENVELOPE_VERSION = 'v1';
-const SECRET_KEY_SALT = 'drama-tracker:webhook-secret:v1';
-const SECRET_IV_BYTES = 12;
-const SECRET_KEY_BYTES = 32;
 const MAX_TITLE_LENGTH = 200;
 const MAX_DETAIL_LENGTH = 4000;
 
@@ -87,44 +85,6 @@ const inFlight = new Set<Promise<WebhookDeliveryResult>>();
 /** 密文解不开时只告警一次（进程内），避免每条告警都刷一条事件。 */
 let unreadableSecretWarned = false;
 
-/* ----------------------------------------------------------- secret crypto */
-
-function secretKey(): Buffer {
-  return scryptSync(getConfig().sessionSecret, SECRET_KEY_SALT, SECRET_KEY_BYTES);
-}
-
-/**
- * 把明文密钥封成 `v1:iv:tag:ciphertext` 信封（base64url 分段）。
- * 写入 `app_settings` 的只有这个字符串；调用方是 PUT /api/settings。
- */
-export function sealWebhookSecret(plaintext: string): string {
-  const iv = randomBytes(SECRET_IV_BYTES);
-  const cipher = createCipheriv(SECRET_ALGORITHM, secretKey(), iv);
-  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
-  const tag = cipher.getAuthTag();
-  return [
-    SECRET_ENVELOPE_VERSION,
-    iv.toString('base64url'),
-    tag.toString('base64url'),
-    encrypted.toString('base64url'),
-  ].join(':');
-}
-
-function unsealWebhookSecret(sealed: string): string | null {
-  const parts = sealed.split(':');
-  if (parts.length !== 4 || parts[0] !== SECRET_ENVELOPE_VERSION) return null;
-  try {
-    const iv = Buffer.from(parts[1] ?? '', 'base64url');
-    const tag = Buffer.from(parts[2] ?? '', 'base64url');
-    const data = Buffer.from(parts[3] ?? '', 'base64url');
-    const decipher = createDecipheriv(SECRET_ALGORITHM, secretKey(), iv);
-    decipher.setAuthTag(tag);
-    return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
-  } catch {
-    return null;
-  }
-}
-
 /**
  * 读回明文密钥。`null` = 没有配置或密文不可用（如 `APP_SESSION_SECRET` 换过）。
  * 不可用时**不阻断投递**：签名降级为无签名，并（每进程一次）记 warning ——
@@ -133,8 +93,8 @@ function unsealWebhookSecret(sealed: string): string | null {
 export function openWebhookSecret(settings: AppSettings = getSettings()): string | null {
   const sealed = String(settings.webhookSecret ?? '').trim();
   if (sealed === '') return null;
-  const plaintext = unsealWebhookSecret(sealed);
-  if (plaintext !== null) return plaintext;
+  const opened = openSecret('webhook-secret', sealed);
+  if (opened.ok) return opened.plaintext;
   if (!unreadableSecretWarned) {
     unreadableSecretWarned = true;
     safeRecordEvent({
@@ -155,18 +115,6 @@ export function signWebhookBody(secret: string, body: string): string {
 }
 
 /* ------------------------------------------------------------- HTTP helpers */
-
-function normalizeEndpoint(raw: string): string {
-  const value = String(raw ?? '').trim();
-  if (value === '') return '';
-  try {
-    const parsed = new URL(value);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
-    return parsed.toString();
-  } catch {
-    return '';
-  }
-}
 
 function safeRecordEvent(input: Parameters<typeof recordEvent>[0]): void {
   try {
@@ -218,7 +166,7 @@ export async function deliverWebhook(
   const settings = getSettings();
   if (!settings.webhookEnabled) return skip();
   if (!webhookEventsList(settings.webhookEvents).includes(payload.event)) return skip();
-  const endpoint = normalizeEndpoint(settings.webhookUrl);
+  const endpoint = webhookEndpoint(settings.webhookUrl);
   if (endpoint === '') return skip();
 
   const fetchImpl = options.fetchImpl ?? overrides.fetchImpl ?? fetch;

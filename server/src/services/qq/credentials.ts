@@ -2,22 +2,17 @@
  * QQ bot credential storage (QQ01).
  *
  * Only the AES-256-GCM ciphertext of the client secret is persisted, and the
- * key is derived from APP_SESSION_SECRET via scrypt. The plaintext never leaves
- * this module: HTTP responses only ever expose `****abcd` masks.
+ * key is derived from APP_SESSION_SECRET via the shared secret-envelope module
+ * (QQ scope). The plaintext never leaves this module: HTTP responses only ever
+ * expose `****abcd` masks.
  */
 
-import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:crypto';
 import { get, run } from '../../db/index.ts';
 import { errors } from '../../lib/errors.ts';
 import { nowIso } from '../../lib/util.ts';
 import { getConfig } from '../../runtime.ts';
+import { deriveSecretKey, openSecret, sealSecret } from '../secret-envelope.ts';
 import { maskAppId, maskSecret } from './transport.ts';
-
-const ALGORITHM = 'aes-256-gcm';
-const PAYLOAD_VERSION = 'v1';
-const KEY_SALT = 'drama-tracker:qq-credentials:v1';
-const IV_BYTES = 12;
-const KEY_BYTES = 32;
 
 interface CredentialRow {
   id: number;
@@ -39,14 +34,9 @@ export interface QqCredentialsSummary {
   updatedAt: string | null;
 }
 
-let cachedKey: { secret: string; key: Buffer } | null = null;
-
-/** scrypt(APP_SESSION_SECRET) → 32-byte AES key. Cached per secret. */
+/** scrypt(APP_SESSION_SECRET) → 32-byte AES key for the QQ credentials scope. */
 export function deriveQqCredentialKey(sessionSecret: string): Buffer {
-  if (cachedKey && cachedKey.secret === sessionSecret) return cachedKey.key;
-  const key = scryptSync(sessionSecret, KEY_SALT, KEY_BYTES);
-  cachedKey = { secret: sessionSecret, key };
-  return key;
+  return deriveSecretKey('qq-credentials', sessionSecret);
 }
 
 function currentKey(): Buffer {
@@ -55,34 +45,16 @@ function currentKey(): Buffer {
 
 /** Encrypt `plaintext` as `v1:iv:tag:ciphertext` (base64url parts). */
 export function encryptQqSecret(plaintext: string, key: Buffer = currentKey()): string {
-  const iv = randomBytes(IV_BYTES);
-  const cipher = createCipheriv(ALGORITHM, key, iv);
-  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
-  const tag = cipher.getAuthTag();
-  return [
-    PAYLOAD_VERSION,
-    iv.toString('base64url'),
-    tag.toString('base64url'),
-    encrypted.toString('base64url'),
-  ].join(':');
+  return sealSecret('qq-credentials', plaintext, key);
 }
 
 export function decryptQqSecret(payload: string, key: Buffer = currentKey()): string {
-  const parts = payload.split(':');
-  if (parts.length !== 4 || parts[0] !== PAYLOAD_VERSION) {
+  const opened = openSecret('qq-credentials', payload, key);
+  if (opened.ok) return opened.plaintext;
+  if (opened.reason === 'format') {
     throw errors.internal('QQ 凭据格式不合法，请重新填写 AppSecret');
   }
-  const [, ivPart, tagPart, dataPart] = parts;
-  try {
-    const iv = Buffer.from(ivPart ?? '', 'base64url');
-    const tag = Buffer.from(tagPart ?? '', 'base64url');
-    const data = Buffer.from(dataPart ?? '', 'base64url');
-    const decipher = createDecipheriv(ALGORITHM, key, iv);
-    decipher.setAuthTag(tag);
-    return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
-  } catch {
-    throw errors.internal('QQ 凭据解密失败（APP_SESSION_SECRET 可能已更换），请重新填写 AppSecret');
-  }
+  throw errors.internal('QQ 凭据解密失败（APP_SESSION_SECRET 可能已更换），请重新填写 AppSecret');
 }
 
 export function readQqCredentialRow(): {

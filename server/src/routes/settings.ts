@@ -29,7 +29,7 @@ import {
   type StorageDiagnosis,
   type StorageKind,
 } from '../services/settings.ts';
-import { sealWebhookSecret } from '../services/notify/webhook.ts';
+import { sealWebhookSecret } from '../services/webhook-config.ts';
 import { loadTelegramStatus } from '../services/telegram.ts';
 import {
   buildProxyFromSettings,

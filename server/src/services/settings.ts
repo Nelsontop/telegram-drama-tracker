@@ -10,6 +10,23 @@ import { errors } from '../lib/errors.ts';
 import { getConfig } from '../runtime.ts';
 import { getDb, transaction } from '../db/index.ts';
 import { nowIso } from '../lib/util.ts';
+import {
+  DEFAULT_WEBHOOK_EVENTS,
+  normalizeWebhookEvents,
+  normalizeWebhookSecret,
+  normalizeWebhookUrl,
+} from './webhook-config.ts';
+
+// Public names stay importable from settings for existing callers; the single
+// implementation lives in webhook-config.
+export {
+  DEFAULT_WEBHOOK_EVENTS,
+  WEBHOOK_EVENT_CATEGORIES,
+  normalizeWebhookEvents,
+  normalizeWebhookUrl,
+  webhookEventsList,
+  type WebhookEventCategory,
+} from './webhook-config.ts';
 
 /** Quality vocabulary shared with the catalog matcher (kept local to avoid cycles). */
 export type QqQualityPreference = '2160p' | '1080p' | '720p' | '480p';
@@ -143,11 +160,10 @@ export interface AppSettings {
   webhookEnabled: boolean;
   webhookUrl: string;
   /**
-   * HMAC-SHA256 签名密钥。**存的是密文**（`notify/webhook.ts` 的
-   * `sealWebhookSecret()` 产出的 `v1:iv:tag:ciphertext` 信封，密钥由
-   * `APP_SESSION_SECRET` 经 scrypt 派生）。明文只出现在 PUT 请求体与
-   * `openWebhookSecret()` 的返回值里：`publicSettings()` 把它剔出一切响应，
-   * 事件/日志里也不出现。
+   * HMAC-SHA256 签名密钥。**存的是密文**（`webhook-config.sealWebhookSecret()`
+   * 产出的版本化信封，`secret-envelope` 按 webhook scope 派生密钥）。明文只出现
+   * 在 PUT 请求体与 `openWebhookSecret()` 的返回值里：`publicSettings()` 把它
+   * 剔出一切响应，事件/日志里也不出现。
    */
   webhookSecret: string;
   /**
@@ -242,78 +258,6 @@ const TABLE_SETTING_KEYS = new Set<keyof AppSettings>([
 ]);
 
 const TRUE_SETTING_VALUES = new Set(['1', 'true', 'yes', 'on']);
-
-/* ------------------------------------------------------- webhook notify (切片 8) */
-
-/**
- * 通知渠道能推的**事件类别**。这不是告警等级，而是「这条消息属于哪个出口」：
- *  - `alert`：告警事件（任务转人工、对账缺口、网关断开、任务永久失败…）；
- *  - `incident`：`reportIncident()` 上报的进程/接口级故障；
- *  - `daily`：每日追剧日报。
- *
- * 类别由 `services/alerts.ts` 从既有 `event_type` 前缀映射；放在这里是为了让
- * 写入校验、投递过滤和前端多选共用同一套词表。
- */
-export const WEBHOOK_EVENT_CATEGORIES = ['alert', 'incident', 'daily'] as const;
-
-export type WebhookEventCategory = (typeof WEBHOOK_EVENT_CATEGORIES)[number];
-
-/** 默认只推事件类与故障类：日报是每天一条的汇总，不该默认塞进告警通道。 */
-export const DEFAULT_WEBHOOK_EVENTS = 'alert,incident';
-
-function webhookCategoryList(raw: unknown): string[] {
-  const text = Array.isArray(raw) ? raw.map((item) => String(item)).join(',') : String(raw ?? '');
-  return text
-    .split(',')
-    .map((part) => part.trim().toLowerCase())
-    .filter((part) => part !== '');
-}
-
-/** `alert,incident` → `['alert','incident']`；空值回落到默认两类。 */
-export function webhookEventsList(raw: string | null | undefined): string[] {
-  const parts = webhookCategoryList(raw).filter((part) =>
-    (WEBHOOK_EVENT_CATEGORIES as readonly string[]).includes(part),
-  );
-  const unique = [...new Set(parts)];
-  return unique.length > 0 ? unique : DEFAULT_WEBHOOK_EVENTS.split(',');
-}
-
-/**
- * 写入口径：逗号分隔或数组都接受，去重、转小写、未知类别直接拒绝
- * （静默丢掉一个类别会让「我明明勾了 incident」变成一条查不出的空转）。
- */
-export function normalizeWebhookEvents(raw: unknown): string {
-  const parts = webhookCategoryList(raw);
-  const unknown = parts.filter(
-    (part) => !(WEBHOOK_EVENT_CATEGORIES as readonly string[]).includes(part),
-  );
-  if (unknown.length > 0) {
-    throw errors.badRequest(
-      `通知事件类别只能是 ${WEBHOOK_EVENT_CATEGORIES.join(' / ')}（收到 ${unknown.join(', ')}）`,
-    );
-  }
-  const unique = [...new Set(parts)];
-  return unique.length > 0 ? unique.join(',') : DEFAULT_WEBHOOK_EVENTS;
-}
-
-/**
- * 通知地址：只接受 http/https，规范化后存库；空串表示「未配置」。
- * 非法值抛 400（字段级），而不是存进去等投递时才失败。
- */
-export function normalizeWebhookUrl(raw: unknown): string {
-  const value = String(raw ?? '').trim();
-  if (value === '') return '';
-  let parsed: URL;
-  try {
-    parsed = new URL(value);
-  } catch {
-    throw errors.badRequest('通知地址必须是合法的 http/https URL');
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw errors.badRequest('通知地址只支持 http/https');
-  }
-  return parsed.toString();
-}
 
 /**
  * 已停用但仍留在存储里的设置键（gap-review 2026-12-12 G5）。
@@ -764,13 +708,8 @@ function applyWebhookPatch(next: AppSettings, patch: Partial<AppSettings>): void
     next.webhookEvents = normalizeWebhookEvents(patch.webhookEvents);
   }
   if (patch.webhookSecret !== undefined) {
-    const sealed = String(patch.webhookSecret ?? '').trim();
-    // 只收 sealWebhookSecret() 的密文信封：明文直接落库会绕过"密钥不出服务端"
-    // 的不变量（本模块不持有解密能力，只能靠信封前缀挡住这条路径）。
-    if (sealed !== '' && !sealed.startsWith('v1:')) {
-      throw errors.badRequest('通知签名密钥只接受服务端封装的密文（sealWebhookSecret）');
-    }
-    next.webhookSecret = sealed;
+    // 只收服务端封装的密文信封：明文直接落库会绕过「密钥不出服务端」的不变量。
+    next.webhookSecret = normalizeWebhookSecret(patch.webhookSecret);
   }
   // 启用即要求地址可用：判断用合并后的值，所以"先存 URL 再开开关"也成立。
   if (next.webhookEnabled && normalizeWebhookUrl(next.webhookUrl) === '') {
