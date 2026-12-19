@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useState, useSyncExternalStore } from 'react';
 import { api, dramaPosterSrc, toApiError } from '../api.ts';
 import {
   basename,
@@ -14,17 +14,23 @@ import {
 } from '../format.ts';
 import { taskStateMeta } from '../labels.ts';
 import {
-  TASK_STATUS_BUCKET,
   isTaskActive,
   isTaskCancellable,
   isTaskDeletable,
   isTaskRetryable,
   isTaskTerminal,
-  type TaskState,
 } from '../taskStatus.ts';
 import { useAsyncData, useFlash, useLiveData } from '../hooks.ts';
 import { useEnumSearchParam, useSearchParam } from '../router.tsx';
 import type { TaskAttemptDTO, TaskDTO, TaskSourceDTO } from '../types.ts';
+import {
+  createTaskList,
+  TASK_FILTERS,
+  TASK_PRIORITY_LOW,
+  TASK_PRIORITY_TOP,
+  type DramaGroup,
+  type TaskFilter,
+} from '../task-list.ts';
 import {
   AsyncSection,
   Button,
@@ -46,34 +52,6 @@ import {
 import { Icon } from '../components/Icons.tsx';
 import '../styles/tasks.css';
 
-type TaskFilter = 'all' | 'active' | 'waiting' | 'error' | 'manual' | 'completed';
-
-/** 一页任务的全部读结果：实时重读与「加载更多」都改这一份。 */
-interface TaskPageState {
-  tasks: TaskDTO[];
-  total: number;
-  counts: Record<string, number>;
-}
-
-const EMPTY_TASKS: TaskDTO[] = [];
-const EMPTY_COUNTS: Record<string, number> = {};
-
-/**
- * 优先级（gap-review G2）：服务端的认领与列表都用 `priority DESC` 排序，
- * 写入点是 `PATCH /api/tasks/:id`，边界 -10..10 由服务端裁定（这里只是两个按钮
- * 的取值）。0 = 历史默认，正数先认领，负数排到队尾。
- *
- * 三态交互（+10 / 0 / −10）：置顶与降级互斥，在同一侧再点一次回到 0，行内
- * pill 显示当前态。刻意不做 ±1 步进 —— 队列里只有「这一集先下」「这一集最后下」
- * 两种真实意图，步进只会多出一个没人校准的刻度，还让「恢复普通」失去唯一路径。
- */
-const PRIORITY_TOP = 10;
-const PRIORITY_LOW = -10;
-
-/** One page holds 100 tasks; refreshing after SSE keeps every loaded page. */
-const PAGE_SIZE = 100;
-const MAX_TASKS = 1000;
-
 const POSTER_GRADIENTS = [
   'linear-gradient(150deg, #0a84ff, #5e5ce6)',
   'linear-gradient(150deg, #30b0c7, #0a84ff)',
@@ -81,116 +59,6 @@ const POSTER_GRADIENTS = [
   'linear-gradient(150deg, #ff9f0a, #ff375f)',
   'linear-gradient(150deg, #34c759, #30b0c7)',
 ];
-
-interface GroupCounts {
-  active: number;
-  waiting: number;
-  failed: number;
-  completed: number;
-}
-
-interface DramaGroup {
-  key: string;
-  dramaId: number | null;
-  title: string;
-  tasks: TaskDTO[];
-  counts: GroupCounts;
-  latestUpdatedAt: string | null;
-  aggregateProgress: number | null;
-  aggregateTotal: number | null;
-}
-
-/** Tab filters are exactly the status buckets owned by `taskStatus.ts`. */
-function matchesFilter(task: TaskDTO, filter: TaskFilter): boolean {
-  if (filter === 'all') return true;
-  return TASK_STATUS_BUCKET[task.state] === filter;
-}
-
-function taskTimestamp(task: TaskDTO): number {
-  const raw = task.updatedAt ?? task.createdAt;
-  const parsed = raw ? Date.parse(raw) : Number.NaN;
-  return Number.isNaN(parsed) ? 0 : parsed;
-}
-
-function groupKeyOf(task: TaskDTO): string {
-  const id = task.dramaId ?? task.drama?.id;
-  if (typeof id === 'number') return `drama:${id}`;
-  const title = task.dramaTitle ?? task.drama?.title;
-  if (title) return `title:${title.toLowerCase()}`;
-  return 'unknown';
-}
-
-function groupTitleOf(task: TaskDTO): string {
-  const id = task.dramaId ?? task.drama?.id;
-  const title = task.dramaTitle ?? task.drama?.title;
-  if (title) return title;
-  if (typeof id === 'number') return `剧集 #${id}`;
-  return '未关联剧集';
-}
-
-function buildGroups(tasks: TaskDTO[]): DramaGroup[] {
-  const map = new Map<string, DramaGroup>();
-  for (const task of tasks) {
-    const key = groupKeyOf(task);
-    let group = map.get(key);
-    if (!group) {
-      group = {
-        key,
-        dramaId: task.dramaId ?? task.drama?.id ?? null,
-        title: groupTitleOf(task),
-        tasks: [],
-        counts: { active: 0, waiting: 0, failed: 0, completed: 0 },
-        latestUpdatedAt: null,
-        aggregateProgress: null,
-        aggregateTotal: null,
-      };
-      map.set(key, group);
-    }
-    group.tasks.push(task);
-  }
-  for (const group of map.values()) {
-    // 服务端已按 `priority DESC` 排好，但这里按剧分组合并后必须把优先级放在
-    // 时间前面，否则刚"置顶"的行会被"最近更新"挤回原位，看起来像没生效。
-    group.tasks.sort((a, b) => {
-      const byPriority = (b.priority ?? 0) - (a.priority ?? 0);
-      return byPriority !== 0 ? byPriority : taskTimestamp(b) - taskTimestamp(a);
-    });
-    group.counts = { active: 0, waiting: 0, failed: 0, completed: 0 };
-    let activeProgress = 0;
-    let activeTotal = 0;
-    for (const task of group.tasks) {
-      const bucket = TASK_STATUS_BUCKET[task.state];
-      if (bucket === 'active') {
-        group.counts.active += 1;
-        // Archiving tasks report their own byte counters; download counters are already full.
-        const archiving = task.state === 'archiving';
-        const progress = archiving ? task.archiveProgressBytes : task.progressBytes;
-        const total = archiving ? task.archiveTotalBytes : task.totalBytes;
-        if (typeof progress === 'number') activeProgress += progress;
-        if (typeof total === 'number') activeTotal += total;
-      } else if (bucket === 'waiting') group.counts.waiting += 1;
-      else if (bucket === 'error') group.counts.failed += 1;
-      else if (bucket === 'completed') group.counts.completed += 1;
-      if (task.updatedAt) {
-        if (!group.latestUpdatedAt || Date.parse(task.updatedAt) > Date.parse(group.latestUpdatedAt)) {
-          group.latestUpdatedAt = task.updatedAt;
-        }
-      }
-    }
-    group.aggregateProgress = activeTotal > 0 ? activeProgress : null;
-    group.aggregateTotal = activeTotal > 0 ? activeTotal : null;
-  }
-  return [...map.values()].sort((a, b) => {
-    const rank = (group: DramaGroup): number => {
-      if (group.counts.active > 0) return 0;
-      if (group.counts.failed > 0 || group.counts.waiting > 0) return 1;
-      return 2;
-    };
-    const byRank = rank(a) - rank(b);
-    if (byRank !== 0) return byRank;
-    return Date.parse(b.latestUpdatedAt ?? '') - Date.parse(a.latestUpdatedAt ?? '');
-  });
-}
 
 function taskEpisodeLabel(task: TaskDTO): string | null {
   if (!task.episode) return null;
@@ -248,67 +116,40 @@ function taskSizeLabel(...sizes: Array<number | null | undefined>): string {
 }
 
 export function TasksPage() {
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [filter, setFilter] = useEnumSearchParam<TaskFilter>(
-    'state',
-    ['all', 'active', 'waiting', 'error', 'manual', 'completed'],
-    'all',
-  );
+  const [filter, setFilter] = useEnumSearchParam<TaskFilter>('state', TASK_FILTERS, 'all');
   const [query, setQuery] = useSearchParam('q');
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
   const [expandedAttempts, setExpandedAttempts] = useState<Set<number>>(new Set());
   const [actionId, setActionId] = useState<number | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<TaskDTO | null>(null);
   const { flash, showFlash } = useFlash();
-  const loadedRef = useRef(0);
+  const [store] = useState(() => createTaskList((page) => api.listTasksPage(page)));
 
   /**
    * 列表的实时生命周期：SSE 优先、断流回退 3s 轮询、事件合并 500ms、
-   * 重读保留旧值（后台刷新不再闪骨架）。
+   * 重读保留旧值（后台刷新不再闪骨架）。加载窗口与筛选/分组投影由
+   * task-list 会话拥有；每次重读只让它按已加载窗口重读。
    */
-  const list = useLiveData<TaskPageState>({
+  const list = useLiveData<null>({
     load: async () => {
-      const limit = Math.min(Math.max(PAGE_SIZE, loadedRef.current), MAX_TASKS);
-      const page = await api.listTasksPage({ limit, offset: 0 });
-      loadedRef.current = page.tasks.length;
-      return { tasks: page.tasks, total: page.total, counts: page.counts };
+      await store.reload();
+      return null;
     },
     plan: { debounceMs: 500, pollMs: 3000, reconnectMs: 30_000 },
   });
-  const tasks = list.data?.tasks ?? EMPTY_TASKS;
-  const total = list.data?.total ?? 0;
-  const serverCounts = list.data?.counts ?? EMPTY_COUNTS;
   const loading = list.loading;
-  const error = list.error;
   const live = list.mode;
-  const { setData: setPageState, setError: setListError } = list;
+  const view = useSyncExternalStore(store.subscribe, () => store.view(filter, query));
+  const error = view.error != null ? toApiError(view.error) : null;
 
   /** Manual refresh starts over from one page. */
-  const refresh = useCallback(() => {
-    loadedRef.current = PAGE_SIZE;
-    list.reload();
-  }, [list.reload]);
+  const refresh = () => {
+    void store.refresh();
+  };
 
-  const loadMore = useCallback(async () => {
-    setLoadingMore(true);
-    try {
-      const page = await api.listTasksPage({ limit: PAGE_SIZE, offset: loadedRef.current });
-      setPageState((previous) => {
-        const seen = new Set((previous?.tasks ?? EMPTY_TASKS).map((task) => task.id));
-        const merged = [
-          ...(previous?.tasks ?? EMPTY_TASKS),
-          ...page.tasks.filter((task) => !seen.has(task.id)),
-        ];
-        loadedRef.current = merged.length;
-        return { tasks: merged, total: page.total, counts: page.counts };
-      });
-      setListError(null);
-    } catch (reason) {
-      setListError(toApiError(reason));
-    } finally {
-      setLoadingMore(false);
-    }
-  }, [setPageState, setListError]);
+  const loadMore = () => {
+    void store.loadMore();
+  };
 
   // Posters are optional; failures simply fall back to the gradient tile.
   const dramas = useAsyncData(() => api.listDramas(), []);
@@ -321,38 +162,8 @@ export function TasksPage() {
     return map;
   }, [dramas.data]);
 
-  // Tab counters come from the server (whole filtered set), not from the rows
-  // currently loaded — otherwise a tab would undercount before "load more".
-  const counts = useMemo(() => {
-    let active = 0;
-    let waiting = 0;
-    let failed = 0;
-    let manual = 0;
-    let completed = 0;
-    for (const [state, count] of Object.entries(serverCounts)) {
-      if (!Object.hasOwn(TASK_STATUS_BUCKET, state)) continue;
-      const bucket = TASK_STATUS_BUCKET[state as TaskState];
-      if (bucket === 'active') active += count;
-      else if (bucket === 'waiting') waiting += count;
-      else if (bucket === 'error') failed += count;
-      else if (bucket === 'manual') manual += count;
-      else if (bucket === 'completed') completed += count;
-    }
-    return { all: total, active, waiting, error: failed, manual, completed };
-  }, [serverCounts, total]);
-
-  const visibleGroups = useMemo(() => {
-    const keyword = query.trim().toLowerCase();
-    const filtered = tasks.filter((task) => {
-      if (!matchesFilter(task, filter)) return false;
-      if (!keyword) return true;
-      return groupTitleOf(task).toLowerCase().includes(keyword);
-    });
-    return buildGroups(filtered);
-  }, [tasks, filter, query]);
-
   const allExpanded =
-    visibleGroups.length > 0 && visibleGroups.every((group) => expandedGroups.has(group.key));
+    view.groups.length > 0 && view.groups.every((group) => expandedGroups.has(group.key));
 
   const toggleGroup = (key: string) => {
     setExpandedGroups((previous) => {
@@ -367,11 +178,11 @@ export function TasksPage() {
     setExpandedGroups((previous) => {
       if (allExpanded) {
         const next = new Set(previous);
-        for (const group of visibleGroups) next.delete(group.key);
+        for (const group of view.groups) next.delete(group.key);
         return next;
       }
       const next = new Set(previous);
-      for (const group of visibleGroups) next.add(group.key);
+      for (const group of view.groups) next.add(group.key);
       return next;
     });
   };
@@ -443,17 +254,13 @@ export function TasksPage() {
   };
 
   const filterOptions = [
-    { value: 'all' as const, label: '全部', count: counts.all },
-    { value: 'active' as const, label: '进行中', count: counts.active },
-    { value: 'waiting' as const, label: '等待', count: counts.waiting },
-    { value: 'error' as const, label: '失败', count: counts.error },
-    { value: 'manual' as const, label: '待人工', count: counts.manual },
-    { value: 'completed' as const, label: '已完成', count: counts.completed },
+    { value: 'all' as const, label: '全部', count: view.counts.all },
+    { value: 'active' as const, label: '进行中', count: view.counts.active },
+    { value: 'waiting' as const, label: '等待', count: view.counts.waiting },
+    { value: 'error' as const, label: '失败', count: view.counts.error },
+    { value: 'manual' as const, label: '待人工', count: view.counts.manual },
+    { value: 'completed' as const, label: '已完成', count: view.counts.completed },
   ];
-
-  const canLoadMore = tasks.length < Math.min(total, MAX_TASKS);
-  const shownTotal = filter === 'all' ? total : (counts[filter] ?? total);
-  const fullyLoaded = tasks.length >= total;
 
   return (
     <>
@@ -487,10 +294,10 @@ export function TasksPage() {
       ) : null}
 
       <div className="stat-grid">
-        <StatTile to="/tasks?state=active" icon="download" tone="teal" value={counts.active} label="进行中" />
-        <StatTile to="/tasks?state=waiting" icon="clock" tone="orange" value={counts.waiting} label="等待" />
-        <StatTile to="/tasks?state=error" icon="alert" tone="red" value={counts.error} label="失败" />
-        <StatTile to="/tasks?state=completed" icon="checkCircle" tone="green" value={counts.completed} label="已完成" />
+        <StatTile to="/tasks?state=active" icon="download" tone="teal" value={view.counts.active} label="进行中" />
+        <StatTile to="/tasks?state=waiting" icon="clock" tone="orange" value={view.counts.waiting} label="等待" />
+        <StatTile to="/tasks?state=error" icon="alert" tone="red" value={view.counts.error} label="失败" />
+        <StatTile to="/tasks?state=completed" icon="checkCircle" tone="green" value={view.counts.completed} label="已完成" />
       </div>
 
       <Toolbar className="task-filters">
@@ -515,15 +322,15 @@ export function TasksPage() {
 
       <div className="task-toolbar">
         <span className="muted">
-          {fullyLoaded
-            ? `共 ${visibleGroups.length} 部剧 · ${shownTotal} 个任务`
-            : `已加载 ${tasks.length} / ${total} 个任务`}
+          {view.fullyLoaded
+            ? `共 ${view.groups.length} 部剧 · ${view.shownTotal} 个任务`
+            : `已加载 ${view.loaded} / ${view.total} 个任务`}
         </span>
         <Button
           size="sm"
           variant="secondary"
           icon={allExpanded ? 'chevronUp' : 'chevronDown'}
-          disabled={visibleGroups.length === 0}
+          disabled={view.groups.length === 0}
           onClick={toggleAllGroups}
         >
           {allExpanded ? '全部收起' : '全部展开'}
@@ -538,9 +345,9 @@ export function TasksPage() {
         <Card>
           <ErrorState error={error} onRetry={() => void refresh()} />
         </Card>
-      ) : visibleGroups.length > 0 ? (
+      ) : view.groups.length > 0 ? (
         <div className="task-groups">
-          {visibleGroups.map((group) => (
+          {view.groups.map((group) => (
             <TaskGroupCard
               key={group.key}
               group={group}
@@ -561,10 +368,10 @@ export function TasksPage() {
         <Card>
           <EmptyState
             icon="tasks"
-            title={tasks.length === 0 ? '暂无任务' : '当前筛选下没有任务'}
-            description={tasks.length === 0 ? '在剧集详情页点击缺集格或扫描补集后，任务会显示在这里。' : undefined}
+            title={view.empty ? '暂无任务' : '当前筛选下没有任务'}
+            description={view.empty ? '在剧集详情页点击缺集格或扫描补集后，任务会显示在这里。' : undefined}
             action={
-              tasks.length === 0 ? undefined : (
+              view.empty ? undefined : (
                 <Button
                   variant="secondary"
                   onClick={() => {
@@ -580,9 +387,9 @@ export function TasksPage() {
         </Card>
       )}
 
-      {!loading && !error && canLoadMore ? (
+      {!loading && !error && view.canLoadMore ? (
         <div className="task-load-more">
-          <Button variant="secondary" loading={loadingMore} onClick={() => void loadMore()}>
+          <Button variant="secondary" loading={view.loadingMore} onClick={() => void loadMore()}>
             加载更多
           </Button>
         </div>
@@ -821,7 +628,7 @@ function TaskItem({
                 variant="plain"
                 loading={busy}
                 title={priority > 0 ? '取消置顶，恢复到 0' : '置顶：优先认领（+10）'}
-                onClick={() => onPriority(priority > 0 ? 0 : PRIORITY_TOP)}
+                onClick={() => onPriority(priority > 0 ? 0 : TASK_PRIORITY_TOP)}
               >
                 {priority > 0 ? '取消置顶' : '置顶'}
               </Button>
@@ -830,7 +637,7 @@ function TaskItem({
                 variant="ghost"
                 loading={busy}
                 title={priority < 0 ? '取消降级，恢复到 0' : '降级：排到队尾（-10）'}
-                onClick={() => onPriority(priority < 0 ? 0 : PRIORITY_LOW)}
+                onClick={() => onPriority(priority < 0 ? 0 : TASK_PRIORITY_LOW)}
               >
                 {priority < 0 ? '取消降级' : '降级'}
               </Button>
