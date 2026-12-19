@@ -16,7 +16,7 @@ import { QUALITY_INPUT_HINT, normalizeQuality } from '../services/matcher.ts';
 import {
   getSettings,
   probeStorage,
-  publicSettings,
+  publicSettingsResponse,
   updateSettings,
   OPS_WATCHDOG_DAILY_LIMIT_MAX,
   OPS_WATCHDOG_DAILY_LIMIT_MIN,
@@ -72,11 +72,9 @@ export function register(app: FastifyInstance): void {
   app.get('/api/settings', async () => {
     const settings = getSettings();
     const storage = await diagnoseStorage(settings);
-    // G5: `workerConcurrency` 已停用，响应里不再出现这个键。storage 诊断要完整
-    // settings（目录字段），所以在诊断之后才剔除。
-    // 切片 8：`webhookSecret` 是机密封装字段（`publicSettings` 已剔出），
-    // 这里只回一个「已设置/未设置」。
-    return { ...publicSettings(settings), webhookSecretSet: settings.webhookSecret !== '', storage };
+    // G5：`workerConcurrency` 已停用；`webhookSecret` 是机密封装字段。两者都由
+    // 共享响应投影剔除，密钥只回「已设置/未设置」。
+    return publicSettingsResponse(settings, storage);
   });
 
   /** Read-only system alerts for the settings page (ADR 0005). */
@@ -360,11 +358,7 @@ export function register(app: FastifyInstance): void {
       });
     }
     const storage = await diagnoseStorage(updated);
-    return {
-      ...publicSettings(updated),
-      webhookSecretSet: updated.webhookSecret !== '',
-      storage,
-    };
+    return publicSettingsResponse(updated, storage);
   });
 
   app.post('/api/settings/storage/check', async (request) => {

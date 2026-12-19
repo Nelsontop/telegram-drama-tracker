@@ -48,6 +48,83 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 
+/** A complete `/api/settings` response body (every shared field + envelope). */
+function settingsPayload(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  const diagnosis = {
+    path: '/mnt/media',
+    kind: 'media',
+    ok: true,
+    writable: true,
+    readable: true,
+    identityLabel: 'drama-test',
+    identityMatches: true,
+    freeBytes: 1024,
+    reason: null,
+    checkedAt: '2026-12-19T00:00:00.000Z',
+  };
+  return {
+    timezone: 'Asia/Shanghai',
+    downloadsDir: '/mnt/downloads',
+    mediaDir: '/mnt/media',
+    mediaIdentityLabel: 'drama-test',
+    schedulerIntervalSeconds: 3600,
+    maxTaskAttempts: 3,
+    autoArchive: true,
+    minDownloadSizeMb: 500,
+    preferSmallerSameResolution: true,
+    allowLanAccess: true,
+    networkProxyEnabled: false,
+    networkProxyHost: '',
+    networkProxyPort: null,
+    networkProxyProtocol: 'socks5',
+    qqBotEnabled: false,
+    qqBotProvider: 'official',
+    qqBotAppId: '',
+    qqBotGroupAllowlist: [],
+    qqDefaultSourceId: null,
+    qqDefaultQuality: '2160p',
+    qqNotifyEnabled: true,
+    qqRateLimitPerUserPerMinute: 5,
+    qqRateLimitPerGroupPerMinute: 20,
+    qqLlmEnabled: false,
+    qqLlmBaseUrl: 'https://example.invalid/v1',
+    qqLlmModel: 'test-model',
+    qqLlmTimeoutMs: 8000,
+    qqDevEnabled: false,
+    qqDevGroupAllowlist: [],
+    qqDevOwnerOpenIds: [],
+    qqDevAutoMergeEnabled: false,
+    qqDevPhaseCEnabled: false,
+    qqDevMaxRuntimeMinutes: 60,
+    qqDevDailyLimit: 3,
+    qqDevHourlyPerGroup: 1,
+    qqDevClarifyTimeoutMinutes: 30,
+    qqDevMaxClarifyRounds: 2,
+    botQueryEnabled: true,
+    botQueryUsername: 'Youxiu_bot',
+    botQueryTimeoutMs: 20000,
+    botQueryCacheTtlSeconds: 1800,
+    botQueryMaxPages: 3,
+    qqWatchBotFallbackEnabled: true,
+    qqBotFallbackQueueEnabled: true,
+    opsWatchdogEnabled: false,
+    opsWatchdogAutoFixEnabled: false,
+    opsWatchdogIntervalSeconds: 120,
+    opsWatchdogSettleMinutes: 30,
+    opsWatchdogDailyJobLimit: 2,
+    opsWatchdogProbeUrl: '',
+    webhookEnabled: false,
+    webhookUrl: '',
+    webhookEvents: 'alert,incident',
+    webhookSecretSet: false,
+    storage: {
+      downloads: { ...diagnosis, path: '/mnt/downloads', kind: 'downloads' },
+      media: diagnosis,
+    },
+    ...overrides,
+  };
+}
+
 /* ------------------------------------------------------------------ */
 /* envelope forms                                                      */
 /* ------------------------------------------------------------------ */
@@ -88,10 +165,33 @@ test('readList: 别名键（backups / items）都认', () => {
 /* per-shape variant tolerance                                         */
 /* ------------------------------------------------------------------ */
 
-test('settings: `{ settings }` 与裸对象等价', () => {
-  const settings = { enabled: true, timezone: 'Asia/Shanghai' };
+test('settings: `{ settings }` 与裸对象等价，完整公开字段 + envelope 才通过校验', () => {
+  const settings = settingsPayload();
   assert.deepEqual(readObject({ settings }, 'settings'), settings);
   assert.deepEqual(readObject(settings, 'settings'), settings);
+
+  // 废弃/密钥字段不属于公开形状：解码结果不会带出它们。
+  const decoded = readObject(
+    settingsPayload({ workerConcurrency: 4, webhookSecret: 'plaintext' }),
+    'settings',
+  ) as unknown as Record<string, unknown>;
+  assert.equal('workerConcurrency' in decoded, false);
+  assert.equal('webhookSecret' in decoded, false);
+
+  // 坏 envelope / 缺字段 / 错类型 / 坏 storage 都走统一 DecodeError。
+  for (const bad of [
+    { settings: [] },
+    { settings: {} },
+    settingsPayload({ webhookSecretSet: 'yes' }),
+    settingsPayload({ qqDefaultQuality: '8k' }),
+    settingsPayload({ qqDevGroupAllowlist: ['ok', 1] }),
+    settingsPayload({ storage: { downloads: null, media: null } }),
+  ]) {
+    const facts = thrownFacts(() => readObject(bad, 'settings'));
+    assert.equal(facts.status, 0);
+    assert.equal(facts.code, 'bad_response');
+    assert.match(facts.message, /设置响应格式异常/);
+  }
 });
 
 test('setupStatus: 缺字段/非字符串管理员名收敛成 null，未知类型布尔化', () => {

@@ -6,6 +6,12 @@ import {
   QQ_LLM_DEFAULT_MODEL,
   QQ_LLM_DEFAULT_TIMEOUT_MS,
 } from '../../../shared/defaults.ts';
+import type {
+  WirePublicSettings,
+  WireSettingsResponse,
+  WireSettingsStorage,
+  WireStorageDiagnosis,
+} from '../../../shared/wire.ts';
 import { errors } from '../lib/errors.ts';
 import { getConfig } from '../runtime.ts';
 import { getDb, transaction } from '../db/index.ts';
@@ -286,7 +292,17 @@ export const SECRET_SETTING_KEYS = ['webhookSecret'] as const;
 export type SecretSettingKey = (typeof SECRET_SETTING_KEYS)[number];
 
 /** `/api/settings` 的公开形状：只包含真正会改变行为、且可以外发的字段。 */
-export type PublicAppSettings = Omit<AppSettings, DeprecatedSettingKey | SecretSettingKey>;
+export type PublicAppSettings = WirePublicSettings;
+
+type AssertNoGaps<G extends never> = G;
+type InternalPublicSettingsKeys = Exclude<
+  keyof AppSettings,
+  DeprecatedSettingKey | SecretSettingKey
+>;
+type PublicSettingsMissingKeys = Exclude<InternalPublicSettingsKeys, keyof PublicAppSettings>;
+type PublicSettingsExtraKeys = Exclude<keyof PublicAppSettings, InternalPublicSettingsKeys>;
+void (0 as unknown as AssertNoGaps<PublicSettingsMissingKeys>);
+void (0 as unknown as AssertNoGaps<PublicSettingsExtraKeys>);
 
 /**
  * Strip the deprecated and secret keys from a settings snapshot before it reaches
@@ -299,6 +315,21 @@ export function publicSettings(settings: AppSettings = getSettings()): PublicApp
   void workerConcurrency;
   void webhookSecret;
   return rest;
+}
+
+/**
+ * `/api/settings` 的唯一响应投影：公开设置 + 密钥是否已设置 + 存储诊断。
+ * GET 与 PUT 共用它，路由不再各自拼装响应外壳。
+ */
+export function publicSettingsResponse(
+  settings: AppSettings,
+  storage: WireSettingsStorage,
+): WireSettingsResponse {
+  return {
+    ...publicSettings(settings),
+    webhookSecretSet: settings.webhookSecret !== '',
+    storage,
+  };
 }
 
 export const QQ_LLM_TIMEOUT_MIN_MS = 1000;
@@ -764,20 +795,9 @@ export function resetSettingsCache(): void {
   cache = null;
 }
 
-export type StorageKind = 'downloads' | 'media';
+export type StorageKind = WireStorageDiagnosis['kind'];
 
-export interface StorageDiagnosis {
-  path: string;
-  kind: StorageKind;
-  ok: boolean;
-  writable: boolean;
-  readable: boolean;
-  identityLabel: string | null;
-  identityMatches: boolean;
-  freeBytes: number | null;
-  reason: string | null;
-  checkedAt: string;
-}
+export type StorageDiagnosis = WireStorageDiagnosis;
 
 const IDENTITY_FILE = '.drama-storage-id';
 

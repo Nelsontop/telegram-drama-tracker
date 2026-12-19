@@ -229,7 +229,165 @@ const decodeSetupStatus: Decoder<SetupStatus> = (raw) => {
   };
 };
 
-const decodeSettings: Decoder<AppSettings> = (raw) => unwrap(raw, ['settings']) as AppSettings;
+/* ---------------------------- settings ---------------------------- */
+
+function settingsShapeError(): DecodeError {
+  return badResponse('设置响应格式异常');
+}
+
+function settingsString(record: Record<string, unknown>, key: string): string {
+  const value = record[key];
+  if (typeof value !== 'string') throw settingsShapeError();
+  return value;
+}
+
+function settingsNullableString(record: Record<string, unknown>, key: string): string | null {
+  const value = record[key];
+  if (value === null) return null;
+  if (typeof value !== 'string') throw settingsShapeError();
+  return value;
+}
+
+function settingsBoolean(record: Record<string, unknown>, key: string): boolean {
+  const value = record[key];
+  if (typeof value !== 'boolean') throw settingsShapeError();
+  return value;
+}
+
+function settingsNumber(record: Record<string, unknown>, key: string): number {
+  const value = record[key];
+  if (typeof value !== 'number' || !Number.isFinite(value)) throw settingsShapeError();
+  return value;
+}
+
+function settingsNullableNumber(record: Record<string, unknown>, key: string): number | null {
+  const value = record[key];
+  if (value === null) return null;
+  if (typeof value !== 'number' || !Number.isFinite(value)) throw settingsShapeError();
+  return value;
+}
+
+function settingsStringList(record: Record<string, unknown>, key: string): string[] {
+  const value = record[key];
+  if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) {
+    throw settingsShapeError();
+  }
+  return [...(value as string[])];
+}
+
+function settingsEnum<T extends string>(
+  record: Record<string, unknown>,
+  key: string,
+  allowed: readonly T[],
+): T {
+  const value = record[key];
+  if (typeof value !== 'string' || !(allowed as readonly string[]).includes(value)) {
+    throw settingsShapeError();
+  }
+  return value as T;
+}
+
+/** Strict decoder for the `storage` half of `/api/settings` (both roots diagnosed). */
+function decodeSettingsStorageDiagnosis(raw: unknown): StorageDiagnosis {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw settingsShapeError();
+  const record = raw as Record<string, unknown>;
+  return {
+    path: settingsString(record, 'path'),
+    kind: settingsEnum(record, 'kind', ['downloads', 'media'] as const),
+    ok: settingsBoolean(record, 'ok'),
+    writable: settingsBoolean(record, 'writable'),
+    readable: settingsBoolean(record, 'readable'),
+    identityLabel: settingsNullableString(record, 'identityLabel'),
+    identityMatches: settingsBoolean(record, 'identityMatches'),
+    freeBytes: settingsNullableNumber(record, 'freeBytes'),
+    reason: settingsNullableString(record, 'reason'),
+    checkedAt: settingsString(record, 'checkedAt'),
+  };
+}
+
+/**
+ * `/api/settings` response. Accepts the `{ settings }` envelope or the bare body,
+ * validates every shared public field, and builds the typed object explicitly so
+ * a field added to `WireSettingsResponse` fails `tsc` here instead of passing
+ * through. A malformed body raises the unified `DecodeError` (`bad_response`).
+ */
+const decodeSettings: Decoder<AppSettings> = (raw) => {
+  const inner = unwrap(raw, ['settings']);
+  if (typeof inner !== 'object' || inner === null || Array.isArray(inner)) {
+    throw settingsShapeError();
+  }
+  const record = inner as Record<string, unknown>;
+  const storageRaw = record.storage;
+  if (typeof storageRaw !== 'object' || storageRaw === null || Array.isArray(storageRaw)) {
+    throw settingsShapeError();
+  }
+  const storage = storageRaw as Record<string, unknown>;
+  return {
+    timezone: settingsString(record, 'timezone'),
+    downloadsDir: settingsString(record, 'downloadsDir'),
+    mediaDir: settingsString(record, 'mediaDir'),
+    mediaIdentityLabel: settingsNullableString(record, 'mediaIdentityLabel'),
+    schedulerIntervalSeconds: settingsNumber(record, 'schedulerIntervalSeconds'),
+    maxTaskAttempts: settingsNumber(record, 'maxTaskAttempts'),
+    autoArchive: settingsBoolean(record, 'autoArchive'),
+    minDownloadSizeMb: settingsNumber(record, 'minDownloadSizeMb'),
+    preferSmallerSameResolution: settingsBoolean(record, 'preferSmallerSameResolution'),
+    allowLanAccess: settingsBoolean(record, 'allowLanAccess'),
+    networkProxyEnabled: settingsBoolean(record, 'networkProxyEnabled'),
+    networkProxyHost: settingsString(record, 'networkProxyHost'),
+    networkProxyPort: settingsNullableNumber(record, 'networkProxyPort'),
+    networkProxyProtocol: settingsEnum(record, 'networkProxyProtocol', ['socks5', 'http'] as const),
+    qqBotEnabled: settingsBoolean(record, 'qqBotEnabled'),
+    qqBotProvider: settingsEnum(record, 'qqBotProvider', ['official'] as const),
+    qqBotAppId: settingsString(record, 'qqBotAppId'),
+    qqBotGroupAllowlist: settingsStringList(record, 'qqBotGroupAllowlist'),
+    qqDefaultSourceId: settingsNullableNumber(record, 'qqDefaultSourceId'),
+    qqDefaultQuality: settingsEnum(record, 'qqDefaultQuality', [
+      '2160p',
+      '1080p',
+      '720p',
+      '480p',
+    ] as const),
+    qqNotifyEnabled: settingsBoolean(record, 'qqNotifyEnabled'),
+    qqRateLimitPerUserPerMinute: settingsNumber(record, 'qqRateLimitPerUserPerMinute'),
+    qqRateLimitPerGroupPerMinute: settingsNumber(record, 'qqRateLimitPerGroupPerMinute'),
+    qqLlmEnabled: settingsBoolean(record, 'qqLlmEnabled'),
+    qqLlmBaseUrl: settingsString(record, 'qqLlmBaseUrl'),
+    qqLlmModel: settingsString(record, 'qqLlmModel'),
+    qqLlmTimeoutMs: settingsNumber(record, 'qqLlmTimeoutMs'),
+    qqDevEnabled: settingsBoolean(record, 'qqDevEnabled'),
+    qqDevGroupAllowlist: settingsStringList(record, 'qqDevGroupAllowlist'),
+    qqDevOwnerOpenIds: settingsStringList(record, 'qqDevOwnerOpenIds'),
+    qqDevAutoMergeEnabled: settingsBoolean(record, 'qqDevAutoMergeEnabled'),
+    qqDevPhaseCEnabled: settingsBoolean(record, 'qqDevPhaseCEnabled'),
+    qqDevMaxRuntimeMinutes: settingsNumber(record, 'qqDevMaxRuntimeMinutes'),
+    qqDevDailyLimit: settingsNumber(record, 'qqDevDailyLimit'),
+    qqDevHourlyPerGroup: settingsNumber(record, 'qqDevHourlyPerGroup'),
+    qqDevClarifyTimeoutMinutes: settingsNumber(record, 'qqDevClarifyTimeoutMinutes'),
+    qqDevMaxClarifyRounds: settingsNumber(record, 'qqDevMaxClarifyRounds'),
+    botQueryEnabled: settingsBoolean(record, 'botQueryEnabled'),
+    botQueryUsername: settingsString(record, 'botQueryUsername'),
+    botQueryTimeoutMs: settingsNumber(record, 'botQueryTimeoutMs'),
+    botQueryCacheTtlSeconds: settingsNumber(record, 'botQueryCacheTtlSeconds'),
+    botQueryMaxPages: settingsNumber(record, 'botQueryMaxPages'),
+    qqWatchBotFallbackEnabled: settingsBoolean(record, 'qqWatchBotFallbackEnabled'),
+    qqBotFallbackQueueEnabled: settingsBoolean(record, 'qqBotFallbackQueueEnabled'),
+    opsWatchdogEnabled: settingsBoolean(record, 'opsWatchdogEnabled'),
+    opsWatchdogAutoFixEnabled: settingsBoolean(record, 'opsWatchdogAutoFixEnabled'),
+    opsWatchdogIntervalSeconds: settingsNumber(record, 'opsWatchdogIntervalSeconds'),
+    opsWatchdogSettleMinutes: settingsNumber(record, 'opsWatchdogSettleMinutes'),
+    opsWatchdogDailyJobLimit: settingsNumber(record, 'opsWatchdogDailyJobLimit'),
+    opsWatchdogProbeUrl: settingsString(record, 'opsWatchdogProbeUrl'),
+    webhookEnabled: settingsBoolean(record, 'webhookEnabled'),
+    webhookUrl: settingsString(record, 'webhookUrl'),
+    webhookEvents: settingsString(record, 'webhookEvents'),
+    webhookSecretSet: settingsBoolean(record, 'webhookSecretSet'),
+    storage: {
+      downloads: decodeSettingsStorageDiagnosis(storage.downloads),
+      media: decodeSettingsStorageDiagnosis(storage.media),
+    },
+  };
+};
 
 const decodeStorageDiagnosis: Decoder<StorageDiagnosis> = (raw) =>
   unwrap(raw, ['diagnosis', 'storage']) as StorageDiagnosis;

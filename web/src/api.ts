@@ -263,7 +263,7 @@ export async function getMe(): Promise<AdminDTO> {
 }
 
 async function getSettings(): Promise<AppSettings> {
-  return request<AppSettings>('GET', '/api/settings');
+  return readObject(await request<unknown>('GET', '/api/settings'), 'settings');
 }
 
 async function updateSettings(patch: SettingsPatch): Promise<AppSettings> {

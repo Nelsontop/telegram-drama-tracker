@@ -604,6 +604,181 @@ export interface WireSizeBlockedResource {
   messageLink: string | null;
 }
 
+/* ---------------- settings (GET/PUT /api/settings) ---------------- */
+
+/**
+ * `/api/settings` 的公开设置字段：`server/src/services/settings.ts` 的
+ * `AppSettings` 去掉已停用的 `workerConcurrency` 与只写的 `webhookSecret`。
+ * 字段集合与顺序对应 `publicSettings()`。
+ */
+export interface WirePublicSettings {
+  timezone: string;
+  downloadsDir: string;
+  mediaDir: string;
+  mediaIdentityLabel: string | null;
+  schedulerIntervalSeconds: number;
+  maxTaskAttempts: number;
+  autoArchive: boolean;
+  minDownloadSizeMb: number;
+  preferSmallerSameResolution: boolean;
+  allowLanAccess: boolean;
+  networkProxyEnabled: boolean;
+  networkProxyHost: string;
+  networkProxyPort: number | null;
+  networkProxyProtocol: 'socks5' | 'http';
+  qqBotEnabled: boolean;
+  qqBotProvider: 'official';
+  /** Non-secret mirror of `qq_credentials.app_id` for display/diagnostics. */
+  qqBotAppId: string;
+  qqBotGroupAllowlist: string[];
+  qqDefaultSourceId: number | null;
+  qqDefaultQuality: '2160p' | '1080p' | '720p' | '480p';
+  qqNotifyEnabled: boolean;
+  qqRateLimitPerUserPerMinute: number;
+  qqRateLimitPerGroupPerMinute: number;
+  qqLlmEnabled: boolean;
+  qqLlmBaseUrl: string;
+  qqLlmModel: string;
+  qqLlmTimeoutMs: number;
+  qqDevEnabled: boolean;
+  qqDevGroupAllowlist: string[];
+  qqDevOwnerOpenIds: string[];
+  qqDevAutoMergeEnabled: boolean;
+  qqDevPhaseCEnabled: boolean;
+  qqDevMaxRuntimeMinutes: number;
+  qqDevDailyLimit: number;
+  qqDevHourlyPerGroup: number;
+  qqDevClarifyTimeoutMinutes: number;
+  qqDevMaxClarifyRounds: number;
+  botQueryEnabled: boolean;
+  /** Bot username without the leading `@`. */
+  botQueryUsername: string;
+  botQueryTimeoutMs: number;
+  botQueryCacheTtlSeconds: number;
+  botQueryMaxPages: number;
+  qqWatchBotFallbackEnabled: boolean;
+  qqBotFallbackQueueEnabled: boolean;
+  opsWatchdogEnabled: boolean;
+  opsWatchdogAutoFixEnabled: boolean;
+  opsWatchdogIntervalSeconds: number;
+  opsWatchdogSettleMinutes: number;
+  opsWatchdogDailyJobLimit: number;
+  opsWatchdogProbeUrl: string;
+  webhookEnabled: boolean;
+  webhookUrl: string;
+  webhookEvents: string;
+}
+
+/** JSON keys of `publicSettings()` / the public settings shape, in declaration order. */
+export const WIRE_PUBLIC_SETTINGS_KEYS = [
+  'timezone',
+  'downloadsDir',
+  'mediaDir',
+  'mediaIdentityLabel',
+  'schedulerIntervalSeconds',
+  'maxTaskAttempts',
+  'autoArchive',
+  'minDownloadSizeMb',
+  'preferSmallerSameResolution',
+  'allowLanAccess',
+  'networkProxyEnabled',
+  'networkProxyHost',
+  'networkProxyPort',
+  'networkProxyProtocol',
+  'qqBotEnabled',
+  'qqBotProvider',
+  'qqBotAppId',
+  'qqBotGroupAllowlist',
+  'qqDefaultSourceId',
+  'qqDefaultQuality',
+  'qqNotifyEnabled',
+  'qqRateLimitPerUserPerMinute',
+  'qqRateLimitPerGroupPerMinute',
+  'qqLlmEnabled',
+  'qqLlmBaseUrl',
+  'qqLlmModel',
+  'qqLlmTimeoutMs',
+  'qqDevEnabled',
+  'qqDevGroupAllowlist',
+  'qqDevOwnerOpenIds',
+  'qqDevAutoMergeEnabled',
+  'qqDevPhaseCEnabled',
+  'qqDevMaxRuntimeMinutes',
+  'qqDevDailyLimit',
+  'qqDevHourlyPerGroup',
+  'qqDevClarifyTimeoutMinutes',
+  'qqDevMaxClarifyRounds',
+  'botQueryEnabled',
+  'botQueryUsername',
+  'botQueryTimeoutMs',
+  'botQueryCacheTtlSeconds',
+  'botQueryMaxPages',
+  'qqWatchBotFallbackEnabled',
+  'qqBotFallbackQueueEnabled',
+  'opsWatchdogEnabled',
+  'opsWatchdogAutoFixEnabled',
+  'opsWatchdogIntervalSeconds',
+  'opsWatchdogSettleMinutes',
+  'opsWatchdogDailyJobLimit',
+  'opsWatchdogProbeUrl',
+  'webhookEnabled',
+  'webhookUrl',
+  'webhookEvents',
+] as const satisfies readonly (keyof WirePublicSettings)[];
+
+/** One storage root's diagnosis (`probeStorage` / `StorageDiagnosis`). */
+export interface WireStorageDiagnosis {
+  path: string;
+  kind: 'downloads' | 'media';
+  ok: boolean;
+  writable: boolean;
+  readable: boolean;
+  identityLabel: string | null;
+  identityMatches: boolean;
+  freeBytes: number | null;
+  reason: string | null;
+  checkedAt: string;
+}
+
+/** JSON keys of one storage diagnosis, in declaration order. */
+export const WIRE_STORAGE_DIAGNOSIS_KEYS = [
+  'path',
+  'kind',
+  'ok',
+  'writable',
+  'readable',
+  'identityLabel',
+  'identityMatches',
+  'freeBytes',
+  'reason',
+  'checkedAt',
+] as const satisfies readonly (keyof WireStorageDiagnosis)[];
+
+/** `storage` of `/api/settings`: both configured storage roots. */
+export interface WireSettingsStorage {
+  downloads: WireStorageDiagnosis;
+  media: WireStorageDiagnosis;
+}
+
+/** JSON keys of the settings `storage` object. */
+export const WIRE_SETTINGS_STORAGE_KEYS = [
+  'downloads',
+  'media',
+] as const satisfies readonly (keyof WireSettingsStorage)[];
+
+/** `GET/PUT /api/settings` response: public fields plus the secret-derived flag and storage. */
+export interface WireSettingsResponse extends WirePublicSettings {
+  webhookSecretSet: boolean;
+  storage: WireSettingsStorage;
+}
+
+/** JSON keys of the `/api/settings` response, in declaration order. */
+export const WIRE_SETTINGS_RESPONSE_KEYS = [
+  ...WIRE_PUBLIC_SETTINGS_KEYS,
+  'webhookSecretSet',
+  'storage',
+] as const satisfies readonly (keyof WireSettingsResponse)[];
+
 /* ---------------- QQ status payloads ---------------- */
 
 /** Arming state of the QQ modules (`services/qq/runtime.ts` `QqRuntimeModules`). */
@@ -1319,6 +1494,22 @@ type SizeBlockedKeyGaps = Exclude<
   keyof WireSizeBlockedResource,
   (typeof WIRE_SIZE_BLOCKED_KEYS)[number]
 >;
+type PublicSettingsKeyGaps = Exclude<
+  keyof WirePublicSettings,
+  (typeof WIRE_PUBLIC_SETTINGS_KEYS)[number]
+>;
+type SettingsResponseKeyGaps = Exclude<
+  keyof WireSettingsResponse,
+  (typeof WIRE_SETTINGS_RESPONSE_KEYS)[number]
+>;
+type SettingsStorageKeyGaps = Exclude<
+  keyof WireSettingsStorage,
+  (typeof WIRE_SETTINGS_STORAGE_KEYS)[number]
+>;
+type StorageDiagnosisKeyGaps = Exclude<
+  keyof WireStorageDiagnosis,
+  (typeof WIRE_STORAGE_DIAGNOSIS_KEYS)[number]
+>;
 void (0 as unknown as AssertNoGaps<TaskKeyGaps>);
 void (0 as unknown as AssertNoGaps<TaskAttemptKeyGaps>);
 void (0 as unknown as AssertNoGaps<DramaKeyGaps>);
@@ -1345,3 +1536,7 @@ void (0 as unknown as AssertNoGaps<TaskDetailKeyGaps>);
 void (0 as unknown as AssertNoGaps<TaskDetailEpisodeKeyGaps>);
 void (0 as unknown as AssertNoGaps<HomeSummaryKeyGaps>);
 void (0 as unknown as AssertNoGaps<SizeBlockedKeyGaps>);
+void (0 as unknown as AssertNoGaps<PublicSettingsKeyGaps>);
+void (0 as unknown as AssertNoGaps<SettingsResponseKeyGaps>);
+void (0 as unknown as AssertNoGaps<SettingsStorageKeyGaps>);
+void (0 as unknown as AssertNoGaps<StorageDiagnosisKeyGaps>);

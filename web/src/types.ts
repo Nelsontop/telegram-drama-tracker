@@ -28,6 +28,7 @@ import type {
   WireMediaFile,
   WireMediaProblem,
   WireMediaProblemType,
+  WirePublicSettings,
   WireQqCommand,
   WireQqConfig,
   WireQqDelivery,
@@ -37,7 +38,9 @@ import type {
   WireQqStatus,
   WireQqStatusPayload,
   WireSizeBlockedResource,
+  WireSettingsResponse,
   WireSource,
+  WireStorageDiagnosis,
   WireSubscription,
   WireTask,
   WireTaskAttempt,
@@ -110,70 +113,20 @@ export interface SetupPayload {
 
 export interface SetupResult {
   admin?: AdminDTO;
-  settings?: AppSettings;
+  settings?: WirePublicSettings;
   storage?: { downloads?: StorageDiagnosis; media?: StorageDiagnosis };
 }
 
 export type StorageKind = 'downloads' | 'media';
 
-export interface StorageDiagnosis {
-  path?: string;
-  kind?: StorageKind | string;
-  ok?: boolean;
-  writable?: boolean;
-  readable?: boolean;
-  identityLabel?: string | null;
-  identityMatches?: boolean;
-  freeBytes?: number | null;
-  reason?: string | null;
-  checkedAt?: string;
-}
+/** One storage diagnosis; declared once in `shared/wire.ts`. */
+export type StorageDiagnosis = WireStorageDiagnosis;
 
-export interface AppSettings {
-  timezone: string;
-  downloadsDir: string;
-  mediaDir: string;
-  mediaIdentityLabel?: string | null;
-  schedulerIntervalSeconds: number;
-  maxTaskAttempts: number;
-  autoArchive: boolean;
-  minDownloadSizeMb: number;
-  allowLanAccess: boolean;
-  networkProxyEnabled?: boolean;
-  networkProxyHost?: string;
-  networkProxyPort?: number | null;
-  networkProxyProtocol?: 'socks5' | 'http' | string;
-  /** Dev agent settings (additive; older backends omit them, UI defaults apply). */
-  qqDevEnabled?: boolean;
-  qqDevGroupAllowlist?: string[];
-  qqDevOwnerOpenIds?: string[];
-  qqDevAutoMergeEnabled?: boolean;
-  qqDevPhaseCEnabled?: boolean;
-  qqDevMaxRuntimeMinutes?: number;
-  qqDevDailyLimit?: number;
-  qqDevHourlyPerGroup?: number;
-  qqDevClarifyTimeoutMinutes?: number;
-  qqDevMaxClarifyRounds?: number;
-  /** Ops watchdog settings (additive; older backends omit them, UI defaults apply). */
-  opsWatchdogEnabled?: boolean;
-  opsWatchdogAutoFixEnabled?: boolean;
-  opsWatchdogIntervalSeconds?: number;
-  opsWatchdogSettleMinutes?: number;
-  opsWatchdogDailyJobLimit?: number;
-  /** Empty = egress probe off; only http/https, no credentials. */
-  opsWatchdogProbeUrl?: string;
-  /** 切片 8：webhook 通知。`webhookSecret` 是机密封装字段，只回 `webhookSecretSet`。 */
-  webhookEnabled?: boolean;
-  webhookUrl?: string | null;
-  /** 逗号分隔的事件类别串（`alert,incident`），由 `webhookEventsFrom()` 解析。 */
-  webhookEvents?: string | null;
-  /** 是否已设置签名密钥（明文永不回读）。 */
-  webhookSecretSet?: boolean;
-  storage?: {
-    downloads?: StorageDiagnosis;
-    media?: StorageDiagnosis;
-  } | null;
-}
+/**
+ * `/api/settings` 响应。公开字段、`webhookSecretSet` 与 `storage` 均来自
+ * `shared/wire.ts` 的唯一声明，web 不再手写可选字段清单。
+ */
+export type AppSettings = WireSettingsResponse;
 
 export interface SettingsPatch {
   timezone?: string;
