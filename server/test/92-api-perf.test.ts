@@ -3,7 +3,7 @@ import path from 'node:path';
 import { StatementSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { all, get, run, transaction } from '../src/db/index.ts';
-import { mediaFileDto } from '../src/routes/library.ts';
+import { mediaFileDto } from '../src/services/media-file-read.ts';
 import {
   CANDIDATE_OFFSET_MAX,
   CANDIDATE_PAGE_DEFAULT,

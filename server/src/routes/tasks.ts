@@ -1,13 +1,13 @@
 import type { FastifyInstance } from 'fastify';
-import { all, get } from '../db/index.ts';
+import { all } from '../db/index.ts';
 import { errors } from '../lib/errors.ts';
 import { bodyObject, idParam, optionalInt } from '../lib/validate.ts';
 import { findCandidate, findEpisode } from '../services/download.ts';
 import { requestDownload, refusalError } from '../services/download-intent.ts';
+import { getTaskMediaFile } from '../services/media-file-read.ts';
 import * as queue from '../services/task-queue.ts';
 import type { TaskRow } from '../services/task-queue.ts';
 import { candidateDto } from '../services/catalog.ts';
-import { mediaFileDto, type MediaFileDtoRow } from './library.ts';
 import type {
   WireTaskDetail,
   WireTaskListItem,
@@ -58,15 +58,6 @@ function taskWithMetadata(
 function taskDetail(task: TaskRow): WireTaskDetail {
   const episode = task.episode_id ? findEpisode(task.episode_id) : null;
   const candidate = task.candidate_id ? findCandidate(task.candidate_id) : null;
-  // `mediaFileDto` serialises twelve columns; `media_files.segment_index`,
-  // `duration_seconds` and `created_at` never reach the wire (EXPLAIN audit: this
-  // lookup is a full table scan, so it is also the narrowest projection here).
-  const mediaFile = get<MediaFileDtoRow>(
-    `SELECT id, drama_id, episode_id, task_id, quality, path, size_bytes, sha256,
-            verify_state, merged_at, merged_segment_count, archived_at
-       FROM media_files WHERE task_id = ?`,
-    task.id,
-  );
   return {
     task: taskWithMetadata(task, taskMetadataById([task.id]).get(task.id)),
     attempts: queue.listAttempts(task.id).map(queue.attemptToDto),
@@ -83,7 +74,7 @@ function taskDetail(task: TaskRow): WireTaskDetail {
           title: episode.title,
         }
       : null,
-    mediaFile: mediaFile ? mediaFileDto(mediaFile) : null,
+    mediaFile: getTaskMediaFile(task.id),
   };
 }
 
