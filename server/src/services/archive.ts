@@ -11,6 +11,7 @@ import { syncAiredCompletion } from './coverage.ts';
 import { primarySubscriptionOf, refreshProgress } from './drama-progress.ts';
 import { getSettings, probeStorage } from './settings.ts';
 import { normalizeSegmentIndex } from './units.ts';
+import { VERIFY_STATES, type MediaFileRow } from './media-files.ts';
 import {
   clearTaskArchiveProgress,
   setTaskArchiveProgress,
@@ -369,27 +370,8 @@ async function compareExistingTarget(
   };
 }
 
-export interface MediaFileRow {
-  id: number;
-  drama_id: number;
-  episode_id: number;
-  task_id: number | null;
-  quality: string | null;
-  path: string;
-  size_bytes: number;
-  sha256: string;
-  verify_state: string;
-  /** Split-期 segment (migration 027); NULL/1 = single or legacy row. */
-  segment_index: number | null;
-  /** Merge product marker (migration 028); NULL = ordinary segment/single row. */
-  merged_at: string | null;
-  /** Highest segment number covered by this merge product (migration 028). */
-  merged_segment_count: number | null;
-  /** Merged output duration in seconds (migration 028); NULL for segment rows. */
-  duration_seconds: number | null;
-  archived_at: string;
-  created_at: string;
-}
+/** The row shape's owner is `media-files.ts`; re-exported for existing importers. */
+export type { MediaFileRow } from './media-files.ts';
 
 /**
  * Idempotently write the media_files row for a published target.
@@ -417,7 +399,7 @@ export function ensureMediaFileRecord(input: {
     `INSERT INTO media_files
        (drama_id, episode_id, task_id, quality, path, size_bytes, sha256, verify_state,
         segment_index, merged_at, merged_segment_count, duration_seconds, archived_at, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'verified', ?, ?, ?, ?, ?, ?)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(path) DO NOTHING`,
     input.dramaId,
     input.episodeId,
@@ -426,6 +408,7 @@ export function ensureMediaFileRecord(input: {
     input.relativePath,
     input.sizeBytes,
     input.sha256,
+    VERIFY_STATES.verified,
     input.segmentIndex ?? null,
     input.mergedAt ?? null,
     input.mergedSegmentCount ?? null,

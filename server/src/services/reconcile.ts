@@ -30,6 +30,12 @@ import { matchContextFor } from './match-context.ts';
 import { requestMovie, requestUnits } from './queueing.ts';
 import { identify, multiSegmentUnits, unitKey, usableMediaSql } from './units.ts';
 import { matchMessage } from './matcher.ts';
+import {
+  classifyMediaFile,
+  markMediaFileMissing,
+  markMediaFileMissingByPath,
+  type MediaFileRow,
+} from './media-files.ts';
 
 /**
  * Startup / tick reconciliation between SQLite and the media volume
@@ -399,7 +405,7 @@ async function finalizePublishedOperation(
   if (!episode) return false;
   if (!(await pathExists(op.target_path))) {
     updateArchiveState(op.id, 'failed');
-    run("UPDATE media_files SET verify_state = 'missing' WHERE path = ?", toMediaRelativePath(op.target_path));
+    markMediaFileMissingByPath(toMediaRelativePath(op.target_path));
     queue.transitionTask(task, {
       state: 'needs_review',
       errorCode: 'published_file_missing',
@@ -470,19 +476,12 @@ function toMediaRelativePath(absolutePath: string): string {
 
 /** Flag media rows whose file is no longer visible; never delete the row. */
 export async function syncMediaFileStates(): Promise<number> {
-  const rows = all<{ id: number; path: string; size_bytes: number }>(
-    `SELECT id, path, size_bytes FROM media_files WHERE ${usableMediaSql('media_files')}`,
+  const rows = all<Pick<MediaFileRow, 'id' | 'path' | 'size_bytes' | 'sha256'>>(
+    `SELECT id, path, size_bytes, sha256 FROM media_files WHERE ${usableMediaSql('media_files')}`,
   );
   let missing = 0;
   for (const row of rows) {
-    let absolute: string;
-    try {
-      absolute = resolveMediaAbsolutePath(row.path);
-    } catch {
-      absolute = row.path;
-    }
-    if (!(await pathExists(absolute))) {
-      run("UPDATE media_files SET verify_state = 'missing' WHERE id = ?", row.id);
+    if ((await classifyMediaFile(row, { hash: false })) === 'missing' && markMediaFileMissing(row.id)) {
       missing += 1;
       recordEvent({
         category: 'storage',

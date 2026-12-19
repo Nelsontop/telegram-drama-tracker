@@ -26,13 +26,24 @@
 
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { createTestApp, makeMp4, writeMediaFile, type TestApp } from '../src/testing/harness.ts';
 import { get, getDb, run } from '../src/db/index.ts';
 import { nowIso } from '../src/lib/util.ts';
 import { ensureEpisode } from '../src/services/download.ts';
 import { computeDramaCoverage } from '../src/services/catalog.ts';
-import { alreadyHave, unitState } from '../src/services/units.ts';
+import { alreadyHave, unitState, usableMediaSql } from '../src/services/units.ts';
+import {
+  UNUSABLE_VERIFY_STATES,
+  auditMediaFile,
+  classifyFlaggedMediaFile,
+  classifyMediaFile,
+  markMediaFileMissing,
+  markMediaFileMissingByPath,
+  unusableVerifyStatesSql,
+  type MediaFileRow,
+} from '../src/services/media-files.ts';
 import { progressOf } from '../src/services/drama-progress.ts';
 import type { WireInventoryScanResult, WireMediaProblem, WireMediaProblemType } from '../../shared/wire.ts';
 
@@ -483,4 +494,128 @@ test('conflict 与 missing 在可用性判据上等价；verified 不受影响',
   } finally {
     await scene.close();
   }
+});
+
+/**
+ * `media-files.ts` is the single owner of the row × disk ladder, the
+ * verify_state transitions and the vocabulary. These cases drive it through its
+ * interface (not through the route) and pin the module boundary.
+ */
+test('media-files 接口：分类 ladder、审计迁移、flagged 分类与具名迁移', async () => {
+  const scene = await createScene();
+  try {
+    const fresh = (name: string): MediaFileRow => {
+      const row = get<MediaFileRow>('SELECT * FROM media_files WHERE id = ?', fileIdOf(scene, name));
+      assert.ok(row, `${name} 的行必须在`);
+      return row;
+    };
+
+    // 单一 ladder：存在 → 大小 → hash。
+    assert.equal(await classifyMediaFile(fresh('ok.mp4'), { hash: false }), 'ok');
+    assert.equal(await classifyMediaFile(fresh('gone.mp4')), 'missing');
+    assert.equal(await classifyMediaFile(fresh('shrunk.mp4')), 'size_mismatch');
+    assert.equal(await classifyMediaFile(fresh('swapped.mp4')), 'ok');
+    assert.equal(await classifyMediaFile(fresh('swapped.mp4'), { hash: true }), 'hash_mismatch');
+
+    // 审计迁移：missing → missing，verified 的健康行不动。
+    const gone = await auditMediaFile(fresh('gone.mp4'));
+    assert.deepEqual(
+      {
+        outcome: gone.outcome,
+        verifyState: gone.verifyState,
+        changed: gone.changed,
+        restored: gone.restored,
+      },
+      { outcome: 'missing', verifyState: 'missing', changed: true, restored: false },
+    );
+    assert.equal(verifyStateOf(fileIdOf(scene, 'gone.mp4')), 'missing');
+    assert.equal((await auditMediaFile(fresh('gone.mp4'))).changed, false, '同一结论不重复写');
+
+    const healthy = await auditMediaFile(fresh('ok.mp4'));
+    assert.equal(healthy.outcome, 'ok');
+    assert.equal(healthy.verifyState, 'verified');
+    assert.equal(healthy.changed, false);
+    assert.equal(healthy.restored, false);
+
+    // 大小不符 → conflict；同体积的 swapped 只有哈希审计才落 conflict。
+    const shrunk = await auditMediaFile(fresh('shrunk.mp4'));
+    assert.equal(shrunk.outcome, 'size_mismatch');
+    assert.equal(shrunk.verifyState, 'conflict');
+    assert.equal(shrunk.changed, true);
+    assert.equal((await auditMediaFile(fresh('shrunk.mp4'))).changed, false);
+
+    const swapped = await auditMediaFile(fresh('swapped.mp4'), { hash: true });
+    assert.equal(swapped.outcome, 'hash_mismatch');
+    assert.equal(swapped.verifyState, 'conflict');
+    assert.equal(verifyStateOf(fileIdOf(scene, 'swapped.mp4')), 'conflict');
+
+    // 文件放回记录一致 → verified + restored。
+    const restoreId = fileIdOf(scene, 'restore.mp4');
+    assert.equal((await auditMediaFile(fresh('restore.mp4'))).verifyState, 'missing');
+    const restoredContent = Buffer.from('restored-episode-5');
+    await writeMediaFile(scene.t.mediaDir, 'inventory/restore.mp4', restoredContent);
+    run(
+      'UPDATE media_files SET size_bytes = ?, sha256 = ? WHERE id = ?',
+      restoredContent.length,
+      sha256(restoredContent),
+      restoreId,
+    );
+    const restored = await auditMediaFile(fresh('restore.mp4'));
+    assert.equal(restored.outcome, 'ok');
+    assert.equal(restored.verifyState, 'verified');
+    assert.equal(restored.changed, true);
+    assert.equal(restored.restored, true);
+    assert.equal(verifyStateOf(restoreId), 'verified');
+
+    // flagged 读取：flag 只是陈旧线索，结论来自磁盘。
+    assert.deepEqual(await classifyFlaggedMediaFile(fresh('shrunk.mp4')), {
+      outcome: 'size_mismatch',
+      verifyState: 'conflict',
+    });
+    assert.deepEqual(await classifyFlaggedMediaFile(fresh('swapped.mp4')), {
+      outcome: 'hash_mismatch',
+      verifyState: 'conflict',
+    });
+    assert.deepEqual(await classifyFlaggedMediaFile(fresh('gone.mp4')), {
+      outcome: 'missing',
+      verifyState: 'missing',
+    });
+    // verified 的健康行（以及标记 missing 但文件大小已一致的陈旧行）不是问题。
+    assert.equal(await classifyFlaggedMediaFile(fresh('ok.mp4')), null);
+    assert.equal(markMediaFileMissing(restoreId), true);
+    assert.equal(verifyStateOf(restoreId), 'missing');
+    assert.equal(
+      await classifyFlaggedMediaFile(fresh('restore.mp4')),
+      null,
+      '文件已在且大小一致，陈旧 missing 丢弃',
+    );
+
+    // 具名状态迁移。
+    const goodId = fileIdOf(scene, 'ok.mp4');
+    assert.equal(markMediaFileMissing(goodId), true);
+    assert.equal(verifyStateOf(goodId), 'missing');
+    assert.equal(markMediaFileMissingByPath('inventory/shrunk.mp4'), true);
+    assert.equal(verifyStateOf(fileIdOf(scene, 'shrunk.mp4')), 'missing');
+    assert.equal(markMediaFileMissingByPath('inventory/not-there.mp4'), false);
+
+    // 词表只在 media-files：units 与问题查询都引用同一集合。
+    assert.deepEqual([...UNUSABLE_VERIFY_STATES], ['missing', 'conflict']);
+    assert.equal(unusableVerifyStatesSql('m'), "m.verify_state IN ('missing', 'conflict')");
+    assert.equal(usableMediaSql('m'), "m.verify_state NOT IN ('missing', 'conflict')");
+  } finally {
+    await scene.close();
+  }
+});
+
+test('结构守卫：inventory / reconcile 不再各自 stat 或写 verify_state 字面量', () => {
+  const source = (name: string): string =>
+    readFileSync(new URL(`../src/services/${name}`, import.meta.url), 'utf8');
+  const inventory = source('inventory.ts');
+  const reconcile = source('reconcile.ts');
+  const mediaFiles = source('media-files.ts');
+  assert.ok(!inventory.includes('node:fs/promises'), 'inventory 不再直接读磁盘');
+  assert.ok(!inventory.includes('verify_state IN ('), 'inventory 不再复制不可用集合字面量');
+  assert.ok(!inventory.includes('verify_state NOT IN ('), 'inventory 不再复制可用性字面量');
+  assert.ok(!reconcile.includes("verify_state = '"), 'reconcile 的 verify_state 写走具名迁移');
+  assert.ok(mediaFiles.includes("missing: 'missing'"), 'media-files 是 verify_state 词表 owner');
 });

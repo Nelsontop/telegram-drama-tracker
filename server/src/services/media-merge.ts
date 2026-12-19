@@ -35,8 +35,8 @@ import {
   ensureMediaFileRecord,
   normalizeSegmentIndex,
   resolveMediaAbsolutePath,
-  type MediaFileRow,
 } from './archive.ts';
+import { VERIFY_STATES, type MediaFileRow } from './media-files.ts';
 import {
   segmentMaps,
   unitComplete,
@@ -1128,13 +1128,14 @@ async function finalizeMergedRow(input: FinalizeInput): Promise<void> {
     run(
       `UPDATE media_files
           SET task_id = NULL, quality = ?, path = ?, size_bytes = ?, sha256 = ?,
-              verify_state = 'verified', segment_index = NULL, merged_at = ?,
+              verify_state = ?, segment_index = NULL, merged_at = ?,
               merged_segment_count = ?, duration_seconds = ?
         WHERE id = ?`,
       input.quality,
       input.canonicalRelativePath,
       input.sizeBytes,
       input.sha256,
+      VERIFY_STATES.verified,
       mergedAt,
       input.mergedSegmentCount,
       input.durationSeconds,
@@ -1165,12 +1166,13 @@ async function finalizeMergedRow(input: FinalizeInput): Promise<void> {
     run(
       `UPDATE media_files
           SET task_id = NULL, quality = ?, segment_index = NULL, merged_at = ?,
-              merged_segment_count = ?, duration_seconds = ?, verify_state = 'verified'
+              merged_segment_count = ?, duration_seconds = ?, verify_state = ?
         WHERE id = ?`,
       input.quality,
       mergedAt,
       input.mergedSegmentCount,
       input.durationSeconds,
+      VERIFY_STATES.verified,
       mediaId,
     );
   }

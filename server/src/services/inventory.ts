@@ -24,19 +24,26 @@
  *    difference is not — so the reader re-stats a `conflict` row and calls it
  *    `size_mismatch` when the size differs, `hash_mismatch` when it does not.
  *    Nothing else is rewritten: a healthy `unverified`/`pending` row keeps its
- *    state, because a `stat` pass cannot stand in for a content check.
+ *    state, because a `stat` pass cannot stand in for a content check. The
+ *    ladder and the transitions live in `media-files.ts`; this module is the
+ *    bounded window, counting and reporting around it.
  *
  * Nothing here deletes a row or a file: a problem is a report plus a state flag,
  * never a repair. The only repair this phase offers is the existing
  * re-download path in the drama detail page.
  */
 
-import { stat } from 'node:fs/promises';
-import { all, run } from '../db/index.ts';
+import { all } from '../db/index.ts';
 import { errors } from '../lib/errors.ts';
-import { nowIso, sha256File } from '../lib/util.ts';
+import { nowIso } from '../lib/util.ts';
 import { recordEvent } from '../events.ts';
-import { resolveMediaAbsolutePath } from './archive.ts';
+import {
+  auditMediaFile,
+  classifyFlaggedMediaFile,
+  unusableVerifyStatesSql,
+  type MediaFileRow,
+  type VerifyState,
+} from './media-files.ts';
 import {
   WIRE_MEDIA_PROBLEM_TYPES,
   type WireInventoryScanResult,
@@ -62,15 +69,10 @@ export const PROBLEM_LIMIT_DEFAULT = 50;
 export const PROBLEM_LIMIT_MAX = 500;
 
 /** One `media_files` row plus the joins a problem row needs. */
-interface InventoryRow {
-  id: number;
-  drama_id: number;
-  path: string;
-  size_bytes: number;
-  sha256: string;
-  verify_state: string;
-  quality: string | null;
-  archived_at: string;
+interface InventoryRow extends Pick<
+  MediaFileRow,
+  'id' | 'drama_id' | 'path' | 'size_bytes' | 'sha256' | 'verify_state' | 'quality' | 'archived_at'
+> {
   season_number: number;
   episode_number: number;
   air_date: string | null;
@@ -86,10 +88,11 @@ const INVENTORY_SELECT = `SELECT m.id, m.drama_id, m.path, m.size_bytes, m.sha25
   JOIN episodes e ON e.id = m.episode_id
   JOIN dramas d ON d.id = m.drama_id`;
 
-/** `missing` for an unreadable path: an EACCES file cannot be replayed either. */
-type VerifyOutcome = 'ok' | WireMediaProblemType;
-
-function problemDto(row: InventoryRow, outcome: WireMediaProblemType, verifyState: string): WireMediaProblem {
+function problemDto(
+  row: InventoryRow,
+  outcome: WireMediaProblemType,
+  verifyState: VerifyState,
+): WireMediaProblem {
   return {
     mediaFileId: row.id,
     dramaId: row.drama_id,
@@ -105,50 +108,6 @@ function problemDto(row: InventoryRow, outcome: WireMediaProblemType, verifyStat
     outcome,
     archivedAt: row.archived_at,
   };
-}
-
-/** Absolute path of a row; a path escaping the media root is treated as absent. */
-function absoluteOf(row: InventoryRow): string | null {
-  try {
-    return resolveMediaAbsolutePath(row.path);
-  } catch {
-    return null;
-  }
-}
-
-/**
- * One row against the filesystem: existence → size → (optional) content.
- *
- * The order is the cheap-to-expensive order and also the precedence of the
- * outcome: a file that is not there cannot have a wrong size, and a file of the
- * wrong size is already reported without reading a byte of it.
- */
-async function inspectRow(row: InventoryRow, hash: boolean): Promise<VerifyOutcome> {
-  const absolute = absoluteOf(row);
-  if (absolute === null) return 'missing';
-  let size: number;
-  try {
-    const info = await stat(absolute);
-    if (!info.isFile()) return 'missing';
-    size = Number(info.size);
-  } catch {
-    return 'missing';
-  }
-  if (size !== Number(row.size_bytes)) return 'size_mismatch';
-  if (!hash) return 'ok';
-  try {
-    const actual = await sha256File(absolute);
-    return actual === row.sha256 ? 'ok' : 'hash_mismatch';
-  } catch {
-    return 'missing';
-  }
-}
-
-/** The `verify_state` an outcome is stored as (see the module note). */
-function storedStateOf(outcome: VerifyOutcome): string {
-  if (outcome === 'ok') return 'verified';
-  if (outcome === 'missing') return 'missing';
-  return 'conflict';
 }
 
 /**
@@ -197,32 +156,14 @@ export async function scanMediaInventory(
   const samples: WireMediaProblem[] = [];
 
   for (const row of rows) {
-    const outcome = await inspectRow(row, hash);
-    if (outcome === 'ok') ok += 1;
-    else if (outcome === 'missing') missing += 1;
-    else if (outcome === 'size_mismatch') sizeMismatch += 1;
+    const audit = await auditMediaFile(row, { hash });
+    if (audit.outcome === 'ok') ok += 1;
+    else if (audit.outcome === 'missing') missing += 1;
+    else if (audit.outcome === 'size_mismatch') sizeMismatch += 1;
     else hashMismatch += 1;
-
-    const stored = storedStateOf(outcome);
-    const current = row.verify_state;
-    // Only two transitions are written: a problem state the audit can settle, and
-    // a problem outcome. A healthy row that was `unverified`/`pending` is left
-    // alone on purpose — a `stat` cannot confirm file *contents*, and rewriting it
-    // to `verified` would claim a check this pass never made.
-    const target =
-      outcome === 'ok'
-        ? current === 'missing' || current === 'conflict'
-          ? 'verified'
-          : null
-        : current === stored
-          ? null
-          : stored;
-    if (target !== null) {
-      run('UPDATE media_files SET verify_state = ? WHERE id = ?', target, row.id);
-      if (target === 'verified') restored += 1;
-    }
-    if (outcome !== 'ok' && samples.length < INVENTORY_SAMPLE_LIMIT) {
-      samples.push(problemDto(row, outcome, target ?? current));
+    if (audit.restored) restored += 1;
+    if (audit.outcome !== 'ok' && samples.length < INVENTORY_SAMPLE_LIMIT) {
+      samples.push(problemDto(row, audit.outcome, audit.verifyState));
     }
   }
 
@@ -272,12 +213,9 @@ export async function scanMediaInventory(
  * a verified row is never stat-ed here — and then each one is re-checked, so the
  * list answers the current filesystem instead of a stale flag:
  *
- *  - file gone (or unreadable) → `missing`, whatever the flag said;
- *  - file present but a different size → `size_mismatch`;
- *  - file present at the recorded size but flagged `conflict` → `hash_mismatch`
- *    (a hash pass is the only thing that can have produced that flag);
- *  - file present at the recorded size and flagged `missing` → no longer a
- *    problem, dropped (the next scan will restore its state).
+ * The row × disk answer (and the "flagged conflict at the recorded size is a
+ * hash mismatch" reading) belongs to `media-files.ts`; this module only narrows
+ * to flagged rows and pages the classified result.
  *
  * Conflicts are few by construction (only a scan creates them), so the per-row
  * `stat` stays cheap; the page window is applied after classification so the
@@ -288,33 +226,14 @@ async function classifyProblemRows(dramaId: number | null): Promise<WireMediaPro
   const params: (string | number)[] = dramaId === null ? [] : [dramaId];
   const rows = all<InventoryRow>(
     `${INVENTORY_SELECT}
-      WHERE m.verify_state IN ('missing', 'conflict') ${where}
+      WHERE ${unusableVerifyStatesSql('m')} ${where}
       ORDER BY m.id ASC`,
     ...params,
   );
   const problems: WireMediaProblem[] = [];
   for (const row of rows) {
-    const absolute = absoluteOf(row);
-    let size: number | null = null;
-    if (absolute !== null) {
-      try {
-        const info = await stat(absolute);
-        if (info.isFile()) size = Number(info.size);
-      } catch {
-        size = null;
-      }
-    }
-    if (size === null) {
-      problems.push(problemDto(row, 'missing', 'missing'));
-      continue;
-    }
-    if (size !== Number(row.size_bytes)) {
-      problems.push(problemDto(row, 'size_mismatch', 'conflict'));
-      continue;
-    }
-    if (row.verify_state === 'conflict') {
-      problems.push(problemDto(row, 'hash_mismatch', 'conflict'));
-    }
+    const problem = await classifyFlaggedMediaFile(row);
+    if (problem !== null) problems.push(problemDto(row, problem.outcome, problem.verifyState));
   }
   return problems;
 }
