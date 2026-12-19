@@ -492,12 +492,39 @@ test('130: episode size_floor 救援未命中 → 用 pinned 体积回话（，�
     assert.equal(outcome.ok, false);
     if (outcome.ok) return;
     assert.equal(outcome.status, 409);
-    assert.equal(
-      outcome.message,
-      `文件仅 ${SMALL_LABEL}，小于最小下载限制 ${FLOOR_LABEL}，已跳过`,
-    );
+    assert.equal(outcome.message, `文件仅 ${SMALL_LABEL}，小于最小下载限制 ${FLOOR_LABEL}，已跳过`);
     assert.deepEqual(outcome.details, { sizeBytes: SMALL_BYTES, minSizeBytes: FLOOR_BYTES });
     assert.equal(countTasks(), 0);
+  } finally {
+    await scene.close();
+  }
+});
+
+test('130: pinned 候选小体积判定使用订阅口径 floor（allow_small_files=1 豁免）', async () => {
+  const scene = await createScene();
+  try {
+    const { dramaId, subscriptionId, sourceId } = scene.addDrama({
+      totalEpisodes: 12,
+      airedEpisodes: 2,
+      allowSmallFiles: true,
+    });
+    updateSettings({ minDownloadSizeMb: 1 });
+    const candidateId = scene.addCandidate({
+      subscriptionId,
+      sourceId,
+      dramaId,
+      episode: 2,
+      sizeBytes: SMALL_BYTES,
+    });
+    const outcome = await requestDownload({
+      surface: 'episode',
+      dramaId,
+      season: 1,
+      episode: 2,
+      candidateId,
+      allowScan: false,
+    });
+    assert.equal(outcome.ok, true, JSON.stringify(outcome));
   } finally {
     await scene.close();
   }
@@ -541,10 +568,7 @@ test('130: episode 无候选（未刷新） → 409 兜底文案', async () => {
     assert.equal(outcome.ok, false);
     if (outcome.ok) return;
     assert.equal(outcome.status, 409);
-    assert.equal(
-      outcome.message,
-      '未找到第 1 集可下载候选：请确认频道中存在该集，或稍后重试',
-    );
+    assert.equal(outcome.message, '未找到第 1 集可下载候选：请确认频道中存在该集，或稍后重试');
   } finally {
     await scene.close();
   }
@@ -574,10 +598,7 @@ test('130: episode 刷新来源失败 → 409 文案带 scanError', async () => 
     assert.equal(outcome.ok, false);
     if (outcome.ok) return;
     assert.equal(outcome.status, 409);
-    assert.equal(
-      outcome.message,
-      '未找到第 1 集可下载候选，且刷新来源失败：备份维护中，暂不能手动扫描',
-    );
+    assert.equal(outcome.message, '未找到第 1 集可下载候选，且刷新来源失败：备份维护中，暂不能手动扫描');
   } finally {
     run('UPDATE maintenance_state SET active = 0, reason = NULL WHERE id = 1');
     await scene.close();
@@ -685,10 +706,7 @@ test('130: candidate 体积下限 → 409 …，已跳过 + details', async () =
     assert.equal(outcome.ok, false);
     if (outcome.ok) return;
     assert.equal(outcome.status, 409);
-    assert.equal(
-      outcome.message,
-      `文件仅 ${SMALL_LABEL}，小于最小下载限制 ${FLOOR_LABEL}，已跳过`,
-    );
+    assert.equal(outcome.message, `文件仅 ${SMALL_LABEL}，小于最小下载限制 ${FLOOR_LABEL}，已跳过`);
     assert.deepEqual(outcome.details, {
       sizeBytes: SMALL_BYTES,
       minSizeBytes: FLOOR_BYTES,
@@ -740,10 +758,8 @@ test('130: candidate 成功 → created/duplicate，body season/episode 是身�
     assert.ok(taskRow);
     assert.equal(taskRow.idempotency_key, `subscription:${subscriptionId}:episode:1x7`);
     assert.equal(
-      get<{ episode_number: number }>(
-        'SELECT episode_number FROM episodes WHERE id = ?',
-        taskRow.episode_id,
-      )?.episode_number,
+      get<{ episode_number: number }>('SELECT episode_number FROM episodes WHERE id = ?', taskRow.episode_id)
+        ?.episode_number,
       7,
     );
 
@@ -858,10 +874,7 @@ test('130: movie 剧不存在/非电影 → 400（forced 与普通两条同文�
       assert.equal(outcome.ok, false);
       if (outcome.ok) return;
       assert.equal(outcome.status, 400);
-      assert.equal(
-        outcome.message,
-        '该剧不是电影类型（mediaType=movie），请使用剧集下载接口',
-      );
+      assert.equal(outcome.message, '该剧不是电影类型（mediaType=movie），请使用剧集下载接口');
     }
   } finally {
     await scene.close();
@@ -1090,10 +1103,7 @@ test('130: movie 普通入口：无候选 409 兜底；仅有小体积 409 救�
     assert.equal(noCandidate.ok, false);
     if (noCandidate.ok) return;
     assert.equal(noCandidate.status, 409);
-    assert.equal(
-      noCandidate.message,
-      '未找到可下载的电影资源：请先在详情页「扫描电影资源」或稍后重试',
-    );
+    assert.equal(noCandidate.message, '未找到可下载的电影资源：请先在详情页「扫描电影资源」或稍后重试');
     assert.equal(noCandidate.details, undefined);
 
     const blockedDrama = scene.addDrama({ title: '小体积电影', mediaType: 'movie' });

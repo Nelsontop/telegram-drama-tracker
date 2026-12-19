@@ -17,6 +17,7 @@ import {
 import { getSettings } from './settings.ts';
 import * as queue from './task-queue.ts';
 import type { AttemptResult, TaskAttemptRow, TaskRow } from './task-queue.ts';
+import { findCandidate, type CandidateRow } from './candidates.ts';
 import { DEFAULT_RETRY_BACKOFF_MS, applyArchiveOutcome, scheduleRetryOrFail } from './publication.ts';
 import { releaseMediaLane, tryAcquireMediaLane } from './media-lane.ts';
 import {
@@ -33,6 +34,8 @@ import {
 
 export const DEFAULT_LEASE_MS = 60_000;
 export { DEFAULT_RETRY_BACKOFF_MS, applyArchiveOutcome };
+export { findCandidate } from './candidates.ts';
+export type { CandidateRow } from './candidates.ts';
 /**
  * 网页类 fatal 错误的退避阶梯（2026-12-05 16:35 事故）：页面级瞬时不可读时，
  * 固定 10s 退避会让单车道在 30 秒内把一条任务判死（8 条任务 31 秒刷出 24 条失败）。
@@ -103,51 +106,6 @@ function startLeaseKeepAlive(taskId: number, generation: number, leaseMs: number
   };
 }
 
-export interface CandidateRow {
-  id: number;
-  subscription_id: number;
-  source_id: number;
-  drama_id: number;
-  message_key: string;
-  message_link: string | null;
-  raw_text: string;
-  /** Typed parser snapshot (migration 018); read by the task-detail DTO. */
-  parsed_season: number | null;
-  parsed_episode: number | null;
-  parsed_range_from: number | null;
-  parsed_range_to: number | null;
-  parsed_quality: string | null;
-  parsed_collection: number;
-  quality: string | null;
-  size_bytes: number | null;
-  /**
-   * 实测媒体元数据（migration 032）。老候选、机器人来源为 `null`；四条读取路径
-   * （`candidates.ts` / `queueing` / `catalog` / `task-queue`）都是 `SELECT *`，
-   * 所以拿到行就有这些列，不需要额外 SELECT。
-   */
-  width: number | null;
-  height: number | null;
-  duration_seconds: number | null;
-  video_codec: string | null;
-  attachment_key: string;
-  attachment_name: string | null;
-  verdict: string;
-  reason: string;
-  review_state: string;
-  season_number: number | null;
-  episode_number: number | null;
-  /** `YYYY-MM-DD` for date-named variety units (migration 025). */
-  air_date: string | null;
-  /** 上/下 part of a date unit (`1`/`2`); `null` = whole 期. */
-  part: number | null;
-  /** 1..N split-期 segment (migration 027); `null` = not a segment / non-variety. */
-  segment_index?: number | null;
-  /** Segment group key shared by seg1/seg2/seg3 of the same 期 upload. */
-  segment_base?: string | null;
-  first_seen_at: string;
-  updated_at: string;
-}
-
 export interface SourceRow {
   id: number;
   channel_key: string;
@@ -213,10 +171,6 @@ export interface ProcessOptions {
 export interface ProcessSummary {
   taskId: number;
   finalState: queue.TaskState | null;
-}
-
-export function findCandidate(candidateId: number): CandidateRow | null {
-  return get<CandidateRow>('SELECT * FROM candidates WHERE id = ?', candidateId) ?? null;
 }
 
 export function findSource(sourceId: number): SourceRow | null {

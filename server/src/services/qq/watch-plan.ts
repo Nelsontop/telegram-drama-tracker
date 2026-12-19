@@ -66,6 +66,7 @@ import {
   type SubscriptionInput,
 } from '../catalog.ts';
 import { resolveDramaVarietyFormat, type CoverageDTO } from '../coverage.ts';
+import { candidateStatsForSubscription, dropSubscriptionCandidates } from '../candidates.ts';
 import { enqueueDramaMetadata } from '../metadata/queue.ts';
 import { minDownloadSizeBytes } from '../settings.ts';
 import type { Quality } from '../matcher.ts';
@@ -94,11 +95,7 @@ import { composeQqUserReply, type QqReplyActionTaken, type QqReplyFacts } from '
 import { type SizeAcceptArgs } from './pending.ts';
 import type { CommandOutcome } from './command-lifecycle.ts';
 import { createDramaForTitle, getDramaById, normalizeDramaTitle } from './resolve.ts';
-import {
-  ambiguousHint,
-  botFallbackDownload,
-  type BotFallbackOutcome,
-} from './bot-fallback.ts';
+import { ambiguousHint, botFallbackDownload, type BotFallbackOutcome } from './bot-fallback.ts';
 
 export type DramaMediaType = 'tv' | 'variety' | 'movie' | 'unknown';
 
@@ -232,18 +229,9 @@ function qualityLabel(quality: string | null | undefined): string {
 
 /** Read `dramas.media_type` (read-only); absent/legacy values mean unknown. */
 function readDramaMediaType(dramaId: number): DramaMediaType {
-  const row = get<{ media_type: string | null }>(
-    'SELECT media_type FROM dramas WHERE id = ?',
-    dramaId,
-  );
+  const row = get<{ media_type: string | null }>('SELECT media_type FROM dramas WHERE id = ?', dramaId);
   const value = row?.media_type;
-  return value === 'movie'
-    ? 'movie'
-    : value === 'variety'
-      ? 'variety'
-      : value === 'tv'
-        ? 'tv'
-        : 'unknown';
+  return value === 'movie' ? 'movie' : value === 'variety' ? 'variety' : value === 'tv' ? 'tv' : 'unknown';
 }
 
 function mediaTypeLabel(mediaType: 'tv' | 'variety' | 'movie'): string {
@@ -294,11 +282,7 @@ function bindInputForDrama(
 }
 
 /** Bind input for a not-yet-created drama. */
-function bindInputForNewTitle(
-  title: string,
-  mediaType: DramaMediaType,
-  settings: WatchSettings,
-): BindInput {
+function bindInputForNewTitle(title: string, mediaType: DramaMediaType, settings: WatchSettings): BindInput {
   return {
     dramaTitle: title,
     aliases: [],
@@ -427,19 +411,13 @@ function seedMessagesFromBind(bind: BindResult): WebMessage[] {
  */
 function persistSearchAliases(drama: DramaDTO, bind: BindResult): DramaDTO {
   if (bind.usedFallbackScan) return drama;
-  const translationKeywords = Array.isArray(bind.translation?.keywords)
-    ? bind.translation.keywords
-    : [];
+  const translationKeywords = Array.isArray(bind.translation?.keywords) ? bind.translation.keywords : [];
   if (translationKeywords.length === 0) return drama;
   const matchedKeys = new Set(
-    bind.matchedKeywords
-      .map((keyword) => normalizeDramaTitle(keyword))
-      .filter((key) => key !== ''),
+    bind.matchedKeywords.map((keyword) => normalizeDramaTitle(keyword)).filter((key) => key !== ''),
   );
   const seen = new Set(
-    [drama.title, ...drama.aliases]
-      .map((alias) => normalizeDramaTitle(alias))
-      .filter((key) => key !== ''),
+    [drama.title, ...drama.aliases].map((alias) => normalizeDramaTitle(alias)).filter((key) => key !== ''),
   );
   const additions: string[] = [];
   for (const raw of translationKeywords) {
@@ -578,9 +556,7 @@ function buildNoMatchLines(
  * Zero-hit + bot match. The sentence states where it was found so the group can
  * tell the channel ladder and the bot index apart, then names the unit.
  */
-function buildBotStartedLine(
-  outcome: Extract<BotFallbackOutcome, { kind: 'started' }>,
-): string {
+function buildBotStartedLine(outcome: Extract<BotFallbackOutcome, { kind: 'started' }>): string {
   return outcome.duplicate
     ? `频道里没找到《${outcome.title}》，机器人索引里有，第 ${outcome.episode} 集已在下载队列里。`
     : `频道里没找到《${outcome.title}》，机器人索引里有，已开始下载第 ${outcome.episode} 集。`;
@@ -705,11 +681,7 @@ function megabytesLabel(bytes: number): number {
   return Math.max(1, Math.round(bytes / (1024 * 1024)));
 }
 
-function buildSizeFloorPrompt(
-  title: string,
-  episodes: SizeBlockedMatch[],
-  sizeFloorBytes: number,
-): string {
+function buildSizeFloorPrompt(title: string, episodes: SizeBlockedMatch[], sizeFloorBytes: number): string {
   const sizes = episodes
     .map((episode) => episode.sizeBytes)
     .filter((size) => Number.isFinite(size) && size > 0);
@@ -812,7 +784,6 @@ export async function planWatch(input: WatchPlanInput): Promise<WatchPlan> {
   }
 
   if (typeof input.dramaId === 'number') {
-
     const drama = (deps.getDrama ?? getDramaById)(input.dramaId);
     const mediaType = (deps.readMediaType ?? readDramaMediaType)(drama.id);
     const titles = (deps.otherDramaTitles ?? otherDramaTitles)(drama.id);
@@ -828,11 +799,7 @@ export async function planWatch(input: WatchPlanInput): Promise<WatchPlan> {
   const title = String(input.title ?? '').trim();
   const bindInput = bindInputForNewTitle(title, 'unknown', input.settings);
   const bind = await bindFn(bindInput);
-  return decide(
-    bind,
-    { title, dramaId: null, mediaType: 'unknown', bindInput, deps },
-    allowBotFallback,
-  );
+  return decide(bind, { title, dramaId: null, mediaType: 'unknown', bindInput, deps }, allowBotFallback);
 }
 
 async function decide(
@@ -875,19 +842,13 @@ async function decide(
       const hints = await scanHints(context.bindInput).catch((): MovieResourceHint[] => []);
       movieHintCount = hints.reduce((sum, hint) => sum + hint.count, 0);
     }
-    const lines = buildNoMatchLines(
-      context.title,
-      bind.candidates.length,
-      failedCount,
-      movieHintCount,
-    );
+    const lines = buildNoMatchLines(context.title, bind.candidates.length, failedCount, movieHintCount);
     return { kind: 'no_match', title: context.title, allowBotFallback, reply: lines };
   }
 
   // Hits exist: the only remaining outcome is a subscription. Near-tie lists are
   // resolved here (coverage first) so `ambiguous` never escapes as a state.
-  const autoPick =
-    bind.status === 'ambiguous' ? { consideredSources: bind.candidates.length } : null;
+  const autoPick = bind.status === 'ambiguous' ? { consideredSources: bind.candidates.length } : null;
   return {
     kind: 'subscribe',
     dramaId: context.dramaId,
@@ -1204,7 +1165,7 @@ export function readWatchFacts(): WatchFactsReader {
         coverage,
         archivedCount: countArchivedMedia(dramaId),
         latestTask: latestDramaTask(dramaId),
-        candidateStats: candidateStats(subscriptionId),
+        candidateStats: candidateStatsForSubscription(subscriptionId),
       };
     },
   };
@@ -1303,11 +1264,7 @@ export function decideWatchStep(input: DecideInput): WatchDecision {
       if (input.scanError !== null) {
         return { kind: 'resume', action: 'scan_failed', retryTaskId: null };
       }
-      const complete = resumeComplete(
-        input.facts.mediaType,
-        input.facts.archivedCount,
-        input.facts.coverage,
-      );
+      const complete = resumeComplete(input.facts.mediaType, input.facts.archivedCount, input.facts.coverage);
       if (complete) return { kind: 'resume', action: 'already_done', retryTaskId: null };
       if (input.catchupRemaining > 0) {
         return { kind: 'resume', action: 'catching_up', retryTaskId: null };
@@ -1371,11 +1328,7 @@ export interface WatchWriter {
   createDrama(title: string): DramaDTO;
   refreshMetadata(dramaId: number): Promise<void>;
   persistAliases(drama: DramaDTO, bind: BindResult): DramaDTO;
-  backfillMediaType(
-    dramaId: number,
-    inferred: 'tv' | 'variety' | 'movie',
-    bind: BindResult,
-  ): boolean;
+  backfillMediaType(dramaId: number, inferred: 'tv' | 'variety' | 'movie', bind: BindResult): boolean;
   saveSubscription(dramaId: number, input: SubscriptionInput): WatchSubscription;
   seedBackfill(subscriptionId: number, cursor: string | null): void;
   seedDiscovered(subscriptionId: number, messages: WebMessage[]): void;
@@ -1397,9 +1350,7 @@ export function defaultWriter(): WatchWriter {
     seedDiscovered: (subscriptionId, messages) => {
       seedDiscoveredMessages(subscriptionId, messages, { queueMissing: true });
     },
-    dropCandidates: (subscriptionId) => {
-      run('DELETE FROM candidates WHERE subscription_id = ?', subscriptionId);
-    },
+    dropCandidates: (subscriptionId) => dropSubscriptionCandidates(subscriptionId),
     requestScan: requestImmediateScan,
   };
 }
@@ -1422,10 +1373,7 @@ interface WatchExecution {
 const DEFAULT_FACTS = readWatchFacts();
 const DEFAULT_WRITER = defaultWriter();
 
-function resolveExecution(
-  deps: WatchExecuteDeps = {},
-  commandId?: number,
-): WatchExecution {
+function resolveExecution(deps: WatchExecuteDeps = {}, commandId?: number): WatchExecution {
   return {
     facts: { ...DEFAULT_FACTS, ...deps.facts },
     bind:
@@ -1453,21 +1401,6 @@ interface CandidateStats {
   needsReview: number;
 }
 
-function candidateStats(subscriptionId: number): CandidateStats {
-  const matched = get<{ n: number }>(
-    "SELECT COUNT(DISTINCT COALESCE(season_number, 1) || 'x' || episode_number) AS n FROM candidates WHERE subscription_id = ? AND verdict = 'matched' AND episode_number IS NOT NULL",
-    subscriptionId,
-  );
-  const needsReview = get<{ n: number }>(
-    "SELECT COUNT(*) AS n FROM candidates WHERE subscription_id = ? AND verdict = 'needs_review'",
-    subscriptionId,
-  );
-  return {
-    matched: Number(matched?.n ?? 0),
-    needsReview: Number(needsReview?.n ?? 0),
-  };
-}
-
 function subscriptionInputFrom(
   sub: WatchSubscription,
   overrides: Partial<WatchSubscription> = {},
@@ -1476,11 +1409,9 @@ function subscriptionInputFrom(
     sourceId: overrides.sourceId ?? sub.sourceId,
     include: overrides.include ?? sub.include,
     exclude: overrides.exclude ?? sub.exclude,
-    qualityPref:
-      overrides.qualityPref !== undefined ? overrides.qualityPref : sub.qualityPref,
+    qualityPref: overrides.qualityPref !== undefined ? overrides.qualityPref : sub.qualityPref,
     startEpisode: overrides.startEpisode !== undefined ? overrides.startEpisode : sub.startEpisode,
-    scheduleIntervalSeconds:
-      overrides.scheduleIntervalSeconds ?? sub.scheduleIntervalSeconds,
+    scheduleIntervalSeconds: overrides.scheduleIntervalSeconds ?? sub.scheduleIntervalSeconds,
     timezone: overrides.timezone ?? sub.timezone,
     enabled: overrides.enabled ?? sub.enabled,
     allowSmallFiles: overrides.allowSmallFiles ?? sub.allowSmallFiles,
@@ -1488,10 +1419,7 @@ function subscriptionInputFrom(
 }
 
 /** Execute exactly one plan. All writes live here; the outcome is returned. */
-export async function executeWatchPlan(
-  ctx: WatchExecutionContext,
-  plan: WatchPlan,
-): Promise<WatchOutcome> {
+export async function executeWatchPlan(ctx: WatchExecutionContext, plan: WatchPlan): Promise<WatchOutcome> {
   const exec = resolveExecution(ctx.deps, ctx.commandId);
 
   switch (plan.kind) {
@@ -1669,9 +1597,7 @@ async function executeSubscribe(
     dramaId: drama.id,
     bind,
     seed: seedMessagesFromBind(bind),
-    inferredMediaType: backfill.kind === 'backfill-media-type' && inferredApplied
-      ? backfill.mediaType
-      : null,
+    inferredMediaType: backfill.kind === 'backfill-media-type' && inferredApplied ? backfill.mediaType : null,
     autoPick: origin.kind === 'discovery' ? origin.autoPick : null,
   });
 }
@@ -1718,15 +1644,9 @@ async function runSubscription(
   const selected = bind.candidates.find((candidate) => candidate.sourceId === bind.sourceId);
   // Slice 4: the keywords that produced the search hits join the subscription
   // rule so later sweeps recognize the same posts (cap 12 to keep it bounded).
-  const keywords = uniqueKeywords([
-    drama.title,
-    ...drama.aliases,
-    ...bind.matchedKeywords,
-  ]).slice(0, 12);
+  const keywords = uniqueKeywords([drama.title, ...drama.aliases, ...bind.matchedKeywords]).slice(0, 12);
   let qualityPref: Quality | null =
-    bind.qualityFallback || selected?.qualityFallback
-      ? null
-      : (settings.qqDefaultQuality as Quality);
+    bind.qualityFallback || selected?.qualityFallback ? null : (settings.qqDefaultQuality as Quality);
   const subInput: SubscriptionInput = {
     sourceId: bind.sourceId as number,
     include: keywords,
@@ -1775,10 +1695,7 @@ async function runSubscription(
   });
   if (afterScan.kind === 'rescan-without-quality') {
     qualityPref = null;
-    sub = writer.saveSubscription(
-      drama.id,
-      subscriptionInputFrom(sub, { qualityPref: null, enabled: true }),
-    );
+    sub = writer.saveSubscription(drama.id, subscriptionInputFrom(sub, { qualityPref: null, enabled: true }));
     // Candidates were judged against the 4K rule; drop them so the rescan can
     // re-evaluate the same messages without the quality filter.
     writer.dropCandidates(sub.id);
@@ -1974,11 +1891,7 @@ function latestDramaTask(dramaId: number): DramaTaskSummary | null {
  * episode happens to be on disk. Both rules live here, next to each other, so
  * the difference is a decision instead of a coincidence.
  */
-function resumeComplete(
-  mediaType: DramaMediaType,
-  archivedCount: number,
-  coverage: WatchCoverage,
-): boolean {
+function resumeComplete(mediaType: DramaMediaType, archivedCount: number, coverage: WatchCoverage): boolean {
   return mediaType === 'movie'
     ? archivedCount > 0
     : coverage.have > 0 && coverage.totalKnown && coverage.missingTotal === 0;
@@ -2203,9 +2116,7 @@ async function composeResumeReply(
   const replyFacts = resumeReplyFacts(facts, drama, subscription, action);
   return exec.composeReply({
     text: ctx.replyContext?.text ?? '',
-    ...(ctx.replyContext?.groupOpenId === undefined
-      ? {}
-      : { groupOpenId: ctx.replyContext.groupOpenId }),
+    ...(ctx.replyContext?.groupOpenId === undefined ? {} : { groupOpenId: ctx.replyContext.groupOpenId }),
     facts: replyFacts,
   });
 }

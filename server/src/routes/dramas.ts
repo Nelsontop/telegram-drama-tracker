@@ -39,10 +39,8 @@ import {
   type ManualScanResult,
 } from '../services/scheduler.ts';
 import { deriveAiredBoundary, resolveDramaVarietyFormat } from '../services/coverage.ts';
-import {
-  listSizeBlockedResources,
-  sizeFloorBytesForSubscription,
-} from '../services/size-blocked.ts';
+import { sizeFloorBytesForSubscription, updateCandidateQuality } from '../services/candidates.ts';
+import { listSizeBlockedResources } from '../services/size-blocked.ts';
 import { requestDownload, refusalError } from '../services/download-intent.ts';
 import { all, get, run } from '../db/index.ts';
 import { nowIso } from '../lib/util.ts';
@@ -79,7 +77,6 @@ const CONFIRM_REVIEW_STATES = ['confirmed'] as const;
 
 /** task-36 frontend contract: only these review-state filters are accepted. */
 const CANDIDATE_FILTER_STATES = ['needs_review', 'confirmed', 'rejected'] as const;
-
 
 /**
  * `GET /api/dramas/:id?include=` — what the detail payload must carry beyond the
@@ -290,11 +287,9 @@ function telegramScanError(error: unknown): AppError {
 function parseDramaInput(body: Record<string, unknown>): DramaInput {
   return {
     title: requiredString(body, 'title', { min: 1, max: 200, label: '剧名' }),
-    aliases:
-      optionalStringList(body, 'aliases', { maxItems: 20, maxLength: 64, label: '别名' }) ?? [],
+    aliases: optionalStringList(body, 'aliases', { maxItems: 20, maxLength: 64, label: '别名' }) ?? [],
     year: optionalInt(body, 'year', { min: 1900, max: 2100, label: '年份' }) ?? null,
-    totalEpisodes:
-      optionalInt(body, 'totalEpisodes', { min: 1, max: 10000, label: '总集数' }) ?? null,
+    totalEpisodes: optionalInt(body, 'totalEpisodes', { min: 1, max: 10000, label: '总集数' }) ?? null,
     status: oneOf(body, 'status', DRAMA_STATUSES, '状态') ?? 'watching',
     posterUrl: optionalString(body, 'posterUrl', { max: 2048, label: '海报地址' }) ?? null,
     notes: optionalString(body, 'notes', { max: 2000, label: '备注' }) ?? null,
@@ -307,15 +302,13 @@ function parseDramaPatch(body: Record<string, unknown>): DramaPatch {
     patch.title = requiredString(body, 'title', { min: 1, max: 200, label: '剧名' });
   }
   if (body.aliases !== undefined) {
-    patch.aliases =
-      optionalStringList(body, 'aliases', { maxItems: 20, maxLength: 64, label: '别名' }) ?? [];
+    patch.aliases = optionalStringList(body, 'aliases', { maxItems: 20, maxLength: 64, label: '别名' }) ?? [];
   }
   if (body.year !== undefined) {
     patch.year = optionalInt(body, 'year', { min: 1900, max: 2100, label: '年份' }) ?? null;
   }
   if (body.totalEpisodes !== undefined) {
-    patch.totalEpisodes =
-      optionalInt(body, 'totalEpisodes', { min: 1, max: 10000, label: '总集数' }) ?? null;
+    patch.totalEpisodes = optionalInt(body, 'totalEpisodes', { min: 1, max: 10000, label: '总集数' }) ?? null;
   }
   if (body.airedEpisodes !== undefined) {
     // task-21: manual aired boundary; `0` = nothing aired yet, `null` clears it.
@@ -338,11 +331,7 @@ function parseDramaPatch(body: Record<string, unknown>): DramaPatch {
  * Accepts canonical quality values plus the `4K` input alias and returns only the
  * canonical value (`2160p`) for storage. Absent/`null` means "no preference".
  */
-function parseQualityInput(
-  body: Record<string, unknown>,
-  field: string,
-  label: string,
-): Quality | null {
+function parseQualityInput(body: Record<string, unknown>, field: string, label: string): Quality | null {
   const raw = optionalString(body, field, { max: 32, label });
   if (raw === undefined || raw === null) return null;
   const quality = normalizeQuality(raw);
@@ -357,8 +346,7 @@ function parseSubscriptionInput(body: Record<string, unknown>): SubscriptionInpu
   if (sourceId === undefined || sourceId === null) throw errors.badRequest('来源不能为空');
   const qualityPref = parseQualityInput(body, 'qualityPref', '画质偏好');
   const timezoneRaw = optionalString(body, 'timezone', { max: 64, label: '时区' });
-  const timezone =
-    timezoneRaw === undefined || timezoneRaw === null ? 'Asia/Shanghai' : timezoneRaw;
+  const timezone = timezoneRaw === undefined || timezoneRaw === null ? 'Asia/Shanghai' : timezoneRaw;
   assertTimezone(timezone);
   return {
     sourceId,
@@ -411,12 +399,7 @@ export function register(app: FastifyInstance): void {
     const query = readQuery(request);
     // Absent/unknown handling follows the rest of this router: an enumerated
     // query value outside the vocabulary is a 400, an absent one is the default.
-    const include = oneOf(
-      { include: query.include },
-      'include',
-      DRAMA_DETAIL_INCLUDE,
-      '包含内容',
-    );
+    const include = oneOf({ include: query.include }, 'include', DRAMA_DETAIL_INCLUDE, '包含内容');
     // `candidateLimit` / `candidateOffset` page the embedded list. They are named
     // apart from this endpoint's future generic paging on purpose, and follow the
     // identical clamp/offset rules as `GET /api/dramas/:id/candidates` — one
@@ -476,7 +459,8 @@ export function register(app: FastifyInstance): void {
     const dramaId = pathId(request.params);
     const body = bodyObject(request.body);
     const hasTotal = body.totalEpisodes !== undefined;
-    const posterField = body.poster !== undefined ? 'poster' : body.posterUrl !== undefined ? 'posterUrl' : null;
+    const posterField =
+      body.poster !== undefined ? 'poster' : body.posterUrl !== undefined ? 'posterUrl' : null;
     const hasExtra =
       body.synopsis !== undefined ||
       body.cast !== undefined ||
@@ -488,7 +472,9 @@ export function register(app: FastifyInstance): void {
       body.episodeRuntime !== undefined ||
       body.mediaType !== undefined;
     if (!hasTotal && posterField === null && !hasExtra) {
-      throw errors.badRequest('请至少提供一个可覆盖字段（总集数/封面/媒体类型/简介/主演/导演/上线日期/类型/地区/语言/单集时长）');
+      throw errors.badRequest(
+        '请至少提供一个可覆盖字段（总集数/封面/媒体类型/简介/主演/导演/上线日期/类型/地区/语言/单集时长）',
+      );
     }
     const input: ManualMetadataInput = {};
     // task-35: manual tv/movie/unknown (provider=manual, confidence=1).
@@ -514,11 +500,12 @@ export function register(app: FastifyInstance): void {
       }
     }
     if (body.synopsis !== undefined) {
-      input.synopsis = optionalString(body, 'synopsis', {
-        max: 2000,
-        allowEmpty: true,
-        label: '剧情简介',
-      }) ?? null;
+      input.synopsis =
+        optionalString(body, 'synopsis', {
+          max: 2000,
+          allowEmpty: true,
+          label: '剧情简介',
+        }) ?? null;
     }
     if (body.cast !== undefined) {
       input.cast = optionalStringList(body, 'cast', { maxItems: 30, maxLength: 60, label: '主演' }) ?? [];
@@ -553,7 +540,8 @@ export function register(app: FastifyInstance): void {
     for (const [target, field, label] of stringExtras) {
       if (body[field] === undefined) continue;
       const raw = optionalString(body, field, { max: 64, allowEmpty: true, label });
-      (input as Record<string, unknown>)[target] = raw === undefined || raw === null || raw === '' ? null : raw;
+      (input as Record<string, unknown>)[target] =
+        raw === undefined || raw === null || raw === '' ? null : raw;
     }
     const metadata = await applyManualMetadata(dramaId, input);
     const detail = getDramaDetail(dramaId);
@@ -590,14 +578,11 @@ export function register(app: FastifyInstance): void {
 
   /* -------------------------------------------------------- subscription */
 
-  app.put(
-    '/api/dramas/:id/subscription',
-    async (request): Promise<{ subscription: WireSubscription }> => {
-      const id = pathId(request.params);
-      const input = parseSubscriptionInput(bodyObject(request.body));
-      return { subscription: saveSubscription(id, input) };
-    },
-  );
+  app.put('/api/dramas/:id/subscription', async (request): Promise<{ subscription: WireSubscription }> => {
+    const id = pathId(request.params);
+    const input = parseSubscriptionInput(bodyObject(request.body));
+    return { subscription: saveSubscription(id, input) };
+  });
 
   /* ------------------------------------------------------------- preview */
 
@@ -613,7 +598,9 @@ export function register(app: FastifyInstance): void {
 
   app.get(
     '/api/dramas/:id/candidates',
-    async (request): Promise<{
+    async (
+      request,
+    ): Promise<{
       candidates: WireCandidate[];
       total: number;
       limit: number;
@@ -627,8 +614,7 @@ export function register(app: FastifyInstance): void {
       // The accepted values are `CANDIDATE_VERDICTS` (`shared/taxonomy.ts`) — the
       // matcher's outcomes, i.e. what the column can actually hold. `rejected` is a
       // *review* state, never a stored verdict, so it answers 400 here.
-      const verdict =
-        oneOf({ verdict: query.verdict }, 'verdict', CANDIDATE_VERDICTS, '判定结果') ?? null;
+      const verdict = oneOf({ verdict: query.verdict }, 'verdict', CANDIDATE_VERDICTS, '判定结果') ?? null;
       // task-36: server-side filter `?reviewState=needs_review|confirmed|rejected`
       // (invalid values are a client error; absent = all). With `?verdict=` the state
       // facet also accepts `auto` — that is the state matcher-excluded rows carry, so
@@ -691,8 +677,7 @@ export function register(app: FastifyInstance): void {
     // confirming anything.
     const qualityGiven = body.quality !== undefined;
     const quality = qualityGiven ? parseQualityInput(body, 'quality', '画质') : null;
-    const reviewState =
-      oneOf(body, 'reviewState', CONFIRM_REVIEW_STATES, '审核状态') ?? 'confirmed';
+    const reviewState = oneOf(body, 'reviewState', CONFIRM_REVIEW_STATES, '审核状态') ?? 'confirmed';
     const confirmed = confirmCandidate(candidateId, {
       season,
       ...(episode !== undefined && episode !== null ? { episode } : {}),
@@ -704,12 +689,7 @@ export function register(app: FastifyInstance): void {
     // `catalog.confirmCandidate` owns the row's identity (季/集/日期) and does not
     // touch quality, so the correction is written here — the same place the route
     // already writes facts `catalog` has no setter for (`writeDramaMediaType`).
-    run(
-      'UPDATE candidates SET quality = ?, updated_at = ? WHERE id = ?',
-      quality,
-      nowIso(),
-      candidateId,
-    );
+    updateCandidateQuality(candidateId, quality, nowIso());
     return { ...confirmed, candidate: { ...confirmed.candidate, quality } };
   });
 
@@ -749,8 +729,7 @@ export function register(app: FastifyInstance): void {
       // Read after the scan: the first matched candidate may have just decided
       // `variety_format`.
       const dateMode =
-        readDramaMediaType(dramaId) === 'variety' &&
-        resolveDramaVarietyFormat(dramaId) === 'date';
+        readDramaMediaType(dramaId) === 'variety' && resolveDramaVarietyFormat(dramaId) === 'date';
       const hint = buildScanHint(scan, dateMode);
       // Detail-page rescue list: resources the scan skipped only because they are
       // below the size floor (the raw candidate section is gone). Additive fields.
@@ -808,42 +787,39 @@ export function register(app: FastifyInstance): void {
    * candidate, refreshing the source once if needed. Creates a real task
    * (`automated=0`) so tracking is no longer limited to scheduled polling.
    */
-  app.post(
-    '/api/dramas/:id/episodes/:season/:episode/download',
-    async (request, reply) => {
-      const params = request.params as { id?: string; season?: string; episode?: string };
-      const dramaId = idParam(params.id);
-      const season = idParam(params.season);
-      const episode = idParam(params.episode);
-      const body = optionalBody(request.body);
-      const outcome = await requestDownload({
-        surface: 'episode',
-        dramaId,
+  app.post('/api/dramas/:id/episodes/:season/:episode/download', async (request, reply) => {
+    const params = request.params as { id?: string; season?: string; episode?: string };
+    const dramaId = idParam(params.id);
+    const season = idParam(params.season);
+    const episode = idParam(params.episode);
+    const body = optionalBody(request.body);
+    const outcome = await requestDownload({
+      surface: 'episode',
+      dramaId,
+      season,
+      episode,
+      candidateId: optionalInt(body, 'candidateId', { min: 1, label: '候选 ID' }) ?? null,
+      allowScan: optionalBool(body, 'scan', '自动刷新来源') ?? true,
+      ignoreSizeFloor: optionalBool(body, 'ignoreSizeFloor', '忽略体积下限') ?? false,
+    });
+    if (!outcome.ok) throw refusalError(outcome);
+    reply.code(outcome.created ? 201 : 200);
+    return {
+      task: outcome.task,
+      duplicate: outcome.duplicate,
+      candidate: {
+        id: outcome.candidate.id,
+        messageKey: outcome.candidate.message_key,
+        messageLink: outcome.candidate.message_link,
+        quality: outcome.candidate.quality,
         season,
         episode,
-        candidateId: optionalInt(body, 'candidateId', { min: 1, label: '候选 ID' }) ?? null,
-        allowScan: optionalBool(body, 'scan', '自动刷新来源') ?? true,
-        ignoreSizeFloor: optionalBool(body, 'ignoreSizeFloor', '忽略体积下限') ?? false,
-      });
-      if (!outcome.ok) throw refusalError(outcome);
-      reply.code(outcome.created ? 201 : 200);
-      return {
-        task: outcome.task,
-        duplicate: outcome.duplicate,
-        candidate: {
-          id: outcome.candidate.id,
-          messageKey: outcome.candidate.message_key,
-          messageLink: outcome.candidate.message_link,
-          quality: outcome.candidate.quality,
-          season,
-          episode,
-        },
-        scan: outcome.scan,
-        // Additive: every task created for this unit (one per missing segment).
-        tasks: outcome.tasks,
-      };
-    },
-  );
+      },
+      scan: outcome.scan,
+      // Additive: every task created for this unit (one per missing segment).
+      tasks: outcome.tasks,
+    };
+  });
 
   /* ------------------------------------------------------------ coverage */
 

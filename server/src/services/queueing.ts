@@ -42,7 +42,15 @@
 import { get } from '../db/index.ts';
 import { normalizeSegmentIndex } from './archive.ts';
 import { subscriptionFallbackEpisodes } from './catalog.ts';
-import { isUsable, usableCandidates } from './candidates.ts';
+import {
+  candidateGateBlock,
+  findCandidate,
+  isBelowSizeFloor,
+  isRetiredCandidate,
+  sizeFloorBytesForSubscription,
+  usableCandidates,
+  type CandidateRow,
+} from './candidates.ts';
 import {
   alreadyHave,
   archivedSegmentsOf,
@@ -52,19 +60,13 @@ import {
   unitKey,
   type ArchivedSnapshot,
 } from './units.ts';
-import {
-  candidateRelativeTargetPath,
-  ensureEpisode,
-  type CandidateRow,
-  type DramaRow,
-} from './download.ts';
+import { candidateRelativeTargetPath, ensureEpisode, type DramaRow } from './download.ts';
 import { compareCandidatesByPreference, normalizeQuality, type Quality } from './matcher.ts';
 import { getSettings } from './settings.ts';
 import {
   isSizeBlockedCandidate,
   pickSizeBlockedCandidateForEpisode,
   pickSizeBlockedMovieCandidate,
-  sizeFloorBytesForSubscription,
 } from './size-blocked.ts';
 import {
   REBUILD_HARD_CAP,
@@ -133,13 +135,7 @@ export type BlockedReason =
   | 'candidate_needs_confirmation';
 
 /** What happened to one unit. */
-export type UnitStatus =
-  | 'created'
-  | 'retried'
-  | 'retired'
-  | 'duplicate'
-  | 'blocked'
-  | 'skipped';
+export type UnitStatus = 'created' | 'retried' | 'retired' | 'duplicate' | 'blocked' | 'skipped';
 
 export interface BlockedUnit {
   season: number;
@@ -339,9 +335,7 @@ export function missingUnits(
   // other candidate it happens to ingest must never become a task.
   const fallbackTargets =
     subscription.kind === 'fallback'
-      ? new Set(
-          subscriptionFallbackEpisodes(subscription.id).map((target) => fallbackTargetKey(target)),
-        )
+      ? new Set(subscriptionFallbackEpisodes(subscription.id).map((target) => fallbackTargetKey(target)))
       : null;
 
   // Archived segments of every unit of this drama, read once as the same bulk
@@ -425,23 +419,12 @@ function subscriptionQualityPref(subscriptionId: number): Quality | null {
   return raw === null ? null : (normalizeQuality(raw) ?? null);
 }
 
-/** Below the subscription's effective floor (subscription override included). */
-function isBelowFloor(candidate: CandidateRow, floorBytes: number): boolean {
-  if (floorBytes <= 0) return false;
-  const size = candidate.size_bytes;
-  if (typeof size !== 'number' || size <= 0) return false;
-  return size < floorBytes;
-}
-
 /** Rows the ranker looks at: newest first, the historical 100-row window. */
 const PICK_WINDOW = 100;
 
 /** `candidates.drama_id` of a subscription — the scope every candidate read needs. */
 function dramaIdOfSubscription(subscriptionId: number): number | null {
-  const row = get<{ drama_id: number }>(
-    'SELECT drama_id FROM subscriptions WHERE id = ?',
-    subscriptionId,
-  );
+  const row = get<{ drama_id: number }>('SELECT drama_id FROM subscriptions WHERE id = ?', subscriptionId);
   const value = row?.drama_id;
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
@@ -462,10 +445,7 @@ function byUpdatedAtDesc(left: CandidateRow, right: CandidateRow): number {
  * newer 1080p ones. Below-floor rows are dropped with the subscription's
  * *effective* floor (`allow_small_files=1` gives 0), never the bare global value.
  */
-function rankCandidates(
-  rows: readonly CandidateRow[],
-  subscriptionId: number,
-): CandidateRow | null {
+function rankCandidates(rows: readonly CandidateRow[], subscriptionId: number): CandidateRow | null {
   if (rows.length === 0) return null;
   const pref = subscriptionQualityPref(subscriptionId);
   const floorBytes = sizeFloorBytesForSubscription(subscriptionId);
@@ -516,18 +496,13 @@ function unitCandidateWindow(
     episode: Math.trunc(item.episode),
     episodesOnly: true,
   })
-    .filter(
-      (row) => row.season_number === season && normalizeSegmentIndex(row.segment_index) === segment,
-    )
+    .filter((row) => row.season_number === season && normalizeSegmentIndex(row.segment_index) === segment)
     .sort(byUpdatedAtDesc)
     .slice(0, PICK_WINDOW);
 }
 
 /** Best candidate for one episode (quality preference, subscription floor). */
-export function pickBestCandidate(
-  subscriptionId: number,
-  item: MissingEpisode,
-): CandidateRow | null {
+export function pickBestCandidate(subscriptionId: number, item: MissingEpisode): CandidateRow | null {
   const dramaId = dramaIdOfSubscription(subscriptionId);
   if (dramaId === null) return null;
   return rankCandidates(unitCandidateWindow(dramaId, subscriptionId, item), subscriptionId);
@@ -537,9 +512,7 @@ export function pickBestCandidate(
 export function pickMovieCandidate(subscriptionId: number): CandidateRow | null {
   const dramaId = dramaIdOfSubscription(subscriptionId);
   if (dramaId === null) return null;
-  const rows = usableCandidates(dramaId, { subscriptionId })
-    .sort(byUpdatedAtDesc)
-    .slice(0, PICK_WINDOW);
+  const rows = usableCandidates(dramaId, { subscriptionId }).sort(byUpdatedAtDesc).slice(0, PICK_WINDOW);
   return rankCandidates(rows, subscriptionId);
 }
 
@@ -581,7 +554,7 @@ function chooseCandidate(context: CandidateContext, unit: QueueUnit): CandidateC
   }
   const explicitId = unit.candidateId;
   if (explicitId !== undefined) {
-    const row = get<CandidateRow>('SELECT * FROM candidates WHERE id = ?', explicitId);
+    const row = findCandidate(explicitId);
     if (!row || row.subscription_id !== context.subscription.id) {
       return { candidate: null, reason: 'candidate_missing' };
     }
@@ -592,27 +565,13 @@ function chooseCandidate(context: CandidateContext, unit: QueueUnit): CandidateC
     ) {
       return { candidate: null, reason: 'candidate_missing' };
     }
-    // Retired-candidate tombstone (scheduler task retirement): a subscription
-    // scan must not resurrect a task from the exact attachment the operator's
-    // retirement disabled. An explicit user click may still force it.
-    if (
-      context.mode === 'scheduled' &&
-      (row.review_state === 'rejected' || row.verdict === 'excluded')
-    ) {
-      return { candidate: null, reason: 'rejected_candidate' };
-    }
-    if (context.mode === 'manual') {
-      // An explicit click may name any row; the refusals are the ones the
-      // download route has always reported (excluded / not-yet-confirmed), then
-      // the subscription's own floor (`allow_small_files=1` = no floor).
-      if (row.verdict === 'excluded') return { candidate: null, reason: 'candidate_excluded' };
-      if (row.verdict === 'needs_review' && !isUsable(row)) {
-        return { candidate: null, reason: 'candidate_needs_confirmation' };
-      }
-      if (isBelowFloor(row, sizeFloorBytesForSubscription(context.subscription.id))) {
-        return { candidate: null, reason: 'size_floor' };
-      }
-    }
+    // The candidate pool answers "may this explicit candidate be queued in
+    // this mode, and if not, why?" (scheduled tombstone / manual gate + floor).
+    const gate = candidateGateBlock(row, {
+      mode: context.mode,
+      subscriptionId: context.subscription.id,
+    });
+    if (gate) return { candidate: null, reason: gate };
     return { candidate: row };
   }
 
@@ -641,11 +600,7 @@ function chooseCandidate(context: CandidateContext, unit: QueueUnit): CandidateC
 function pickSizeBlockedEpisodeCandidate(context: CandidateContext): CandidateRow | null {
   const floorBytes = sizeFloorBytesForSubscription(context.subscription.id);
   if (floorBytes <= 0) return null;
-  return pickSizeBlockedCandidateForEpisode(
-    context.subscription.id,
-    context.season,
-    context.episode,
-  );
+  return pickSizeBlockedCandidateForEpisode(context.subscription.id, context.season, context.episode);
 }
 
 /* ------------------------------------------------------------ outcome glue */
@@ -821,11 +776,7 @@ function resolveEpisodeOverride(
 }
 
 /** `not_aired` for 集号 units beyond the boundary; date units have no ladder. */
-function airedReason(
-  unit: QueueUnit,
-  episode: number,
-  options: ResolvedOptions,
-): BlockedReason | null {
+function airedReason(unit: QueueUnit, episode: number, options: ResolvedOptions): BlockedReason | null {
   if (options.airedBoundary === null) return null;
   if (unit.airDate !== null && unit.airDate !== undefined) return null;
   return episode > options.airedBoundary ? 'not_aired' : null;
@@ -1003,8 +954,7 @@ function requestUnitInto(
   const part = unit.part ?? (scanDriven ? null : (candidate.part ?? null));
   // A forced below-floor candidate is an intentional override: it must not be
   // blocked by a boundary that only counted downloadable rows.
-  const floorOverride =
-    options.mode === 'forced' && isSizeBlockedCandidate(candidate, subscription.id);
+  const floorOverride = options.mode === 'forced' && isSizeBlockedCandidate(candidate, subscription.id);
   if (!floorOverride && airedReason({ ...unit, airDate }, episode, options) !== null) {
     block(outcome, entry, 'not_aired');
     return;
@@ -1050,11 +1000,7 @@ function requestUnitInto(
     // TV/movie rows stay segment-free (no multi-file semantics); variety
     // persists the segment (1 for single-file units too).
     segmentIndex:
-      drama.media_type === 'variety'
-        ? scanDriven
-          ? segment
-          : (candidate.segment_index ?? null)
-        : null,
+      drama.media_type === 'variety' ? (scanDriven ? segment : (candidate.segment_index ?? null)) : null,
     automated: scanDriven ? options.automated : false,
     // Manual click: a failed / cancelled / media-invalid task is re-queued in
     // place instead of answering "已有任务".
@@ -1091,9 +1037,7 @@ export function queueUnit(
     quality: request.quality,
   });
   const candidateId = request.candidateId === undefined ? unit.candidateId : request.candidateId;
-  const segment = request.segment === undefined || request.segment === null
-    ? unit.segment
-    : request.segment;
+  const segment = request.segment === undefined || request.segment === null ? unit.segment : request.segment;
   // An explicit identity override replaces the unit the candidate is queued for
   // (the requested episode wins), and relaxes the identity check on the pin.
   const identity = resolveEpisodeOverride(unit, request.episodeOverride);
@@ -1126,8 +1070,7 @@ export function requestUnits(
   // One archived read for the whole gap list: every `already_archived` answer of
   // this batch comes from it (S1b③). `create: false` is the read half of the
   // queue step — nothing asks for availability there, so nothing is read.
-  const snapshot =
-    options.create && units.length > 0 ? archivedSnapshot(drama.id) : undefined;
+  const snapshot = options.create && units.length > 0 ? archivedSnapshot(drama.id) : undefined;
   for (const unit of units) {
     requestUnitInto(outcome, subscription, drama, unit, options, false, snapshot);
   }
@@ -1276,16 +1219,16 @@ function chooseMovieCandidate(
   if (unit.candidateId === null) return { candidate: null, reason: 'candidate_missing' };
   const explicitId = unit.candidateId;
   if (explicitId !== undefined) {
-    const row = get<CandidateRow>('SELECT * FROM candidates WHERE id = ?', explicitId);
+    const row = findCandidate(explicitId);
     if (!row || row.subscription_id !== subscription.id) {
       return { candidate: null, reason: 'candidate_missing' };
     }
-    if (mode === 'scheduled' && (row.review_state === 'rejected' || row.verdict === 'excluded')) {
+    if (mode === 'scheduled' && isRetiredCandidate(row)) {
       return { candidate: null, reason: 'rejected_candidate' };
     }
     if (mode === 'manual') {
       const floorBytes = sizeFloorBytesForSubscription(subscription.id);
-      if (isBelowFloor(row, floorBytes)) return { candidate: null, reason: 'size_floor' };
+      if (isBelowSizeFloor(row, floorBytes)) return { candidate: null, reason: 'size_floor' };
     }
     return { candidate: row };
   }

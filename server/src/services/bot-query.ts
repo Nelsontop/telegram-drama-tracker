@@ -19,19 +19,12 @@ import { nowIso, sleep } from '../lib/util.ts';
 import { recordEvent } from '../events.ts';
 import { getAdapter } from '../runtime.ts';
 import { isAdapterError, type BotMessage, type WebAdapter } from '../adapters/types.ts';
-import {
-  ensureReady,
-  loadTelegramStatus,
-  toTelegramAppError,
-} from './telegram.ts';
-import {
-  getSettings,
-  normalizeBotUsername,
-  type AppSettings,
-} from './settings.ts';
+import { ensureReady, loadTelegramStatus, toTelegramAppError } from './telegram.ts';
+import { getSettings, normalizeBotUsername, type AppSettings } from './settings.ts';
 import { createDrama, dramaAliases, ensureEpisode, replaceDramaAliases } from './catalog.ts';
 import { inferMediaTypeFromResource } from './media-type-inference.ts';
 import { ensureBotSubscription } from './subscriptions.ts';
+import { findCandidateIdByAttachment, upsertBotCandidate } from './candidates.ts';
 
 /* ------------------------------------------------------------------ 契约类型 */
 
@@ -109,10 +102,7 @@ const SUBSCRIPTION_GATE_PATTERN = /请先订阅|订阅以下|请先关注|成功
 /** 第三方内容池混入成人条目（report §3 第 3 页 41 号）。 */
 export const DEFAULT_BOT_TITLE_BLACKLIST: readonly string[] = ['JAV', '无码', '無碼', '成人'];
 const CAPTION_LABELS = ['片名', '又名', '地区', '首映', '主演', '导演', '类型', '简介'] as const;
-const CAPTION_LINE_PATTERN = new RegExp(
-  `^(${CAPTION_LABELS.join('|')})\\s*[：:]\\s*(.*)$`,
-  'u',
-);
+const CAPTION_LINE_PATTERN = new RegExp(`^(${CAPTION_LABELS.join('|')})\\s*[：:]\\s*(.*)$`, 'u');
 const DEFAULT_QUERY_TIMEOUT_MS = 20_000;
 const QUERY_POLL_INTERVAL_MS = 500;
 /** 同一 token 的 resolve 结果短期复用：`/start` 是一次真实发消息。 */
@@ -240,10 +230,7 @@ function lineAround(text: string, offset: number, length: number): string {
  * 末三段解析：地区=最后一段、年份=倒数第二段（必须 4 位数字）、集数=倒数第三段
  * （数字时才算集数，否则并回片名——例如 `42 崖上的波妞 日语 2020 日本`）。
  */
-export function parseBotResultLine(
-  line: string,
-  token: string,
-): BotResultEntry | null {
+export function parseBotResultLine(line: string, token: string): BotResultEntry | null {
   const parts = line.split(/\s+/).filter(Boolean);
   if (parts.length < 4) return null;
   if (!/^\d{1,3}$/.test(parts[0]!)) return null;
@@ -279,9 +266,7 @@ export function parseBotResults(
   options: { botUsername?: string | null; blacklist?: readonly string[] } = {},
 ): ParsedBotPage {
   const botUsername = (options.botUsername ?? DEFAULT_BOT_USERNAME).replace(/^@/, '');
-  const blacklist = (options.blacklist ?? DEFAULT_BOT_TITLE_BLACKLIST).map((word) =>
-    word.toLowerCase(),
-  );
+  const blacklist = (options.blacklist ?? DEFAULT_BOT_TITLE_BLACKLIST).map((word) => word.toLowerCase());
   const text = typeof message.text === 'string' ? message.text : '';
   const footer = FOOTER_PATTERN.exec(text);
   const results: BotResultEntry[] = [];
@@ -368,9 +353,7 @@ export function parseBotCaption(caption: string): BotCaptionMetadata {
   const title = episodeMatch ? rawTitle.slice(0, episodeMatch.index).trim() : rawTitle;
 
   const aliases = uniqueLimited(
-    splitValues(fields.get('又名') ?? null).filter(
-      (alias) => alias !== rawTitle && alias !== title,
-    ),
+    splitValues(fields.get('又名') ?? null).filter((alias) => alias !== rawTitle && alias !== title),
     MAX_ALIASES,
   );
 
@@ -415,11 +398,7 @@ interface BotQueryRow {
   expires_at: string;
 }
 
-function readCachedPage(
-  botUsername: string,
-  query: string,
-  page: number,
-): BotSearchPage | null {
+function readCachedPage(botUsername: string, query: string, page: number): BotSearchPage | null {
   const row = get<BotQueryRow>(
     `SELECT * FROM bot_queries
       WHERE bot_username = ? AND query = ? AND page = ? AND expires_at > ?`,
@@ -447,11 +426,7 @@ function readCachedPage(
   };
 }
 
-function storePage(
-  botUsername: string,
-  page: BotSearchPage,
-  ttlSeconds: number,
-): void {
+function storePage(botUsername: string, page: BotSearchPage, ttlSeconds: number): void {
   // 过期行没有阅读价值：每次写入顺手清一次（`idx_bot_queries_expiry` 覆盖）。
   run('DELETE FROM bot_queries WHERE expires_at <= ?', nowIso());
   const createdAt = page.fetchedAt;
@@ -533,17 +508,10 @@ function pickReply(
   return edited ?? null;
 }
 
-async function fetchSearchPage(
-  query: string,
-  page: number,
-  settings: AppSettings,
-): Promise<BotSearchPage> {
+async function fetchSearchPage(query: string, page: number, settings: AppSettings): Promise<BotSearchPage> {
   const botUsername = botUsernameOf(settings);
   const peerKey = botPeerKey(botUsername);
-  const timeoutMs = Math.max(
-    1_000,
-    Number(settings.botQueryTimeoutMs) || DEFAULT_QUERY_TIMEOUT_MS,
-  );
+  const timeoutMs = Math.max(1_000, Number(settings.botQueryTimeoutMs) || DEFAULT_QUERY_TIMEOUT_MS);
   await assertSessionReady();
   const adapter = requireBotAdapter();
 
@@ -645,10 +613,7 @@ async function fetchSearchPage(
  * - 翻页是「原地编辑同一条消息」，S1/S2 的适配器契约里没有按钮点击方法，
  *   所以只有**已缓存**的页能返回；未缓存的第 2+ 页明确报错而不是返回第 1 页。
  */
-export async function searchBot(
-  query: string,
-  options: { page?: number } = {},
-): Promise<BotSearchPage> {
+export async function searchBot(query: string, options: { page?: number } = {}): Promise<BotSearchPage> {
   const settings = getSettings();
   assertBotEnabled(settings);
   const cleaned = typeof query === 'string' ? query.trim() : '';
@@ -743,10 +708,10 @@ export async function resolveBotResource(token: string): Promise<BotResource> {
     });
   }
   if (!message.media) {
-    throw resourceUnavailable(
-      '机器人回复里没有可下载的媒体附件（该条目可能是外链或只有文案）',
-      { messageKey: String(message.mid), excerpt: caption.replace(/\s+/g, ' ').slice(0, 120) },
-    );
+    throw resourceUnavailable('机器人回复里没有可下载的媒体附件（该条目可能是外链或只有文案）', {
+      messageKey: String(message.mid),
+      excerpt: caption.replace(/\s+/g, ' ').slice(0, 120),
+    });
   }
 
   const parsed = parseBotCaption(caption);
@@ -882,10 +847,7 @@ function fillDramaChildList(
 ): void {
   const merged = uniqueLimited(values, 20);
   if (merged.length === 0) return;
-  const existing = get<{ n: number }>(
-    `SELECT COUNT(*) AS n FROM ${table} WHERE drama_id = ?`,
-    dramaId,
-  );
+  const existing = get<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table} WHERE drama_id = ?`, dramaId);
   if (Number(existing?.n ?? 0) > 0) return;
   merged.forEach((value, index) => {
     run(
@@ -934,10 +896,6 @@ export interface BotImportResult {
   episodeId: number;
   candidateId: number;
   duplicate: boolean;
-}
-
-interface CandidateKey {
-  id: number;
 }
 
 /**
@@ -1002,13 +960,7 @@ export async function importBotResource(input: {
   const attachmentKey = resource.attachmentKey;
   const now = nowIso();
   const messageLink = `https://t.me/${source.username ?? botUsernameOf(settings)}?start=${resource.token}`;
-  const existing = get<CandidateKey>(
-    `SELECT id FROM candidates
-      WHERE subscription_id = ? AND message_key = ? AND attachment_key = ?`,
-    subscriptionId,
-    messageKey,
-    attachmentKey,
-  );
+  const existing = findCandidateIdByAttachment(subscriptionId, messageKey, attachmentKey);
 
   // 机器人资源自带的 caption/文件名就是这一条资源的现场证据：复用 bind 的
   // tv → variety → movie 阶梯判类型（判不出保持 unknown，绝无「没有集号就当
@@ -1034,11 +986,7 @@ export async function importBotResource(input: {
         refType: 'drama',
         refId: dramaId,
         message: `机器人资源类型已判定为${
-          inferredMediaType === 'movie'
-            ? '电影'
-            : inferredMediaType === 'variety'
-              ? '综艺'
-              : '电视剧'
+          inferredMediaType === 'movie' ? '电影' : inferredMediaType === 'variety' ? '综艺' : '电视剧'
         }`,
         data: {
           dramaId,
@@ -1050,57 +998,20 @@ export async function importBotResource(input: {
     }
   }
 
-  let candidateId: number;
-  if (existing) {
-    run(
-      `UPDATE candidates SET
-         drama_id = ?, message_link = ?, raw_text = ?, size_bytes = ?, attachment_name = ?,
-         verdict = 'matched', reason = ?, review_state = 'confirmed',
-         season_number = 1, episode_number = ?, parsed_season = 1, parsed_episode = ?,
-         updated_at = ?
-       WHERE id = ?`,
-      dramaId,
-      messageLink,
-      resource.caption,
-      resource.sizeBytes,
-      resource.fileName,
-      '机器人查询导入',
-      episodeNumber,
-      episodeNumber,
-      now,
-      existing.id,
-    );
-    candidateId = Number(existing.id);
-  } else {
-    const inserted = run(
-      // 分辨率/时长/编码（migration 032）在这一路上没有实测来源：机器人搜索结果只
-      // 有文件大小，没有 document 属性 → 四列显式写 NULL，让"没有实测"这件事在库里
-      // 可见（而不是留下一堆不知道是不是真值的空）。已有的 UPDATE 分支不动它，
-      // 这样同一条候选之后被真实扫描补写的分辨率不会被一次重导入擦掉。
-      `INSERT INTO candidates
-         (subscription_id, source_id, drama_id, message_key, message_link, raw_text,
-          quality, size_bytes, width, height, duration_seconds, video_codec,
-          attachment_key, attachment_name, verdict, reason, review_state,
-          season_number, episode_number, parsed_season, parsed_episode, parsed_quality,
-          parsed_collection, first_seen_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, NULL, ?, ?, 'matched', ?, 'confirmed', 1, ?, 1, ?, NULL, 0, ?, ?)`,
-      subscriptionId,
-      source.id,
-      dramaId,
-      messageKey,
-      messageLink,
-      resource.caption,
-      resource.sizeBytes,
-      attachmentKey,
-      resource.fileName,
-      '机器人查询导入',
-      episodeNumber,
-      episodeNumber,
-      now,
-      now,
-    );
-    candidateId = inserted.lastInsertRowid;
-  }
+  const candidateId = upsertBotCandidate({
+    existingId: existing,
+    subscriptionId,
+    sourceId: source.id,
+    dramaId,
+    messageKey,
+    messageLink,
+    rawText: resource.caption,
+    sizeBytes: resource.sizeBytes,
+    attachmentKey,
+    attachmentName: resource.fileName,
+    episodeNumber,
+    at: now,
+  });
 
   recordEvent({
     category: 'bot',
@@ -1130,7 +1041,9 @@ function safeBotUsername(raw: string): string {
   try {
     return normalizeBotUsername(raw);
   } catch {
-    return String(raw ?? '').trim().replace(/^@+/, '');
+    return String(raw ?? '')
+      .trim()
+      .replace(/^@+/, '');
   }
 }
 
@@ -1144,10 +1057,7 @@ export async function botStatus(): Promise<BotStatus> {
   } catch {
     sessionReady = false;
   }
-  const cached = get<{ n: number }>(
-    'SELECT COUNT(*) AS n FROM bot_queries WHERE expires_at > ?',
-    nowIso(),
-  );
+  const cached = get<{ n: number }>('SELECT COUNT(*) AS n FROM bot_queries WHERE expires_at > ?', nowIso());
   return {
     enabled: settings.botQueryEnabled,
     sessionReady,

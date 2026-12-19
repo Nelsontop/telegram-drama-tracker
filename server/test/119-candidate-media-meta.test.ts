@@ -146,8 +146,10 @@ function mediaRow(candidateId: number): MediaRow | undefined {
 
 /** 排序用的最后一级 tie-break：空转 UPDATE 会把它顶新，所以单独钉住。 */
 function updatedAtOf(candidateId: number): string | null {
-  return get<{ updated_at: string }>('SELECT updated_at FROM candidates WHERE id = ?', candidateId)
-    ?.updated_at ?? null;
+  return (
+    get<{ updated_at: string }>('SELECT updated_at FROM candidates WHERE id = ?', candidateId)?.updated_at ??
+    null
+  );
 }
 
 function candidateIdOf(attachmentKey: string): number {
@@ -165,8 +167,9 @@ test('119: migration 032 加出四列且可空', async () => {
   const t = await createTestApp({});
   try {
     const columns = (
-      getDb().prepare(`SELECT name, type, "notnull" FROM pragma_table_info('candidates')`)
-        .all() as Array<{ name: string; type: string } & Record<string, unknown>>
+      getDb().prepare(`SELECT name, type, "notnull" FROM pragma_table_info('candidates')`).all() as Array<
+        { name: string; type: string } & Record<string, unknown>
+      >
     ).reduce<Record<string, { type: string; notnull: number }>>((acc, row) => {
       acc[row.name] = { type: row.type, notnull: Number(row['notnull'] ?? 0) };
       return acc;
@@ -212,10 +215,7 @@ test('119: 扫描把实测尺寸/时长/编码落库（并带上体积）', asyn
 test('119: 重扫时新值为空不覆盖老值（COALESCE），新值非空却能补写', async () => {
   const scene = await createScene([episodeWithMeta({ width: 1920, height: 1080 })]);
   try {
-    assert.equal(
-      (await runScan({ subscriptionId: scene.subscriptionId, hooks: {} })).status,
-      'scanned',
-    );
+    assert.equal((await runScan({ subscriptionId: scene.subscriptionId, hooks: {} })).status, 'scanned');
     const candidateId = candidateIdOf('meta-att-1');
     assert.equal(mediaRow(candidateId)?.width, 1920);
 
@@ -233,10 +233,7 @@ test('119: 重扫时新值为空不覆盖老值（COALESCE），新值非空却�
         ],
       },
     ]);
-    assert.equal(
-      (await runScan({ subscriptionId: scene.subscriptionId, hooks: {} })).status,
-      'scanned',
-    );
+    assert.equal((await runScan({ subscriptionId: scene.subscriptionId, hooks: {} })).status, 'scanned');
     const kept = mediaRow(candidateId);
     assert.equal(kept?.width, 1920, '缺失的新值不能把老值擦成 NULL');
     assert.equal(kept?.height, 1080);
@@ -253,10 +250,7 @@ test('119: 重扫时新值为空不覆盖老值（COALESCE），新值非空却�
     );
     assert.equal(mediaRow(candidateId)?.width, null);
     await scene.seed([episodeWithMeta({ width: 1280, height: 720, videoCodec: 'hevc' })]);
-    assert.equal(
-      (await runScan({ subscriptionId: scene.subscriptionId, hooks: {} })).status,
-      'scanned',
-    );
+    assert.equal((await runScan({ subscriptionId: scene.subscriptionId, hooks: {} })).status, 'scanned');
     const backfilled = mediaRow(candidateId);
     assert.equal(backfilled?.width, 1280, '补写生效');
     assert.equal(backfilled?.height, 720);
@@ -271,10 +265,7 @@ test('119: 库里有值 + 本次读不到 → 不空转 UPDATE（updated_at 不�
   try {
     const first = await runScan({ subscriptionId: scene.subscriptionId, hooks: {} });
     assert.equal(first.status, 'scanned');
-    assert.ok(
-      (first.status === 'scanned' ? first.ingested : 0) > 0,
-      '首次扫描确实写入了一行',
-    );
+    assert.ok((first.status === 'scanned' ? first.ingested : 0) > 0, '首次扫描确实写入了一行');
     const candidateId = candidateIdOf('meta-att-1');
     assert.equal(mediaRow(candidateId)?.width, 1920);
     // 给一个显眼的旧时间戳：只有真的发生了 UPDATE 才会被改成 now，
@@ -336,10 +327,7 @@ test('119: preferSmallerSameResolution 默认 true，API 可读写，非布尔�
 
     const off = await t.client.put('/api/settings', { preferSmallerSameResolution: false });
     assert.equal(off.status, 200, JSON.stringify(off.body));
-    assert.equal(
-      (off.body as { preferSmallerSameResolution?: boolean }).preferSmallerSameResolution,
-      false,
-    );
+    assert.equal((off.body as { preferSmallerSameResolution?: boolean }).preferSmallerSameResolution, false);
     assert.equal(getSettings().preferSmallerSameResolution, false);
     const stored = get<{ value: string }>(
       "SELECT value FROM app_settings WHERE key = 'preferSmallerSameResolution'",
@@ -394,16 +382,8 @@ test('119: pickBestCandidate 同档位取小；关掉开关回到取最大', asy
         .lastInsertRowid,
     );
     const small = Number(
-      insert.run(
-        subscriptionId,
-        sourceId,
-        dramaId,
-        'pick-small',
-        1100 * MB,
-        'pick-att-small',
-        now,
-        now,
-      ).lastInsertRowid,
+      insert.run(subscriptionId, sourceId, dramaId, 'pick-small', 1100 * MB, 'pick-att-small', now, now)
+        .lastInsertRowid,
     );
 
     const chosen = pickBestCandidate(subscriptionId, { season: 1, episode: 1 });
@@ -465,24 +445,22 @@ test('119: 码率下限在选源路径上生效 —— 压得过狠的小文件�
 /* --------------------------------------------------------- 机器人来源写 NULL */
 
 test('119: 机器人来源导入路径把四列写成 NULL（没有实测数据）', async () => {
-  // 该路径只在 bot-query 里执行，这里直接断言它的 SQL 形状：显式四列 NULL +
+  // 写入收进候选池 owner（`candidates.upsertBotCandidate`）后，这里断言它的 SQL 形状：显式四列 NULL +
   // 参数个数与列数一致（真正的端到端导入由 110/111/112 覆盖）。
   const sql = readBotQueryInsert();
   for (const column of ['width', 'height', 'duration_seconds', 'video_codec']) {
-    assert.ok(sql.includes(column), `bot-query INSERT 必须写明 ${column}`);
+    assert.ok(sql.includes(column), `bot 候选 INSERT 必须写明 ${column}`);
   }
-  assert.equal(
-    (sql.match(/NULL/gu) ?? []).length >= 4,
-    true,
-    '四列都以 NULL 字面量写入',
-  );
+  assert.equal((sql.match(/NULL/gu) ?? []).length >= 4, true, '四列都以 NULL 字面量写入');
 });
 
-/** bot-query 的 INSERT 文本（源码级断言，避免为了四个 NULL 造一整套机器人会话）。 */
+/** 候选池 bot 导入意图里的 INSERT 文本（源码级断言，避免为了四个 NULL 造一整套机器人会话）。 */
 function readBotQueryInsert(): string {
-  const source = readFileSync(new URL('../src/services/bot-query.ts', import.meta.url), 'utf8');
-  const start = source.indexOf('INSERT INTO candidates');
-  assert.ok(start > 0, 'bot-query 里必须有 candidates INSERT');
+  const source = readFileSync(new URL('../src/services/candidates.ts', import.meta.url), 'utf8');
+  const ownership = source.indexOf('export function upsertBotCandidate');
+  assert.ok(ownership > 0, '候选池必须拥有 upsertBotCandidate');
+  const start = source.indexOf('INSERT INTO candidates', ownership);
+  assert.ok(start > 0, 'upsertBotCandidate 里必须有 candidates INSERT');
   return source.slice(start, start + 1200);
 }
 

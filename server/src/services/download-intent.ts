@@ -27,7 +27,8 @@ import { AppError, errors } from '../lib/errors.ts';
 import { optionalInt, optionalString } from '../lib/validate.ts';
 import { normalizeSegmentIndex } from './archive.ts';
 import { syncAiredCompletion } from './coverage.ts';
-import { candidateEpisodeNumbers, findCandidate, findDrama, type CandidateRow } from './download.ts';
+import { candidateEpisodeNumbers, findDrama } from './download.ts';
+import { findCandidate, isUsable, sizeFloorBytesForSubscription, type CandidateRow } from './candidates.ts';
 import { formatBytes } from './matcher.ts';
 import {
   pickBestCandidate,
@@ -44,12 +45,10 @@ import {
   startMovieDownload,
   type ManualScanResult,
 } from './scheduler.ts';
-import { minDownloadSizeBytes } from './settings.ts';
 import {
   findSizeBlockedResource,
   isSizeBlockedCandidate,
   pickSizeBlockedMovieCandidate,
-  sizeFloorBytesForSubscription,
   type SizeBlockedResource,
 } from './size-blocked.ts';
 import { subscriptionForQueue } from './subscriptions.ts';
@@ -172,15 +171,9 @@ export function refusalError(failure: DownloadFailure): AppError {
  * Decide → queue → answer. One call per download click, whatever the surface;
  * the overloads keep the answer narrowed to the surface the caller asked for.
  */
-export async function requestDownload(
-  intent: EpisodeIntent,
-): Promise<EpisodeDownload | DownloadFailure>;
-export async function requestDownload(
-  intent: CandidateIntent,
-): Promise<CandidateDownload | DownloadFailure>;
-export async function requestDownload(
-  intent: MovieIntent,
-): Promise<MovieDownload | DownloadFailure>;
+export async function requestDownload(intent: EpisodeIntent): Promise<EpisodeDownload | DownloadFailure>;
+export async function requestDownload(intent: CandidateIntent): Promise<CandidateDownload | DownloadFailure>;
+export async function requestDownload(intent: MovieIntent): Promise<MovieDownload | DownloadFailure>;
 export async function requestDownload(intent: DownloadIntent): Promise<DownloadOutcome> {
   if (intent.surface === 'episode') return episodeDownload(intent);
   if (intent.surface === 'candidate') return candidateDownload(intent);
@@ -189,14 +182,8 @@ export async function requestDownload(intent: DownloadIntent): Promise<DownloadO
 
 /* --------------------------------------------------------------- episode */
 
-function refuse(
-  status: RefusalStatus,
-  message: string,
-  details?: unknown,
-): DownloadFailure {
-  return details === undefined
-    ? { ok: false, status, message }
-    : { ok: false, status, message, details };
+function refuse(status: RefusalStatus, message: string, details?: unknown): DownloadFailure {
+  return details === undefined ? { ok: false, status, message } : { ok: false, status, message, details };
 }
 
 /**
@@ -231,20 +218,14 @@ async function episodeDownload(intent: EpisodeIntent): Promise<DownloadOutcome> 
     if (explicitCandidate.subscription_id !== subscription.id) {
       return refuse(409, '该候选不属于这部剧的订阅');
     }
-    if (
-      explicitCandidate.episode_number !== null &&
-      explicitCandidate.episode_number !== episode
-    ) {
+    if (explicitCandidate.episode_number !== null && explicitCandidate.episode_number !== episode) {
       return refuse(409, '候选的集号与请求不一致');
     }
     if (ignoreSizeFloor) {
       if (!isSizeBlockedCandidate(explicitCandidate, subscription.id)) {
         return refuse(409, '该候选不是被体积下限挡住的小体积资源，无法强制下载');
       }
-    } else if (
-      explicitCandidate.verdict !== 'matched' &&
-      explicitCandidate.review_state !== 'confirmed'
-    ) {
+    } else if (!isUsable(explicitCandidate)) {
       return refuse(409, '该候选处于待核对状态，请先在详情页确认后再下载');
     }
   }
@@ -302,16 +283,19 @@ async function episodeDownload(intent: EpisodeIntent): Promise<DownloadOutcome> 
   );
   const first = withTask[0];
   if (first === undefined) {
-    return episodeRefusal(outcome.blocked.map((blocked) => blocked.reason), {
-      dramaId,
-      subscriptionId: subscription.id,
-      season,
-      episode,
-      airedBoundary,
-      boundarySource: aired.boundary.source,
-      pinned,
-      scanError,
-    });
+    return episodeRefusal(
+      outcome.blocked.map((blocked) => blocked.reason),
+      {
+        dramaId,
+        subscriptionId: subscription.id,
+        season,
+        episode,
+        airedBoundary,
+        boundarySource: aired.boundary.source,
+        pinned,
+        scanError,
+      },
+    );
   }
 
   const firstCandidate = first.candidate;
@@ -370,7 +354,7 @@ function episodeRefusal(
       );
     }
     if (pinned !== null && typeof pinned.size_bytes === 'number' && pinned.size_bytes > 0) {
-      const minBytes = minDownloadSizeBytes();
+      const minBytes = sizeFloorBytesForSubscription(context.subscriptionId);
       return refuse(
         409,
         `文件仅 ${formatBytes(pinned.size_bytes)}，小于最小下载限制 ${formatBytes(minBytes)}，已跳过`,

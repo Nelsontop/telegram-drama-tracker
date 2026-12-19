@@ -34,12 +34,15 @@ import {
   type CoverageDTO,
 } from './coverage.ts';
 import { cursorState, resetForSourceChange } from './scan-plan.ts';
+import {
+  confirmCandidateIdentity,
+  deleteMachineCandidates,
+  rejectCandidateRow,
+  upsertPreviewCandidate,
+  type PreviewCandidateWrite,
+} from './candidates.ts';
 import { primarySubscriptionOf, progressOf, refreshProgress } from './drama-progress.ts';
-import type {
-  CandidateRow,
-  DramaRow,
-  EpisodeRow as CanonicalEpisodeRow,
-} from './download.ts';
+import type { CandidateRow, DramaRow, EpisodeRow as CanonicalEpisodeRow } from './download.ts';
 import {
   fallbackTargets,
   savePrimarySubscription,
@@ -47,13 +50,8 @@ import {
   type SubscriptionKeywordKind,
   type SubscriptionRow,
 } from './subscriptions.ts';
-import { mediaMetaOf, type MediaMeta } from './resolution.ts';
-import type {
-  WireCandidate,
-  WireDrama,
-  WireDramaProgress,
-  WireSubscription,
-} from '../../../shared/wire.ts';
+import { mediaMetaOf } from './resolution.ts';
+import type { WireCandidate, WireDrama, WireDramaProgress, WireSubscription } from '../../../shared/wire.ts';
 
 export const DRAMA_STATUSES = ['watching', 'completed', 'paused', 'dropped', 'planned'] as const;
 export type DramaStatus = (typeof DRAMA_STATUSES)[number];
@@ -85,7 +83,6 @@ const DEFAULT_PAGE_LIMIT = 20;
 interface EpisodeWithMediaFile extends CanonicalEpisodeRow {
   media_file_id: number | null;
 }
-
 
 /**
  * The three `sources` columns the two lookups in this module select (id /
@@ -294,12 +291,7 @@ export function replaceDramaAliases(dramaId: number, aliases: string[]): void {
   atomically(() => {
     run('DELETE FROM drama_aliases WHERE drama_id = ?', dramaId);
     values.forEach((alias, index) => {
-      run(
-        'INSERT INTO drama_aliases (drama_id, alias, sort_order) VALUES (?, ?, ?)',
-        dramaId,
-        alias,
-        index,
-      );
+      run('INSERT INTO drama_aliases (drama_id, alias, sort_order) VALUES (?, ?, ?)', dramaId, alias, index);
     });
   });
 }
@@ -311,10 +303,7 @@ export function replaceDramaAliases(dramaId: number, aliases: string[]): void {
  * (S2c — the same module that gates `rule_version` on them). It stays exported
  * because `scheduler.ts` and the fixture API read it from here.
  */
-export function subscriptionKeywords(
-  subscriptionId: number,
-  kind: SubscriptionKeywordKind,
-): string[] {
+export function subscriptionKeywords(subscriptionId: number, kind: SubscriptionKeywordKind): string[] {
   return subscriptionKeywordsOf(subscriptionId, kind);
 }
 
@@ -336,10 +325,7 @@ const REVISION_KEYWORD_TABLES: Record<SubscriptionKeywordKind, string> = {
 };
 
 /** Include/exclude keywords recorded by one revision, in stored order. */
-export function revisionKeywords(
-  revisionId: number,
-  kind: SubscriptionKeywordKind,
-): string[] {
+export function revisionKeywords(revisionId: number, kind: SubscriptionKeywordKind): string[] {
   const table = REVISION_KEYWORD_TABLES[kind];
   return all<{ keyword: string }>(
     `SELECT keyword FROM ${table} WHERE revision_id = ? ORDER BY sort_order ASC, keyword ASC`,
@@ -414,7 +400,6 @@ export function subscriptionFallbackEpisodes(subscriptionId: number): EpisodeRef
   return fallbackTargets(subscriptionId);
 }
 
-
 /* --------------------------------------------------------------- mapping */
 
 function parseQualityValue(raw: string | null): Quality | null {
@@ -441,18 +426,13 @@ export function candidateParsed(row: CandidateParsedColumns): ParsedInfo {
   return {
     season: row.parsed_season === null ? null : Number(row.parsed_season),
     episode: row.parsed_episode === null ? null : Number(row.parsed_episode),
-    episodeRange:
-      rangeFrom !== null && rangeTo !== null ? { from: rangeFrom, to: rangeTo } : null,
+    episodeRange: rangeFrom !== null && rangeTo !== null ? { from: rangeFrom, to: rangeTo } : null,
     quality: parseQualityValue(row.parsed_quality),
     collection: Number(row.parsed_collection ?? 0) === 1,
   };
 }
 
-function toDramaDto(
-  row: DramaRow,
-  aliases: string[],
-  progress: DramaProgressDTO | null = null,
-): WireDrama {
+function toDramaDto(row: DramaRow, aliases: string[], progress: DramaProgressDTO | null = null): WireDrama {
   return {
     id: row.id,
     title: row.title,
@@ -465,9 +445,7 @@ function toDramaDto(
     notes: row.notes,
     progress,
     varietyFormat:
-      row.variety_format === 'date' || row.variety_format === 'episode'
-        ? row.variety_format
-        : null,
+      row.variety_format === 'date' || row.variety_format === 'episode' ? row.variety_format : null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -671,10 +649,7 @@ export function listDramas(filter: DramaListFilter = {}): DramaDTO[] {
     params.push(`%${filter.q}%`, `%${filter.q}%`);
   }
   const where = clauses.length > 0 ? ` WHERE ${clauses.join(' AND ')}` : '';
-  const rows = all<DramaRow>(
-    `SELECT * FROM dramas${where} ORDER BY updated_at DESC, id DESC`,
-    ...params,
-  );
+  const rows = all<DramaRow>(`SELECT * FROM dramas${where} ORDER BY updated_at DESC, id DESC`, ...params);
   // One batched progress read for the whole grid (`drama-progress.ts` owns both the
   // media aggregate and the persisted gap projection). The library card keeps
   // its historical reading: `availability: 'all'` counts every media row,
@@ -854,7 +829,7 @@ function isStrictlyInside(root: string, candidate: string): boolean {
 
 /** Lexical parent folders of `file`, up to (excluding) the media root. */
 function collectParentDirs(file: string, mediaDir: string, into: Set<string>): void {
-  for (let dir = path.dirname(file); path.resolve(dir) !== mediaDir; ) {
+  for (let dir = path.dirname(file); path.resolve(dir) !== mediaDir;) {
     into.add(dir);
     const parent = path.dirname(dir);
     // Stop at the filesystem root if a path ever resolves unexpectedly.
@@ -884,16 +859,12 @@ function collectParentDirs(file: string, mediaDir: string, into: Set<string>): v
  *    the mirror-image window (a crash left orphan directories instead); filesystem
  *    work cannot join the transaction, so one side of it has to be picked.
  */
-export async function deleteDrama(
-  id: number,
-  options: DeleteDramaOptions = {},
-): Promise<DeleteDramaSummary> {
+export async function deleteDrama(id: number, options: DeleteDramaOptions = {}): Promise<DeleteDramaSummary> {
   const deleteFiles = options.deleteFiles === true;
   getDramaOrThrow(id);
-  const mediaPaths = all<{ path: string }>(
-    'SELECT path FROM media_files WHERE drama_id = ?',
-    id,
-  ).map((row) => row.path);
+  const mediaPaths = all<{ path: string }>('SELECT path FROM media_files WHERE drama_id = ?', id).map(
+    (row) => row.path,
+  );
 
   const taskIds = transaction(() => {
     const tasks = all<{ id: number; state: string }>(
@@ -963,7 +934,10 @@ export function getSubscriptionForDrama(dramaId: number): SubscriptionDTO | null
 export function saveSubscription(dramaId: number, input: SubscriptionInput): SubscriptionDTO {
   const drama = getDramaRow(dramaId);
   if (!drama) throw errors.notFound('剧集不存在');
-  const source = get<SourceLookupRow>('SELECT id, channel_key, title FROM sources WHERE id = ?', input.sourceId);
+  const source = get<SourceLookupRow>(
+    'SELECT id, channel_key, title FROM sources WHERE id = ?',
+    input.sourceId,
+  );
   if (!source) throw errors.unprocessable('来源不存在，请先在来源页面添加并授权该频道');
 
   const existing = getSubscriptionRowByDrama(dramaId);
@@ -1001,11 +975,7 @@ export function saveSubscription(dramaId: number, input: SubscriptionInput): Sub
     resetForSourceChange(existing.id, { at: now });
     // Old candidates point at messages of another channel; keep human decisions,
     // drop machine verdicts so a new preview can rebuild them.
-    run(
-      `DELETE FROM candidates
-       WHERE subscription_id = ? AND review_state IN ('auto', 'needs_review')`,
-      existing.id,
-    );
+    deleteMachineCandidates(existing.id);
   }
 
   const row = getSubscriptionRow(saved.subscriptionId);
@@ -1043,97 +1013,6 @@ function mapAdapterError(error: unknown): unknown {
     default:
       return new AppError(503, 'service_unavailable', `读取 Telegram 消息失败：${error.message}`);
   }
-}
-
-interface CandidateWrite {
-  messageKey: string;
-  messageLink: string | null;
-  rawText: string;
-  parsed: ParsedInfo;
-  quality: Quality | null;
-  sizeBytes: number | null;
-  /** 实测分辨率/时长/编码（migration 032）；适配器没给就是 `null`。 */
-  media: MediaMeta;
-  attachmentKey: string;
-  attachmentName: string | null;
-  verdict: Verdict;
-  reason: string;
-  reviewState: string;
-  seasonNumber: number | null;
-  episodeNumber: number | null;
-}
-
-function upsertCandidate(subscriptionId: number, sourceId: number, dramaId: number, write: CandidateWrite): void {
-  const now = nowIso();
-  run(
-    `INSERT INTO candidates (
-       subscription_id, source_id, drama_id, message_key, message_link, raw_text,
-       parsed_season, parsed_episode, parsed_range_from, parsed_range_to,
-       parsed_quality, parsed_collection,
-       quality, size_bytes, width, height, duration_seconds, video_codec,
-       attachment_key, attachment_name, verdict, reason, review_state,
-       season_number, episode_number, first_seen_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(subscription_id, message_key, attachment_key) DO UPDATE SET
-       message_link = excluded.message_link,
-       raw_text = excluded.raw_text,
-       parsed_season = excluded.parsed_season,
-       parsed_episode = excluded.parsed_episode,
-       parsed_range_from = excluded.parsed_range_from,
-       parsed_range_to = excluded.parsed_range_to,
-       parsed_quality = excluded.parsed_quality,
-       parsed_collection = excluded.parsed_collection,
-       quality = excluded.quality,
-       size_bytes = excluded.size_bytes,
-       -- 实测元数据：新值非空才刷新，预览读不到 document 属性时不会擦掉已有值。
-       width = COALESCE(excluded.width, candidates.width),
-       height = COALESCE(excluded.height, candidates.height),
-       duration_seconds = COALESCE(excluded.duration_seconds, candidates.duration_seconds),
-       video_codec = COALESCE(excluded.video_codec, candidates.video_codec),
-       attachment_name = excluded.attachment_name,
-       verdict = excluded.verdict,
-       reason = excluded.reason,
-       review_state = CASE
-         WHEN candidates.review_state = 'auto' THEN excluded.review_state
-         ELSE candidates.review_state
-       END,
-       season_number = CASE
-         WHEN candidates.review_state IN ('confirmed', 'rejected') THEN candidates.season_number
-         ELSE excluded.season_number
-       END,
-       episode_number = CASE
-         WHEN candidates.review_state IN ('confirmed', 'rejected') THEN candidates.episode_number
-         ELSE excluded.episode_number
-       END,
-       updated_at = excluded.updated_at`,
-    subscriptionId,
-    sourceId,
-    dramaId,
-    write.messageKey,
-    write.messageLink,
-    write.rawText,
-    write.parsed.season,
-    write.parsed.episode,
-    write.parsed.episodeRange?.from ?? null,
-    write.parsed.episodeRange?.to ?? null,
-    write.parsed.quality,
-    write.parsed.collection ? 1 : 0,
-    write.quality,
-    write.sizeBytes,
-    write.media.width,
-    write.media.height,
-    write.media.durationSeconds,
-    write.media.videoCodec,
-    write.attachmentKey,
-    write.attachmentName,
-    write.verdict,
-    write.reason,
-    write.reviewState,
-    write.seasonNumber,
-    write.episodeNumber,
-    now,
-    now,
-  );
 }
 
 function listCandidatesBySubscription(subscriptionId: number): CandidateDTO[] {
@@ -1186,11 +1065,10 @@ export async function previewCandidates(
     messageCount += page.messages.length;
     if (page.buildFingerprint) buildFingerprint = page.buildFingerprint;
 
-    const writes: CandidateWrite[] = [];
+    const writes: PreviewCandidateWrite[] = [];
     for (const message of page.messages) {
       // Real adapters may omit `link`; keep a stable reference to the source message.
-      const messageLink =
-        message.link ?? `https://t.me/${source.channel_key}/${message.messageKey}`;
+      const messageLink = message.link ?? `https://t.me/${source.channel_key}/${message.messageKey}`;
       for (const attachment of message.attachments) {
         const decision = matchMessage(
           context,
@@ -1223,7 +1101,7 @@ export async function previewCandidates(
     if (writes.length > 0) {
       transaction(() => {
         for (const write of writes) {
-          upsertCandidate(subscription.id, source.id, drama.id, write);
+          upsertPreviewCandidate(subscription.id, source.id, drama.id, write);
         }
       });
     }
@@ -1455,9 +1333,7 @@ export function listCandidatesPage(
     total,
     // See `CandidatePageResult.truncated`: one formula per mode, and the keyset
     // one converges (a short/empty page is always the tail).
-    truncated: keyset
-      ? candidates.length === page.limit
-      : page.offset + candidates.length < total,
+    truncated: keyset ? candidates.length === page.limit : page.offset + candidates.length < total,
   };
 }
 
@@ -1575,18 +1451,14 @@ export function confirmCandidate(candidateId: number, input: ConfirmInput): Conf
 
   const episodeId = transaction(() => {
     const id = ensureEpisode(candidate.drama_id, season, episode, null, airDate, part);
-    run(
-      `UPDATE candidates
-       SET season_number = ?, episode_number = ?, air_date = ?, part = ?,
-           review_state = 'confirmed', updated_at = ?
-       WHERE id = ?`,
-      season,
-      episode,
+    confirmCandidateIdentity({
+      candidateId: candidate.id,
+      seasonNumber: season,
+      episodeNumber: episode,
       airDate,
       part,
-      nowIso(),
-      candidate.id,
-    );
+      at: nowIso(),
+    });
     // A human-confirmed date candidate is first-hand evidence that this variety
     // drama is date-named. Record it in the same transaction so coverage never
     // has to guess from the synthetic key alone; the CAS keeps an already
@@ -1608,9 +1480,7 @@ export function confirmCandidate(candidateId: number, input: ConfirmInput): Conf
     refType: 'candidate',
     refId: candidate.id,
     message:
-      dateLabel !== null
-        ? `候选已确认：${dateLabel} 期`
-        : `候选已确认：第 ${season} 季第 ${episode} 集`,
+      dateLabel !== null ? `候选已确认：${dateLabel} 期` : `候选已确认：第 ${season} 季第 ${episode} 集`,
   });
   return {
     candidate: candidateDto(getCandidateRow(candidate.id)),
@@ -1623,12 +1493,7 @@ export function rejectCandidate(candidateId: number, reason: string | null): Can
   const candidate = getCandidateRow(candidateId);
   const trimmed = (reason ?? '').trim();
   const humanReason = trimmed === '' ? '人工排除（未填写原因）' : `人工排除：${trimmed}`;
-  run(
-    `UPDATE candidates SET review_state = 'rejected', reason = ?, updated_at = ? WHERE id = ?`,
-    humanReason,
-    nowIso(),
-    candidate.id,
-  );
+  rejectCandidateRow(candidate.id, humanReason, nowIso());
   recordEvent({
     category: 'catalog',
     refType: 'candidate',
@@ -1743,10 +1608,7 @@ function buildCoverageHint(drama: DramaRow, coverage: CoverageDTO): CoverageHint
     };
   }
   if (drama.total_episodes === null) {
-    const episodeCount = countRows(
-      'SELECT COUNT(*) AS total FROM episodes WHERE drama_id = ?',
-      drama.id,
-    );
+    const episodeCount = countRows('SELECT COUNT(*) AS total FROM episodes WHERE drama_id = ?', drama.id);
     if (episodeCount === 0) {
       return {
         code: 'no_episode_records',

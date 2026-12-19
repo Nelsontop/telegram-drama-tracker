@@ -4,7 +4,7 @@ import { rm, stat } from 'node:fs/promises';
 import { all, get, getDb, run, transaction } from '../db/index.ts';
 import { publishEvent, recordEvent } from '../events.ts';
 import { nowIso, pathExists, safeUnlink } from '../lib/util.ts';
-import type { CandidateRow } from './download.ts';
+import { findCandidate, isAutoCandidate, retireAutoCandidate, type CandidateRow } from './candidates.ts';
 import { getSettings } from './settings.ts';
 import { failArchiveOperation, listArchiveOperations } from './publication.ts';
 import type { WireTask, WireTaskAttempt } from '../../../shared/wire.ts';
@@ -1337,26 +1337,14 @@ export function retireExhausted(
   now: Date,
   onRetired?: (info: RetirementInfo) => void,
 ): boolean {
-  const candidate =
-    task.candidate_id === null
-      ? undefined
-      : get<CandidateRow>('SELECT * FROM candidates WHERE id = ?', task.candidate_id);
-  if (candidate && candidate.review_state !== 'auto') return false;
+  const candidate = task.candidate_id === null ? undefined : (findCandidate(task.candidate_id) ?? undefined);
+  if (candidate && !isAutoCandidate(candidate)) return false;
   const ref = taskEpisodeRef(task);
   const rebuilds = task.scheduler_rebuilds ?? 0;
   // The tombstone and the row deletion stay in one transaction: a retirement
   // either disables the candidate *and* drops the task, or does neither.
   const discarded = transaction(() => {
-    if (candidate) {
-      run(
-        `UPDATE candidates
-            SET verdict = 'excluded', review_state = 'rejected', reason = ?, updated_at = ?
-          WHERE id = ? AND review_state = 'auto'`,
-        RETIRED_CANDIDATE_REASON,
-        now.toISOString(),
-        candidate.id,
-      );
-    }
+    if (candidate) retireAutoCandidate(candidate.id, RETIRED_CANDIDATE_REASON, now.toISOString());
     // The row, its cascades and its staging directory are the discard verb's
     // (`discardTask`); the retirement policy above/below is this function's.
     return discardTask({ taskId: task.id, reason: 'exhausted' });

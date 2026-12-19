@@ -46,15 +46,17 @@ import {
 } from './coverage.ts';
 import { dramaAliases } from './catalog.ts';
 import { refreshProgress } from './drama-progress.ts';
-import { isUsable } from './candidates.ts';
-import { findDrama, findSource, type DramaRow, type SourceRow } from './download.ts';
 import {
-  matchMessage,
-  parseSegment,
-  segmentGroupKey,
-  type MatchDecision,
-  type Quality,
-} from './matcher.ts';
+  backfillCandidateSegmentMetadata,
+  countMatchedCandidates,
+  insertReusedCandidate,
+  isExcludedAutoCandidate,
+  isUsable,
+  relinkExcludedContinuation,
+  upsertIngestedCandidate,
+} from './candidates.ts';
+import { findDrama, findSource, type DramaRow, type SourceRow } from './download.ts';
+import { matchMessage, parseSegment, segmentGroupKey, type MatchDecision, type Quality } from './matcher.ts';
 import { matchContextFor } from './match-context.ts';
 import {
   missingUnits,
@@ -214,23 +216,6 @@ function initialCatchupContinueMs(): number {
   return clampEnvInt('INITIAL_CATCHUP_CONTINUE_MS', 2000, 500, 60_000);
 }
 
-/**
- * Matched candidate rows for one subscription (event wording, task-12).
- *
- * Counts the matcher's own `matched` verdict only — a human-confirmed
- * `needs_review` row is usable for downloading but was not "matched" by the
- * scan, so it must not change the scan's event wording. The download gate lives
- * in `candidates.isUsable`.
- */
-function countMatchedCandidates(subscriptionId: number): number {
-  const row = get<{ n: number }>(
-    'SELECT COUNT(*) AS n FROM candidates WHERE subscription_id = ? AND verdict = ?',
-    subscriptionId,
-    'matched',
-  );
-  return Number(row?.n ?? 0);
-}
-
 /* -------------------------------------------------------------- transactions */
 
 /**
@@ -269,12 +254,7 @@ interface SegmentIdentity {
 }
 
 function segmentIdentityKey(identity: SegmentIdentity): string {
-  return JSON.stringify([
-    identity.seasonNumber,
-    identity.episodeNumber,
-    identity.airDate,
-    identity.part,
-  ]);
+  return JSON.stringify([identity.seasonNumber, identity.episodeNumber, identity.airDate, identity.part]);
 }
 
 function segmentIdentityOf(decision: MatchDecision): SegmentIdentity {
@@ -316,11 +296,7 @@ interface SegmentAnchor {
 function associateSegmentContinuations(entries: PreparedCandidate[]): void {
   const anchors = new Map<string, Map<string, SegmentAnchor>>();
   for (const entry of entries) {
-    if (
-      entry.segmentBase === null ||
-      entry.decision.segment !== 1 ||
-      entry.decision.verdict !== 'matched'
-    ) {
+    if (entry.segmentBase === null || entry.decision.segment !== 1 || entry.decision.verdict !== 'matched') {
       continue;
     }
     const identity = segmentIdentityOf(entry.decision);
@@ -353,9 +329,7 @@ function associateSegmentContinuations(entries: PreparedCandidate[]): void {
     entry.decision = {
       ...decision,
       verdict: 'matched',
-      reason: `分段续传（seg${decision.segment}），随主消息并入 ${segmentIdentityLabel(
-        anchor.identity,
-      )}`,
+      reason: `分段续传（seg${decision.segment}），随主消息并入 ${segmentIdentityLabel(anchor.identity)}`,
       seasonNumber: anchor.identity.seasonNumber,
       episodeNumber: anchor.identity.episodeNumber,
       airDate: anchor.identity.airDate,
@@ -431,12 +405,7 @@ export function relinkSegmentContinuations(
       if (entry.row.segment_index === entry.segment && entry.row.segment_base === entry.group) {
         continue;
       }
-      run(
-        'UPDATE candidates SET segment_index = ?, segment_base = ? WHERE id = ?',
-        entry.segment,
-        entry.group,
-        entry.row.id,
-      );
+      backfillCandidateSegmentMetadata(entry.row.id, entry.segment, entry.group);
     }
 
     const anchors = new Map<string, Map<string, SegmentIdentity>>();
@@ -465,27 +434,25 @@ export function relinkSegmentContinuations(
       const { row } = entry;
       if (entry.segment === null || entry.segment < 2) continue;
       if (entry.group === null) continue;
-      if (row.verdict !== 'excluded' || row.review_state !== 'auto') continue;
+      if (!isExcludedAutoCandidate(row)) continue;
       const bucket = anchors.get(entry.group);
       if (bucket === undefined || bucket.size !== 1) continue;
       const anchor = bucket.values().next().value as SegmentIdentity;
-      const updated = run(
-        `UPDATE candidates
-            SET verdict = ?, season_number = ?, episode_number = ?, air_date = ?,
-                part = ?, segment_index = ?, segment_base = ?, reason = ?, updated_at = ?
-          WHERE id = ? AND verdict = 'excluded' AND review_state = 'auto'`,
-        'matched',
-        anchor.seasonNumber,
-        anchor.episodeNumber,
-        anchor.airDate,
-        anchor.part,
-        entry.segment,
-        entry.group,
-        `分段续传（seg${entry.segment}），随主消息并入 ${segmentIdentityLabel(anchor)}`,
-        now.toISOString(),
-        row.id,
-      );
-      if (updated.changes > 0) relinked += 1;
+      if (
+        relinkExcludedContinuation({
+          candidateId: row.id,
+          seasonNumber: anchor.seasonNumber,
+          episodeNumber: anchor.episodeNumber,
+          airDate: anchor.airDate,
+          part: anchor.part,
+          segmentIndex: entry.segment,
+          segmentBase: entry.group,
+          reason: `分段续传（seg${entry.segment}），随主消息并入 ${segmentIdentityLabel(anchor)}`,
+          at: now.toISOString(),
+        })
+      ) {
+        relinked += 1;
+      }
     }
     return relinked;
   });
@@ -563,96 +530,41 @@ export function ingestCandidateMessages(
       const segmentIndex = isVariety ? decision.segment : null;
       const segmentBase = isVariety ? entry.segmentBase : null;
       const media = entry.media;
-      const inserted = run(
-        `INSERT INTO candidates
-           (subscription_id, source_id, drama_id, message_key, message_link, raw_text,
-            parsed_season, parsed_episode, parsed_range_from, parsed_range_to,
-            parsed_quality, parsed_collection,
-            quality, size_bytes, width, height, duration_seconds, video_codec,
-            attachment_key, attachment_name, verdict, reason, review_state,
-            season_number, episode_number, air_date, part, segment_index, segment_base,
-            first_seen_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(subscription_id, message_key, attachment_key) DO UPDATE SET
-           verdict = excluded.verdict,
-           reason = excluded.reason,
-           quality = excluded.quality,
-           parsed_season = excluded.parsed_season,
-           parsed_episode = excluded.parsed_episode,
-           parsed_range_from = excluded.parsed_range_from,
-           parsed_range_to = excluded.parsed_range_to,
-           parsed_quality = excluded.parsed_quality,
-           parsed_collection = excluded.parsed_collection,
-           season_number = excluded.season_number,
-           episode_number = excluded.episode_number,
-           air_date = excluded.air_date,
-           part = excluded.part,
-           segment_index = excluded.segment_index,
-           segment_base = excluded.segment_base,
-           -- 实测元数据只在**新值非空**时刷新：重扫一条老消息（这次没读到
-           -- document 属性）不该把已有的分辨率擦成 NULL。size_bytes 的刷新语义
-           -- 保持不变（历史上它本来就不在这个 DO UPDATE 里）。
-           width = COALESCE(excluded.width, candidates.width),
-           height = COALESCE(excluded.height, candidates.height),
-           duration_seconds = COALESCE(excluded.duration_seconds, candidates.duration_seconds),
-           video_codec = COALESCE(excluded.video_codec, candidates.video_codec),
-           updated_at = excluded.updated_at
-         WHERE candidates.review_state = 'auto'
-           AND (candidates.verdict <> excluded.verdict
-                OR candidates.quality IS NOT excluded.quality
-                OR candidates.season_number IS NOT excluded.season_number
-                OR candidates.episode_number IS NOT excluded.episode_number
-                OR candidates.air_date IS NOT excluded.air_date
-                OR candidates.part IS NOT excluded.part
-                OR candidates.segment_index IS NOT excluded.segment_index
-                OR candidates.segment_base IS NOT excluded.segment_base
-                -- 纯元数据补写也要落库：老行没有分辨率、这次读到了，就该补上
-                -- （否则 COALESCE 只对"恰好还改了什么"的行生效）。
-                -- 前置 excluded IS NOT NULL 是必须的：只有新值非空才算变化，否则
-                -- 「库里有值 + 这次读不到」会变成一次空转 UPDATE（COALESCE 保住旧值，
-                -- 但 updated_at 被顶新、ingested 多算一条，而 updated_at 是候选排序的
-                -- 最后一级 tie-break）。
-                OR (excluded.width IS NOT NULL AND candidates.width IS NOT excluded.width)
-                OR (excluded.height IS NOT NULL AND candidates.height IS NOT excluded.height)
-                OR (excluded.duration_seconds IS NOT NULL
-                    AND candidates.duration_seconds IS NOT excluded.duration_seconds)
-                OR (excluded.video_codec IS NOT NULL AND candidates.video_codec IS NOT excluded.video_codec))`,
-        subscription.id,
-        source.id,
-        drama.id,
-        message.messageKey,
-        message.link ?? null,
-        message.text,
-        decision.parsed.season,
-        dateIdentity ? null : decision.parsed.episode,
-        decision.parsed.episodeRange?.from ?? null,
-        decision.parsed.episodeRange?.to ?? null,
-        decision.parsed.quality,
-        decision.parsed.collection ? 1 : 0,
-        decision.quality,
-        attachment.sizeBytes ?? null,
-        media.width,
-        media.height,
-        media.durationSeconds,
-        media.videoCodec,
-        attachment.attachmentKey,
-        attachment.fileName,
-        decision.verdict,
-        decision.reason,
+      const inserted = upsertIngestedCandidate({
+        subscriptionId: subscription.id,
+        sourceId: source.id,
+        dramaId: drama.id,
+        messageKey: message.messageKey,
+        messageLink: message.link ?? null,
+        rawText: message.text,
+        parsedSeason: decision.parsed.season,
+        parsedEpisode: dateIdentity ? null : decision.parsed.episode,
+        parsedRangeFrom: decision.parsed.episodeRange?.from ?? null,
+        parsedRangeTo: decision.parsed.episodeRange?.to ?? null,
+        parsedQuality: decision.parsed.quality,
+        parsedCollection: decision.parsed.collection,
+        quality: decision.quality,
+        sizeBytes: attachment.sizeBytes ?? null,
+        media: {
+          width: media.width,
+          height: media.height,
+          durationSeconds: media.durationSeconds,
+          videoCodec: media.videoCodec,
+        },
+        attachmentKey: attachment.attachmentKey,
+        attachmentName: attachment.fileName,
+        verdict: decision.verdict,
+        reason: decision.reason,
         reviewState,
         seasonNumber,
         episodeNumber,
-        // Only variety has date identity. A tv/movie post may mention a date in
-        // its title/file name; persisting it here would turn episode 5/6 of the
-        // same day into one synthetic date unit.
-        isVariety ? decision.airDate : null,
-        isVariety ? decision.part : null,
+        airDate: isVariety ? decision.airDate : null,
+        part: isVariety ? decision.part : null,
         segmentIndex,
         segmentBase,
-        now.toISOString(),
-        now.toISOString(),
-      );
-      if (inserted.changes > 0) count += 1;
+        at: now.toISOString(),
+      });
+      if (inserted) count += 1;
       if (isVariety && varietyFormat === null && decision.verdict === 'matched') {
         varietyFormat = decision.airDate !== null ? 'date' : 'episode';
         run(
@@ -765,11 +677,13 @@ export function refreshCrossSourceCandidates(
   );
   if (!subscription) return { ingested: 0, scrutinized: 0 };
 
-  const titles = [...new Set(
-    [drama.title, ...dramaAliases(drama.id)]
-      .map((title) => String(title ?? '').trim())
-      .filter((title) => title !== ''),
-  )];
+  const titles = [
+    ...new Set(
+      [drama.title, ...dramaAliases(drama.id)]
+        .map((title) => String(title ?? '').trim())
+        .filter((title) => title !== ''),
+    ),
+  ];
   if (titles.length === 0) return { ingested: 0, scrutinized: 0 };
 
   const lookbackHours = crossSourceLookbackHours();
@@ -840,46 +754,38 @@ export function refreshCrossSourceCandidates(
       // Ambiguous/excluded rows are silently dropped: reusing them would only add
       // `needs_review` noise to a subscription that never scanned this message.
       if (decision.verdict !== 'matched') continue;
-      const inserted = run(
-        `INSERT INTO candidates
-           (subscription_id, source_id, drama_id, message_key, message_link, raw_text,
-            parsed_season, parsed_episode, parsed_range_from, parsed_range_to,
-            parsed_quality, parsed_collection,
-            quality, size_bytes, width, height, duration_seconds, video_codec,
-            attachment_key, attachment_name, verdict, reason, review_state,
-            season_number, episode_number, first_seen_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'matched', ?, 'auto', ?, ?, ?, ?)
-         ON CONFLICT(subscription_id, message_key, attachment_key) DO NOTHING`,
-        subscription.id,
+      const inserted = insertReusedCandidate({
+        subscriptionId: subscription.id,
         // Never the subscription's own source: the download worker resolves the
         // channel from here, and the message lives on the foreign one.
-        row.source_id,
-        drama.id,
-        row.message_key,
-        row.message_link,
-        row.raw_text,
-        row.parsed_season,
-        row.parsed_episode,
-        row.parsed_range_from,
-        row.parsed_range_to,
-        row.parsed_quality,
-        decision.parsed.collection ? 1 : 0,
-        decision.quality,
-        row.size_bytes,
+        sourceId: row.source_id,
+        dramaId: drama.id,
+        messageKey: row.message_key,
+        messageLink: row.message_link,
+        rawText: row.raw_text,
+        parsedSeason: row.parsed_season,
+        parsedEpisode: row.parsed_episode,
+        parsedRangeFrom: row.parsed_range_from,
+        parsedRangeTo: row.parsed_range_to,
+        parsedQuality: row.parsed_quality,
+        parsedCollection: decision.parsed.collection,
+        quality: decision.quality,
+        sizeBytes: row.size_bytes,
         // 复用的行带着原扫描时落库的实测元数据：新行没有重读消息，不 copy 就丢了。
-        row.width,
-        row.height,
-        row.duration_seconds,
-        row.video_codec,
-        row.attachment_key,
-        row.attachment_name,
-        decision.reason,
-        decision.seasonNumber,
-        decision.episodeNumber,
-        stamp,
-        stamp,
-      );
-      if (inserted.changes <= 0) continue;
+        media: {
+          width: row.width,
+          height: row.height,
+          durationSeconds: row.duration_seconds,
+          videoCodec: row.video_codec,
+        },
+        attachmentKey: row.attachment_key,
+        attachmentName: row.attachment_name,
+        reason: decision.reason,
+        seasonNumber: decision.seasonNumber,
+        episodeNumber: decision.episodeNumber,
+        at: stamp,
+      });
+      if (!inserted) continue;
       count += 1;
       if (decision.episodeNumber !== null) {
         highest = Math.max(highest, decision.episodeNumber);
@@ -924,10 +830,7 @@ export function seedDiscoveredMessages(
   messages: WebMessage[],
   options: { queueMissing?: boolean } = {},
 ): SeedDiscoveredResult {
-  const subscription = get<SubscriptionRow>(
-    'SELECT * FROM subscriptions WHERE id = ?',
-    subscriptionId,
-  );
+  const subscription = get<SubscriptionRow>('SELECT * FROM subscriptions WHERE id = ?', subscriptionId);
   if (!subscription) throw new Error('订阅规则不存在');
   const source = findSource(subscription.source_id);
   if (!source) throw new Error('订阅来源不存在');
@@ -1611,9 +1514,7 @@ function seedEventData(facts: ScanFacts): Record<string, unknown> {
     discovery: 'search',
     seedMessages: facts.intent.seedCount,
     skippedCatchup: true,
-    ...(facts.intent.seedSearchPages === null
-      ? {}
-      : { seedSearchPages: facts.intent.seedSearchPages }),
+    ...(facts.intent.seedSearchPages === null ? {} : { seedSearchPages: facts.intent.seedSearchPages }),
   };
 }
 
@@ -1836,8 +1737,7 @@ export function applyScanDecisions(input: ScanWriteInput): ScanApplied {
   // every date task, so it is skipped entirely. Read *here* because the ingest
   // step above may have just written `dramas.variety_format` (CAS).
   at('cancel-upcoming');
-  applied.dateMode =
-    facts.mediaType === 'variety' && resolveDramaVarietyFormat(drama.id) === 'date';
+  applied.dateMode = facts.mediaType === 'variety' && resolveDramaVarietyFormat(drama.id) === 'date';
   applied.cancelledUpcoming = applied.dateMode
     ? 0
     : cancelUpcomingAutomatedTasks(drama.id, applied.airedBoundary);

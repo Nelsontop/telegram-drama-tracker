@@ -12,13 +12,14 @@
  */
 
 import { all, get } from '../db/index.ts';
-import { isUsable } from './candidates.ts';
-import { minDownloadSizeBytes } from './settings.ts';
-import type { CandidateRow } from './download.ts';
+import {
+  isBelowSizeFloor,
+  isSizeFloorExcludedCandidate,
+  isUsable,
+  sizeFloorBytesForSubscription,
+  type CandidateRow,
+} from './candidates.ts';
 import { alreadyHave, archivedSnapshot, unitKey, unitOwners } from './units.ts';
-
-/** Matcher reason fragment for "below the size floor" exclusions. */
-const SIZE_FLOOR_REASON = '最小下载限制';
 
 export interface SizeBlockedResource {
   candidateId: number;
@@ -55,17 +56,6 @@ function readSubscription(subscriptionId: number): SubscriptionFloorRow | undefi
   );
 }
 
-/**
- * Effective floor for one subscription: `0` when the global check is disabled or
- * the subscription temporarily bypasses it (`allow_small_files=1`).
- */
-export function sizeFloorBytesForSubscription(subscriptionId: number): number {
-  const subscription = readSubscription(subscriptionId);
-  if (!subscription) return 0;
-  if (Number(subscription.allow_small_files ?? 0) === 1) return 0;
-  return minDownloadSizeBytes();
-}
-
 /** The normal download gate — owned by `candidates.isUsable`. */
 function isDownloadable(candidate: CandidateRow): boolean {
   return isUsable(candidate);
@@ -73,7 +63,7 @@ function isDownloadable(candidate: CandidateRow): boolean {
 
 /** Matcher-excluded only because the file is below the floor. */
 function isSizeExcluded(candidate: CandidateRow): boolean {
-  return candidate.verdict === 'excluded' && candidate.reason.includes(SIZE_FLOOR_REASON);
+  return isSizeFloorExcludedCandidate(candidate);
 }
 
 /** Multi-episode packs never surface as a single episode's rescue resource. */
@@ -85,8 +75,7 @@ function isBlockedBelowFloor(candidate: CandidateRow, floorBytes: number): boole
   if (floorBytes <= 0) return false;
   if (isCollectionPack(candidate)) return false;
   if (!isDownloadable(candidate) && !isSizeExcluded(candidate)) return false;
-  const size = candidate.size_bytes;
-  return typeof size === 'number' && size > 0 && size < floorBytes;
+  return isBelowSizeFloor(candidate, floorBytes);
 }
 
 /**
@@ -94,10 +83,7 @@ function isBlockedBelowFloor(candidate: CandidateRow, floorBytes: number): boole
  * back only by the size floor. Callers use it to validate an explicit
  * `candidateId` sent with `ignoreSizeFloor`.
  */
-export function isSizeBlockedCandidate(
-  candidate: CandidateRow,
-  subscriptionId: number,
-): boolean {
+export function isSizeBlockedCandidate(candidate: CandidateRow, subscriptionId: number): boolean {
   if (candidate.subscription_id !== subscriptionId) return false;
   return isBlockedBelowFloor(candidate, sizeFloorBytesForSubscription(subscriptionId));
 }
@@ -165,10 +151,7 @@ function toResource(
   };
 }
 
-function candidatesOfSubscription(
-  dramaId: number,
-  subscriptionId: number,
-): CandidateRow[] {
+function candidatesOfSubscription(dramaId: number, subscriptionId: number): CandidateRow[] {
   return all<CandidateRow>(
     'SELECT * FROM candidates WHERE subscription_id = ? AND drama_id = ?',
     subscriptionId,
@@ -255,10 +238,7 @@ export function listSizeBlockedResources(input: {
   if (drama.media_type === 'movie') {
     // ADR 0007: a movie whose only media rows are `missing` is not had, so the
     // rescue list still offers its below-floor resource.
-    if (
-      alreadyHave({ dramaId: input.dramaId, mediaType: 'movie' }) ||
-      hasLiveMovieTask(input.dramaId)
-    ) {
+    if (alreadyHave({ dramaId: input.dramaId, mediaType: 'movie' }) || hasLiveMovieTask(input.dramaId)) {
       return [];
     }
     const blocked = rows
@@ -332,12 +312,11 @@ export function listSizeBlockedResources(input: {
     .sort(([leftKey], [rightKey]) => {
       const [leftSeason, leftEpisode] = leftKey.split('x').map(Number);
       const [rightSeason, rightEpisode] = rightKey.split('x').map(Number);
-      return (leftSeason as number) - (rightSeason as number) ||
-        (leftEpisode as number) - (rightEpisode as number);
+      return (
+        (leftSeason as number) - (rightSeason as number) || (leftEpisode as number) - (rightEpisode as number)
+      );
     })
-    .map(([, row]) =>
-      toResource(row, episodicMediaType, floorBytes, seasonOf(row), row.episode_number),
-    );
+    .map(([, row]) => toResource(row, episodicMediaType, floorBytes, seasonOf(row), row.episode_number));
 }
 
 /**
@@ -359,9 +338,7 @@ export function findSizeBlockedResource(input: {
   const season = input.season;
   const episode = input.episode;
   return (
-    resources.find(
-      (resource) => (resource.season ?? 1) === season && resource.episode === episode,
-    ) ?? null
+    resources.find((resource) => (resource.season ?? 1) === season && resource.episode === episode) ?? null
   );
 }
 
