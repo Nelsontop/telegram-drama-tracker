@@ -37,21 +37,10 @@ import {
   resolveMediaAbsolutePath,
 } from './archive.ts';
 import { VERIFY_STATES, type MediaFileRow } from './media-files.ts';
-import {
-  segmentMaps,
-  unitComplete,
-  unitKey,
-  usableMediaSql,
-  type SegmentMaps,
-} from './units.ts';
+import { segmentMaps, unitComplete, unitKey, usableMediaSql, type SegmentMaps } from './units.ts';
 import { usableCandidates } from './candidates.ts';
-import { isMaintenanceActive } from './task-queue.ts';
-import {
-  clearMergeRequest,
-  releaseMediaLane,
-  requestMergeLane,
-  tryAcquireMediaLane,
-} from './media-lane.ts';
+import { isMaintenanceActive } from './maintenance.ts';
+import { clearMergeRequest, releaseMediaLane, requestMergeLane, tryAcquireMediaLane } from './media-lane.ts';
 
 const RUNNING_STALE_MS = 30 * 60 * 1000;
 
@@ -146,15 +135,7 @@ const DURATION_MIN_TOLERANCE_SECONDS = 5;
 const DURATION_TOLERANCE_RATIO = 0.02;
 
 export type MediaMergeOutcome =
-  | 'disabled'
-  | 'maintenance'
-  | 'idle'
-  | 'busy'
-  | 'merged'
-  | 'adopted'
-  | 'cleaned'
-  | 'skipped'
-  | 'failed';
+  'disabled' | 'maintenance' | 'idle' | 'busy' | 'merged' | 'adopted' | 'cleaned' | 'skipped' | 'failed';
 
 export interface MediaMergeTickResult {
   processed: boolean;
@@ -288,16 +269,22 @@ export function runProcess(
       }
     };
 
-    const timeoutTimer = setTimeout(() => {
-      timedOut = true;
-      killed = true;
-      child.kill('SIGTERM');
-      // ffmpeg 偶尔对 SIGTERM 无反应（卡在内核 IO 上），宽限后强杀。
-      killTimer = setTimeout(() => {
-        child.kill('SIGKILL');
-      }, Math.max(0, killGraceMs));
-      killTimer.unref?.();
-    }, Math.max(1, timeoutMs));
+    const timeoutTimer = setTimeout(
+      () => {
+        timedOut = true;
+        killed = true;
+        child.kill('SIGTERM');
+        // ffmpeg 偶尔对 SIGTERM 无反应（卡在内核 IO 上），宽限后强杀。
+        killTimer = setTimeout(
+          () => {
+            child.kill('SIGKILL');
+          },
+          Math.max(0, killGraceMs),
+        );
+        killTimer.unref?.();
+      },
+      Math.max(1, timeoutMs),
+    );
     timeoutTimer.unref?.();
 
     child.stdout?.on('data', (chunk: Buffer) => {
@@ -342,9 +329,7 @@ export function runProcess(
  * 只发信号、不 await 业务结果：子进程 close 后 `runProcess` 自己 resolve，
  * 合并 tick 会照常走 `catch`（记 `media.merge_failed`）并释放车道。
  */
-export async function terminateActiveChildProcesses(
-  options: { graceMs?: number } = {},
-): Promise<number> {
+export async function terminateActiveChildProcesses(options: { graceMs?: number } = {}): Promise<number> {
   const children = [...activeChildren];
   if (children.length === 0) return 0;
   const graceMs = Math.max(0, options.graceMs ?? PROCESS_KILL_GRACE_MS);
@@ -454,10 +439,7 @@ function assertCompatibleStreams(inputs: readonly ProcessedInput[], probes: read
 }
 
 function durationMatches(actualSeconds: number, expectedSeconds: number): boolean {
-  const tolerance = Math.max(
-    DURATION_MIN_TOLERANCE_SECONDS,
-    expectedSeconds * DURATION_TOLERANCE_RATIO,
-  );
+  const tolerance = Math.max(DURATION_MIN_TOLERANCE_SECONDS, expectedSeconds * DURATION_TOLERANCE_RATIO);
   return Math.abs(actualSeconds - expectedSeconds) <= tolerance;
 }
 
@@ -720,15 +702,11 @@ async function processUnit(unit: MergeCandidateUnit): Promise<'merged' | 'adopte
   // Discovery already filters this; the guard keeps a stale/renamed drama from
   // ever being merged through a race or a directly constructed unit.
   if (drama.media_type !== 'variety') {
-    throw new Error(
-      `非综艺剧集不参与分段合并（drama ${drama.id} media_type=${drama.media_type ?? 'null'}）`,
-    );
+    throw new Error(`非综艺剧集不参与分段合并（drama ${drama.id} media_type=${drama.media_type ?? 'null'}）`);
   }
 
   const mergedRow = loadMergedRow(episode.id);
-  const mergedCount = mergedRow
-    ? Math.max(0, Math.trunc(Number(mergedRow.merged_segment_count ?? 0)))
-    : 0;
+  const mergedCount = mergedRow ? Math.max(0, Math.trunc(Number(mergedRow.merged_segment_count ?? 0))) : 0;
   let segmentRows = loadSegmentRows(episode.id);
 
   const quality = mergedRow?.quality ?? segmentRows[0]?.quality ?? null;
@@ -750,9 +728,14 @@ async function processUnit(unit: MergeCandidateUnit): Promise<'merged' | 'adopte
   const canonicalAbsolutePath = resolveMediaAbsolutePath(canonicalRelativePath);
   const canonicalDir = path.dirname(canonicalAbsolutePath);
 
-  let canonicalOwnerRename:
-    | { mediaId: number; segment: number; fromAbs: string; toAbs: string; fromRel: string; toRel: string }
-    | null = null;
+  let canonicalOwnerRename: {
+    mediaId: number;
+    segment: number;
+    fromAbs: string;
+    toAbs: string;
+    fromRel: string;
+    toRel: string;
+  } | null = null;
   let published = false;
   let tempOutput: string | null = null;
   let listFile: string | null = null;
@@ -864,17 +847,13 @@ async function processUnit(unit: MergeCandidateUnit): Promise<'merged' | 'adopte
 
     const newSegmentRows = mergedRow
       ? contiguousFrom(
-          segmentRows.filter(
-            (row) => normalizeSegmentIndex(row.segment_index) > mergedCount,
-          ),
+          segmentRows.filter((row) => normalizeSegmentIndex(row.segment_index) > mergedCount),
           mergedCount + 1,
         )
       : contiguousFrom(segmentRows, 1);
 
     if (mergedRow && newSegmentRows.length === 0) {
-      throw new Error(
-        `新分段不连续：缺少 seg${mergedCount + 1}，已保留现有合并文件与分段`,
-      );
+      throw new Error(`新分段不连续：缺少 seg${mergedCount + 1}，已保留现有合并文件与分段`);
     }
     if (!mergedRow && newSegmentRows.length < 2) {
       throw new Error(`可合并连续分段不足（${newSegmentRows.length} 段）`);
@@ -973,10 +952,7 @@ async function processUnit(unit: MergeCandidateUnit): Promise<'merged' | 'adopte
       inputs.map((input) => input.probe),
     );
 
-    const expectedDuration = inputs.reduce(
-      (sum, input) => sum + Math.max(0, input.durationSeconds),
-      0,
-    );
+    const expectedDuration = inputs.reduce((sum, input) => sum + Math.max(0, input.durationSeconds), 0);
     const largestInput = Math.max(...inputs.map((input) => input.sizeBytes));
 
     // Crash recovery: the previous attempt published the canonical file but the
@@ -1018,29 +994,27 @@ async function processUnit(unit: MergeCandidateUnit): Promise<'merged' | 'adopte
     const extension = path.extname(canonicalAbsolutePath) || '.mp4';
     tempOutput = path.join(canonicalDir, `.drama-merge-${opId}${extension}`);
     listFile = path.join(canonicalDir, `.drama-merge-${opId}.txt`);
-    const listBody = inputs
-      .map((input) => `file '${input.absolutePath.replace(/'/g, "'\\''")}'`)
-      .join('\n');
+    const listBody = inputs.map((input) => `file '${input.absolutePath.replace(/'/g, "'\\''")}'`).join('\n');
     await writeFile(listFile, `${listBody}\n`, 'utf8');
 
     // R3：硬超时按「分段数 + 输入体积」估算（默认 2h 起），挂死必被 SIGTERM/SIGKILL 收掉。
     const ffmpeg = await runProcess(
       ffmpegPath(),
       [
-      '-hide_banner',
-      '-loglevel',
-      'error',
-      '-nostdin',
-      '-y',
-      '-f',
-      'concat',
-      '-safe',
-      '0',
-      '-i',
-      listFile,
-      '-c',
-      'copy',
-      tempOutput,
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-nostdin',
+        '-y',
+        '-f',
+        'concat',
+        '-safe',
+        '0',
+        '-i',
+        listFile,
+        '-c',
+        'copy',
+        tempOutput,
       ],
       {
         timeoutMs: estimateMergeTimeoutMs({
@@ -1050,9 +1024,7 @@ async function processUnit(unit: MergeCandidateUnit): Promise<'merged' | 'adopte
       },
     );
     if (ffmpeg.code !== 0) {
-      throw new Error(
-        `ffmpeg 合并失败（退出码 ${ffmpeg.code}）：${ffmpeg.stderr.trim().slice(0, 500)}`,
-      );
+      throw new Error(`ffmpeg 合并失败（退出码 ${ffmpeg.code}）：${ffmpeg.stderr.trim().slice(0, 500)}`);
     }
 
     const outputInfo = await stat(tempOutput);
@@ -1081,9 +1053,7 @@ async function processUnit(unit: MergeCandidateUnit): Promise<'merged' | 'adopte
     tempOutput = null;
     published = true;
 
-    const newMergedCount = normalizeSegmentIndex(
-      newSegmentRows[newSegmentRows.length - 1]?.segment_index,
-    );
+    const newMergedCount = normalizeSegmentIndex(newSegmentRows[newSegmentRows.length - 1]?.segment_index);
     await finalizeMergedRow({
       episode,
       mergedRow,
@@ -1156,9 +1126,7 @@ async function finalizeMergedRow(input: FinalizeInput): Promise<void> {
       durationSeconds: input.durationSeconds,
     });
     if (record.conflict) {
-      throw new Error(
-        `合并产物媒体记录哈希冲突（${record.mediaFile.sha256.slice(0, 12)}…）`,
-      );
+      throw new Error(`合并产物媒体记录哈希冲突（${record.mediaFile.sha256.slice(0, 12)}…）`);
     }
     mediaId = record.mediaFile.id;
     // An existing ordinary row at the canonical path (unlikely, but a stale row
@@ -1263,19 +1231,13 @@ async function cleanupCoveredUnit(
   const info = await stat(canonicalAbsolutePath);
   if (info.size <= 0) throw new Error('canonical 文件为空，拒绝清理分段');
   if (info.size !== mergedRow.size_bytes) {
-    throw new Error(
-      `canonical 大小与合并记录不一致（${info.size} ≠ ${mergedRow.size_bytes}），拒绝清理分段`,
-    );
+    throw new Error(`canonical 大小与合并记录不一致（${info.size} ≠ ${mergedRow.size_bytes}），拒绝清理分段`);
   }
   const sha256 = await sha256File(canonicalAbsolutePath);
   if (sha256 !== mergedRow.sha256) {
     throw new Error('canonical 哈希与合并记录不一致，拒绝清理分段');
   }
-  const removed = await deleteCoveredSegments(
-    episode.id,
-    mergedSegmentCount,
-    canonicalAbsolutePath,
-  );
+  const removed = await deleteCoveredSegments(episode.id, mergedSegmentCount, canonicalAbsolutePath);
   if (removed > 0) {
     recordEvent({
       category: 'media',
@@ -1337,17 +1299,13 @@ export async function runMergeTick(options: { now?: Date } = {}): Promise<MediaM
     if (segmentBases.length > 1) {
       const job = ensureJob(unit.episode_id, unit.drama_id);
       if (job.state !== 'skipped') {
-        markJobSkipped(
-          unit.episode_id,
-          '同一日期单元存在多个分段组（期1/期2），需人工拆分，已跳过合并',
-        );
+        markJobSkipped(unit.episode_id, '同一日期单元存在多个分段组（期1/期2），需人工拆分，已跳过合并');
         recordEvent({
           category: 'media',
           severity: 'warning',
           refType: 'episode',
           refId: unit.episode_id,
-          message:
-            'media.merge_skipped：同一日期单元存在多个分段组（期1/期2），需人工拆分，已跳过合并',
+          message: 'media.merge_skipped：同一日期单元存在多个分段组（期1/期2），需人工拆分，已跳过合并',
           data: {
             kind: 'media.merge_skipped',
             episodeId: unit.episode_id,
@@ -1364,16 +1322,10 @@ export async function runMergeTick(options: { now?: Date } = {}): Promise<MediaM
     if (!unitComplete(maps, mapsKey)) continue;
 
     const mergedRow = loadMergedRow(unit.episode_id);
-    const mergedCount = mergedRow
-      ? Math.max(0, Math.trunc(Number(mergedRow.merged_segment_count ?? 0)))
-      : 0;
+    const mergedCount = mergedRow ? Math.max(0, Math.trunc(Number(mergedRow.merged_segment_count ?? 0))) : 0;
     const segmentRows = loadSegmentRows(unit.episode_id);
-    const appendRows = segmentRows.filter(
-      (row) => normalizeSegmentIndex(row.segment_index) > mergedCount,
-    );
-    const coveredRows = segmentRows.filter(
-      (row) => normalizeSegmentIndex(row.segment_index) <= mergedCount,
-    );
+    const appendRows = segmentRows.filter((row) => normalizeSegmentIndex(row.segment_index) > mergedCount);
+    const coveredRows = segmentRows.filter((row) => normalizeSegmentIndex(row.segment_index) <= mergedCount);
     if (mergedRow && segmentRows.length === 0) continue;
     if (!mergedRow && segmentRows.length < 2) continue;
     const hasWork = mergedRow ? appendRows.length > 0 || coveredRows.length > 0 : true;
@@ -1398,12 +1350,7 @@ export async function runMergeTick(options: { now?: Date } = {}): Promise<MediaM
       // D3: the merge/DB write succeeded but the process died before deleting
       // the covered segment rows. Cleanup-only tick, no ffmpeg.
       if (mergedRow && appendRows.length === 0) {
-        await cleanupCoveredUnit(
-          episode,
-          mergedRow,
-          mergedCount,
-          resolveMediaAbsolutePath(mergedRow.path),
-        );
+        await cleanupCoveredUnit(episode, mergedRow, mergedCount, resolveMediaAbsolutePath(mergedRow.path));
         markJobDone(unit.episode_id);
         return { processed: true, outcome: 'cleaned', episodeId: unit.episode_id };
       }

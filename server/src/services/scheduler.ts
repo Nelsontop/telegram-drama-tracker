@@ -3,19 +3,10 @@ import { recordEvent } from '../events.ts';
 import { nowIso } from '../lib/util.ts';
 import { getAdapter } from '../runtime.ts';
 import { isAdapterError, type WebAdapter, type WebMessage } from '../adapters/types.ts';
-import {
-  isMaintenanceActive,
-  rebuildOrEscalate,
-  type RetirementInfo,
-  type TaskDTO,
-  type TaskRow,
-} from './task-queue.ts';
+import { rebuildOrEscalate, type RetirementInfo, type TaskDTO, type TaskRow } from './task-queue.ts';
+import { isMaintenanceActive } from './maintenance.ts';
 import { resolveDramaVarietyFormat } from './coverage.ts';
-import {
-  dramaAliases,
-  subscriptionFallbackEpisodes,
-  subscriptionKeywords,
-} from './catalog.ts';
+import { dramaAliases, subscriptionFallbackEpisodes, subscriptionKeywords } from './catalog.ts';
 import {
   compareCandidatesByPreference,
   matchMessage,
@@ -51,12 +42,7 @@ import {
  * should import it from the owner.
  */
 export type { SubscriptionRow };
-import {
-  runScan,
-  scanRetryWindowUntil,
-  type ScanHooks,
-  type ScanOutcome,
-} from './scan-run.ts';
+import { runScan, scanRetryWindowUntil, type ScanHooks, type ScanOutcome } from './scan-run.ts';
 import { matchContextFor } from './match-context.ts';
 
 /**
@@ -97,7 +83,6 @@ export {
 export function buildMatchContext(subscription: SubscriptionRow, drama: DramaRow): MatchContext {
   return matchContextFor({ drama, subscription });
 }
-
 
 /** Target episode of a fallback subscription. */
 interface FallbackEpisodeTarget {
@@ -276,11 +261,7 @@ function fallbackTargetArchived(
  * with no candidate at all is not written off — it may simply not have been
  * scanned yet or may post the episode later.
  */
-function sourceExhaustedForTarget(
-  dramaId: number,
-  sourceId: number,
-  target: FallbackEpisodeTarget,
-): boolean {
+function sourceExhaustedForTarget(dramaId: number, sourceId: number, target: FallbackEpisodeTarget): boolean {
   const rows = all<{ review_state: string; verdict: string }>(
     `SELECT review_state, verdict FROM candidates
       WHERE drama_id = ? AND source_id = ? AND episode_number = ?
@@ -448,11 +429,7 @@ function ensureFallbackSubscriptions(
  * live task. Tasks download independently, so a live task is a complete
  * hand-off; an episode is only archived once all its segments are (ADR-0007).
  */
-function completeFallbackIfSatisfied(
-  subscription: SubscriptionRow,
-  drama: DramaRow,
-  _now: Date,
-): void {
+function completeFallbackIfSatisfied(subscription: SubscriptionRow, drama: DramaRow, _now: Date): void {
   if (subscription.kind !== 'fallback') return;
   const targets = parseFallbackEpisodes(subscription.id);
   if (targets.length === 0) return;
@@ -525,16 +502,11 @@ function advanceFallbackAfterRetire(info: RetirementInfo): void {
  */
 const SCAN_HOOKS: ScanHooks = {
   onRetiredTask: advanceFallbackAfterRetire,
-  onQueueSettled: ({ subscription, drama, now }) =>
-    completeFallbackIfSatisfied(subscription, drama, now),
+  onQueueSettled: ({ subscription, drama, now }) => completeFallbackIfSatisfied(subscription, drama, now),
 };
 
 export type MovieDownloadErrorCode =
-  | 'not_movie'
-  | 'no_subscription'
-  | 'no_candidate'
-  | 'already_have'
-  | 'active_task';
+  'not_movie' | 'no_subscription' | 'no_candidate' | 'already_have' | 'active_task';
 
 export interface MovieDownloadResult {
   ok: boolean;
@@ -765,11 +737,7 @@ export async function autoSwitchLaggingSource(
 }
 
 /** Highest usable episode of one source for one subscription (gate: `candidates.ts`). */
-function maxUsableEpisodeOfSource(
-  dramaId: number,
-  subscriptionId: number,
-  sourceId: number,
-): number {
+function maxUsableEpisodeOfSource(dramaId: number, subscriptionId: number, sourceId: number): number {
   return maxUsableEpisode(dramaId, { subscriptionId, sourceId });
 }
 
@@ -799,11 +767,7 @@ function maxArchivedEpisode(dramaId: number): number {
 function autoSwitchTarget(airedEpisodes: number | null, drama: DramaRow): number | null {
   const aired = Number(airedEpisodes ?? 0);
   if (Number.isFinite(aired) && aired > 0) return Math.trunc(aired);
-  if (
-    drama.status === 'completed' &&
-    drama.total_episodes !== null &&
-    Number(drama.total_episodes) > 0
-  ) {
+  if (drama.status === 'completed' && drama.total_episodes !== null && Number(drama.total_episodes) > 0) {
     return Math.trunc(Number(drama.total_episodes));
   }
   return null;
@@ -942,10 +906,7 @@ async function searchSourceForAutoSwitch(
  * Returns `null` when the source had no accepted hit (it is still reported as a
  * probed source with `maxEpisode: 0`, so the audit shows what was searched).
  */
-function rankAutoSwitchHits(
-  source: AutoSwitchSource,
-  hits: AutoSwitchHit[],
-): AutoSwitchSourceHit | null {
+function rankAutoSwitchHits(source: AutoSwitchSource, hits: AutoSwitchHit[]): AutoSwitchSourceHit | null {
   if (hits.length === 0) return null;
   const episodes = [...new Set(hits.map((hit) => hit.episode))].sort((left, right) => left - right);
   // 代表条目 = 画质最高的那条（同画质取最先出现的）；只有它的实测数据参与跨来源
@@ -1128,19 +1089,11 @@ function episodeSpanLabel(episodes: number[]): string {
   const contiguous = episodes.every(
     (episode, index) => index === 0 || episode === (episodes[index - 1] as number) + 1,
   );
-  return contiguous
-    ? `${episodes[0]}–${episodes[episodes.length - 1]}`
-    : episodes.join('、');
+  return contiguous ? `${episodes[0]}–${episodes[episodes.length - 1]}` : episodes.join('、');
 }
 
-async function checkAndSwitchLaggingSource(
-  subscriptionId: number,
-  now: Date,
-): Promise<AutoSwitchResult> {
-  const subscription = get<SubscriptionRow>(
-    'SELECT * FROM subscriptions WHERE id = ?',
-    subscriptionId,
-  );
+async function checkAndSwitchLaggingSource(subscriptionId: number, now: Date): Promise<AutoSwitchResult> {
+  const subscription = get<SubscriptionRow>('SELECT * FROM subscriptions WHERE id = ?', subscriptionId);
   if (!subscription) return emptyAutoSwitchResult('not_eligible');
   const drama = findDrama(subscription.drama_id);
   if (!drama) return emptyAutoSwitchResult('not_eligible');
@@ -1162,21 +1115,13 @@ async function checkAndSwitchLaggingSource(
     return emptyAutoSwitchResult('not_eligible');
   }
 
-  const currentMax = maxUsableEpisodeOfSource(
-    drama.id,
-    subscription.id,
-    subscription.source_id,
-  );
+  const currentMax = maxUsableEpisodeOfSource(drama.id, subscription.id, subscription.source_id);
   // Monotonic history (plan §2). Written on every scan so `stalled` compares
   // against the last observation, not against whatever is currently stored.
   const seenMax = Number(subscription.auto_switch_seen_max ?? 0);
   recordAutoSwitchChange(subscriptionId, { action: 'observe', maxEpisode: currentMax });
 
-  const coveredMax = Math.max(
-    currentMax,
-    maxArchivedEpisode(drama.id),
-    maxLiveEpisode(drama.id),
-  );
+  const coveredMax = Math.max(currentMax, maxArchivedEpisode(drama.id), maxLiveEpisode(drama.id));
   const result: AutoSwitchResult = {
     ...emptyAutoSwitchResult('not_lagging'),
     fromSourceId: subscription.source_id,

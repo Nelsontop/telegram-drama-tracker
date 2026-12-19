@@ -1,12 +1,21 @@
 import { copyFile, mkdir, readFile, readdir, readlink, rename, rm, stat, symlink } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { getDb, isDbInitialized } from '../db/index.ts';
 import { getConfig } from '../runtime.ts';
 import { recordEvent } from '../events.ts';
 import { errors } from '../lib/errors.ts';
 import { nowIso, sha256File, writeJsonAtomic } from '../lib/util.ts';
+import {
+  clearMaintenanceStateInSnapshot,
+  getMaintenanceState,
+  isMaintenanceActive,
+  setMaintenanceState,
+  type MaintenanceState,
+} from './maintenance.ts';
+
+export { getMaintenanceState, isMaintenanceActive };
+export type { MaintenanceState };
 import { POSTERS_DIR_NAME, postersDir } from './metadata/poster.ts';
 
 /**
@@ -46,13 +55,6 @@ const SKIP_PROFILE_ENTRIES = new Set([
   'lockfile',
   'DevToolsActivePort',
 ]);
-
-export interface MaintenanceState {
-  active: boolean;
-  reason: string | null;
-  startedAt: string | null;
-  updatedAt: string | null;
-}
 
 export interface BackupManifestFile {
   path: string;
@@ -175,8 +177,7 @@ async function sha256FileOf(target: string): Promise<string> {
 function sqliteVersion(): string | null {
   try {
     const row = getDb().prepare('SELECT sqlite_version() AS version').get() as
-      | { version: string }
-      | undefined;
+      { version: string } | undefined;
     return row?.version ?? null;
   } catch {
     return null;
@@ -186,51 +187,6 @@ function sqliteVersion(): string | null {
 /* ------------------------------------------------------------------ */
 /* Maintenance marker                                                  */
 /* ------------------------------------------------------------------ */
-
-export function getMaintenanceState(): MaintenanceState {
-  const row = getDb()
-    .prepare('SELECT active, reason, started_at, updated_at FROM maintenance_state WHERE id = 1')
-    .get() as
-    | { active: number; reason: string | null; started_at: string | null; updated_at: string | null }
-    | undefined;
-  if (!row) {
-    return { active: false, reason: null, startedAt: null, updatedAt: null };
-  }
-  return {
-    active: Number(row.active) === 1,
-    reason: row.reason,
-    startedAt: row.started_at,
-    updatedAt: row.updated_at,
-  };
-}
-
-/** Worker/scheduler integration point: skip claiming while this is true. */
-export function isMaintenanceActive(): boolean {
-  return getMaintenanceState().active;
-}
-
-function setMaintenanceState(active: boolean, reason: string | null): MaintenanceState {
-  const previous = getMaintenanceState();
-  const now = nowIso();
-  const next: MaintenanceState = {
-    active,
-    reason,
-    startedAt: active ? now : previous.startedAt,
-    updatedAt: now,
-  };
-  getDb()
-    .prepare(
-      `INSERT INTO maintenance_state (id, active, reason, started_at, updated_at)
-       VALUES (1, ?, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET
-         active = excluded.active,
-         reason = excluded.reason,
-         started_at = excluded.started_at,
-         updated_at = excluded.updated_at`,
-    )
-    .run(next.active ? 1 : 0, next.reason, next.startedAt, next.updatedAt);
-  return next;
-}
 
 function beginMaintenance(reason: string): MaintenanceState {
   const state = setMaintenanceState(true, reason);
@@ -280,7 +236,7 @@ async function createDatabaseSnapshot(tempDir: string): Promise<BackupSnapshotIn
   getDb().prepare('VACUUM INTO ?').run(snapshotPath);
   // The maintenance marker is transient state of *this* run: a restored
   // instance must not believe a backup/restore is still in progress.
-  await clearTransientSnapshotState(snapshotPath);
+  clearMaintenanceStateInSnapshot(snapshotPath);
   const info = await stat(snapshotPath);
   const dbSha = await sha256FileOf(snapshotPath);
   const idempotencyKey = `backup:${dbSha}`;
@@ -290,17 +246,6 @@ async function createDatabaseSnapshot(tempDir: string): Promise<BackupSnapshotIn
     dbSha,
     finalDir: path.join(backupRoot(), `bk-${dbSha.slice(0, 16)}`),
   };
-}
-
-/** Removes run-scoped markers from a snapshot file (opened outside the live DB). */
-async function clearTransientSnapshotState(snapshotPath: string): Promise<void> {
-  const snapshot = new DatabaseSync(snapshotPath);
-  try {
-    snapshot.exec('PRAGMA journal_mode = DELETE');
-    snapshot.prepare('DELETE FROM maintenance_state').run();
-  } finally {
-    snapshot.close();
-  }
 }
 
 /**
@@ -453,8 +398,7 @@ export async function copyBrowserProfile(
       skipped,
       lockDetected: false,
       vanished: 0,
-      note:
-        '未发现 browser-profile 目录，备份不包含浏览器授权；恢复后需要在来源页重新扫码（BROWSER_REAUTH_REQUIRED）。',
+      note: '未发现 browser-profile 目录，备份不包含浏览器授权；恢复后需要在来源页重新扫码（BROWSER_REAUTH_REQUIRED）。',
     };
   }
   for (const name of SKIP_PROFILE_ENTRIES) {
@@ -938,12 +882,15 @@ function schemaVersionSafe(): string | null {
 /* ------------------------------------------------------------------ */
 
 export function listBackups(): BackupDTO[] {
-  const rows = getDb().prepare('SELECT * FROM backups ORDER BY id DESC LIMIT 100').all() as unknown as BackupRow[];
+  const rows = getDb()
+    .prepare('SELECT * FROM backups ORDER BY id DESC LIMIT 100')
+    .all() as unknown as BackupRow[];
   return rows.map((row) => rowToDto(row));
 }
 
 function loadBackupRow(id: number): BackupRow {
-  const row = getDb().prepare('SELECT * FROM backups WHERE id = ?').get(id) as unknown as BackupRow | undefined;
+  const row = getDb().prepare('SELECT * FROM backups WHERE id = ?').get(id) as unknown as
+    BackupRow | undefined;
   if (!row) throw errors.notFound('备份记录不存在');
   return row;
 }

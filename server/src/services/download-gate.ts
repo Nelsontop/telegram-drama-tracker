@@ -1,8 +1,6 @@
 import { getAdapter } from '../runtime.ts';
-import { all, get } from '../db/index.ts';
 import type { TelegramConnectionState, TelegramStatus } from '../adapters/types.ts';
-import * as queue from './task-queue.ts';
-import type { TaskRow } from './task-queue.ts';
+import { hasClaimableTask, parkTasksBlockedByAuth as parkClaimableTasksBlockedByAuth } from './task-queue.ts';
 
 /**
  * 认领前的 Telegram 授权门禁（R3）。
@@ -15,10 +13,10 @@ import type { TaskRow } from './task-queue.ts';
  * 这个 module 是那个窗口的唯一 owner：
  *   - `downloadReadiness`：adapter 状态 = 「现在能不能诚实地开始一次下载」，
  *     带短 TTL 缓存与超时保护（页面卡死不得拖住共享 tick pump），永不抛；
- *   - `hasRunnableDownloadTask`：一条廉价 SQL，空转 tick 不再去读页面；
- *   - `parkTasksBlockedByAuth`：未授权时把可运行行落到 `waiting_auth`，
- *     不消耗任何重试预算。反向逻辑（授权恢复 → `retry_scheduled`）已经由
- *     `reconcile.promoteWaitingTasks` 负责，这里不重复实现。
+ *   - `hasRunnableDownloadTask` / `parkTasksBlockedByAuth` 是 task-queue
+ *     claimability 的兼容转发（唯一谓词由 task-queue 拥有）；
+ *     反向逻辑（授权恢复 → `retry_scheduled`）已经由 `reconcile.promoteWaitingTasks`
+ *     负责，这里不重复实现。
  */
 
 /** 默认缓存窗口：3s ≈ 重启窗口里一个 tick 的量级，够挡住连发 tick 又不至于延迟恢复。 */
@@ -27,12 +25,6 @@ const MAX_CACHE_TTL_MS = 60_000;
 /** 单次 `status()` 的超时：页面卡死时也不许让 tick 挂住。 */
 const DEFAULT_STATUS_TIMEOUT_MS = 8_000;
 const MAX_STATUS_TIMEOUT_MS = 60_000;
-/** 一轮最多落库多少条：够覆盖重启窗口里的积压，又不至于一次 tick 写爆队列。 */
-const PARK_LIMIT = 50;
-
-const NOT_CONNECTED_CODE = 'not_connected';
-const NOT_CONNECTED_MESSAGE = 'Telegram 尚未授权，等待授权恢复后自动重试';
-
 export interface DownloadReadiness {
   ready: boolean;
   /** adapter 抛错（页面崩/浏览器没起来）时为 null。 */
@@ -128,47 +120,12 @@ export async function downloadReadiness(now: () => number = Date.now): Promise<D
   return value;
 }
 
-/**
- * Cheap queue probe: is there a task a claim could pick up right now?
- * Mirrors `queue.claimNextTask`'s predicate (`queued`, or a due `retry_scheduled`)
- * and, defensively, skips rows a live lease still owns — the gate must never
- * book a row somebody else is holding.
- */
-const RUNNABLE_WHERE = `(state = 'queued'
-          OR (state = 'retry_scheduled' AND (next_retry_at IS NULL OR next_retry_at <= ?)))
-     AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)`;
-
+/** Compatibility forwarder: the queue owns the claimable predicate. */
 export function hasRunnableDownloadTask(now: Date = new Date()): boolean {
-  const nowIsoStr = now.toISOString();
-  const row = get<{ found: number }>(
-    `SELECT 1 AS found FROM download_tasks WHERE ${RUNNABLE_WHERE} LIMIT 1`,
-    nowIsoStr,
-    nowIsoStr,
-  );
-  return row !== undefined;
+  return hasClaimableTask(now);
 }
 
-/**
- * Park runnable tasks in `waiting_auth` instead of letting a claim burn an
- * attempt on `not_connected`. No retry budget is touched and no leased/in-flight
- * row is ever selected (see `RUNNABLE_WHERE`).
- */
+/** Compatibility forwarder: parking lives with the claimable predicate in task-queue. */
 export async function parkTasksBlockedByAuth(now: Date = new Date()): Promise<number> {
-  const nowIsoStr = now.toISOString();
-  const rows = all<TaskRow>(
-    `SELECT * FROM download_tasks WHERE ${RUNNABLE_WHERE} ORDER BY id ASC LIMIT ?`,
-    nowIsoStr,
-    nowIsoStr,
-    PARK_LIMIT,
-  );
-  let parked = 0;
-  for (const task of rows) {
-    const row = queue.waitTaskForAuth(task, {
-      errorCode: NOT_CONNECTED_CODE,
-      errorMessage: NOT_CONNECTED_MESSAGE,
-      eventMessage: `任务 #${task.id} 等待 Telegram 授权后自动重试`,
-    });
-    if (row) parked += 1;
-  }
-  return parked;
+  return parkClaimableTasksBlockedByAuth(now);
 }

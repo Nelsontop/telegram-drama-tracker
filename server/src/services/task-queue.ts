@@ -7,7 +7,10 @@ import { nowIso, pathExists, safeUnlink } from '../lib/util.ts';
 import { findCandidate, isAutoCandidate, retireAutoCandidate, type CandidateRow } from './candidates.ts';
 import { getSettings } from './settings.ts';
 import { failArchiveOperation, listArchiveOperations } from './publication.ts';
+import { isMaintenanceActive } from './maintenance.ts';
 import type { WireTask, WireTaskAttempt } from '../../../shared/wire.ts';
+
+export { isMaintenanceActive };
 import {
   TASK_ACTIVE_STATES as TAXONOMY_ACTIVE_STATES,
   TASK_ATTENTION_STATES as TAXONOMY_ATTENTION_STATES,
@@ -293,18 +296,6 @@ export type TaskAttemptDTO = WireTaskAttempt;
 /** Type guard over `TASK_STATES` (forwarded to the taxonomy's single check). */
 export function isTaskState(value: string): value is TaskState {
   return taxonomyIsTaskState(value);
-}
-
-/**
- * VS09 maintenance marker (`maintenance_state` table, written by
- * `services/backup.ts`). Read directly from the table so worker/scheduler do not
- * depend on the backup service module (avoids an import cycle). While active,
- * workers must not claim tasks or change task state; the next tick after the
- * backup finishes resumes automatically.
- */
-export function isMaintenanceActive(): boolean {
-  const row = get<{ active: number }>('SELECT active FROM maintenance_state WHERE id = 1');
-  return Number(row?.active ?? 0) === 1;
 }
 
 export function taskToDto(row: TaskRow): WireTask {
@@ -1581,14 +1572,57 @@ export function clearTaskArchiveProgress(taskId: number, generation: number): vo
  * Claim the next runnable task. Single worker path: one task per tick.
  * Runnable = `queued`, or `retry_scheduled` whose next_retry_at is due.
  */
+const CLAIMABLE_WHERE = `(state = 'queued'
+        OR (state = 'retry_scheduled' AND (next_retry_at IS NULL OR next_retry_at <= ?)))`;
+
+/**
+ * The queue's one answer to "is there a task a claim could pick up right now?"
+ * Same predicate as `claimNextTask`; while maintenance is active nothing is
+ * claimable. Priority orders the candidates but never changes this set.
+ */
+export function hasClaimableTask(now: Date = new Date()): boolean {
+  if (isMaintenanceActive()) return false;
+  const row = get<{ found: number }>(
+    `SELECT 1 AS found FROM download_tasks WHERE ${CLAIMABLE_WHERE} LIMIT 1`,
+    now.toISOString(),
+  );
+  return row !== undefined;
+}
+
+const NOT_CONNECTED_CODE = 'not_connected';
+const NOT_CONNECTED_MESSAGE = 'Telegram 尚未授权，等待授权恢复后自动重试';
+const PARK_LIMIT = 50;
+
+/**
+ * Park claimable tasks in `waiting_auth` instead of letting a claim burn an
+ * attempt on `not_connected`. Uses the same claimable predicate as
+ * `claimNextTask`; no retry budget is touched.
+ */
+export async function parkTasksBlockedByAuth(now: Date = new Date()): Promise<number> {
+  const rows = all<TaskRow>(
+    `SELECT * FROM download_tasks WHERE ${CLAIMABLE_WHERE} ORDER BY id ASC LIMIT ?`,
+    now.toISOString(),
+    PARK_LIMIT,
+  );
+  let parked = 0;
+  for (const task of rows) {
+    const row = waitTaskForAuth(task, {
+      errorCode: NOT_CONNECTED_CODE,
+      errorMessage: NOT_CONNECTED_MESSAGE,
+      eventMessage: `任务 #${task.id} 等待 Telegram 授权后自动重试`,
+    });
+    if (row) parked += 1;
+  }
+  return parked;
+}
+
 export function claimNextTask(owner: string, leaseMs: number, now: Date = new Date()): TaskRow | null {
   if (isMaintenanceActive()) return null;
   const nowIsoStr = now.toISOString();
   const expiry = new Date(now.getTime() + leaseMs).toISOString();
   const candidates = all<TaskRow>(
     `SELECT * FROM download_tasks
-     WHERE state = 'queued'
-        OR (state = 'retry_scheduled' AND (next_retry_at IS NULL OR next_retry_at <= ?))
+     WHERE ${CLAIMABLE_WHERE}
      ORDER BY priority DESC, id ASC
      LIMIT 5`,
     nowIsoStr,

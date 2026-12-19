@@ -1,10 +1,6 @@
 import { registerTickHandler } from './registry.ts';
 import { getRuntime } from '../runtime.ts';
-import {
-  ensureStartupReconcile,
-  promoteWaitingTasks,
-  reclaimExpiredLeases,
-} from '../services/reconcile.ts';
+import { ensureStartupReconcile, promoteWaitingTasks, reclaimExpiredLeases } from '../services/reconcile.ts';
 import { claimAndProcessOne } from '../services/download.ts';
 import {
   downloadReadiness,
@@ -13,7 +9,7 @@ import {
   type DownloadReadiness,
 } from '../services/download-gate.ts';
 import { reportIncident } from '../services/incident.ts';
-import { isMaintenanceActive } from '../services/task-queue.ts';
+import { isMaintenanceActive } from '../services/maintenance.ts';
 import {
   hasRunnableDownloadTask as hasRunnableDownloadForBotQueue,
   processBotFallbackQueue,
@@ -200,10 +196,7 @@ export async function downloadTick(): Promise<void> {
  * at most once per 15s. Failures are reported as incidents by the caller; they
  * never change the tick's success semantics.
  */
-async function pollBotFallbackQueue(
-  clock: () => Date,
-  deps: DownloadWorkerDeps,
-): Promise<void> {
+async function pollBotFallbackQueue(clock: () => Date, deps: DownloadWorkerDeps): Promise<void> {
   // CAVEAT-1 的双保险：worker 侧先探一次「有没有下载会占用适配器」，没有才
   // 进 service（service 入口还会再探一次，防止探测与调用之间被别的 tick 插队）。
   // 探测失败（DB 未初始化/关闭中）时退化为「没探测到」，让 pump 自己走真实路径；
@@ -232,10 +225,7 @@ async function pollBotFallbackQueue(
  * it (tests and the controlled tick route rely on the "processed one thing"
  * semantics).
  */
-function startIdleBotFallbackQueuePump(
-  clock: () => Date,
-  deps: DownloadWorkerDeps,
-): void {
+function startIdleBotFallbackQueuePump(clock: () => Date, deps: DownloadWorkerDeps): void {
   const incident = deps.reportIncident ?? reportIncident;
   const run: Promise<void> = pollBotFallbackQueue(clock, deps)
     .catch((error: unknown) => {

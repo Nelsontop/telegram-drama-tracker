@@ -16,14 +16,9 @@
 
 import { recordEvent } from '../../events.ts';
 import { DEV_JOB_ACTIVE_STATES } from '../../../../shared/taxonomy.ts';
-import {
-  enqueueAlert,
-  sanitizeAlertText,
-  type AlertEnqueueResult,
-  type AlertInput,
-} from '../alerts.ts';
+import { enqueueAlert, sanitizeAlertText, type AlertEnqueueResult, type AlertInput } from '../alerts.ts';
 import { adapterQueuePausedUntil } from '../adapter-failure-breaker.ts';
-import { isMaintenanceActive } from '../backup.ts';
+import { isMaintenanceActive } from '../maintenance.ts';
 import { startOfLocalDayUtc } from '../daily-report.ts';
 import { cancelJob, findAnyActiveJob, findBlockingDevJob, getJob } from '../dev/jobs.ts';
 import {
@@ -41,13 +36,7 @@ import {
   queueFixJob,
   type FixGateReason,
 } from './autofix.ts';
-import {
-  advanceProbeHealth,
-  probeHttp,
-  probeTcp,
-  type ProbeHealth,
-  type ProbeResult,
-} from './probe.ts';
+import { advanceProbeHealth, probeHttp, probeTcp, type ProbeHealth, type ProbeResult } from './probe.ts';
 import {
   collectWatchSnapshot,
   evaluateRules,
@@ -381,9 +370,7 @@ async function syncFixJobs(
 ): Promise<void> {
   const candidates = listNonTerminalIncidents(INCIDENT_SCAN_LIMIT).filter(
     (incident) =>
-      incident.status === 'fix_queued' ||
-      incident.status === 'fixing' ||
-      incident.status === 'observing',
+      incident.status === 'fix_queued' || incident.status === 'fixing' || incident.status === 'observing',
   );
 
   for (const incident of candidates) {
@@ -445,19 +432,9 @@ async function syncFixJobs(
   }
 }
 
-function resolveSelfCleared(
-  incident: WatchdogIncident,
-  now: Date,
-  absentScans: number,
-): void {
+function resolveSelfCleared(incident: WatchdogIncident, now: Date, absentScans: number): void {
   resolveIncident(incident.id, 'self_cleared', now);
-  appendIncidentEvent(
-    incident.id,
-    'self_cleared',
-    '异常已连续多轮未被发现，自动结案',
-    { absentScans },
-    now,
-  );
+  appendIncidentEvent(incident.id, 'self_cleared', '异常已连续多轮未被发现，自动结案', { absentScans }, now);
 }
 
 /**
@@ -509,8 +486,7 @@ async function acceptIncidents(
       const absentScans = updated.absentScans;
       const lastSeenMs = Date.parse(incident.lastSeenAt);
       const quietMs = Number.isFinite(lastSeenMs) ? nowMs - lastSeenMs : Number.POSITIVE_INFINITY;
-      const oldEnoughAbsent =
-        absentScans >= SELF_CLEAR_ABSENT_SCANS && quietMs > SELF_CLEAR_QUIET_MS;
+      const oldEnoughAbsent = absentScans >= SELF_CLEAR_ABSENT_SCANS && quietMs > SELF_CLEAR_QUIET_MS;
 
       if (incident.status === 'observing') {
         const settleMs = incident.settleUntil ? Date.parse(incident.settleUntil) : Number.NaN;
@@ -583,11 +559,7 @@ function logAutoFixSkip(incident: WatchdogIncident, reason: FixGateReason, now: 
  * 自动建单。开关关闭、有活跃/阻塞任务、冷却或日额度用尽时**直接返回**，
  * 不逐条记 skip（否则每轮扫描都会刷事件表）；逐条拒绝只在真正走到候选阶段时记。
  */
-function maybeQueueFix(
-  now: Date,
-  settings: AppSettings,
-  result: WatchdogScanResult,
-): number {
+function maybeQueueFix(now: Date, settings: AppSettings, result: WatchdogScanResult): number {
   if (settings.opsWatchdogAutoFixEnabled !== true || settings.qqDevEnabled !== true) return 0;
   try {
     if (findAnyActiveJob()) return 0;
@@ -669,8 +641,7 @@ export async function runWatchdogScan(deps: WatchdogScanDeps = {}): Promise<Watc
 
     const storage = await collectStorage(now, settings, merged, result.errors);
 
-    const adapterPausedUntil =
-      (merged.adapterPausedUntil ?? adapterQueuePausedUntil)(now.getTime()) ?? null;
+    const adapterPausedUntil = (merged.adapterPausedUntil ?? adapterQueuePausedUntil)(now.getTime()) ?? null;
     const { snapshot, errors: snapshotErrors } = await collectWatchSnapshot({
       now,
       settings,
@@ -788,10 +759,7 @@ export async function watchdogTick(): Promise<void> {
   }
   if (settings.opsWatchdogEnabled !== true) return;
 
-  const intervalMs = Math.max(
-    1_000,
-    (Number(settings.opsWatchdogIntervalSeconds) || 120) * 1_000,
-  );
+  const intervalMs = Math.max(1_000, (Number(settings.opsWatchdogIntervalSeconds) || 120) * 1_000);
   const startedAt = Date.now();
   if (lastScanStartedAt > 0 && startedAt - lastScanStartedAt < intervalMs) return;
   lastScanStartedAt = startedAt;
