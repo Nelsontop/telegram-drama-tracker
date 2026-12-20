@@ -438,7 +438,7 @@ Telegram Web K 的下载通道是页面内 `appDownloadManager.downloadToDisc` +
 
 ### 6.1 2026-10-27 真实接入验证（部分）：频道 `tengxun4k`
 
-- 证据目录：[artifacts/e2e/VS03/2026-10-27T035600Z](../../artifacts/e2e/VS03/2026-10-27T035600Z/)（`report.json`、`summary.md`、`run.log`、`verify-real-scan.mjs`）。
+- 证据目录：`artifacts/e2e/VS03/2026-10-27T035600Z/`（历史证据路径，当前未保留；原清单：`report.json`、`summary.md`、`run.log`、`verify-real-scan.mjs`）。
 - 方式：复制线上 `data/browser-profile` 到临时目录（robocopy，部分被占用文件未复制；清除 `.adapter-profile.lock` 与 Chromium `SingletonLock` 后仅启动一个副本会话），在**临时数据目录**内以真实服务/真实 SQLite/真实适配器运行，验证结束删除副本；线上 8787 进程未重启（`startedAt=2026-10-27T03:22:04.770Z` 不变）。
 - 结果（构建指纹 `webk-9d9a97f986f97caa`，与线上库一致）：
   - 直接扫描 1 页 50 条消息，47 条含 `video/mp4` 文档附件，`nextCursor` 推进；

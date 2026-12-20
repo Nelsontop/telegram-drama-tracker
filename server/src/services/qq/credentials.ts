@@ -144,7 +144,3 @@ export function saveQqCredentials(input: {
   );
   return credentialsSummary();
 }
-
-export function clearQqCredentials(): void {
-  run('DELETE FROM qq_credentials WHERE id = 1');
-}

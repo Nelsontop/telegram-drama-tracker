@@ -1400,12 +1400,3 @@ export async function enqueueIncomingMessage(
     queued: true,
   };
 }
-
-/** Latest command rows for a group (used by tests/diagnostics). */
-export function latestCommands(groupOpenId: string, limit = 5): QqCommandRow[] {
-  return all<QqCommandRow>(
-    'SELECT * FROM qq_commands WHERE group_openid = ? ORDER BY id DESC LIMIT ?',
-    groupOpenId,
-    limit,
-  );
-}

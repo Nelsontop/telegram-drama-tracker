@@ -1158,8 +1158,3 @@ async function cleanupStaging(stagedPath: string): Promise<void> {
   await rm(attemptDir, { recursive: true, force: true }).catch(() => undefined);
   await rmdir(path.dirname(attemptDir)).catch(() => undefined);
 }
-
-/** Attempt rows for a task, newest attempt last (used by routes). */
-export function attemptsForTask(taskId: number): TaskAttemptRow[] {
-  return queue.listAttempts(taskId);
-}

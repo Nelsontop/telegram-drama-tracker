@@ -1,10 +1,12 @@
 # 实施验证记录与证据矩阵（VS01–VS09）
 
-更新日期：2026-10-26。本文记录**实际执行过**的验证与**尚未执行**的验收，不把文档、
+首建日期：2026-10-26；最近追加：2026-12-20。本文记录**实际执行过**的验证与**尚未执行**的验收，不把文档、
 单元测试或受控 mock 结果说成真实接入/原生平台通过。状态用词遵循
 [垂直任务计划](../vertical-delivery-plan.md) §3.3：未开始 → 实现中 → 待验收 → 已验收。
 
-## 1. 本次证据快照（受控应用 E2E）
+> **阅读说明（2026-12-20）**：§1–§12 是 2026-10-26 首轮交付快照，保留当时的数字与结论；当前实现状态以文末最新条目为准。首轮中的 VS08 导入已于 2026-11-01 下线，Docker 交付物当前仓库未包含。
+
+## 1. 首轮证据快照（受控应用 E2E，2026-10-26，历史）
 
 | 项目 | 值 |
 | --- | --- |
@@ -37,10 +39,12 @@
 | 真实接入 E2E | 真实无头 Chromium 访问官方 Telegram Web K，真实扫码授权、真实频道、小型真实附件；涉及归档时写专用媒体测试目录 | ❌ 未执行（待验收） |
 | 原生平台 E2E | Linux amd64 与 arm64 真实目标环境（含 Docker 镜像构建/运行、容器内 Chromium） | ❌ 未执行（待验收） |
 
-## 3. 证据矩阵
+## 3. 首轮证据矩阵（2026-10-26，历史）
 
 图例：✅ 已通过（附证据）／🟡 待验收（实现已完成，缺外部条件）／⬜ 未开始。
-按 §3.3，任何一片都**尚未**标记「已验收」，因为真实接入与原生平台两列仍为空。
+截至 2026-10-26 首轮快照，任何一片都**尚未**标记「已验收」，因为真实接入与原生平台两列仍为空。
+
+> **历史说明**：VS08 旧项目导入已于 2026-11-01 下线（见 §20.3），下表 VS08 行仅保留首轮记录。
 
 | 切片 | 受控应用 E2E | 真实接入 E2E | 原生平台 E2E | 当前状态 |
 | --- | --- | --- | --- | --- |
@@ -105,14 +109,16 @@
 | 大文件（~1 GB/集） | 受控样本仅 KB 级 | 至少 1 个接近真实单集体积的样本 | 内存占用、SHA-256 读盘、下载耗时、磁盘峰值；记录 Node/Chromium 版本 |
 | 真实 NAS 共享（SMB/NFS） | 受控 E2E 用本地目录与临时移走模拟 | 专用 NAS 共享/测试卷 | 挂载身份诊断、离线不建同名回退目录、恢复合同（停归档→修复→重建容器→对账）、`fs.link` 防覆盖能力实测 |
 | NAS 竞争写入/权限撤销/容量不足 | 需要专用共享与可控写入方 | 专用测试共享 + 第二个写入方脚本 | 同名不同内容保留双方并 `needs_review`；权限/容量故障后不重复下载 |
-| Linux amd64 原生 | 开发机是 Windows x64 | Linux amd64 机器或容器 | VS01→VS09 核心链路 + 容器内 Chromium 启动/关闭/profile 独占 |
+| Linux amd64 原生 | 首轮开发机是 Windows x64（历史） | Linux amd64 机器或容器 | VS01→VS09 核心链路 + 容器内 Chromium 启动/关闭/profile 独占 |
 | Linux arm64 原生 | 无 ARM64 设备 | ARM64 NAS/服务器（或明确允许的仿真仅记构建辅助证据） | 同上；镜像摘要、Node/SQLite/Chromium 实际版本逐架构记录 |
 | Docker 构建/运行 | **本机没有 Docker CLI** | 有 Docker 的 Linux 主机 | `docker build`（amd64/arm64）→ compose 四卷启动 → 健康检查 → 初始化/扫码/下载入库 → 重启保持 |
 | 跨架构恢复 | 只有单机同架构恢复证据 | 两台不同架构节点 + 同一备份 | 备份在另一架构恢复：库存/订阅一致，浏览器授权是否需重新扫码分别记录 |
 | Safari/iOS 实机 UI | 未在真实 Safari 上验证 | iPhone/iPad 实机 | 布局、44px 触控、深色模式、SSE 进度；移动视口模拟不算实机 |
 | 备份期间 worker 真正暂停 | 代码已接线（见 §8），但受控 E2E 没有在备份窗口内并发提交下载任务的专门断言 | 最终验收时在备份/恢复窗口内提交一次下载并观察无认领（Lead 验收会跑备份+恢复） | 备份窗口内任务保持 queued、恢复后继续；`maintenance` 事件成对出现 |
 
-## 6. Docker 交付（静态审阅，未构建）
+## 6. Docker 首轮交付计划（历史；静态审阅，未构建）
+
+> **历史说明（2026-12-20）**：以下为 2026-10-26 首轮交付计划；当前仓库未包含 `Dockerfile`、`docker-compose.yml`、`.dockerignore`，现行部署以 `README.md` 的 systemd 说明为准。
 
 交付文件：`Dockerfile`、`docker-compose.yml`、`.dockerignore`。约定与方案 §10 对齐：
 
@@ -128,7 +134,9 @@
 amd64/arm64 镜像、未验证容器内 Chromium 启动与视频下载。以上全部保持「待验收」。
 另：Dockerfile 里的前端构建依赖 `web/` 源码与 `package-lock.json`；`npm ci` 需要可访问 npm registry。
 
-## 7. VS08 导入的规则与限制
+## 7. VS08 导入的规则与限制（历史：2026-11-01 已下线）
+
+> **历史说明**：以下为下线前的规则，仅作历史记录；当前路由、页面与测试已移除，现行状态见 §20.3。
 
 - 样本位置：**仓库不再内置旧 JSON 样本**（`config.json`、`episodes.json`、`state.json`、
   `archive-state.json` 已于 2026-10-27 清理时从仓库根删除；删除前 sha256 记录在
@@ -155,7 +163,9 @@ amd64/arm64 镜像、未验证容器内 Chromium 启动与视频下载。以上�
 - 已知限制：同名（basename）多文件时按路径优先级解析；旧 `.part` 残留不视为可续传；
   导入不校验媒体容器头（只校验存在性/大小/SHA-256）；跨平台路径映射需新媒体卷覆盖旧共享。
 
-## 8. VS09 备份/恢复的规则与限制
+## 8. VS09 备份/恢复的规则与限制（2026-10-26 初始规则，已被后续实现取代）
+
+> **历史说明（2026-12-20）**：浏览器 profile 冷备与 `task-queue.ts` 持有 `isMaintenanceActive` 是首轮规则；当前 profile 为热拷容错（见 README 的备份说明），maintenance marker/`isMaintenanceActive` 的 owner 是 `server/src/services/maintenance.ts`。原文保留为历史记录。
 
 - 数据库快照用 `VACUUM INTO`（SQLite 一致性快照），不做 checkpoint 后普通复制；快照中移除本次
   运行的临时维护标记，恢复后不会误以为仍在维护。
@@ -187,7 +197,9 @@ amd64/arm64 镜像、未验证容器内 Chromium 启动与视频下载。以上�
 | 2026-10-26 | 用户先 `POST /api/sources/:id/scan` 再启用订阅时，scheduler 读取 `source.cursor_json` 为字符串 `"null"` 导致 `Cannot read properties of null (reading 'cursor')`，订阅每 tick 调度失败 | sources/scheduler 跨模块（backend-access / backend-pipeline） | 已报 Lead；由 backend-pipeline 统一 cursor 字符串格式并加读取兜底后，本文件 runId 的 VS05 转为通过（另由 Lead 运行 `npm test` 82/82、`tsc --noEmit` 通过） |
 | 2026-10-26 | 前端联调：`GET /api/import/legacy/preview` 默认 dir 时 >2 分钟不返回。根因：①对旧 UNC 网络路径直接 `stat`，不可达 NAS 会阻塞到 SMB 超时；②媒体扫描对配置的媒体根无界递归、未排除 `node_modules` 等噪声目录 | VS08 导入（integration） | 已修：UNC / `//host/share` 不再主动探测、只扫描显式媒体根 + 可本地解析的旧媒体根、显式跳过噪声目录、5000 文件上限并给出警告；新增 3 个回归测试（噪声目录 74ms、默认 dir 预览 49ms、截断警告），`08-import` 8/8 通过 |
 
-## 10. 复现命令
+## 10. 首轮复现命令（历史）
+
+> **历史说明（2026-12-20）**：以下命令记录 2026-10-26 首轮环境；`server/test/08-import.test.ts` 已随 VS08 下线删除（见 §20.3），`tools/lead-acceptance.mjs` 当前仓库未包含。现行常用命令见 README。
 
 ```powershell
 # 我的两个切片测试（导入 / 备份恢复）
@@ -215,7 +227,7 @@ node scripts/restore-backup.mjs --backup 1 --data-dir .\data-restored
 - 2026-10-26：记录并修复前端联调发现的导入预览卡死问题（UNC stat + 无界媒体扫描）；
   维护态检查已由 pipeline 接线（`task-queue.isMaintenanceActive` + worker/scheduler tick 跳过）。
 
-## 12. Lead 最终验收运行（独立于各切片作者）
+## 12. 首轮 Lead 最终验收运行（2026-10-26，历史；独立于各切片作者）
 
 在全部开发任务停止写入后，由 Team Lead 独立执行，用于交叉核对交付：
 
@@ -294,7 +306,7 @@ SHA-256 与来源一致、`media_files` 记录、暂存清理、启用订阅后�
 - 任务：`task-11`「修复：Web K 全量历史分页导致扫描 0 条（适配层）」
 - 根因与诊断：[diagnostics-0messages.md](diagnostics-0messages.md)（`artifacts/diagnostics/diag-0msg-20261027T112955/`，敏感 `profile-copy/` 已按本任务要求删除，报告/脚本保留）
 - 证据等级：**真实接入 E2E（部分）**。真实无头 Chromium、真实官方 Web K、真实频道 `tengxun4k`、真实服务/服务层与真实 SQLite；**不含**真实下载、真实扫码、Linux 容器与双架构。运行宿主仍是 Windows x64 开发机，不是原生平台证据。
-- 运行目录：[artifacts/e2e/VS03/2026-10-27T035600Z](../../artifacts/e2e/VS03/2026-10-27T035600Z/)
+- 运行目录：`artifacts/e2e/VS03/2026-10-27T035600Z/`（历史证据路径，当前未保留）
 - 运行方式：复制线上 `data/browser-profile` 为临时副本（robocopy 部分占用文件未复制；清除 `.adapter-profile.lock`、`SingletonLock` 后只启动一个副本浏览器会话），在临时数据目录内以真实适配器 + 真实 services + 真实 SQLite 执行「扫描 → 预览候选 → 立即扫描补集」，结束删除副本；**线上 8787 进程未重启**（前后 `startedAt=2026-10-27T03:22:04.770Z` 不变）。
 
 | 切片 | 真实接入验证项 | 结果 | 证据 |
@@ -3234,3 +3246,26 @@ completed 之后（rank=13）。未跑全量 `npm test`/浏览器 E2E（M 级，
 
 **证据**：`artifacts/lead-acceptance/task-status-sort-20261220-205853/report.md`、
 `artifacts/e2e/task-status-sort/20261220-205604/`
+
+## 2026-12-20 仓库清理与过时文档同步（cleanup-20261220）
+
+**范围**：删除 37 个零引用运行时导出（33 A + 4 B：fileSize/sha256Text/copyWithHash/parseIntOrNull、deleteAllSessions、resetRuntimeForTests、PAGE_MESSAGE_CACHE_LIMIT、defaultDevAgentDeps、describeDevCommand、PROTECTED_REPO_ENTRIES、attemptsForTask、baikeBreakerUntil、resetMetadataInFlightForTests、metadataCacheRowCount、stopMetadataQueue、AUTO_APPLY_CONFIDENCE、STRONG_CONFIDENCE、webhookInFlightCount、resetBotFallbackQueueStateForTests、clearQqCredentials、latestCommands、QQ_QUALITY_PREFERENCES、mediaPathFor、establishMediaIdentity、getSource、taskTabOf、isNotFound、LoadingState、candidateSeason/candidateEpisode/candidateQuality/librarySeasonList/libraryTotalFiles、useMounted、queryCrossSourceMaxEpisode、hasQqLlmApiKey/qqLlmApiKeyMasked）；删除 tools/frontend-parity.mjs、tools/alert-test-send.mjs；删除 6 个无引用历史文档（research-telegram-feasibility、qq-backfill-fix-plan、size-floor-accept-plan、incident-alerts-plan、retry-failure-rca-2026-12-05、variety-media-type-plan）；修订 16 篇保留文档的历史/现行事实（含 api-contract 日期型路径/迁移标题/页面清单/Dev Agent 阶段/Docker 历史、verification 首轮快照与 VS08 下线标记、历史计划状态、已删除 B 级导出的引用）；module-map 归属修正。
+
+**并发会话说明（不是本切片提交）**：CI 清单修复在 `2113aee`（176/176、59/59/58=176）；README/截图/License 在 `54f7243`（README 已写 Node 24.x 且无 239 计数）；`test/58` 在 `3d05371`。本切片未改 README/CI/LICENSE/docs/assets。
+
+**影响面 → 级别**：跨 4+ 模块 + 前端源码删除导出 → **L**。
+
+**权威命令与真实结果**（证据目录 `artifacts/lead-acceptance/cleanup-20261220/`）：
+
+- `npx tsc -p tsconfig.json --noEmit`：exit 0。
+- 全量 `npm test`：exit 0，tests 1918 / pass 1916 / fail 0 / skipped 2（既有 Chromium 环境 skip），431118.88ms。
+- `npm run build:web`：exit 0（32 source/64 compressed/0 stale，构建前后 `public/` sha256 0 差异）。
+- `node scripts/e2e-controlled.mjs`：exit 0，9/9 片、221/221 断言（runId `2026-12-20T15-37-21-865Z`；完成后已用 `npm run build:web` 恢复 `public/` 并核对一致）。
+- CI 清单 diff：exit 0，176==176，分片 59/59/58。
+- `python3 artifacts/e2e/cleanup-20261220/docs-impl/check-docs.py`：PASS 0 failure（改断链后复跑结果以 final-links.log 为准）。
+- `git diff --check`：exit 0。
+- 运行环境 Node v25.8.2（engines `>=24 <25`；Node 24.x 未在本机复测，CI 固定 24 可复核）。
+
+**已接受边界**：真实 Telegram/NAS/Linux amd64/arm64 原生/Docker/大文件未验证，状态不变；2 个真实浏览器用例因本机 Chromium 无法启动而 skip；实现阶段一次定向测试中 21/87 两个既有时序断言抖动失败、隔离重跑 31/31 通过，独立全量首跑 0 fail；6 个历史文档仅存 git 历史。
+
+**证据**：`artifacts/lead-acceptance/cleanup-20261220/report.md`、`artifacts/e2e/cleanup-20261220/{code-impl,docs-impl}/`、`artifacts/e2e/VSxx/2026-12-20T15-37-21-865Z/`、`artifacts/e2e/summary.json`。

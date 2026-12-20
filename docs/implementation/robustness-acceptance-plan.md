@@ -1,5 +1,7 @@
 # 健壮性修复的验收计划（2026-10-27）
 
+> **历史说明（2026-12-20）**：以下为 2026-10-27 首轮验收计划；其中 `tools/qq-acceptance.mjs` 当前仓库未包含，相关命令仅作历史记录。现行测试与部署说明见 README、`verification.md` 最新条目。
+
 对应评审：`docs/implementation/robustness-review.md`。
 验收者必须独立于实现者；只依据原始命令输出与 artifacts 判定，不引用实现者的自述。
 

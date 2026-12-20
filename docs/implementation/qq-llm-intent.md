@@ -1,6 +1,6 @@
 # 契约：QQ 群机器人自然语言指令（LLM 意图分析）
 
-日期：2026-10-27。状态：**契约已定，实现与验收进行中**。
+日期：2026-10-27。状态：**历史契约（2026-12-20 归档）；实现已落地，现行说明以 `api-contract.md`、`verification.md` 与代码为准**。
 上游需求（用户原话）：QQ 机器人接受的指令不要限制死，接受后通过 LLM 进行分析再执行对应操作；只允许追剧本系统内的操作，其余一律拒绝。
 
 > 恢复说明：本文件初版于 2026-10-27 12:44 创建，15:24–15:31 被同一工作区的并发会话覆盖删除；15:40 由 Lead 按原内容重建，并已合入两处裁决（`intent_json` 为 `QqIntent` 顶层；unsupported 文案必须含「暂不支持」；测试文件为 `server/test/21-qq-llm-intent.test.ts`）。以本版为准。
@@ -133,7 +133,7 @@ export interface QqLlmStatus {
 /** 读取 settings + 密文表 + 环境变量；不抛异常（缺 DB 由调用方保证已初始化）。 */
 export function loadQqLlmConfig(): QqLlmConfig;
 export function qqLlmStatus(): QqLlmStatus;
-export function hasQqLlmApiKey(): boolean;
+// 2026-12-20：key 是否已配置统一读 qqLlmStatus().configured（原独立辅助导出已移除）。
 
 /** 校验并归一化 baseUrl；非法抛 errors.badRequest（中文提示）。 */
 export function validateQqLlmBaseUrl(raw: string): string;
@@ -141,7 +141,7 @@ export function validateQqLlmBaseUrl(raw: string): string;
 /** 加密保存 / 清除 / 掩码（AES-256-GCM，复用 credentials.ts 的 encryptQqSecret/decryptQqSecret）。 */
 export function saveQqLlmApiKey(apiKey: string): void;
 export function clearQqLlmApiKey(): void;
-export function qqLlmApiKeyMasked(): string | null;
+// 2026-12-20：掩码统一读 qqLlmStatus().apiKeyMasked（原独立辅助导出已移除）。
 
 export interface QqIntentInput {
   text: string;

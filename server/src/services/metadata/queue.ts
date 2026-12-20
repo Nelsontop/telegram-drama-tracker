@@ -8,7 +8,6 @@
  */
 
 import { getMetadataDeps } from './deps.ts';
-import { closeBaikeBrowser } from './deps.ts';
 import { refreshDramaMetadata, type MetadataRefreshResult } from './index.ts';
 
 let chain: Promise<unknown> = Promise.resolve();
@@ -69,13 +68,6 @@ export async function metadataQueueIdle(): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
   await chain.catch(() => undefined);
-}
-
-/** Graceful stop: let the current job finish, then close the shared Chromium. */
-export async function stopMetadataQueue(): Promise<void> {
-  stopped = true;
-  await chain.catch(() => undefined);
-  await closeBaikeBrowser();
 }
 
 export function resetMetadataQueueForTests(): void {

@@ -36,9 +36,6 @@ import type { PageFailure, PageFailureCode } from './web-state.ts';
 /** 页面全局上的 runtime 键。探针函数必须内联这个字面量（不能引用模块常量）。 */
 export const PAGE_RUNTIME_KEY = '__dramaPageRuntime';
 
-/** 消息缓存上限：超过就从最早写入的开始丢（与改造前每个写入点一致）。 */
-export const PAGE_MESSAGE_CACHE_LIMIT = 4000;
-
 /** 实测媒体元数据（`documentAttributeVideo` / `documentAttributeImageSize` 的一手事实）。 */
 export interface PageMediaMeta {
   width: number | null;

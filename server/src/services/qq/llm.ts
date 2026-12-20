@@ -216,10 +216,6 @@ export function qqLlmStatus(): QqLlmStatus {
   };
 }
 
-export function hasQqLlmApiKey(): boolean {
-  return loadQqLlmConfig().apiKey !== '';
-}
-
 /** True when QQ_LLM_API_KEY supplies an environment fallback key. */
 export function hasQqLlmEnvApiKey(): boolean {
   return envApiKey() !== '';
@@ -273,10 +269,6 @@ export function saveQqLlmApiKey(apiKey: string): void {
 
 export function clearQqLlmApiKey(): void {
   run('DELETE FROM qq_llm_credentials WHERE id = 1');
-}
-
-export function qqLlmApiKeyMasked(): string | null {
-  return maskSecret(loadQqLlmConfig().apiKey);
 }
 
 /* ------------------------------------------------------------ normalization */

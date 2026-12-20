@@ -122,10 +122,6 @@ export interface MetadataDeps {
 export const METADATA_SUCCESS_TTL_SECONDS = 30 * 24 * 60 * 60;
 export const METADATA_FAILURE_TTL_SECONDS = 24 * 60 * 60;
 
-/** Confidence thresholds (report §5). */
-export const AUTO_APPLY_CONFIDENCE = 0.7;
-export const STRONG_CONFIDENCE = 0.85;
-
 /** Rate limits / budgets (report §4). */
 export const BAIKE_MIN_INTERVAL_MS = 5_000;
 export const BAIKE_MAX_ATTEMPTS = 2;

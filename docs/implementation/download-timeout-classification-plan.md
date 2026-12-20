@@ -1,6 +1,6 @@
 # 切片 H2：下载期超时归为可重试网络错误 + 保留 web_changed 原因
 
-- 状态：实现中（2026-11-13）
+- 状态：已验收（2026-11-13，见 `verification.md` 的 2026-11-13 H2 条目）
 - 触发：2026-11-12《后会友期》期下 seg1（task #129）在 19.99 MB 处失败：
   `page.evaluate` 卡在 65s 下载流读取超时（同期 7.15 GB 合并作业在做大文件 IO），
   被 `withTimeout` 一律抛成 `web_changed`；而 `web_changed` 在任务策略里是

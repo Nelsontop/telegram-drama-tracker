@@ -1,5 +1,7 @@
 # 跨来源补集与探测节奏改进（Lead 契约）
 
+> **状态说明（2026-12-20）**：本切片契约已落地；当前实现见 `api-contract.md` 的 coverage 字段、`queryCrossSourceEpisodeEvidence()` 与 `server/test/58-cross-source-ingest.test.ts`。以下保留原计划。
+
 日期：2026-11-02
 背景：`尚公主` 在 source 1（4K影视剧场）已发 E22，但订阅 #1 绑定的 source 3 头部停在 E21；
 自动换源上一次探测 17:47 早于 E22 发布 18:47，6h 冷却导致 23:47 前不会再探测。
@@ -60,9 +62,9 @@
   - `AiredBoundaryInput` 增加 `crossObservedMaxEpisode?: number | null`。
   - `computeAiredBoundary` 第 4 条：`observed = max(observedMaxEpisode, crossObservedMaxEpisode)`
     （前 3 条规则不变；auto_completed 仍优先）。
-  - 新增导出 `queryCrossSourceMaxEpisode(dramaId)`：该剧 `verdict='matched' OR review_state='confirmed'`
-    候选里，`source_id <> 该剧 primary 订阅的 source_id` 的最大集号（无 primary/无候选 → 0）。
-    同时需要本订阅自有来源的 max 用于判定：`cross > ownSource` 时来源标 `cross_observed`。
+  - 新增导出 `queryCrossSourceEpisodeEvidence(dramaId)`：一次查询返回该剧 primary 来源与其它来源
+    的可用候选最高集号 `{ ownSourceMaxEpisode, crossSourceMaxEpisode }`（无 primary/无候选 → 0）。
+    判定时 `cross > ownSource` 才将来源标 `cross_observed`；原计划中的单值辅助导出已移除。
   - `CoverageDTO` 追加（加法字段）：
     - `observedMaxEpisode: number`（本剧全来源 observed max，= 现有 `queryObservedMaxEpisode`）
     - `crossObservedMaxEpisode: number`

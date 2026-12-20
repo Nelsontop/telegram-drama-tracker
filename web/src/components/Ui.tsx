@@ -577,15 +577,6 @@ export function ErrorState({
   );
 }
 
-export function LoadingState({ label = '加载中…' }: { label?: string }) {
-  return (
-    <div className="state" role="status">
-      <Spinner size="lg" />
-      <p className="state-desc">{label}</p>
-    </div>
-  );
-}
-
 export function ListSkeleton({ rows = 4 }: { rows?: number }) {
   return (
     <div className="skeleton-list" aria-hidden="true">

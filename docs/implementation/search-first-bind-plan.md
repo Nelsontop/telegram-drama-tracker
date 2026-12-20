@@ -22,6 +22,8 @@
 
 ## 2. 调度器（server/src/services/scheduler.ts）
 
+> **历史设计（2026-12-20 已取代）**：下述 `seedSubscriptionBackfill` 与最老命中锚定已删除；现行实现见 `scan-run.estimateSeedGapPages` 与顶部修订说明。
+
 `RunSubscriptionOptions` 新增：
 
 - `seedMessages?: WebMessage[]`：搜索命中的消息（调用方负责只传搜索结果）。

@@ -8,7 +8,7 @@
  * - Only parsed payloads (JSON) are stored; raw HTML/Cookies are never persisted.
  */
 
-import { all, get, run } from '../../db/index.ts';
+import { get, run } from '../../db/index.ts';
 import { nowIso, safeJsonParse } from '../../lib/util.ts';
 import { getMetadataDeps } from './deps.ts';
 import {
@@ -101,12 +101,4 @@ export function withMetadataInFlight<T>(key: string, task: () => Promise<T>): Pr
   });
   inFlight.set(key, promise);
   return promise;
-}
-
-export function resetMetadataInFlightForTests(): void {
-  inFlight.clear();
-}
-
-export function metadataCacheRowCount(): number {
-  return all<{ total: number }>('SELECT COUNT(*) AS total FROM metadata_cache')[0]?.total ?? 0;
 }

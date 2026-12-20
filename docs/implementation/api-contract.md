@@ -37,7 +37,7 @@
 - `GET /api/setup/status`（公共）→ `{ initialized: boolean, adminUsername?: string }`
 - `POST /api/setup`（公共，仅一次）body `{username, password, timezone?, downloadsDir?, mediaDir?, establishMedia?}` → `201 {admin:{id,username}, settings, storage:{downloads, media}}`；已初始化返回 `409`;
   - 约束：用户名 3–32 字符，密码 ≥ 8；时区默认 `Asia/Shanghai`；目录默认取 config。
-  - 初始化时：写 admin、settings、`establishMediaIdentity(mediaDir)`（如果 `establishMedia: true`，默认 true）。目录不可写时返回 `422` 并附 `details.diagnosis`，且不写入任何设置（事务式）。
+  - 初始化时：写 admin、settings；`establishMedia: true`（默认）时由 `server/src/routes/setup.ts` 内联调用 `readMediaIdentity(mediaDir)`，缺失则用 `newMediaIdentity(mediaDir)` 创建并写入媒体目录标识。目录不可写时返回 `422` 并附 `details.diagnosis`，且不写入任何设置（事务式）。
 - `POST /api/auth/login`（公共）body `{username,password}` → `200 {admin}` + Set-Cookie `drama_session`；失败 `401`；连续失败 5 次/分钟 → `429`。
 - `POST /api/auth/logout`（公共）→ `200 {ok:true}` 并清 Cookie。
 - `GET /api/auth/me` → `{admin:{id,username,createdAt}}`；未登录 `401`。
@@ -108,7 +108,7 @@
 - `GET /api/dramas/:id/candidates?reviewState=&verdict=&limit=&offset=` → `{candidates, total, limit, offset, truncated}`。`limit` 默认 **1000**、最大 **5000**（超范围截断并把生效值回显在 `limit` 里，非法值 `400`）；`offset` 默认 0、负值 `400`；`total` 是过滤后的真实总数（不受窗口影响）；`truncated = offset + candidates.length < total`。分页在 SQL 层（`LIMIT/OFFSET`），`total` 走同 WHERE 的 `COUNT(*)`（计划是索引-only，14 258 行 0.44 ms）。**作用域是 `drama_id`**（不是主订阅）。默认 1000 的含义：现有 UI 场景（≤25 条）行为完全不变；14 258 条的历史剧会被截到 1000（约 774 KB 而非 11.8 MB）并通过 `total`/`truncated` 如实告知。
 - `POST /api/dramas/:id/coverage/recompute` → 写 `subscription_missing`（已入库集之外、`startEpisode` 之内、≤ totalEpisodes 的缺集）。响应 `{coverage, hint, crossIngested}`；`crossIngested` 为本次重算前从其它剧已入库消息复用为本订阅候选的条数（加法字段，旧客户端可忽略），重算发生在复用之后，因此新候选会立即抬高已播边界/可下载缺集。
 
-### 剧集类型与完结语义（迁移 022）
+### 剧集类型（迁移 007）与电影完结（迁移 022）
 
 - `dramas.mediaType` 为 `tv | variety | movie | unknown`（`variety` = 综艺节目，2026-11-05 新增）；`unknown` 不猜类型，只在「全部」视图出现。
 - `variety` 是分集类型：调度、缺集、覆盖率、归档、下载命名与 `tv` 同构；唯一差异是匹配规则额外接受「期」标记（`第12期` / `第十二期` / `第3期（上）` / `12期` / `第6-12期` / `全12期`）。`tv` 规则不认「期」。
@@ -118,7 +118,7 @@
     内部 `episode_number = YYYYMMDD*10 + (part??0)`，仅作稳定键，不是展示集号。
   - 日期身份优先：资源带日期时即使同时有「第N期」也按日期+part 识别；无日期才按期号。
     同一日期的上/下是两个独立单元；任务幂等键 `subscription:{id}:date:{date}:{partKey}`。
-  - 目标路径：`剧名 (年份)/Season 01/剧名 - YYYY-MM-DD 上|下 - 2160p.ext`（整期不加后缀）。
+  - 目标路径：`剧名 (年份)/Season 01/YYYY-MM-DD 上|下 - 2160p.ext`（整期不加后缀；文件名不再重复剧名，旧版带剧名文件仅作历史且不重命名）。
   - `CoverageDTO` 增加 `mode:'episode'|'date'`、`missingDates/downloadableMissingDates/observedDates/archivedDates: string[]`
     （标签 `YYYY-MM-DD` / `YYYY-MM-DD 上` / `YYYY-MM-DD 下`）；日期模式 `have/total/missingTotal` 按日期单元计数，
     `missing` 等旧字段填合成 refs 以兼容 `subscription_missing` 与列表进度。
@@ -290,7 +290,9 @@ partial 暂存（无 sha / 大小不符 / 文件缺失）。归档 copy/目标�
 - 恢复通过受支持运维入口：`node scripts/restore-backup.mjs --backup <id|path> --data-dir <dir>`（目标必须为空或显式 `--force`），校验清单后写入 DB/profile，输出 `BROWSER_REAUTH_REQUIRED` 等提示；API 侧 `GET /api/backups/:id` 返回步骤说明。
 - 测试（`09-backup.test.ts`）：备份→校验→恢复 CLI 到空目录→用恢复目录启动 app（同 mock 配置）→ 管理员可登录、订阅/库存记录一致；篡改清单哈希 → verify 失败；目标非空 → 拒绝。
 
-## 8. Docker / 文档（owner: integration）
+## 8. Docker / 文档（首轮历史交付清单，owner: integration）
+
+> **历史说明（2026-12-20）**：以下 Dockerfile、docker-compose 与 `.dockerignore` 是 2026-10-26 首轮交付计划；当前仓库未包含这些文件，现行部署以 `README.md` 的 systemd 说明为准。以下保留为历史记录。
 
 - `Dockerfile`（多阶段：deps → build web → runtime `node:24-bookworm-slim` + Playwright/Chromium 依赖 + 非 root `node` 用户），`docker-compose.yml`（`/config`、`/browser-profile`、`/downloads`、`/media` 四卷，`APP_DATA_DIR=/config`、`APP_MEDIA_DIR=/media`、`APP_DOWNLOADS_DIR=/downloads`）。
 - `.dockerignore`；`README.md` 增加"新系统运行方式"。
@@ -307,19 +309,19 @@ partial 暂存（无 sha / 大小不符 / 文件缺失）。归档 copy/目标�
 
 ## 9. 前端（owner: frontend）
 
-React 19 + Vite，`web/` 目录，API 客户端统一放 `web/src/api.ts`（自动带 `x-dsh-client: web`、cookie）。路由用 `history` 手写简易路由（不新增依赖）。页面：首次初始化、登录、首页、追剧库、剧集详情（规则/预览/候选/集数/文件）、任务中心、来源管理（Telegram 扫码轮询/频道/诊断）、媒体库存、备份、设置。iOS 风格：系统字体、分组列表、大标题、底部 Tab（首页/追剧/任务/设置）、深色模式、44px 触控目标、空状态/错误状态齐全；SSE 进度 + 定时拉取兜底。
+React 19 + Vite，`web/` 目录，API 客户端统一放 `web/src/api.ts`（自动带 `x-dsh-client: web`、cookie）。路由用 `history` 手写简易路由（不新增依赖）。页面：首次初始化、登录、首页、追剧库、剧集详情（规则/预览/候选/集数/文件）、任务中心、来源管理（Telegram 扫码轮询/频道/诊断）、媒体库存、备份、设置、开发任务（`/dev-tasks`）、自动值守（`/watchdog`）。iOS 风格：系统字体、分组列表、大标题、底部 Tab（首页/追剧/任务/设置）、深色模式、44px 触控目标、空状态/错误状态齐全；SSE 进度 + 定时拉取兜底。
 
 构建产物输出到 `public/`（`npm run build:web` 已配置）。前端只读 API；不得直接访问数据库。
 
 ---
 
-## 10. Dev Agent（QQ 群主自动开发，Slice 1 + 2A + 2B）
+## 10. Dev Agent（QQ 群主自动开发，Slice 1 + 2A + 2B 历史阶段；3A/3B 见 §10.9–§10.10）
 
 契约来源：`docs/implementation/qq-dev-agent-plan.md`。Slice 1 实现准入、任务状态机与
 推荐默认定稿（新需求不再向群主提问，直接入队）；
 Slice 2A 实现**可注入执行器 + 独立 clone + diff 策略 + 确定性验收 + push 分支**；
 Slice 2B1/2B2 实现 bwrap 沙箱、模型凭据代理、真实 OpenCode 驱动、judge-loop 兜底与生产接线。
-**仍不实现** finalizer、自动合并/重启/push main（`autoMerge` 固定 false，Phase A 只出分支）。
+以上是 Slice 2 阶段的契约；后续 Slice 3A/3B 已实现 finalizer、自动合并、重启与 push main，现行契约见 §10.9–§10.10（本节下文 §10.7 仍按 Slice 2A 阶段保留）。
 
 ### 10.1 迁移 026 与表
 
@@ -518,7 +520,7 @@ finalizer 负责），预检失败落 `blocked`/`superseded`，finalizer 启动�
   超时按 `qqDevMaxRuntimeMinutes` 标记 `timed_out`。默认 workspace 为
   `os.tmpdir()/drama-tracker-dev/<jobId>`（**不在 live 仓库/`data/` 内**，重启后按 lease 重排队重 clone）；
   验收 clone 会 symlink 共享 `node_modules` 后再跑 S/M/L。`runDevJob` 直接调用时默认 agent 仍是
-  `disabledAgentRunner`；生产 worker 注入 `realDevAgentRunner`。`autoMerge` 固定 false（即使设置打开）。
+  `disabledAgentRunner`；生产 worker 注入 `realDevAgentRunner`。Slice 2A 阶段 `autoMerge` 固定 false（即使设置打开）；后续 Slice 3B1 的自动合并见 §10.10。
 - `workers/dev-worker.ts`：`registerTickHandler('dev', tick)` 自动加载。`qqDevEnabled=false` 立即返回；
   过期澄清 → `paused`；过期 lease → `interrupted` → 重排（最多 2 次）或 `failed`；
   无执行中任务时领取一个 `queued`，`void runDevJob()` 后立即返回（in-process in-flight 集合防重）。
@@ -533,7 +535,7 @@ finalizer 负责），预检失败落 `blocked`/`superseded`，finalizer 启动�
 ### 10.8 Slice 2B1/2B2：bwrap 沙箱 / 模型凭据代理 / OpenCode 真实驱动
 
 契约来源：`docs/implementation/qq-dev-agent-plan.md` §6。2B2 完成真机冒烟、
-judge-loop fallback 与生产默认接线；`autoMerge` 仍固定 false，Phase A 只出分支。
+judge-loop fallback 与生产默认接线；2B2 阶段 `autoMerge` 仍固定 false，后续 Slice 3A/3B 的 finalizer 与自动合并见 §10.9–§10.10。
 
 #### `services/dev/sandbox.ts`
 
@@ -658,7 +660,7 @@ judge-loop fallback 与生产默认接线；`autoMerge` 仍固定 false，Phase 
 
 ### 10.9 Slice 3A：健康身份 / 独立 finalizer / systemd-run 启动器
 
-本切片只提供“可调用能力”，不改 `runner.ts` 的 `autoMerge=false`，不接自动合并。
+本切片只提供“可调用能力”，不改 `runner.ts` 的 `autoMerge=false`，不接自动合并；后续 Slice 3B1 已接入自动合并（见 §10.10）。
 
 健康身份：
 

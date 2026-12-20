@@ -50,7 +50,3 @@ export function getAdapter(): WebAdapter {
 export function setAdapterForTests(adapter: WebAdapter): void {
   getRuntime().adapter = adapter;
 }
-
-export function resetRuntimeForTests(): void {
-  runtime = null;
-}

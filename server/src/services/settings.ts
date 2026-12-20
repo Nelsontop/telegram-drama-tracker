@@ -1,6 +1,5 @@
 import { mkdir, readFile, rm, stat, statfs, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
 import {
   QQ_LLM_DEFAULT_BASE_URL,
   QQ_LLM_DEFAULT_MODEL,
@@ -36,13 +35,6 @@ export {
 
 /** Quality vocabulary shared with the catalog matcher (kept local to avoid cycles). */
 export type QqQualityPreference = '2160p' | '1080p' | '720p' | '480p';
-
-export const QQ_QUALITY_PREFERENCES: readonly QqQualityPreference[] = [
-  '2160p',
-  '1080p',
-  '720p',
-  '480p',
-];
 
 export interface AppSettings {
   timezone: string;
@@ -897,18 +889,4 @@ async function freeBytes(target: string): Promise<number | null> {
   } catch {
     return null;
   }
-}
-
-/** Establish the media-volume identity marker during initialization (plan §8.2). */
-export async function establishMediaIdentity(target: string): Promise<string> {
-  const label = `drama-${createHash('sha256').update(`${target}:${Date.now()}:${process.pid}`).digest('hex').slice(0, 16)}`;
-  await mkdir(target, { recursive: true });
-  await writeFile(path.join(target, IDENTITY_FILE), `${label}\n`, 'utf8');
-  updateSettings({ mediaIdentityLabel: label });
-  return label;
-}
-
-export async function mediaPathFor(relative: string): Promise<string> {
-  const settings = getSettings();
-  return path.join(settings.mediaDir, relative);
 }

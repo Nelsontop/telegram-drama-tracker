@@ -429,10 +429,3 @@ export function useNow(active: boolean, intervalMs = 1000): number {
   }, [active, intervalMs]);
   return now;
 }
-
-/** Returns true after the component has mounted (for client-only affordances). */
-export function useMounted(): boolean {
-  const [mounted, setMounted] = useState(false);
-  useEffect(() => setMounted(true), []);
-  return mounted;
-}

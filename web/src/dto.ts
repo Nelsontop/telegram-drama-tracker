@@ -12,11 +12,9 @@
  */
 import type {
   BotResultEntry,
-  CandidateDTO,
   CoverageDTO,
   DramaDTO,
   LibraryGroupDTO,
-  LibrarySeasonDTO,
   MediaFileDTO,
   SubscriptionDTO,
 } from './types.ts';
@@ -88,26 +86,6 @@ export function subscriptionOf(drama: DramaDTO | null): SubscriptionDTO | null {
   return list && list.length > 0 ? (list[0] ?? null) : null;
 }
 
-export function candidateSeason(candidate: CandidateDTO): number | null {
-  if (typeof candidate.seasonNumber === 'number') return candidate.seasonNumber;
-  const parsed = candidate.parsed;
-  if (parsed && typeof parsed.season === 'number') return parsed.season;
-  return null;
-}
-
-export function candidateEpisode(candidate: CandidateDTO): number | null {
-  if (typeof candidate.episodeNumber === 'number') return candidate.episodeNumber;
-  const parsed = candidate.parsed;
-  if (parsed && typeof parsed.episode === 'number') return parsed.episode;
-  return null;
-}
-
-export function candidateQuality(candidate: CandidateDTO): string | null {
-  if (candidate.quality) return candidate.quality;
-  const parsed = candidate.parsed;
-  return parsed && typeof parsed.quality === 'string' ? parsed.quality : null;
-}
-
 export interface LibraryFileRef {
   season: number;
   episode: number;
@@ -127,16 +105,8 @@ export function libraryFileRefs(group: LibraryGroupDTO | null): LibraryFileRef[]
   return result;
 }
 
-export function librarySeasonList(group: LibraryGroupDTO | null): LibrarySeasonDTO[] {
-  return group?.seasons ?? [];
-}
-
 export function libraryFileCount(group: LibraryGroupDTO | null): number {
   return libraryFileRefs(group).length;
-}
-
-export function libraryTotalFiles(groups: LibraryGroupDTO[]): number {
-  return groups.reduce((sum, group) => sum + libraryFileCount(group), 0);
 }
 
 export function libraryTotalBytes(groups: LibraryGroupDTO[]): number {

@@ -620,12 +620,3 @@ export function botFallbackQueueStats(): { pending: number; running: number } {
     running: Number(row?.running ?? 0),
   };
 }
-
-/** 测试钩子：清空队列表（生产只在进程重启后由 TTL 清理）。 */
-export function resetBotFallbackQueueStateForTests(): void {
-  try {
-    run('DELETE FROM bot_fallback_requests');
-  } catch {
-    /* 数据库未初始化时没有可清的状态 */
-  }
-}

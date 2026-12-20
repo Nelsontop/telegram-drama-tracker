@@ -74,8 +74,6 @@ export function protectedHomePaths(home = os.homedir()): string[] {
   ];
 }
 
-export const PROTECTED_REPO_ENTRIES = ['data', 'logs', 'artifacts'] as const;
-
 const RESERVED_ENV = new Set([
   'HOME',
   'PATH',

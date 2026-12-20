@@ -652,14 +652,5 @@ export const realDevAgentRunner = createDevAgentRunner({
   nodeModules: path.resolve(import.meta.dirname, '..', '..', '..', '..', 'node_modules'),
 });
 
-/** Convenience: the default deps object for the production runner. */
-export function defaultDevAgentDeps(): DevAgentDeps {
-  const repoNodeModules = path.resolve(import.meta.dirname, '..', '..', '..', '..', 'node_modules');
-  return {
-    opencodeBin: defaultOpencodeBin(),
-    nodeModules: repoNodeModules,
-  };
-}
-
 /** Re-export so callers do not need to import agent-config directly. */
 export { buildDevAgentConfig };

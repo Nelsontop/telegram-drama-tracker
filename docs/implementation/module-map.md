@@ -26,7 +26,7 @@
 | 下载意图 / 阻塞原因 | `server/src/services/download-intent.ts`、`queueing.ts`、`size-blocked.ts`、`routes/dramas.ts` | 路由只转译 outcome；候选可用性/floor 问 `candidates`；队列决策在 `queueing` | `130` `81` `51` `59` `129` |
 | 扫描（plan / run / 次序） | `server/src/services/scan-plan.ts`、`scan-run.ts`、`scheduler.ts` | 游标唯一 owner 在 `scan-plan`；scan 次序由 `scan-run` 三层保证 | `83` `93-scan-run` `123-scan-order` `54` `44` `40` `38` `36` `05` `39` `32-missing-episode-governance` |
 | 订阅行与子表 | `server/src/services/subscriptions.ts` | 订阅行与 include/exclude/fallback 子表唯一 owner；写入口是意图 | `121` `128` `50` `03` `04` `05` `17` `27` `36` `40` `44` `54` |
-| 覆盖 / 完结 / 追剧进度 | `server/src/services/coverage.ts`、`drama-progress.ts` | 可用性口径用 `availability` 显式表达；grid/进度口径见 ADR-0010 | `17` `20` `28` `37` `45` `53` `94` `95-progress-owner` |
+| 覆盖 / 完结 / 追剧进度 | `server/src/services/coverage.ts`、`server/src/services/drama-progress.ts` | 可用性口径用 `availability` 显式表达；grid/进度口径见 ADR-0010 | `17` `20` `28` `37` `45` `53` `94` `95-progress-owner` |
 | 存储 / 归档 / 对账 | `server/src/services/archive.ts`、`reconcile.ts`、`media-merge.ts`、`backup.ts` | 发布判定在 `publication`；磁盘分类在 `media-files`；备份/恢复独立 | `06` `07` `31-storage-free-bytes` `33-json-compression` `09` `70-media-merge` `79` |
 | settings 公开 wire | `shared/wire.ts`（`WireSettingsResponse` / `WIRE_SETTINGS_RESPONSE_KEYS`）+ `server/src/services/settings.ts`（`publicSettingsResponse`） | 公开字段集与 key 守卫唯一；`workerConcurrency`/`webhookSecret` 不外发 | `151` `93-wire-contract` `131-web-decode` `142` `11` |
 | 密钥封装 / webhook 配置 | `server/src/services/secret-envelope.ts`、`webhook-config.ts`、`notify/webhook.ts`、`qq/credentials.ts` | `v1:iv:tag:ciphertext` 信封两 scope 共用；URL/事件/密文归一化单一 owner；webhook 不 import qq | `145-secret-envelope` `142` `11` `32-alerts` `14` `21` |
@@ -47,7 +47,7 @@
 | 库体检读协议 | `web/src/inventory-protocol.ts`（`createInventoryProtocol`） | 问题页分页/代次；扫描循环 `offset += checked`；扫描成功失效 | `148` `131` `143` |
 | 实时生命周期 | `web/src/live.ts` + `web/src/hooks.ts`（`nextLiveAction` / `useLiveData`） | 重读转移表唯一；重读不清数据 | `132-live-resource` |
 | wire 解码 / shape 表 | `web/src/decode.ts`（`readObject` / `readList` / `readPage` + shape 表） | 载荷解码唯一入口；`api.ts` 只留端点表 | `131-web-decode` `93-wire-contract` `151` |
-| 业务视图模型 | `web/src/drama-grid.ts`、`library-periods.ts`、`drama-progress.ts`（服务端读） | 一集显示成什么、期合并、进度口径 | `133` `134` `95-progress-owner` |
+| 业务视图模型 | `web/src/drama-grid.ts`、`web/src/library-periods.ts`；进度 owner 是服务端 `server/src/services/drama-progress.ts` | 一集显示成什么、期合并、进度口径 | `133` `134` `95-progress-owner` |
 | 设置 wire 形状 | `shared/wire.ts` → `web/src/types.ts` → `web/src/decode.ts` | `AppSettings = WireSettingsResponse`；`decodeSettings` 严格校验并接入 `api.getSettings` | `151` `131` `93-wire-contract` |
 
 ## 3. 共享契约 / 文档入口

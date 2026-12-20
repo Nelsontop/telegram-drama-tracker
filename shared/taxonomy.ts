@@ -308,11 +308,6 @@ export const TASK_TAB: Readonly<Record<TaskState, TaskTab>> = {
  */
 export const TASK_TAB_OFF_ATTENTION = ['cancelled', 'awaiting_manual'] as const;
 
-/** Task-center tab of a state; `null` for values this taxonomy does not know. */
-export function taskTabOf(state: string): TaskTab | null {
-  return isTaskState(state) ? TASK_TAB[state] : null;
-}
-
 /**
  * Chinese copy + tone per task state — declared here, with the values, so the web
  * task center owns no second key list and a state added to `TASK_STATES` stops

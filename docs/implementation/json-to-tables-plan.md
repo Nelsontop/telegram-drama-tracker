@@ -1,5 +1,7 @@
 # 业务 JSON 关系化计划（2026-10-30）
 
+> **状态说明（2026-12-20）**：迁移 016–021 已实现并有验收记录；本文件 §5 的原始状态表保留为历史阶段记录，后续落地/验收见本文件 115–120 行与 `verification.md` §18。
+
 ## 1. 范围
 
 只迁移**业务状态**；审计/缓存/备份格式保留 JSON。用户已确认该范围。
@@ -108,7 +110,7 @@
 | 核心目录/订阅切换 | 待验收（`catalog.ts` / `scheduler.ts` / `qq/workflow.ts` / `routes/home.ts` / `routes/qq.ts` 只读写子表，双写已移除） |
 | 元数据/导入切换 | 待验收（`metadata/index.ts` 读写 `drama_aliases`/`drama_cast`/`drama_directors`/`drama_genres`；`import.ts` 写 `drama_aliases`/`subscription_include`，不再写 `sources.cursor_json`） |
 | 迁移 017（删旧列） | 待验收（`017_drop_legacy_json.sql`：删 10 个旧列 + `settings` 表） |
-| 迁移 018（候选/意图/规则历史，第二批） | 待验收（`018_candidate_intent_revision_tables.sql` + `48-json-batch2-migration.test.ts` 回填测试） |
+| 迁移 018（候选/意图/规则历史，第二批） | 待验收（`018_candidate_intent_revision_tables.sql` + `48-json-batch2-migration.test.ts` 回填测试；该测试文件已于 2026-11-02 随旧库升级路径用例退场删除，见 `verification.md` §21） |
 | 第二批代码切换 | 待验收（`catalog.ts`/`scheduler.ts`/`routes/tasks.ts`/`qq/workflow.ts`/`routes/qq.ts`/`download.ts` 只读写 `parsed_*`/`intent_*`/revision 子表；DTO 形状不变） |
 | 迁移 019（删第二批旧列） | 待验收（`019_drop_candidate_intent_revision_json.sql`：删 `parsed_json`/`intent_json`/`rules_json`） |
 | 全量测试 | 已通过：`npm test` **513 通过 / 0 失败**、`tsc --noEmit` 0（含第三批 021） |

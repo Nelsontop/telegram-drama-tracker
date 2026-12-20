@@ -159,11 +159,6 @@ export function markAllSourcesReauthRequired(message: string): void {
   );
 }
 
-export function getSource(id: number): SourceDto | null {
-  const row = getRow(id);
-  return row ? toDto(row) : null;
-}
-
 /**
  * Adds a source after proving the channel is readable through the adapter.
  * A channel that resolves to the same stable key is returned as-is

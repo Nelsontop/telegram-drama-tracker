@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, createWriteStream } from 'node:fs';
+import { createReadStream } from 'node:fs';
 import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -33,19 +33,10 @@ export async function pathExists(target: string): Promise<boolean> {
   }
 }
 
-export async function fileSize(target: string): Promise<number> {
-  const s = await stat(target);
-  return s.size;
-}
-
 export async function sha256File(target: string): Promise<string> {
   const hash = createHash('sha256');
   await pipeline(createReadStream(target), hash);
   return hash.digest('hex');
-}
-
-export function sha256Text(text: string): string {
-  return createHash('sha256').update(text).digest('hex');
 }
 
 export async function writeJsonAtomic(target: string, value: unknown): Promise<void> {
@@ -72,33 +63,10 @@ export async function safeUnlink(target: string): Promise<void> {
   }
 }
 
-/** SHA-256 while copying src → dest, returning bytes + digest. */
-export async function copyWithHash(
-  src: string,
-  dest: string,
-): Promise<{ bytes: number; sha256: string }> {
-  await ensureDir(path.dirname(dest));
-  const hash = createHash('sha256');
-  let bytes = 0;
-  const source = createReadStream(src);
-  source.on('data', (chunk) => {
-    hash.update(chunk);
-    bytes += chunk.length;
-  });
-  await pipeline(source, createWriteStream(dest, { flags: 'wx' }));
-  return { bytes, sha256: hash.digest('hex') };
-}
-
 export function safeJsonParse<T>(raw: string, fallback: T): T {
   try {
     return JSON.parse(raw) as T;
   } catch {
     return fallback;
   }
-}
-
-export function parseIntOrNull(raw: unknown): number | null {
-  if (typeof raw === 'number' && Number.isFinite(raw)) return Math.trunc(raw);
-  if (typeof raw === 'string' && /^-?\d+$/.test(raw.trim())) return Number.parseInt(raw, 10);
-  return null;
 }

@@ -258,8 +258,8 @@ scheduler 保留 compat re-export）、S6.3（QQ status/config/group/payload 的
 `WireQq*` 别名，四个归一化函数补全到全键，test/93 双向对拍）、`verdict?: string` 收窄到
 `CandidateVerdict`、`QqBotState` 删除（零引用）。
 
-**距目标的剩余项**：仅 **S6.5**（`EpisodeDTO` 与 `WireTaskDetailEpisode` 双形状统一）——
-它会改 JSON 字段名，属对外行为变化，需要单独授权后另开切片。S3b（事件 data 其余分支快照：
+**当时距目标的剩余项（§6 快照）**：仅 **S6.5**（`EpisodeDTO` 与 `WireTaskDetailEpisode` 双形状统一）——
+该项随后已获用户确认并执行，验收见 §7；S3b（事件 data 其余分支快照：
 date-mode / search-seeded / catch-up-progress）记录为后续增强，不影响本轮目标。
 
 ## 7. S6.5（用户授权后执行）：集数形状统一

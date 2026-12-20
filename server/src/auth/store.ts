@@ -101,7 +101,3 @@ export function getSessionAdmin(token: string): AdminRecord | null {
 export function deleteSession(token: string): void {
   getDb().prepare('DELETE FROM admin_sessions WHERE token_hash = ?').run(sha256Token(token));
 }
-
-export function deleteAllSessions(): void {
-  getDb().prepare('DELETE FROM admin_sessions').run();
-}

@@ -3,6 +3,8 @@
 > Lead 规划/契约文档。实现与验证全部由子 agent 执行，Lead 只审阅证据与验收。
 > 目标：群主在 QQ 群用显式前缀发起功能/修 bug 需求，机器人完成需求澄清、隔离执行、确定性验收、重启验证与 push；其他人一律拒绝。
 
+> **状态说明（2026-12-20）**：Slice 1–4 已实现；Slice 2B2 的“待验收/未做自动合并与 finalizer”是当时阶段记录，后续 Slice 3A/3B 已实现 finalizer 与自动合并（见下文 Slice 3A/3B 与 `api-contract.md` §10.9–§10.10）。Slice 5 真机 E2E/分阶段启用状态以 `verification.md` 记录为准。
+
 ## 1. 固定决策
 
 - 触发：`/dev`、`开发`、`修复` 前缀。
@@ -219,7 +221,7 @@ Slice 5。任何一档都不允许 app 进程内 push main/重启——只有 fi
 
 #### Slice 2B2：真实驱动、真机冒烟与生产接线
 
-状态：**待验收**（实现完成，真实冒烟通过；等待 Lead/独立验收）。
+状态：**待验收（Slice 2B2 当时记录；后续 Slice 3A/3B 已实现 finalizer 与自动合并）**。
 
 - 真机结论（OpenCode v2.2.5 + bwrap 0.8.0）：`opencode run` 的 `/goal …` **不会激活**
   内置 GoalPlugin（jobHome 内 `opencode.db` 无 goal 表/状态；user message 保存的是字面
@@ -250,8 +252,8 @@ Slice 5。任何一档都不允许 app 进程内 push main/重启——只有 fi
   - 配置实际挂载：`<jobHome>/.config/opencode/opencode.json` + `XDG_CONFIG_HOME`，
     不再把 `OPENCODE_CONFIG` 指向未挂载的 `jobRoot/config`。
   - 验收 clone symlink 共享 `node_modules`，生产默认 runner ro 挂同一棵树。
-- 未做：GoalPlugin 真实激活（当前 OpenCode 版本不支持 headless `/goal` 命令）；
-  安全违规检测、自动合并、finalizer（后续切片）。Phase A 不自动上线。
+- 未做（当时边界）：GoalPlugin 真实激活（当前 OpenCode 版本不支持 headless `/goal` 命令）；
+  安全违规检测、自动合并、finalizer（已由后续 Slice 3A/3B 完成，见下文）。Phase A 不自动上线。
 
 ### Slice 3A：可验证身份 + 独立 finalizer 核心 + systemd-run 启动器（本次）
 

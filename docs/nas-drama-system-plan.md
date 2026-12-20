@@ -1,8 +1,10 @@
 # NAS 追剧与入库系统改造方案
 
-规划日期：2026-10-26。本文为设计方案，尚未实施；不表示已验证容器、Telegram 客户端或双架构兼容性。
+规划日期：2026-10-26。本文为初始设计方案，原稿写作时尚未实施；不表示已验证容器、Telegram 客户端或双架构兼容性。
 
-技术路线已由用户确定：**官方 Telegram Web K + Linux 无头 Chromium，由 Playwright 管理；不使用 TDLib，也不配置其替代 API 客户端。** 本文与垂直任务清单为当前实施依据。
+> **现行状态说明（2026-12-20）**：本文保留为初始设计与历史目标记录。首版主体现已实现，当前实现状态以 `README.md`、`docs/implementation/module-map.md` 与 `docs/implementation/verification.md` 最新条目为准。Docker 交付、ARM64/跨平台规范与真实 Telegram/NAS 等目标仍未在当前仓库落地或完成验收，属历史计划/未闭环目标。
+
+技术路线已由用户确定：**官方 Telegram Web K + Linux 无头 Chromium，由 Playwright 管理；不使用 TDLib，也不配置其替代 API 客户端。** 本文与垂直任务清单为当时的实施依据（历史）；当前契约以 `docs/implementation/api-contract.md`、`docs/implementation/module-map.md` 与 `verification.md` 最新条目为准。
 
 专项依据与交付文档：
 

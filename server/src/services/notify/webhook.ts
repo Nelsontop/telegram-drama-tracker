@@ -246,11 +246,6 @@ export function scheduleWebhook(payload: WebhookPayload): void {
   void task.finally(() => inFlight.delete(task));
 }
 
-/** In-flight deliveries (diagnostics/tests). */
-export function webhookInFlightCount(): number {
-  return inFlight.size;
-}
-
 /** Test/shutdown seam: wait for every scheduled delivery to settle. */
 export async function awaitWebhookIdle(): Promise<void> {
   while (inFlight.size > 0) {

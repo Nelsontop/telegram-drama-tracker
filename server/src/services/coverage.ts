@@ -352,11 +352,6 @@ export function queryCrossSourceEpisodeEvidence(dramaId: number): CrossSourceEpi
   return { ownSourceMaxEpisode, crossSourceMaxEpisode };
 }
 
-/** Max episode observed on sources other than the drama's primary subscription. */
-export function queryCrossSourceMaxEpisode(dramaId: number): number {
-  return queryCrossSourceEpisodeEvidence(dramaId).crossSourceMaxEpisode;
-}
-
 /** Lowest season number that already has episodes; 1 when the drama is empty. */
 export function primarySeason(dramaId: number, fallback = 1): number {
   const row = all<{ season: number | null }>(

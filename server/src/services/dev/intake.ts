@@ -24,7 +24,7 @@
 
 import { recordEvent as recordAppEvent } from '../../events.ts';
 import type { QqIncomingMessage } from '../qq/transport.ts';
-import { parseDevCommand, DEV_HELP_TEXT, type ParsedDevCommand } from '../qq/dev-command.ts';
+import { DEV_HELP_TEXT, type ParsedDevCommand } from '../qq/dev-command.ts';
 import {
   qqLlmFailureMessage,
   requestQqChatCompletion,
@@ -940,14 +940,4 @@ export async function runDevIntake(input: {
     default:
       return startBrief(message, commandId, parsed.text, settings);
   }
-}
-
-/** Test/diagnostic helper: parse with the current per-group pending state. */
-export function describeDevCommand(
-  text: string,
-  groupOpenId: string,
-): ParsedDevCommand | null {
-  return parseDevCommand(text, {
-    hasPendingClarification: hasPendingClarificationForGroup(groupOpenId),
-  });
 }

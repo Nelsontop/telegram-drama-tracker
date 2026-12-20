@@ -4,7 +4,7 @@
 - 日期：2026-10-27（Asia/Shanghai）
 - 性质：**只做验证与原型**。未修改 `server/`、`web/`、生产测试或配置；未重启 8787 线上服务；未写 `data/`；未跑 git；未新增 npm 依赖。
 - 证据等级：本机可行性/受控探针（Windows x64 开发机 + 本机 socks5 代理），**不是** Linux 生产环境验证。
-- 探针脚本：[tools/metadata-probe.mjs](../../tools/metadata-probe.mjs)（可重复运行）
+- 探针脚本：`tools/metadata-probe.mjs`（首轮探针脚本，当前仓库未保留）
 - 最终证据：`artifacts/metadata-probe/2026-10-27T050500Z/`（`report.json`、`summary.md`、`console.log`、`screenshots/`、`snippets/`、脚本副本）
 - 中间运行（用于观察风控波动，提取器/Bangumi 匹配器修复前，不作结论依据）：`2026-10-27T043400Z`、`2026-10-27T044600Z`、`2026-10-27T045500Z`
 

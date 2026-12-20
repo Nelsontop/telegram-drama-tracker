@@ -396,10 +396,6 @@ export function parseBaikeHtml(html: string, sourceUrl: string | null = null): B
 let lastRequestAtMs = 0;
 let breakerUntilMs: number | null = null;
 
-export function baikeBreakerUntil(): number | null {
-  return breakerUntilMs;
-}
-
 export function baikeBreakerOpen(nowMs = getMetadataDeps().now().getTime()): boolean {
   return breakerUntilMs !== null && breakerUntilMs > nowMs;
 }
