@@ -21,12 +21,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const SCRIPT = fileURLToPath(new URL('../../scripts/rotate-logs.mjs', import.meta.url));
-const TMP_ROOT = '/vol3/1000/workspace/trash/tmp/opencode';
 
 /* ------------------------------------------------------------------ */
 /* helpers                                                            */
@@ -39,8 +39,7 @@ interface RunResult {
 }
 
 function makeWorkdir(): string {
-  fs.mkdirSync(TMP_ROOT, { recursive: true });
-  const dir = fs.mkdtempSync(path.join(TMP_ROOT, 'log-rotate-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'log-rotate-'));
   fs.mkdirSync(path.join(dir, 'logs'));
   return dir;
 }
@@ -261,12 +260,7 @@ test('invalid arguments exit with code 2', (t) => {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.writeFileSync(path.join(dir, 'logs', 'app.log'), jsonLines('args', 1));
 
-  for (const args of [
-    ['--keep', '0'],
-    ['--keep', 'abc'],
-    ['--keep'],
-    ['--bogus'],
-  ]) {
+  for (const args of [['--keep', '0'], ['--keep', 'abc'], ['--keep'], ['--bogus']]) {
     const result = runScript(dir, args);
     assert.equal(result.status, 2, `args ${args.join(' ')} -> ${result.status}`);
     assert.ok(result.stderr.includes('log-rotate:'), result.stderr);
