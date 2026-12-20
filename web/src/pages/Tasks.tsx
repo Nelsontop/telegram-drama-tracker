@@ -31,6 +31,7 @@ import {
   type DramaGroup,
   type TaskFilter,
 } from '../task-list.ts';
+import { taskProgressText } from '../task-progress.ts';
 import {
   AsyncSection,
   Button,
@@ -65,25 +66,6 @@ function taskEpisodeLabel(task: TaskDTO): string | null {
   const season = task.episode.season ?? 1;
   const number = task.episode.episode;
   return typeof number === 'number' ? episodeLabel(season, number) : null;
-}
-
-/** Download speed suffix (" · 5.6 MB/s"); empty string when the server reports none. */
-function formatTaskSpeed(speed?: number | null): string {
-  if (typeof speed !== 'number' || !Number.isFinite(speed) || speed <= 0) return '';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  let value = speed;
-  let index = 0;
-  while (value >= 1024 && index < units.length - 1) {
-    value /= 1024;
-    index += 1;
-  }
-  return ` · ${value >= 10 ? value.toFixed(0) : value.toFixed(1)} ${units[index]}/s`;
-}
-
-function taskProgressText(task: TaskDTO): string | null {
-  if (typeof task.totalBytes !== 'number' || task.totalBytes <= 0) return null;
-  if (typeof task.progressBytes !== 'number') return null;
-  return `${formatBytes(task.progressBytes)} / ${formatBytes(task.totalBytes)}${formatTaskSpeed(task.speedBytesPerSec)}`;
 }
 
 /** 0–100 from the archive counters; null when the server did not report a total. */
