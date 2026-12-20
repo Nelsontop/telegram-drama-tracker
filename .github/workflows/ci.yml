@@ -12,7 +12,7 @@ name: ci
 # CI 只 checkout 已提交内容，所以清单必须与仓库里的文件一一对应：新增测试要在同一个
 # 提交里加进下面任一分片，否则「分片清单覆盖全部用例文件」这一步会红（见该步骤）。
 #
-# 分片计数：54 / 54 / 53 = 161（新增或删除用例时同步改这里与对应分片）。
+# 分片计数：59 / 59 / 58 = 176（新增或删除用例时同步改这里与对应分片）。
 #
 # 不装浏览器：test/10 的两个真实浏览器用例靠模块加载期的 launch 预检自动 skip，
 # 这里再把 CHROMIUM_EXECUTABLE 指到不存在的路径，让 runner 上即使预装了 chrome
@@ -95,6 +95,11 @@ jobs:
             server/test/132-live-resource.test.ts \
             server/test/135-telegram-recovery.test.ts \
             server/test/142-webhook-notify.test.ts \
+            server/test/145-secret-envelope.test.ts \
+            server/test/147-size-blocked-flow.test.ts \
+            server/test/152-publication-resolver.test.ts \
+            server/test/155-seed-gap-fix.test.ts \
+            server/test/157-task-remaining-eta.test.ts \
             server/test/14-qq-connector.test.ts \
             server/test/16-scan-history.test.ts \
             server/test/19-qq-permission.test.ts \
@@ -155,6 +160,11 @@ jobs:
             server/test/140-unattended-shutdown.test.ts \
             server/test/141-backup-posters.test.ts \
             server/test/144-backup-profile-race.test.ts \
+            server/test/145-task-list-window.test.ts \
+            server/test/148-inventory-protocol.test.ts \
+            server/test/150-media-file-read.test.ts \
+            server/test/153-candidate-pool.test.ts \
+            server/test/156-watchdog-egress-proxy.test.ts \
             server/test/17-coverage-feedback.test.ts \
             server/test/20-aired-boundary.test.ts \
             server/test/23-metadata-e2e.test.ts \
@@ -211,7 +221,12 @@ jobs:
             server/test/134-library-periods.test.ts \
             server/test/139-unattended-storage.test.ts \
             server/test/143-media-inventory.test.ts \
+            server/test/146-candidate-review.test.ts \
+            server/test/149-task-transitions.test.ts \
+            server/test/151-settings-wire.test.ts \
+            server/test/154-claimability-maintenance.test.ts \
             server/test/15-qq-workflow.test.ts \
+            server/test/157-merge-staging-release.test.ts \
             server/test/18-quality-4k.test.ts \
             server/test/21-qq-llm-intent.test.ts \
             server/test/24-metadata-overwrite.test.ts \
