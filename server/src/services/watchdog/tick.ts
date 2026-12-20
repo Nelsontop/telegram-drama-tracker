@@ -4,6 +4,9 @@
  * 一轮扫描是**只读采集 → 纯规则 → 有限副作用**的流水线：
  *   1. 开关/维护窗口闸门；
  *   2. 代理 / 出网 / 存储探针（有界超时，异常折成失败，不打断扫描）；
+ *      出网探测经「应用有效代理」（与 `resolveEffectiveProxy()` 同一规则：
+ *      settings 优先、env 回退；settings 启用但配置不完整时不回退 env；
+ *      没有有效代理时直连）；
  *   3. `collectWatchSnapshot` + `evaluateRules`；新发现与重开各发一次告警；
  *   4. `syncFixJobs`：把关联 dev 任务的终态映射回异常单状态机；
  *   5. `acceptIncidents`：缺席计数、观察窗口验收、自愈结案、复发升级；
@@ -21,6 +24,8 @@ import { adapterQueuePausedUntil } from '../adapter-failure-breaker.ts';
 import { isMaintenanceActive } from '../maintenance.ts';
 import { startOfLocalDayUtc } from '../daily-report.ts';
 import { cancelJob, findAnyActiveJob, findBlockingDevJob, getJob } from '../dev/jobs.ts';
+import { resolveProxySettings } from '../../adapters/playwright/browser.ts';
+import { buildProxyFromSettings } from '../network.ts';
 import {
   getSettings,
   probeStorage as realProbeStorage,
@@ -205,8 +210,16 @@ function defaultProbeProxy(settings: AppSettings): Promise<ProbeResult> {
   return probeTcp(settings.networkProxyHost, Number(settings.networkProxyPort ?? 0), 2000);
 }
 
-function defaultProbeEgress(settings: AppSettings): Promise<ProbeResult> {
-  return probeHttp(settings.opsWatchdogProbeUrl, 3000);
+/**
+ * 出网探测默认实现：目标 URL 取 settings，出站代理取「应用有效代理」
+ * （与 `resolveEffectiveProxy()` 等价，但以传入的 `settings` 为准：settings 优先、
+ * env 回退；settings 启用但配置不完整时不回退 env）。没有有效代理时 probeHttp
+ * 直连。导出供测试/诊断直接调用。
+ */
+export function defaultProbeEgress(settings: AppSettings): Promise<ProbeResult> {
+  const fromSettings = buildProxyFromSettings(settings);
+  const proxy = fromSettings ?? (settings.networkProxyEnabled ? null : resolveProxySettings());
+  return probeHttp(settings.opsWatchdogProbeUrl, 3000, proxy);
 }
 
 /** 探针唯一允许的失败形态是「一条失败结果」，绝不允许把异常抛给扫描。 */
