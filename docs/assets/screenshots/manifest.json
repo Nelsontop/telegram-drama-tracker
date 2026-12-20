@@ -1,0 +1,192 @@
+{
+  "generatedAt": "2026-12-20T15:04:00.000Z",
+  "gitCommit": "9ee106db59a4081b1f9d90e3e7b4cda6f63f804c",
+  "gitCommitShort": "9ee106d",
+  "demoData": "synthetic-isolated-mock-telegram",
+  "baseUrl": "http://127.0.0.1:8791",
+  "notes": [
+    "本 manifest 仅描述 docs/assets/screenshots 下最终 8 张 PNG；所有截图均由当前仓库 public/ 构建产物在隔离实例中真实渲染，未使用拼贴、PS 或外部图片。",
+    "数据为虚构演示数据，Telegram 使用 mock 适配器；海报为本仓库脚本生成的原创抽象图。",
+    "来源页的 mock 提示是产品真实提示；任务页的等待网络状态由 mock 故障注入产生。",
+    "library.png 与 drama-detail.png 为 1440×900 viewport 首屏图；完整页面版仅作为本地采集证据保留，不随 docs 发布。",
+    "新增 candidates.png 为 1440×900 viewport：候选资源区的匹配/待审/被拦三态页签、候选行与确认/排除按钮均可见。"
+  ],
+  "screenshots": [
+    {
+      "file": "dashboard.png",
+      "caption": "追剧总览：追踪数量、今日入库、缺集与待处理一目了然",
+      "description": "总览展示 5 部虚构剧集、25 个已入库文件、2 集已播缺集、1 个进行中任务，以及连接与存储健康状态。",
+      "route": "/",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "deviceScaleFactor": 1,
+      "image": {
+        "width": 1440,
+        "height": 900,
+        "bytes": 118547
+      },
+      "captureMode": "viewport",
+      "mockDemoData": true,
+      "capturedAt": "2026-12-20T13:54:52.617Z",
+      "gitCommit": "9ee106db59a4081b1f9d90e3e7b4cda6f63f804c",
+      "path": "docs/assets/screenshots/dashboard.png",
+      "sha256": "94b60ca01196df760db85fcb7100412e2beeb462cb0d6716059eac2d149938bf"
+    },
+    {
+      "file": "library.png",
+      "caption": "追剧库：分类筛选、海报墙与入库进度",
+      "description": "追剧库首屏：类型/状态筛选与电视剧海报墙，下方为综艺和电影分区；五部虚构剧集覆盖电视剧、综艺节目和电影三种类型。",
+      "route": "/library",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "deviceScaleFactor": 1,
+      "image": {
+        "width": 1440,
+        "height": 900,
+        "bytes": 231329
+      },
+      "captureMode": "viewport",
+      "mockDemoData": true,
+      "capturedAt": "2026-12-20T14:11:32.002Z",
+      "gitCommit": "9ee106db59a4081b1f9d90e3e7b4cda6f63f804c",
+      "path": "docs/assets/screenshots/library.png",
+      "sha256": "df03138a03ebdb2a0df5bde210e8ded04779999167d6ede40d3ca90b3d4007da"
+    },
+    {
+      "file": "drama-detail.png",
+      "caption": "剧集详情：海报、资料标签与入库/缺集统计",
+      "description": "《长夜星河》详情页首屏：原创海报、虚构元数据、入库与缺集统计；下方为订阅规则、集数格与候选资源。",
+      "route": "/dramas/1",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "deviceScaleFactor": 1,
+      "image": {
+        "width": 1440,
+        "height": 900,
+        "bytes": 152340
+      },
+      "captureMode": "viewport",
+      "mockDemoData": true,
+      "capturedAt": "2026-12-20T14:11:33.485Z",
+      "gitCommit": "9ee106db59a4081b1f9d90e3e7b4cda6f63f804c",
+      "path": "docs/assets/screenshots/drama-detail.png",
+      "sha256": "5534cd8379024d291d6afb03eabf0264a83835f21ca37a597cd8a3af3777abd9"
+    },
+    {
+      "file": "candidates.png",
+      "path": "docs/assets/screenshots/candidates.png",
+      "caption": "候选资源：匹配 / 待审 / 被拦三态与确认/排除操作",
+      "description": "《长夜星河》候选资源区：三态页签与计数（匹配 12 / 待审 0 / 被拦 21）、候选行及确认/排除按钮。",
+      "route": "/dramas/1",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "deviceScaleFactor": 1,
+      "image": {
+        "width": 1440,
+        "height": 900,
+        "bytes": 145272
+      },
+      "sha256": "0d31e95d5d660010b9d4edd8090a7d9e63b92ba35bab8f624dc656194071643d",
+      "captureMode": "viewport",
+      "mockDemoData": true,
+      "capturedAt": "2026-12-20T14:11:35.341Z",
+      "gitCommit": "9ee106db59a4081b1f9d90e3e7b4cda6f63f804c"
+    },
+    {
+      "file": "tasks.png",
+      "caption": "下载任务：真实任务分组与下载中、等待网络、已入库状态",
+      "description": "演示数据中的真实任务队列：周末实验室第 5 期正在下载，长夜星河第 10 集因 mock 网络故障等待重试，历史任务已入库。",
+      "route": "/tasks",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "deviceScaleFactor": 1,
+      "image": {
+        "width": 1440,
+        "height": 900,
+        "bytes": 161863
+      },
+      "captureMode": "viewport",
+      "mockDemoData": true,
+      "capturedAt": "2026-12-20T13:54:51.192Z",
+      "gitCommit": "9ee106db59a4081b1f9d90e3e7b4cda6f63f804c",
+      "path": "docs/assets/screenshots/tasks.png",
+      "sha256": "0c1943c94bcd206ecf6e8f8f8977b85778f1ed6c15391bc46354d8215229e4ad"
+    },
+    {
+      "file": "sources.png",
+      "caption": "订阅来源：已授权连接与两个虚构频道",
+      "description": "来源页展示 mock 适配器下的已连接 Telegram 状态与两个已扫描频道（星河放映室、周末实验室片单）；警告条为产品真实提示。",
+      "route": "/sources",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "deviceScaleFactor": 1,
+      "image": {
+        "width": 1440,
+        "height": 900,
+        "bytes": 106106
+      },
+      "captureMode": "viewport",
+      "mockDemoData": true,
+      "capturedAt": "2026-12-20T13:47:44.143Z",
+      "gitCommit": "9ee106db59a4081b1f9d90e3e7b4cda6f63f804c",
+      "path": "docs/assets/screenshots/sources.png",
+      "sha256": "2247bfd1e12e17bb6290e97934043375f509045f0e0fe18dcb5d5cb208e89666"
+    },
+    {
+      "file": "inventory.png",
+      "caption": "媒体库：已入库文件、画质与校验状态",
+      "description": "媒体库体检与文件浏览：选择《长夜星河》后显示集数格、已入库文件路径、画质、体积与已校验状态。",
+      "route": "/inventory",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "deviceScaleFactor": 1,
+      "image": {
+        "width": 1440,
+        "height": 900,
+        "bytes": 101208
+      },
+      "captureMode": "viewport",
+      "mockDemoData": true,
+      "capturedAt": "2026-12-20T13:47:46.036Z",
+      "gitCommit": "9ee106db59a4081b1f9d90e3e7b4cda6f63f804c",
+      "path": "docs/assets/screenshots/inventory.png",
+      "sha256": "f65c52fbf252847ee70a9d0302ffe60eada1f5f82b79f9a6977285bb89ea4570"
+    },
+    {
+      "file": "mobile-dashboard.png",
+      "caption": "移动端总览（390×844）",
+      "description": "移动端响应式布局：2×2 数据概览、待处理、连接与存储状态，底部导航栏完整可见。",
+      "route": "/",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "deviceScaleFactor": 2,
+      "image": {
+        "width": 780,
+        "height": 1688,
+        "bytes": 137935
+      },
+      "captureMode": "viewport",
+      "mockDemoData": true,
+      "capturedAt": "2026-12-20T13:54:57.003Z",
+      "gitCommit": "9ee106db59a4081b1f9d90e3e7b4cda6f63f804c",
+      "path": "docs/assets/screenshots/mobile-dashboard.png",
+      "sha256": "4a17fb27d5b40b38ee668ff0c915675ad7ae87dcedb5317a1ac278c30127f172"
+    }
+  ]
+}
