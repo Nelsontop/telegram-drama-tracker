@@ -66,7 +66,7 @@ Lead 侧规划/契约。实现与验证由子 agent 在独立 worktree 执行，
 
 参考实现（已验收、但基于旧主线，**必须适配当前关系化 schema，不得整段复制**）：
 
-- worktree：`/vol3/1000/workspace/telegram-drama-tracker/.claude/worktrees/agent-a4012cb609ff46280`
+- worktree：`<repo>/.claude/worktrees/<agent-id>`
 - 提交：`6274481`（询问+豁免）、`8d8f858`（深历史 seed）、`204ab96`（拒绝优先）
 - 参考用例：该 worktree 的 `server/test/41-size-floor-accept.test.ts`
 

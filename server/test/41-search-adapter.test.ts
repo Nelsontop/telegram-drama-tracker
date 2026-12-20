@@ -92,11 +92,11 @@ function searchArg(
   overrides: Partial<{ peerId: string; query: string; limit: number; offsetId: number; cachePrefix: string }> = {},
 ) {
   return {
-    peerId: '-2576793620',
+    peerId: '-1001234567890',
     query: '#尚公主',
     limit: 50,
     offsetId: 0,
-    cachePrefix: 'tengxun4k',
+    cachePrefix: 'demo_channel',
     ...overrides,
   };
 }
@@ -125,7 +125,7 @@ test('searchMessagesInPage: getHistory 收到 query + inputFilter + searchType:u
 
   assert.equal(seen.length, 1);
   const options = seen[0]!;
-  assert.equal(options.peerId, -2_576_793_620);
+  assert.equal(options.peerId, -1_001_234_567_890);
   assert.equal(options.query, '#尚公主');
   assert.deepEqual(options.inputFilter, { _: 'inputMessagesFilterEmpty' });
   assert.equal(options.searchType, 'uncached');
@@ -146,7 +146,7 @@ test('searchMessagesInPage: getHistory 收到 query + inputFilter + searchType:u
   const cache = (window as unknown as { __dramaAdapterMessages?: Map<string, unknown> })
     .__dramaAdapterMessages;
   assert.ok(cache instanceof Map, '命中消息必须写入 __dramaAdapterMessages 缓存');
-  const cached = cache.get('tengxun4k:11') as Record<string, unknown> | undefined;
+  const cached = cache.get('demo_channel:11') as Record<string, unknown> | undefined;
   assert.equal(cached?.mid, 11);
 });
 

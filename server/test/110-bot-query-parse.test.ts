@@ -372,7 +372,7 @@ test('错误映射：bot_chat_busy→503 adapter_busy、未连接→409 not_conn
   // 会话打不开是页面问题：503 web_changed 且保留具体原因，绝不能变成
   // 409 reauth_required（那会把用户引去重新扫码）。
   const chatClosed = toBotQueryError(
-    new AdapterError('web_changed', '向机器人发送消息（打开会话）失败：无法打开会话 7487350635'),
+    new AdapterError('web_changed', '向机器人发送消息（打开会话）失败：无法打开会话 9000000001'),
   );
   assert.equal(chatClosed.statusCode, 503);
   assert.equal(chatClosed.code, 'web_changed');

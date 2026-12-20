@@ -385,7 +385,7 @@ async function startServer({ target, dataDir, port, logFile, extraEnv = {} }) {
     ...process.env,
     APP_PORT: String(port),
     APP_DATA_DIR: dataDir,
-    APP_ADAPTER: 'mock',
+    TELEGRAM_ADAPTER: 'mock',
     APP_WORKER_ENABLED: '0',
     APP_HOST: '127.0.0.1',
     APP_LOG_LEVEL: 'warn',
@@ -1223,7 +1223,7 @@ async function main() {
     ids,
     environment: {
       serverEnv: {
-        APP_ADAPTER: 'mock',
+        TELEGRAM_ADAPTER: 'mock',
         APP_WORKER_ENABLED: '0',
         APP_HOST: '127.0.0.1',
         APP_LOG_LEVEL: 'warn',

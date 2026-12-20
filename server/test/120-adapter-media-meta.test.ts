@@ -108,7 +108,7 @@ function videoMessage(mid: number, video: Record<string, unknown>, type?: string
 
 function scanArg(overrides: Record<string, unknown> = {}) {
   return {
-    peerId: '-2576793620',
+    peerId: '-1001234567890',
     limit: 50,
     offsetId: 0,
     cachePrefix: 'sangongzhu',
@@ -391,7 +391,7 @@ async function readPeerMedia(messages: Record<string, unknown>[]): Promise<PeerM
     },
   });
   const result = await withFakeGlobals({ window }, () =>
-    readPeerMessagesInPage({ peerId: '7487350635', limit: 10, offsetId: 0 }),
+    readPeerMessagesInPage({ peerId: '9000000001', limit: 10, offsetId: 0 }),
   );
   assert.ok(result.ok, result.ok ? '' : result.reason);
   return (result.messages[0]?.media ?? null) as unknown as PeerMedia | null;
@@ -442,7 +442,7 @@ test('120: awaitPeerNewMessageInPage 的轮询结果同样带实测字段', asyn
   });
   const result = await withFakeGlobals({ window }, () =>
     awaitPeerNewMessageInPage({
-      peerId: '7487350635',
+      peerId: '9000000001',
       baselineMid: 2473,
       baselineText: null,
       timeoutMs: 2000,
@@ -541,7 +541,7 @@ test('120: adapter.scan 的 AttachmentInfo 透传四个实测字段', async () =
   }));
 
   const adapter = adapterWithFakePage(handlers);
-  const page = await adapter.scan({ channelKey: 'tengxun4k', cursor: null, limit: 50 });
+  const page = await adapter.scan({ channelKey: 'demo_channel', cursor: null, limit: 50 });
   assert.equal(page.messages.length, 1);
   const attachment = page.messages[0]!.attachments[0]!;
   assert.equal(attachment.attachmentKey, '9011');
@@ -586,7 +586,7 @@ test('120: adapter.scan 对没有实测字段的旧页面结果不填假值', as
   }));
 
   const adapter = adapterWithFakePage(handlers);
-  const page = await adapter.scan({ channelKey: 'tengxun4k', cursor: null, limit: 50 });
+  const page = await adapter.scan({ channelKey: 'demo_channel', cursor: null, limit: 50 });
   const attachment = page.messages[0]!.attachments[0]!;
   assert.equal(attachment.width, null);
   assert.equal(attachment.height, null);

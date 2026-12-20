@@ -12,7 +12,7 @@
 
 ### 1.1 部署中 Web K 的 TL schema（本机缓存 bundle 实读）
 
-来源：`data/browser-profile/Default/Service Worker/CacheStorage/ba00623a413aef1be0c65618db85f0b8176e803d/d3e8f95a-186a-4eea-a41d-4095697926d5/e347c45344ce51fa_0`
+来源：`.../CacheStorage/<hash>/<uuid>/<cache>`
 （`grep -a -o "<predicate>\`,params:..."` 直接读到的构建期 schema，不是二手文档）
 
 ```

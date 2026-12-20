@@ -4,6 +4,8 @@
 本模块负责让这个入口在「机场订阅每天换域名」的前提下持续可用：拉订阅 → 过滤出 xray
 能跑的节点 → 逐个真机实测 → 写配置 → 重启 xray → 自检；坏了 15 分钟内自愈。
 
+> 说明：示例中的主机名、IP 与域名已脱敏，仅作格式示例。
+
 相关文件：
 
 | 路径 | 作用 |
@@ -108,9 +110,9 @@ systemctl --user enable --now tg-proxy.service
 systemctl --user enable --now tg-proxy-sync.timer tg-proxy-watch.timer
 ```
 
-`tg-proxy.service` 用 `%h` 展开家目录；`sync/watch` 单元用绝对路径，并显式带
-`XDG_RUNTIME_DIR=/run/user/1000`、`DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus`，
-因为 oneshot 里要回头调用 `systemctl --user restart`。`loginctl enable-linger jingqi` 已开启
+`tg-proxy.service` 用 `%h` 展开家目录；`sync/watch` 单元以 `/opt/telegram-drama-tracker` 为仓库目录，
+并显式带 `XDG_RUNTIME_DIR=%t`、`DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus`，
+因为 oneshot 里要回头调用 `systemctl --user restart`。`loginctl enable-linger $USER` 已开启
 （`Linger=yes`），所以用户单元在无人登录时照常运行。
 
 ## 5. 配置与状态
@@ -120,8 +122,10 @@ systemctl --user enable --now tg-proxy-sync.timer tg-proxy-watch.timer
 ```json
 { "subscriptionUrl": "<token>", "socksPort": 20970, "httpPort": 20971,
   "probeUrl": "https://api.telegram.org", "probeTimeoutMs": 8000,
-  "xrayBin": "/home/jingqi/.local/bin/xray" }
+  "xrayBin": "/usr/local/bin/xray" }
 ```
+
+示例值按实际安装位置填写；工具默认使用 `$HOME/.local/bin/xray`。
 
 `~/.local/state/tg-proxy/state.json`：`{ mode, node:{host,port,protocol}, configPath,
 updatedAt, lastError, tried:[{host,port,protocol,ok,ms,status|error}] }`。
@@ -149,14 +153,14 @@ updatedAt, lastError, tried:[{host,port,protocol,ok,ms,status|error}] }`。
 
 当天订阅 70 个节点（29 hysteria2 / 22 anytls / 19 vless）**无一可用**。用临时
 `sing-box 1.14.7`（支持全部三种协议）逐个真机验证，并用旧凭据节点
-`jp11.dnscloudcloud.top:56702`（vless+REALITY）作控制组：
+`edge-a.example.com:443`（vless+REALITY）作控制组：
 
 | 协议 | 节点 | 成功 | 服务端表现 |
 | --- | --- | --- | --- |
 | hysteria2 | 29 | 0 | QUIC/TLS1.3 握手成功，随后 **404 认证失败**（Hysteria 服务端拒绝凭据） |
 | anytls | 21（去重） | 0 | TLS 建连成功后**静默断开**，无协议层报错 |
 | vless（对照） | 19 | 0 | 同样被服务端秒关 |
-| 控制组 jp11 | 1 | **1（302 / 1.49s）** | 同样的 sing-box、同样的 socks 入站，全链路正常 |
+| 控制组 edge-a | 1 | **1（302 / 1.49s）** | 同样的 sing-box、同样的 socks 入站，全链路正常 |
 
 订阅自带的状态节点写明：`剩余流量：0`、`距离下次重置剩余：8 天`、`套餐到期 2027-01-13`。
 
@@ -170,19 +174,18 @@ updatedAt, lastError, tried:[{host,port,protocol,ok,ms,status|error}] }`。
 ## 9. 供容器使用的监听地址（2026-12-05 追加）
 
 默认只监听 `127.0.0.1`。容器里的服务要过这个代理时必须走 docker 网桥网关
-（本机 `klein-local-runtime-net` → `172.24.0.1`），所以配置里加了：
+（示例：`<docker-network>` → `172.17.0.1`），所以配置里加了：
 
 ```json
 { "listenHosts": ["127.0.0.1", "172.17.0.1", "172.18.0.1", "…", "172.31.0.1"] }
 ```
 
 生成器按 `listenHosts × {socks,http}` 展开 inbounds，每个地址一组 `socks-in@<host>`
-与 `http-in@<host>`；`127.0.0.1` 永远会被补上。现网把**全部 16 个地址**都挂上（`127.0.0.1` + docker0 与 15 个 `br-*` 网关
-`172.17.0.1`–`172.31.0.1`），共 32 个 inbounds。实测：`172.17.0.1` / `172.19.0.1` /
-`172.24.0.1` / `172.31.0.1` 的 `:20971` 走 `generate_204` 均 `204`（1.15–2.43s）；
-`klein-api-local` 容器内经 `http://172.24.0.1:20971` 取 `204 / 1.16s`。
+与 `http-in@<host>`；`127.0.0.1` 永远会被补上。示例部署把 `127.0.0.1` 与 docker0 及若干 `br-*` 网关
+（如 `172.17.0.1`–`172.31.0.1`）一起挂上。实测：`172.17.0.1` / `172.31.0.1` 的 `:20971` 走 `generate_204`
+均 `204`（1.15–2.43s）；`<api-container>` 容器内经 `http://172.17.0.1:20971` 取 `204 / 1.16s`。
 
-注意：这只对那一个 docker 网桥开放（`172.24.0.0/16`），局域网其它设备仍连不上；
+注意：这只对 docker 网桥开放（如 `172.17.0.0/16`），局域网其它设备仍连不上；
 要对外提供再加对应网卡地址，**不要**直接写 `0.0.0.0`（xray 的 socks/http 入站是
 无认证的）。
 
@@ -195,7 +198,7 @@ updatedAt, lastError, tried:[{host,port,protocol,ok,ms,status|error}] }`。
 
 ```json
 "lanListen": {
-  "hosts": ["192.168.0.105", "192.168.0.114", "10.147.17.100"],
+  "hosts": ["192.168.1.10", "192.168.1.11", "10.0.0.10"],
   "username": "drama",
   "password": "<随机>"
 }
@@ -208,8 +211,8 @@ updatedAt, lastError, tried:[{host,port,protocol,ok,ms,status|error}] }`。
 `hosts` 与账号缺一不可：只填 hosts 不填账号会被忽略并告警（拒绝暴露无认证代理）。
 回环（`127.0.0.1`）与 docker 网桥仍是无认证的，只服务本机与容器。
 
-实测：无认证 `192.168.0.105:20971` 被拒；带认证 http `204 / 2.13s`、socks `302 / 1.78s`；
-`192.168.0.114`（WiFi 网卡）同样 `204`；`127.0.0.1:20970`（应用）不受影响 `302`。
+实测：无认证 `192.168.1.10:20971` 被拒；带认证 http `204 / 2.13s`、socks `302 / 1.78s`；
+`192.168.1.11`（WiFi 网卡）同样 `204`；`127.0.0.1:20970`（应用）不受影响 `302`。
 
 > 换密码：改 config 的 `password` 后跑一次 `node tools/tg-proxy/sync.mjs --once`，
 > 或直接重建 `xray.json` 并 `systemctl --user restart tg-proxy`。
@@ -240,7 +243,7 @@ v2rayA 保留为**人工备用出口**，不参与自动切换：
 | 备 | `20170` / `20171` / `20172` | 容器 `v2raya`（面板 `http://<NAS>:2017`） | 面板里手工选 |
 
 2026-12-05 实测两条都通（各 `204`，约 2.5s），且当天两者连的是同一节点
-`jp11.dnscloudcloud.top:56702`——因为订阅里的 vless 全挂，v2rayA 也停在旧节点上。
+`edge-a.example.com:443`——因为订阅里的 vless 全挂，v2rayA 也停在旧节点上。
 
 **把应用切到备用出口**（三行，可回滚）：
 
@@ -280,7 +283,7 @@ systemctl --user daemon-reload && systemctl --user restart drama-tracker
 "v2raya": { "container": "v2raya", "configPath": "/etc/v2raya/config.json" }
 ```
 
-实测（2026-12-05 23:52）：面板在 `us33do.dnscloudcloud.top:56702` → `--once` 采到
+实测（2026-12-05 23:52）：面板在 `edge-b.example.com:443` → `--once` 采到
 `mode=v2raya / source=v2raya`，重启后 `20970 → 302 / 2.17s`；把 state 伪造成旧节点再
-跑 `--check`，日志出现 `panel is on us33do… (we are on stale.example), following the
+跑 `--check`，日志出现 `panel is on edge-b… (we are on stale.example), following the
 panel`，随后自动切回并 302。

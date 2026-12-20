@@ -36,6 +36,7 @@ const loadBackup = () => import('./pages/Backup.tsx');
 const loadSettings = () => import('./pages/Settings.tsx');
 const loadDevTasks = () => import('./pages/DevTasks.tsx');
 const loadWatchdog = () => import('./pages/Watchdog.tsx');
+const loadEnvironment = () => import('./pages/Environment.tsx');
 
 function page<M, T extends ComponentType<any>>(loader: () => Promise<M>, pick: (module: M) => T) {
   return lazy(() => loader().then((module): PageModule<T> => ({ default: pick(module) })));
@@ -53,6 +54,7 @@ const BackupPage = page(loadBackup, (module) => module.BackupPage);
 const SettingsPage = page(loadSettings, (module) => module.SettingsPage);
 const DevTasksPage = page(loadDevTasks, (module) => module.DevTasksPage);
 const WatchdogPage = page(loadWatchdog, (module) => module.WatchdogPage);
+const EnvironmentPage = page(loadEnvironment, (module) => module.EnvironmentPage);
 
 // Login and setup only exist for a visitor who is not signed in yet; nobody
 // authenticated needs their bytes.
@@ -73,6 +75,7 @@ const ROUTE_LOADERS: Record<string, () => Promise<unknown>> = {
   '/inventory': loadInventory,
   '/backup': loadBackup,
   '/settings': loadSettings,
+  '/environment': loadEnvironment,
 };
 
 /**
@@ -105,6 +108,7 @@ function routeTitle(path: string): string {
   if (path === '/inventory') return '媒体库';
   if (path === '/backup') return '备份';
   if (path === '/settings') return '设置';
+  if (path === '/environment') return '环境向导';
   if (path === '/more') return '更多';
   return '未找到页面';
 }
@@ -124,6 +128,7 @@ function RouteContent({ path }: { path: string }) {
   if (path === '/inventory') return <InventoryPage />;
   if (path === '/backup') return <BackupPage />;
   if (path === '/settings') return <SettingsPage />;
+  if (path === '/environment') return <EnvironmentPage />;
   if (path === '/more') return <MorePage />;
   return <NotFoundPage />;
 }
@@ -265,6 +270,9 @@ export function App() {
   }, []);
 
   const handleSetupDone = useCallback((result: { admin: AdminDTO | null; username: string }) => {
+    // Setup succeeded: land on the environment wizard, even when the automatic
+    // login failed and the visitor still has to sign in first.
+    window.history.replaceState(null, '', '/environment');
     if (result.admin) {
       setBoot({
         phase: 'ready',

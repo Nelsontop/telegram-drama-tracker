@@ -225,10 +225,10 @@ test('telegramQr: 缺 dataUrl 抛 404/qr_unavailable，缺过期时间收敛成�
 
 test('telegramDiagnostics: 频道行支持字符串旧形态，两种列表各自收敛', () => {
   const decoded = readObject(
-    { channels: { accessible: ['tengxun4k', { channelKey: 'b', title: 'B', accessible: true }] } },
+    { channels: { accessible: ['demo_channel', { channelKey: 'b', title: 'B', accessible: true }] } },
     'telegramDiagnostics',
   );
-  assert.deepEqual(decoded.channels?.accessible?.[0], { channelKey: 'tengxun4k', title: 'tengxun4k' });
+  assert.deepEqual(decoded.channels?.accessible?.[0], { channelKey: 'demo_channel', title: 'demo_channel' });
   assert.equal(decoded.channels?.accessible?.[1]?.channelKey, 'b');
   assert.equal(decoded.channels?.accessible?.[1]?.accessible, true);
   assert.deepEqual(decoded.channels?.inaccessible, []);

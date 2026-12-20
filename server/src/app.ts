@@ -64,6 +64,8 @@ function isPublicApi(method: string, urlPath: string, allowTestRoutes: boolean):
   if (urlPath === '/api/health' || urlPath.startsWith('/api/health/')) return true;
   if (urlPath === '/api/setup/status') return true;
   if (urlPath === '/api/setup' && method === 'POST') return true;
+  if (urlPath === '/api/setup/environment' && method === 'GET') return true;
+  if (urlPath === '/api/setup/environment/install' && method === 'POST') return true;
   if (urlPath === '/api/auth/login' && method === 'POST') return true;
   if (urlPath === '/api/auth/logout' && method === 'POST') return true;
   return false;

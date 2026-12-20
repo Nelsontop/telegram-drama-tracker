@@ -896,7 +896,7 @@ test('102 扫描连续失败：第 3 次才发一条 P1 告警，之后不重复
     updateSettings({ opsWatchdogEnabled: true });
     const { deps, alerts } = makeDeps(clock);
     const boom = new Error(
-      '扫描炸了 /vol3/1000/workspace/telegram-drama-tracker/data/app.db token=abcdef123456',
+      '扫描炸了 /srv/drama-tracker/data/app.db token=abcdef123456',
     );
 
     await recordWatchdogScanFailure(boom, deps);
@@ -910,7 +910,7 @@ test('102 扫描连续失败：第 3 次才发一条 P1 告警，之后不重复
     assert.equal(alert.level, 'P1');
     assert.equal(alert.eventType, 'watchdog.scan_failed');
     assert.equal(alert.dedupeKey, 'watchdog:scan_failed:consecutive');
-    assert.equal(alert.content.includes('/vol3'), false);
+    assert.equal(alert.content.includes('/srv'), false);
     assert.equal(alert.content.includes('token='), false);
     assert.ok(alert.content.length <= 900);
 
@@ -975,7 +975,7 @@ test('102 脱敏：brief 与告警正文不含绝对路径/凭据', async () => 
       title: '下载失败率偏高',
       detail: '测试脱敏用的证据',
       evidence: {
-        path: '/vol3/1000/workspace/telegram-drama-tracker/data/app.db',
+        path: '/srv/drama-tracker/data/app.db',
         probe: 'http://127.0.0.1:8080/health?token=abcdef123456',
       },
       autoFixable: true,
@@ -989,7 +989,7 @@ test('102 脱敏：brief 与告警正文不含绝对路径/凭据', async () => 
 
     const brief = buildFixBrief(incident);
     for (const [key, value] of Object.entries(brief)) {
-      assert.equal(value.includes('/vol3'), false, `brief.${key} leaked a path`);
+      assert.equal(value.includes('/srv'), false, `brief.${key} leaked a path`);
       assert.equal(value.includes('token='), false, `brief.${key} leaked a credential`);
     }
 
@@ -999,9 +999,9 @@ test('102 脱敏：brief 与告警正文不含绝对路径/凭据', async () => 
       job.id,
     );
     assert.ok(stored);
-    assert.equal(stored.request_text.includes('/vol3'), false);
+    assert.equal(stored.request_text.includes('/srv'), false);
     assert.equal(stored.request_text.includes('token='), false);
-    assert.equal((stored.brief_json ?? '').includes('/vol3'), false);
+    assert.equal((stored.brief_json ?? '').includes('/srv'), false);
     assert.equal((stored.brief_json ?? '').includes('token='), false);
 
     // 规则 → 事件 → 告警链路：reconcile 的 error_message 也只能出现脱敏摘要
@@ -1012,7 +1012,7 @@ test('102 脱敏：brief 与告警正文不含绝对路径/凭据', async () => 
        VALUES (?, ?, 7, 'failed', 2, ?)`,
       stamp,
       stamp,
-      '读取失败 /vol3/1000/workspace/telegram-drama-tracker/data/app.db token=abcdef123456',
+      '读取失败 /srv/drama-tracker/data/app.db token=abcdef123456',
     );
     clock.advance(1 * MIN);
     await runWatchdogScan(deps);
@@ -1024,7 +1024,7 @@ test('102 脱敏：brief 与告警正文不含绝对路径/凭据', async () => 
       reconcileAlert,
       JSON.stringify(alerts.map((alert) => alert.eventType)),
     );
-    assert.equal(reconcileAlert.content.includes('/vol3'), false);
+    assert.equal(reconcileAlert.content.includes('/srv'), false);
     assert.equal(reconcileAlert.content.includes('token='), false);
     assert.ok(reconcileAlert.content.length <= 900);
   });

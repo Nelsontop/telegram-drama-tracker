@@ -19,6 +19,7 @@ import type { AlertInput } from '../src/services/alerts.ts';
 import {
   parseQuotaLog,
   readDailyProxyUsage,
+  trafficQuotaLogPath,
   type DailyProxyUsage,
 } from '../src/services/traffic-usage.ts';
 import { createTestApp } from '../src/testing/harness.ts';
@@ -39,18 +40,18 @@ const DAY = '2026-12-05';
 const NOW = new Date('2026-12-05T23:30:00+08:00');
 
 const SAMPLE_LOG = [
-  '2026-12-04T23:04:59+08:00  remain=492.00GB  delta_remain=-9.99GB  reset=27d  source=103.14.76.98',
-  '2026-12-05T15:04:53+08:00  remain=486.71GB  delta_remain=-3.16GB  reset=27d  source=103.14.76.98  nas_rx=11067.7MiB  nas_tx=660.6MiB',
-  '2026-12-05T16:04:57+08:00  remain=479.81GB  delta_remain=-6.90GB  reset=27d  source=103.14.76.98  nas_rx=87156.6MiB  nas_tx=1497.1MiB',
-  '2026-12-05T17:05:02+08:00  remain=470.20GB  delta_remain=n/a  reset=27d  source=103.14.76.98',
-  '2026-12-05T18:04:11+08:00  remain=720.10GB  delta_remain=249.90GB  reset=27d  source=103.14.76.98',
-  '2026-12-05T19:04:19+08:00  remain=719.60GB  delta_remain=n/a  reset=27d  source=103.14.76.98',
-  '2026-12-06T00:04:27+08:00  remain=719.00GB  delta_remain=-0.60GB  reset=27d  source=103.14.76.98',
+  '2026-12-04T23:04:59+08:00  remain=492.00GB  delta_remain=-9.99GB  reset=27d  source=203.0.113.10',
+  '2026-12-05T15:04:53+08:00  remain=486.71GB  delta_remain=-3.16GB  reset=27d  source=203.0.113.10  nas_rx=11067.7MiB  nas_tx=660.6MiB',
+  '2026-12-05T16:04:57+08:00  remain=479.81GB  delta_remain=-6.90GB  reset=27d  source=203.0.113.10  nas_rx=87156.6MiB  nas_tx=1497.1MiB',
+  '2026-12-05T17:05:02+08:00  remain=470.20GB  delta_remain=n/a  reset=27d  source=203.0.113.10',
+  '2026-12-05T18:04:11+08:00  remain=720.10GB  delta_remain=249.90GB  reset=27d  source=203.0.113.10',
+  '2026-12-05T19:04:19+08:00  remain=719.60GB  delta_remain=n/a  reset=27d  source=203.0.113.10',
+  '2026-12-06T00:04:27+08:00  remain=719.00GB  delta_remain=-0.60GB  reset=27d  source=203.0.113.10',
 ].join('\n');
 
 /** `readUsage` 注入：固定返回一份用量，避免测试碰真实日志。 */
 function usageOf(usedGb: number, remainingGb: number | null = 448.2): DailyProxyUsage {
-  return { available: true, dateKey: DAY, usedGb, remainingGb, source: '103.14.76.98', samples: 3 };
+  return { available: true, dateKey: DAY, usedGb, remainingGb, source: '203.0.113.10', samples: 3 };
 }
 
 interface Capture {
@@ -83,7 +84,7 @@ test('解析：当天负 delta 累加、跨天不计、正值/n/a 忽略、remai
   assert.equal(day.dateKey, DAY);
   assert.equal(day.usedGb, 10.06, JSON.stringify(day));
   assert.equal(day.remainingGb, 719.6);
-  assert.equal(day.source, '103.14.76.98');
+  assert.equal(day.source, '203.0.113.10');
   assert.equal(day.samples, 5);
 
   // 前一天 / 后一天各自独立，且不受 12-05 的 10.06 影响。
@@ -134,6 +135,7 @@ test('读取：文件缺失 → available:false、usedGb 0、不抛', async () =
 
   const throwing = await readDailyProxyUsage({
     now: NOW,
+    path: '/srv/drama-tracker/quota.log',
     readFile: () => {
       throw new Error('EACCES');
     },
@@ -142,8 +144,42 @@ test('读取：文件缺失 → available:false、usedGb 0、不抛', async () =
   assert.equal(throwing.usedGb, 0);
 });
 
-test('读取：可注入 readFile，正常返回当天用量', async () => {
-  const usage = await readDailyProxyUsage({ now: NOW, readFile: () => SAMPLE_LOG });
+test('读取：未配置 TRAFFIC_QUOTA_LOG 且未给 path → available:false，不读文件', async () => {
+  const original = process.env.TRAFFIC_QUOTA_LOG;
+  try {
+    delete process.env.TRAFFIC_QUOTA_LOG;
+    assert.equal(trafficQuotaLogPath(), '');
+
+    const unconfigured = await readDailyProxyUsage({ now: NOW, dateKey: DAY });
+    assert.equal(unconfigured.available, false);
+    assert.equal(unconfigured.usedGb, 0);
+    assert.equal(unconfigured.remainingGb, null);
+    assert.equal(unconfigured.samples, 0);
+    assert.equal(unconfigured.dateKey, DAY);
+
+    // 即使注入了 readFile，未配置路径时也不得尝试读取。
+    let reads = 0;
+    const withReader = await readDailyProxyUsage({
+      now: NOW,
+      readFile: () => {
+        reads += 1;
+        return SAMPLE_LOG;
+      },
+    });
+    assert.equal(withReader.available, false);
+    assert.equal(reads, 0, '未配置路径时不得读取文件');
+  } finally {
+    if (original === undefined) delete process.env.TRAFFIC_QUOTA_LOG;
+    else process.env.TRAFFIC_QUOTA_LOG = original;
+  }
+});
+
+test('读取：可注入 readFile，显式传 path 时正常返回当天用量', async () => {
+  const usage = await readDailyProxyUsage({
+    now: NOW,
+    path: '/srv/drama-tracker/quota.log',
+    readFile: () => SAMPLE_LOG,
+  });
   assert.equal(usage.available, true);
   assert.equal(usage.usedGb, 10.06);
   assert.equal(usage.remainingGb, 719.6);
@@ -322,7 +358,7 @@ test('文案只含数字：不含日志路径、token、source IP', () => {
   assert.equal(title, '今日代理流量超过 50GB');
   assert.equal(content, '今日代理流量已用 52.30GB（阈值 50GB），机场剩余 448.20GB。');
   const text = `${title}\n${content}`;
-  for (const forbidden of ['/vol3', 'v2guard', 'quota.log', 'token', 'sk-', '103.14.76.98']) {
+  for (const forbidden of ['quota.log', 'token', 'sk-', '203.0.113.10']) {
     assert.equal(text.includes(forbidden), false, `文案不得包含 ${forbidden}`);
   }
   // 剩余不可知时不编造数字。

@@ -251,7 +251,7 @@ SHA-256 与来源一致、`media_files` 记录、暂存清理、启用订阅后�
 缺集与入库文件路径/大小/校验状态）。
 
 独立验收中修复的两处 Lead 侧缺陷（不影响业务代码）：
-1. `server/src/config.ts` 的 `repoRoot` 多算一级目录，导致默认 `staticDir` 指向 `D:\workspace\public`
+1. `server/src/config.ts` 的 `repoRoot` 多算一级目录，导致默认 `staticDir` 指向 `<repo>\public`
    而非仓库 `public`，生产模式下前端 404；修复后 `GET /` 返回 200 HTML 且 SPA 回退正常。
 2. 跨模块 `sources.cursor_json` 格式不一致（VS02 字符串 vs VS05 对象）导致调度空指针；由
    backend-pipeline 统一为字符串格式并加兼容读取，VS05 由失败转通过。
@@ -305,14 +305,14 @@ SHA-256 与来源一致、`media_files` 记录、暂存清理、启用订阅后�
 
 - 任务：`task-11`「修复：Web K 全量历史分页导致扫描 0 条（适配层）」
 - 根因与诊断：[diagnostics-0messages.md](diagnostics-0messages.md)（`artifacts/diagnostics/diag-0msg-20261027T112955/`，敏感 `profile-copy/` 已按本任务要求删除，报告/脚本保留）
-- 证据等级：**真实接入 E2E（部分）**。真实无头 Chromium、真实官方 Web K、真实频道 `tengxun4k`、真实服务/服务层与真实 SQLite；**不含**真实下载、真实扫码、Linux 容器与双架构。运行宿主仍是 Windows x64 开发机，不是原生平台证据。
+- 证据等级：**真实接入 E2E（部分）**。真实无头 Chromium、真实官方 Web K、真实频道 `demo_channel`、真实服务/服务层与真实 SQLite；**不含**真实下载、真实扫码、Linux 容器与双架构。运行宿主仍是 Windows x64 开发机，不是原生平台证据。
 - 运行目录：`artifacts/e2e/VS03/2026-10-27T035600Z/`（历史证据路径，当前未保留）
 - 运行方式：复制线上 `data/browser-profile` 为临时副本（robocopy 部分占用文件未复制；清除 `.adapter-profile.lock`、`SingletonLock` 后只启动一个副本浏览器会话），在临时数据目录内以真实适配器 + 真实 services + 真实 SQLite 执行「扫描 → 预览候选 → 立即扫描补集」，结束删除副本；**线上 8787 进程未重启**（前后 `startedAt=2026-10-27T03:22:04.770Z` 不变）。
 
 | 切片 | 真实接入验证项 | 结果 | 证据 |
 | --- | --- | --- | --- |
 | VS02 | profile 副本恢复为 `ready`、账号标识、build fingerprint | ✅ 部分：`ready`，账号标签与 `account_id` 已脱敏（修复后 `account_id` 为数字型，不再是代理函数源码），`build_fingerprint=webk-9d9a97f986f97caa` 与线上库一致 | `report.json` steps `connect` |
-| VS02 | `resolveUsername` + 添加真实来源 + 来源扫描 | ✅ 部分：添加 `tengxun4k` 成功；来源扫描 20 条消息、`health=healthy`、游标推进 | `run.log` `source-scan` |
+| VS02 | `resolveUsername` + 添加真实来源 + 来源扫描 | ✅ 部分：添加 `demo_channel` 成功；来源扫描 20 条消息、`health=healthy`、游标推进 | `run.log` `source-scan` |
 | VS03 | 真实全量历史分页（本次根因） | ✅ 部分：直接扫描 1 页 **50 条**（此前恒为 0），其中 **47 条**含 `video/mp4`；预览连续 10 页共 **200 条**消息，游标推进 | `run.log` `direct-scan` / `preview` |
 | VS03 | 预览候选 | ✅ 部分：**186 个候选**（matched 174 / needs_review 7 / excluded 5） | `report.json` result；DB `candidates=186` |
 | VS05 | 「立即扫描补集」创建任务 | ✅ 部分：`scanned=100 / ingested=93 / tasksCreated=34`；独立 SQLite 读回 `download_tasks=34` | `report.json` steps `manual-scan-queue-missing` / `db-readback` |
@@ -325,7 +325,7 @@ SHA-256 与来源一致、`media_files` 记录、暂存清理、启用订阅后�
 1. 预览用的剧名关键词是从真实消息推导的验证参数（该频道不使用 `#`/`《》`，回退为高频短语「电视剧」，`totalEpisodes=300`）。它证明「历史分页 → 消息组装 → matcher → 候选 → 任务」链路可用，**不代表**具体剧目的业务匹配准确度；产品侧仍由用户配置真实剧名与规则。
 2. 本次只验证最新若干页（直接扫描 50 条、预览 200 条、订阅扫描 100 条），频道全部 8563 条历史、消息编辑重算、结束条件边界未验证。
 3. 现有 §3 证据矩阵由各切片作者维护，本次不改写其行；本节的「部分」不改变 VS02/VS03/VS04/VS05 的「待验收」状态（真实下载、真实扫码、真实 NAS、原生双架构仍缺证据）。
-4. 敏感清理：`artifacts/diagnostics/diag-0msg-20261027T112955/profile-copy/` 与本次临时 profile 副本均已删除；未写入线上 `data/browser-profile` 或线上数据库；证据中只保留聚合计数与公开频道元数据，不含消息正文、会话凭据或绝对 profile 路径；账号标签/ID 已脱敏。
+4. 敏感清理：`artifacts/diagnostics/diag-0msg-20261027T112955/profile-copy/` 与本次临时 profile 副本均已删除；未写入线上 `data/browser-profile` 或线上数据库；证据中只保留聚合计数与脱敏后的频道元数据，不含消息正文、会话凭据或绝对 profile 路径；账号标签/ID 已脱敏。
 
 回归与静态检查（本机实际执行）：
 
@@ -614,7 +614,7 @@ SQLite 备份快照读取（未写生产库、未改用户配置、未重启 878
 
 ## 15.7 task-17（NAS/UNC 媒体目录）+ task-15/16（任务删除）
 
-- 设置：`settings.mediaDir=\\jingqi-nas\影视\电视剧`、`mediaIdentityLabel=drama-cec7f7aa4c5a6fb5`、downloadsDir 本地。
+- 设置：`settings.mediaDir=\\NAS\media\drama`、`mediaIdentityLabel=<media-volume-id>`、downloadsDir 本地。
 - UNC 检查（`artifacts/lead-acceptance/2026-10-27T12-36-final/{unc-check.json,unc-check.md,unc-check-finalround.log}`）：**10/10 通过**
   - `.drama-storage-id` = 设置一致；probe ok/writable/readable/identityMatches=true，`freeBytes=3,009,680,248,832`（≈2.74 TiB）；downloads 本地 probe ok；
   - **3 条** media_files（尚公主 S01E09/S01E10 + 空枪）均在 UNC 存在，size 与 SHA-256 与 DB 一致（空枪 sha `99fe8939…4c710`，2,852,257,615 B）。
@@ -3139,8 +3139,8 @@ schema/API/DTO/前端/迁移变化 → **M**。
 ## 2026-12-20 多段综艺合并后再入资源目录（merge-staging）
 
 **需求**：「合并任务要完成后才中转目录移动到资源目录」。多段综艺的分段下载完成后
-应留在用户配置的 `downloadsDir`（资源中转，本机 `/vol4/1000/影视/资源中转`），
-不能在 `mediaDir`（资源目录 `/vol4/1000/影视/电视剧`）出现分段或半成品；合并
+应留在用户配置的 `downloadsDir`（资源中转，本机 `<downloads-dir>`），
+不能在 `mediaDir`（资源目录 `<media-dir>`）出现分段或半成品；合并
 任务在中转区完成并通过校验后才把唯一合并文件移动到 `mediaDir`。
 
 **实现**：

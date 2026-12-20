@@ -85,8 +85,8 @@ function streamFetch(): unknown {
   return async () => ({ ok: true, body: { getReader: () => ({}) } });
 }
 
-const PEER_ID = '-2576793620';
-const CACHE_PREFIX = 'tengxun4k';
+const PEER_ID = '-1001234567890';
+const CACHE_PREFIX = 'demo_channel';
 
 function downloadArg(mid: number) {
   return {

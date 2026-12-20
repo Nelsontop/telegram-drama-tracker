@@ -92,7 +92,7 @@ function diagnosis(
 ): StorageDiagnosis {
   return {
     // 真实绝对路径进 diagnosis，用于证明 finding 不带路径。
-    path: `/vol3/secret/${kind}/volume`,
+    path: `/srv/secret/${kind}/volume`,
     kind,
     ok: true,
     writable: true,
@@ -930,7 +930,7 @@ test('100 规则 13：存储不可用/低于 2GiB 触发，healthy 静默，且�
   assert.equal(findings[1]?.evidence.freeBytes, 1.5 * GIB);
   assert.equal(findings[1]?.evidence.thresholdBytes, 2 * GIB);
   const json = JSON.stringify(findings);
-  assert.ok(!json.includes('/vol3'), json);
+  assert.ok(!json.includes('/srv'), json);
   assert.ok(!json.includes('volume-a'), json);
 
   // freeBytes 未知但 ok=true：不误报「空间不足」。
@@ -1048,7 +1048,7 @@ test('100 autoFixable 矩阵：网络码 false、web_changed true、租约/重�
 
 test('100 脱敏：reconcile errorMessage 里的绝对路径与凭据不进 title/detail/evidence', () => {
   const secretMessage =
-    '打开 /vol3/secret/x 失败 token=abc secret=def password=ghi; 重试 /var/lib/telegram-profile/y; 缓存 /data; 账号 C:\\Users\\bob\\profile; Authorization: Bearer zzz-bearer-token';
+    '打开 /srv/secret/x 失败 token=abc secret=def password=ghi; 重试 /var/lib/telegram-profile/y; 缓存 /data; 账号 C:\\Users\\bob\\profile; Authorization: Bearer zzz-bearer-token';
   const findings = evaluateRules(
     snap({
       reconcile: {
@@ -1063,7 +1063,7 @@ test('100 脱敏：reconcile errorMessage 里的绝对路径与凭据不进 titl
   assert.equal(findings.length, 1);
   const serialized = JSON.stringify(findings);
   for (const forbidden of [
-    '/vol3',
+    '/srv',
     '/var/lib',
     '/data',
     'C:\\Users',

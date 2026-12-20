@@ -93,10 +93,10 @@ async function withFakeGlobals<T>(
 
 function scanArg(overrides: Partial<{ peerId: string; limit: number; offsetId: number; cachePrefix: string }> = {}) {
   return {
-    peerId: '-2576793620',
+    peerId: '-1001234567890',
     limit: 50,
     offsetId: 0,
-    cachePrefix: 'tengxun4k',
+    cachePrefix: 'demo_channel',
     ...overrides,
   };
 }
@@ -104,9 +104,9 @@ function scanArg(overrides: Partial<{ peerId: string; limit: number; offsetId: n
 function channelChat(): Record<string, unknown> {
   return {
     _: 'channel',
-    id: 2_576_793_620,
-    title: '4K影视剧场',
-    username: 'tengxun4k',
+    id: 1_001_234_567_890,
+    title: '演示频道',
+    username: 'demo_channel',
     pFlags: { broadcast: true, has_link: true },
   };
 }
@@ -144,7 +144,7 @@ test('scanMessagesInPage: 当前构建 history(mid 数组) + await getMessageByP
   const managers = {
     appMessagesManager: {
       getHistory: async (options: Record<string, unknown>) => {
-        assert.equal(options.peerId, -2_576_793_620);
+        assert.equal(options.peerId, -1_001_234_567_890);
         assert.equal(Object.hasOwn(options, 'inputFilter'), false, '全量历史不需要 inputFilter');
         return {
           count: 8563,
@@ -173,9 +173,9 @@ test('scanMessagesInPage: 当前构建 history(mid 数组) + await getMessageByP
   assert.equal(result.rows[1]?.attachments[0]?.mimeType, 'video/mp4');
   assert.equal(result.rows[1]?.attachments[0]?.sizeBytes, 1024);
   assert.deepEqual(calls, [
-    [-2_576_793_620, 101],
-    [-2_576_793_620, 102],
-    [-2_576_793_620, 103],
+    [-1_001_234_567_890, 101],
+    [-1_001_234_567_890, 102],
+    [-1_001_234_567_890, 103],
   ]);
 });
 
@@ -184,7 +184,7 @@ test('scanMessagesInPage: history 为 "peer_mid" 字符串时仍能解析 mid', 
     appMessagesManager: {
       getHistory: async () => ({
         count: 2,
-        history: ['-2576793620_201', '-2576793620_202'],
+        history: ['-1001234567890_201', '-1001234567890_202'],
         isEnd: { top: true, bottom: true },
       }),
       getMessageByPeer: async (_peerId: number, mid: number) => fakeMessage(mid),
@@ -320,7 +320,7 @@ test('listChannelsInPage: 当前构建无 getFolderDialogs 时回退 DOM，并 a
     appChatsManager: {
       getChat: async (chatId: string) => {
         getChatCalls += 1;
-        assert.equal(chatId, '2576793620');
+        assert.equal(chatId, '1001234567890');
         return channelChat();
       },
     },
@@ -328,9 +328,9 @@ test('listChannelsInPage: 当前构建无 getFolderDialogs 时回退 DOM，并 a
   };
   const nodes = [
     {
-      getAttribute: (name: string) => (name === 'data-peer-id' ? '-2576793620' : null),
-      querySelector: () => ({ textContent: '4K影视剧场' }),
-      textContent: '4K影视剧场',
+      getAttribute: (name: string) => (name === 'data-peer-id' ? '-1001234567890' : null),
+      querySelector: () => ({ textContent: '演示频道' }),
+      textContent: '演示频道',
     },
   ];
   const document = { querySelectorAll: () => nodes };
@@ -341,9 +341,9 @@ test('listChannelsInPage: 当前构建无 getFolderDialogs 时回退 DOM，并 a
   assert.ok(result.ok, result.ok ? '' : result.reason);
   assert.equal(result.source, 'dom');
   assert.equal(result.channels.length, 1);
-  assert.equal(result.channels[0]?.channelKey, 'tengxun4k');
-  assert.equal(result.channels[0]?.username, 'tengxun4k');
-  assert.equal(result.channels[0]?.title, '4K影视剧场');
+  assert.equal(result.channels[0]?.channelKey, 'demo_channel');
+  assert.equal(result.channels[0]?.username, 'demo_channel');
+  assert.equal(result.channels[0]?.title, '演示频道');
   assert.equal(result.channels[0]?.accessible, true);
   assert.equal(getChatCalls, 1);
 });
@@ -355,7 +355,7 @@ test('listChannelsInPage: 旧构建 dialogs API 存在时优先使用并 await g
       getChat: async () => channelChat(),
     },
     dialogsStorage: {
-      getFolderDialogs: async (folderId: number) => (folderId === 0 ? [{ peerId: '-2576793620' }] : []),
+      getFolderDialogs: async (folderId: number) => (folderId === 0 ? [{ peerId: '-1001234567890' }] : []),
     },
   };
   const result = await withFakeGlobals({ window: windowWithManagers(managers) }, () =>
@@ -363,7 +363,7 @@ test('listChannelsInPage: 旧构建 dialogs API 存在时优先使用并 await g
   );
   assert.ok(result.ok, result.ok ? '' : result.reason);
   assert.equal(result.source, 'dialogs');
-  assert.equal(result.channels[0]?.channelKey, 'tengxun4k');
+  assert.equal(result.channels[0]?.channelKey, 'demo_channel');
 });
 
 test('resolveChannelInPage: 数字频道 id 分支 await getChat（本构建 thenable）', async () => {
@@ -372,13 +372,13 @@ test('resolveChannelInPage: 数字频道 id 分支 await getChat（本构建 the
     appUsersManager: {},
   };
   const result = await withFakeGlobals({ window: windowWithManagers(managers) }, () =>
-    resolveChannelInPage({ username: null, numericId: -2_576_793_620 }),
+    resolveChannelInPage({ username: null, numericId: -1_001_234_567_890 }),
   );
   assert.ok(result.ok, result.ok ? '' : result.reason);
   assert.equal(result.channel.kind, 'channel');
-  assert.equal(result.channel.peerId, '-2576793620');
-  assert.equal(result.channel.title, '4K影视剧场');
-  assert.equal(result.channel.username, 'tengxun4k');
+  assert.equal(result.channel.peerId, '-1001234567890');
+  assert.equal(result.channel.title, '演示频道');
+  assert.equal(result.channel.username, 'demo_channel');
 });
 
 test('resolveChannelInPage: getChat 不可用时数字 id 回退 await appPeersManager.getPeer', async () => {
@@ -387,19 +387,19 @@ test('resolveChannelInPage: getChat 不可用时数字 id 回退 await appPeersM
     appPeersManager: {
       getPeer: async () => ({
         _: 'channel',
-        id: 2_576_793_620,
-        title: '4K影视剧场',
-        username: 'tengxun4k',
+        id: 1_001_234_567_890,
+        title: '演示频道',
+        username: 'demo_channel',
       }),
     },
     appUsersManager: {},
   };
   const result = await withFakeGlobals({ window: windowWithManagers(managers) }, () =>
-    resolveChannelInPage({ username: null, numericId: -2_576_793_620 }),
+    resolveChannelInPage({ username: null, numericId: -1_001_234_567_890 }),
   );
   assert.ok(result.ok, result.ok ? '' : result.reason);
-  assert.equal(result.channel.peerId, '-2576793620');
-  assert.equal(result.channel.username, 'tengxun4k');
+  assert.equal(result.channel.peerId, '-1001234567890');
+  assert.equal(result.channel.username, 'demo_channel');
 });
 
 test('startDownloadInPage: 缓存缺失时 await getMessageByPeer 回退（不再同步消费 thenable）', async () => {
@@ -421,9 +421,9 @@ test('startDownloadInPage: 缓存缺失时 await getMessageByPeer 回退（不�
   const fetch = async () => ({ ok: true, body: { getReader: () => ({}) } });
   const result = await withFakeGlobals({ window, fetch }, () =>
     startDownloadInPage({
-      peerId: '-2576793620',
+      peerId: '-1001234567890',
       mid: 11,
-      cachePrefix: 'tengxun4k',
+      cachePrefix: 'demo_channel',
       preferredFileName: null,
     }),
   );

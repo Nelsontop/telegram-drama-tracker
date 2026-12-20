@@ -149,7 +149,7 @@ async function seedBotFixture(dataDir: string, media: Buffer): Promise<void> {
   const text = pageText();
   const fixture = {
     peerKey: '@Youxiu_bot',
-    peerId: 7487350635,
+    peerId: 9000000001,
     username: 'Youxiu_bot',
     title: '优影臻享',
     queries: {

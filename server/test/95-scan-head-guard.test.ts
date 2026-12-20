@@ -407,7 +407,7 @@ test('adapter.scan: 最新页落后 → 重载 1 次并重扫，返回新页', a
       assert.match(events[0]!.message, /本地 100/);
       assert.match(events[0]!.message, /服务端 200/);
       assert.match(events[0]!.message, /已重载页面后重读/);
-      assert.doesNotMatch(events[0]!.message, /access_hash|token|secret|\/vol3|browser-profile/i);
+      assert.doesNotMatch(events[0]!.message, /access_hash|token|secret|\/srv|browser-profile/i);
       assert.ok(events[0]!.data_json);
       assert.match(events[0]!.data_json!, /"channelKey":"testchannel"/);
     } finally {
@@ -474,7 +474,7 @@ test('adapter.scan: 重载后仍落后 → AdapterError(stale_history)，事件�
           assert.match(error.message, /服务端 200/);
           assert.match(error.message, /重载后仍落后/);
           assert.match(error.message, /拒绝把旧页当成成功/);
-          assert.doesNotMatch(error.message, /access_hash|token|secret|\/vol3|browser-profile/i);
+          assert.doesNotMatch(error.message, /access_hash|token|secret|\/srv|browser-profile/i);
           // S5/E1：retryAfterSeconds 是契约的一部分——扫描侧据此决定下次扫描时间
           // （`scan-run` 的 retry window），不是装饰性的字段。
           assert.equal(error.retryAfterSeconds, STALE_HISTORY_RETRY_AFTER_SECONDS);

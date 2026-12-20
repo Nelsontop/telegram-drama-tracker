@@ -172,7 +172,7 @@ test('reportIncident 正文脱敏：不含密钥、绝对路径、token 与堆�
       kind: 'incident.http_5xx',
       title: '接口请求异常',
       error: new Error(
-        'request failed at /vol3/1000/workspace/app.db with sk-abc123456 token=supersecret',
+        'request failed at /srv/drama-tracker/app.db with sk-abc123456 token=supersecret',
       ),
     });
     await waitFor(async () => fake.sent.length >= 1, {
@@ -180,7 +180,7 @@ test('reportIncident 正文脱敏：不含密钥、绝对路径、token 与堆�
       label: 'incident alert',
     });
     const text = fake.sent.map((message) => message.text).join('\n');
-    for (const marker of ['sk-abc123456', '/vol3/1000', 'supersecret']) {
+    for (const marker of ['sk-abc123456', '/srv/drama-tracker', 'supersecret']) {
       assert.equal(text.includes(marker), false, `push text leaks ${marker}`);
     }
     assert.match(text, /\[密钥已省略\]/);

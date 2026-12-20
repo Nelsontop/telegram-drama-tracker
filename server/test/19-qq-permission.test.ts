@@ -138,7 +138,7 @@ test('POST /api/qq/test：主动消息 40034105 返回可操作 hint（HTTP 200 
     assert.equal(login.status, 200);
     const saved = await t.client.put('/api/qq/config', {
       enabled: true,
-      appId: '1906029208',
+      appId: '102030405',
       appSecret: 'super-secret-value',
     });
     assert.equal(saved.status, 200, JSON.stringify(saved.body));

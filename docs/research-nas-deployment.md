@@ -115,7 +115,7 @@ Node 提供 statfs 可观察文件系统可用块；文件预检查与实际写�
 
 ### 结论
 
-Windows 下把媒体目录指向 SMB 网络共享（UNC，如 `\\jingqi-nas\影视\电视剧`）**可用**：目录可达/可写/可读，`archive.ts` 的 `path.resolve(mediaDir)` + `path.join(mediaDir, relative)` + `path.relative` 逃逸检查在 UNC 下行为正确；`setup.ts` / `settings.ts` 的 `normalizeDirectory`（`path.isAbsolute ? path.normalize : path.resolve`）不会把 UNC 改成盘符相对路径，**无需改生产路径逻辑**。本次唯一代码修复是存储探针的剩余空间读取。
+Windows 下把媒体目录指向 SMB 网络共享（UNC，如 `\\NAS\media\drama`）**可用**：目录可达/可写/可读，`archive.ts` 的 `path.resolve(mediaDir)` + `path.join(mediaDir, relative)` + `path.relative` 逃逸检查在 UNC 下行为正确；`setup.ts` / `settings.ts` 的 `normalizeDirectory`（`path.isAbsolute ? path.normalize : path.resolve`）不会把 UNC 改成盘符相对路径，**无需改生产路径逻辑**。本次唯一代码修复是存储探针的剩余空间读取。
 
 ### 边界（硬约束）
 

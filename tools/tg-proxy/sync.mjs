@@ -426,7 +426,7 @@ function buildXrayConfig(node, {
   proxyOutbound = null,
 }) {
   // One inbound per listen host: containers reach the host through a docker
-  // bridge gateway (e.g. 172.24.0.1), while host-local tools use 127.0.0.1.
+  // bridge gateway (e.g. 172.17.0.1), while host-local tools use 127.0.0.1.
   const inbounds = [];
   for (const host of listenHosts) {
     inbounds.push({

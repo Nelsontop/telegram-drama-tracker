@@ -1,4 +1,6 @@
-# 诊断报告：来源频道 `tengxun4k` 扫描返回 0 条消息
+# 诊断报告：来源频道 `demo_channel` 扫描返回 0 条消息
+
+> 公开版已对频道名、用户名、peerId 与 URL 做脱敏替换。
 
 - **归档说明（2026-12-20）**：本报告根因已定位并修复；现行适配器行为见 `telegram-adapter.md`，以下保留 2026-10-27 诊断原文与当时下一步。
 - 诊断日期：2026-10-27（Asia/Shanghai，UTC+8）
@@ -20,8 +22,8 @@
 | --- | --- |
 | 02:27:31 / 02:27:57 | 首次连接：`disconnected` → `qr_pending` |
 | 02:52:35 → 02:52:56 | `qr_pending` → **`ready`**（`telegram_profile.connected_at=02:52:56.182Z`，扫码登录成功） |
-| 02:53:09.413 | 新增来源「4K影视剧场」，`channel_key=tengxun4k`（`resolveChannel` 通过并可访问） |
-| **02:53:11.729** | `来源「4K影视剧场」扫描完成，读取 0 条消息`，`data={"messages":0,"cursor":null}` |
+| 02:53:09.413 | 新增来源「演示频道」，`channel_key=demo_channel`（`resolveChannel` 通过并可访问） |
+| **02:53:11.729** | `来源「演示频道」扫描完成，读取 0 条消息`，`data={"messages":0,"cursor":null}` |
 | **02:53:28.487** | 同上，第二次 0 条 |
 | 02:56:55 | `ready` → `disconnected`（服务重启窗口） |
 | 03:04:55 | 重启后自动恢复 `ready` |
@@ -41,11 +43,11 @@
    `robocopy data/browser-profile $ART/profile-copy /E` → 986 个源文件中复制 984 个；缺失 `Default/Network/Cookies`、`Default/Sessions/Tabs_*`；`Default/IndexedDB/*`、`Default/Local Storage/leveldb/*` 均在。
 2. 以副本为 `userDataDir` 启动 Chromium（`headless`、`TELEGRAM_PROXY_SERVER=socks5://127.0.0.1:3067`、`defaultLaunchArgs()`），打开 `https://web.telegram.org/k/`：
    - `auth-snapshot.kind=ready`、`hasManagers=true`、`hasServiceWorkerActive=true`；`capabilities.hasGetHistory=true`、`hasGetMessageByPeer=true`、`hasDownloadManager=true`。
-3. `page.evaluate(resolveChannelInPage, {username:'tengxun4k', numericId:null})`：
+3. `page.evaluate(resolveChannelInPage, {username:'demo_channel', numericId:null})`：
    ```json
-   { "ok": true, "channel": { "kind": "channel", "peerId": "-2576793620", "title": "4K影视剧场", "username": "tengxun4k" } }
+   { "ok": true, "channel": { "kind": "channel", "peerId": "-1001234567890", "title": "演示频道", "username": "demo_channel" } }
    ```
-4. 以**生产同款参数**调用生产函数 `scanMessagesInPage`（`{peerId:"-2576793620", limit:50, offsetId:0, cachePrefix:"tengxun4k"}`）：
+4. 以**生产同款参数**调用生产函数 `scanMessagesInPage`（`{peerId:"-1001234567890", limit:50, offsetId:0, cachePrefix:"demo_channel"}`）：
    ```json
    { "ok": true, "rowCount": 0, "count": 0, "isEndTop": false, "firstMid": null, "lastMid": null }
    ```
@@ -65,7 +67,7 @@
 6. 修复路径验证（`probe3-evidence.json`）：
    - `getHistory({peerId, limit:50, offsetId:0})` → `history` 为 50 个**数字 mid**；对每个 mid `await getMessageByPeer(peerId, mid)`（**本构建该方法是异步代理，返回 thenable，必须 await**）→ `mapped=50`、`missing=0`、`withDocument=47`，字段 `mid/id/date/message/media.document(mime_type,size,attributes)` 全部可读；耗时 **415 ms/50 条**。
    - 第二页：`offsetId=<上页最后 mid>` → `mapped=50`、`lastMid 4294977350 → 4294977276`（游标推进）、`isEnd={"top":false,"bottom":false}` → 分页逻辑成立；`midMonotonic=true`。
-7. 旁证（公网、未登录）：`https://t.me/s/tengxun4k`（跟随 302 到 `https://t.me/tengxun4k`）返回公开频道页：标题「4K影视剧场」、`38 683 subscribers`、简介非空（`tme-public-preview.html/.headers.txt`）。证明频道为公开频道且长期有内容。
+7. 旁证（公网、未登录）：`https://t.me/s/<channel>`（跟随 302 到 `https://t.me/<channel>`）返回公开频道页：标题「演示频道」、`38 683 subscribers`、简介非空（`tme-public-preview.html/.headers.txt`）。证明频道为公开频道且长期有内容。
 
 ## 3. 逐条假设判定
 
@@ -73,7 +75,7 @@
 | --- | --- | --- | --- |
 | 1 | 账号未加入频道 → resolve 到 peer 但无权限/空结果 | **排除** | 同一 peer 上 `getHistory` 返回 `count=8563`、可翻页取到 50 条/页的真实消息（含附件）；chat 对象 `pFlags` 为 `broadcast/has_link/stories_unavailable`，**无 `left`/`kicked`/`restricted`**（`probe3` `getChat.afterAwait`）。即便"加入状态"无法 100% 断言，`getHistory` 无权限问题已被实测否定。 |
 | 2 | 频道本身没有可解析消息 | **排除** | `count=8563`；修复路径实测一页 50 条中 **47 条**带 `messageMediaDocument`（`video/mp4` + `documentAttributeVideo` + `documentAttributeFilename`）；含文本消息 `textLength≈50~62`。公网页 3.8 万订阅者亦证明频道有内容。 |
-| 3 | resolveChannel 得到 peer 类型/标识错误（username→id、频道 vs 群组、`channelKey` 与 getHistory 入参不匹配） | **排除** | `kind="channel"`；`peerId=-2576793620` 被 `getHistory`/`getMessageByPeer` 正常接受并返回该频道的 8563 条历史；同 peerId 下 `mid/id/date` 映射正常（`id` 10119→10054、`mid` 10 位、`link` 可由 username+id 生成），`cachePrefix` 与 peerId 无冲突。 |
+| 3 | resolveChannel 得到 peer 类型/标识错误（username→id、频道 vs 群组、`channelKey` 与 getHistory 入参不匹配） | **排除** | `kind="channel"`；`peerId=-1001234567890` 被 `getHistory`/`getMessageByPeer` 正常接受并返回该频道的 8563 条历史；同 peerId 下 `mid/id/date` 映射正常（`id` 10119→10054、`mid` 10 位、`link` 可由 username+id 生成），`cachePrefix` 与 peerId 无冲突。 |
 | 4 | getHistory/分页调用方式与当前 Web K 构建不匹配（返回空数组但无异常，或被判空逻辑吞掉） | **确认（根因）** | 见 §0、§4：`messages` 键存在但为 `undefined`；`Array.isArray(undefined) → []`；`isEnd.top=false` 但 `count=8563`，`history` 已有 50 个 mid 却未被消费。 |
 | 5 | 附件/消息解析过滤导致 messages 被丢弃 | **排除** | 适配器现有映射字段（`raw.mid`、`raw.id`、`raw.message`、`raw.date`、`raw.media.document.*`）在真实消息上全部存在（`probe1` V5 与 `probe3` await 修复路径均验证）；一旦拿到 message 对象，附件不会丢。 |
 | 6 | 其他：Service Worker 未就绪 / 限流静默 / 代理下 WebSocket 部分失败 | **排除（本次）** | `hasServiceWorkerActive=true`、`hasDownloadManager=true`；`getHistory` 无 `flood`（`flood=null`）且能返回 `count=8563`；代理由 curl 验证 200、页面 `kind=ready`；无网络类异常（仅 2 条与本次无关的 `MP-MTPROTO postMessage data clone error` console 记录）。 |
@@ -107,9 +109,9 @@ getHistory({ peerId, query: config.query, inputFilter:{_:'inputMessagesFilterEmp
 
 ## 5. 影响范围
 
-- **直接**：`tengxun4k`（及任何真实频道来源）的「来源扫描」「预览候选」「立即扫描补集」「定时订阅补集」全部读到 0 条 → 候选表永远为空 → 追更/手动建任务永远无候选。`sources.health` 仍为 `healthy`，**静默失败**（用户只看到 0 条）。
+- **直接**：`demo_channel`（及任何真实频道来源）的「来源扫描」「预览候选」「立即扫描补集」「定时订阅补集」全部读到 0 条 → 候选表永远为空 → 追更/手动建任务永远无候选。`sources.health` 仍为 `healthy`，**静默失败**（用户只看到 0 条）。
 - **受影响的同源缺陷（本构建实测）**：
-  - **A. `listChannelsInPage` 的 dialogs 分支已失效**：本构建 `dialogsStorage.getFolderDialogs` 为 `undefined`（不是函数），且 `chatsManager.getChat` 返回 Promise（同步消费得到 `isObj` 但取不到 `_`），因此永远回退 DOM；实测只列出左侧已渲染的 12 个会话，**不含 `tengxun4k`**（`probe1-channels-raw.json`）。影响 `/api/telegram/diagnostics` 的频道列表与 UI 频道选择/诊断能力。
+  - **A. `listChannelsInPage` 的 dialogs 分支已失效**：本构建 `dialogsStorage.getFolderDialogs` 为 `undefined`（不是函数），且 `chatsManager.getChat` 返回 Promise（同步消费得到 `isObj` 但取不到 `_`），因此永远回退 DOM；实测只列出左侧已渲染的 12 个会话，**不含 `demo_channel`**（`probe1-channels-raw.json`）。影响 `/api/telegram/diagnostics` 的频道列表与 UI 频道选择/诊断能力。
   - **B. `startDownloadInPage` 回退路径**（`web-state.ts:769-779`）同步调用 `getMessageByPeer` 会拿到 Promise，`.media` 为空 → 可能误报 `attachment_unavailable`（当前扫描不产出消息，故尚未暴露；扫描修好后若页面重载仍需该回退）。
   - **C. `resolveChannelInPage` 数字 id 分支**（`web-state.ts:442-462`）同样同步消费 `getChat`（Promise）→ 数字频道 id 会被误判 `not_found`。
   - **D. `telegram_profile.account_id` 被写入 worker 代理函数源码字符串**（不是账号 id），"账号标识"读取同样踩到异步代理，属展示型缺陷。
@@ -148,7 +150,7 @@ getHistory({ peerId, query: config.query, inputFilter:{_:'inputMessagesFilterEmp
 - 线上会话未被扰动：诊断前后两次 DB 快照中 `telegram_profile.state=ready`、`last_state_at=03:22:06.040Z` 均未变化；`events` 无新增 telegram/sources 事件（诊断窗口内唯一新增事件是诊断开始前的 03:30:07 手动扫描）。
 - 未写真实数据：所有 SQLite 查询都针对 `$ART/db-snapshot*/` 副本（`node:sqlite` `readOnly:true`）；浏览器只用 `profile-copy/`。
 - 风险声明：**并发使用同一 Telegram 会话的 profile 副本存在理论上的会话冲突风险**（本次 3 次短会话未观测到异常）。后续真实验证建议在变更窗口内一次性完成，不要反复并发启动副本会话。
-- 脱敏：报告不含会话 key、手机号、账号标识、消息正文；频道标题/用户名是公开频道信息；证据里的消息只记录 `mid/id/时间戳/媒体类型/文件名字符数`，不落正文；`profile-copy/` 属敏感副本，验证完成后建议由 Lead 决定删除。
+- 脱敏：报告不含会话 key、手机号、账号标识、消息正文；频道标题/用户名/peerId 与相关 URL 属于公开版已脱敏字段；证据里的消息只记录 `mid/id/时间戳/媒体类型/文件名字符数`，不落正文；`profile-copy/` 属敏感副本，验证完成后建议由 Lead 决定删除。
 
 ## 8. 手动触发按钮核对结果
 
@@ -173,13 +175,13 @@ getHistory({ peerId, query: config.query, inputFilter:{_:'inputMessagesFilterEmp
 | `probe3.mjs`、`probe3-stdout.txt`、`probe3-evidence.json` | **修复路径验证**：thenable 检测、`history`+`await getMessageByPeer` 两页分页、raw `messages.getHistory`、membership 信号、线上健康复检 |
 | `upstream/getSearchType.ts` | Web K 同源 `getSearchType` 源码（判定 `cached/uncached` 的依据） |
 | `tme-public-preview.html/.headers.txt` | 公网频道页旁证（标题/订阅数/简介存在） |
-| `channel-dom.png`、`channel-dom-recheck.png` | 副本会话中打开 `#@tengxun4k` 的页面截图（仅公开频道界面） |
+| `channel-dom.png`、`channel-dom-recheck.png` | 副本会话中打开 `#@demo_channel` 的页面截图（仅公开频道界面） |
 | `profile-copy/` | 线上 profile 的只读副本（**含会话凭据，敏感，勿外传，验证后可删**） |
 
 ## 10. 未决项与下一步
 
 1. **账号是否已加入该频道**：证据倾向"已加入/不受限"（`getHistory` 无权限错误、chat 无 `left/kicked/restricted`），但副本会话无法 100% 断言（`getFolderDialogs` 在本构建已不可用，无法核对 dialogs）。**与根因无关**：公开频道未加入也能读历史（已实测 8563 条）。
-2. **DOM 打开频道 0 个气泡**：副本页面 `#@tengxun4k` 头部正常渲染但消息列表为空（可能为 Web K 虚拟列表/加载时序），未深究；不影响结论（`getHistory` 已取到全部历史）。
+2. **DOM 打开频道 0 个气泡**：副本页面 `#@demo_channel` 头部正常渲染但消息列表为空（可能为 Web K 虚拟列表/加载时序），未深究；不影响结论（`getHistory` 已取到全部历史）。
 3. **修复实施方**：建议派"telegram-browser 适配层"子 Agent 按 §6 主修 + 次修改 `server/src/adapters/playwright/web-state.ts`（`playwright.ts` 如需调整错误语义一并改）；**不需要用户侧操作**。
 4. **独立验收方**：修复后另派验收子 Agent，在真实实例上跑一次「来源扫描 → 预览候选 → 立即扫描补集」，断言事件消息数 >0、`candidates` 增长、`cursor_json` 推进，并把结果补进 `docs/implementation/verification.md` 的「真实接入 E2E」列（目前该列为"未执行"）。
 5. **同类回归防线**：为页面探针返回值形状加离线契约用例（fixture 形式），避免下次 Web K 构建变更再次静默归零。

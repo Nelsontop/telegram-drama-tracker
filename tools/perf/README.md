@@ -15,10 +15,10 @@ node tools/perf/bench.mjs --target <项目目录> --out <json路径> [--port 879
 ## 跑基线（未优化代码）
 
 ```bash
-cd /vol3/1000/workspace/telegram-drama-tracker
+cd <repo>
 
 node tools/perf/bench.mjs \
-  --target /vol3/1000/workspace/trash/tmp/perf-baseline-20261208 \
+  --target <baseline-checkout> \
   --out artifacts/perf/baseline-$(date -u +%Y%m%dT%H%M%SZ).json \
   --label baseline
 ```
@@ -32,8 +32,8 @@ node tools/perf/bench.mjs \
 ```bash
 # 用 --db 指向基线快照那份 db，保证两边是同一份数据
 node tools/perf/bench.mjs \
-  --target /vol3/1000/workspace/telegram-drama-tracker \
-  --db /vol3/1000/workspace/trash/tmp/perf-baseline-20261208/data/app.db \
+  --target <repo> \
+  --db <baseline-db> \
   --out artifacts/perf/optimized-$(date -u +%Y%m%dT%H%M%SZ).json \
   --label optimized
 ```
@@ -162,8 +162,8 @@ node tools/perf/bench.mjs \
 - 副本里的 `instance_lock` 会被清空：活库带的是**正在运行**的实例锁（同 host、活 PID），不清会让服务直接拒启（exit 1）。基线快照的锁是过期的，所以两边都必须清，否则不可比。
 - 临时目录全部在 `<target>/data/.perf-bench/` 下，结束（含异常）时 `rm -rf`；`--keep-scratch` 可保留排障。
 - 不写 `<target>` 里的任何 `.ts`/`.sql`；不写主仓库 `data/app.db`。
-- 服务的 `APP_DATA_DIR` 指向副本目录，`APP_ADAPTER=mock`、`APP_WORKER_ENABLED=0`、`APP_HOST=127.0.0.1`、`APP_LOG_LEVEL=warn`，日志留在 scratch 里。
-- `app_settings` 的 `mediaDir`/`downloadsDir` 被改到 scratch，避免 `/api/home/summary` 的存储探针往真实媒体库（`/vol4/1000/影视/...`）写探针文件。这是唯一的 fixture 语义改动，两端一致，不影响对比。
+- 服务的 `APP_DATA_DIR` 指向副本目录，`TELEGRAM_ADAPTER=mock`、`APP_WORKER_ENABLED=0`、`APP_HOST=127.0.0.1`、`APP_LOG_LEVEL=warn`，日志留在 scratch 里。
+- `app_settings` 的 `mediaDir`/`downloadsDir` 被改到 scratch，避免 `/api/home/summary` 的存储探针往真实媒体库（`<media-dir>`）写探针文件。这是唯一的 fixture 语义改动，两端一致，不影响对比。
 
 ## 可比性
 

@@ -1,15 +1,17 @@
 {
-  "generatedAt": "2026-12-20T15:04:00.000Z",
-  "gitCommit": "9ee106db59a4081b1f9d90e3e7b4cda6f63f804c",
-  "gitCommitShort": "9ee106d",
+  "generatedAt": "2026-12-20T17:52:30.090Z",
+  "gitCommit": "d37fb5d21625d6778e0ebd6d3d1264a654514974",
+  "gitCommitShort": "d37fb5d",
   "demoData": "synthetic-isolated-mock-telegram",
   "baseUrl": "http://127.0.0.1:8791",
   "notes": [
-    "本 manifest 仅描述 docs/assets/screenshots 下最终 8 张 PNG；所有截图均由当前仓库 public/ 构建产物在隔离实例中真实渲染，未使用拼贴、PS 或外部图片。",
+    "本 manifest 仅描述 docs/assets/screenshots 下最终 10 张 PNG；所有截图均由当前仓库 public/ 构建产物在隔离实例中真实渲染，未使用拼贴、PS 或外部图片。",
     "数据为虚构演示数据，Telegram 使用 mock 适配器；海报为本仓库脚本生成的原创抽象图。",
     "来源页的 mock 提示是产品真实提示；任务页的等待网络状态由 mock 故障注入产生。",
     "library.png 与 drama-detail.png 为 1440×900 viewport 首屏图；完整页面版仅作为本地采集证据保留，不随 docs 发布。",
-    "新增 candidates.png 为 1440×900 viewport：候选资源区的匹配/待审/被拦三态页签、候选行与确认/排除按钮均可见。"
+    "candidates.png 为 1440×900 viewport：候选资源区的匹配/待审/被拦三态页签、候选行与确认/排除按钮均可见。",
+    "environment.png 采集于当前工作树（HEAD d37fb5d，含未提交的环境向导页面）的 Node.js v24.24.0 隔离实例；Node/Chromium/ffmpeg/ffprobe/存储/Telegram 均可用，issues 为空，ready=true。",
+    "setup-environment.png 采集于全新空数据目录的首次启动 3 步向导第 1 步“环境”（Node.js v24.24.0 隔离实例，端口 8798）；Node.js、Chromium、ffmpeg/ffprobe 均可用，页面为“继续”而非管理员表单。"
   ],
   "screenshots": [
     {
@@ -165,6 +167,50 @@
       "gitCommit": "9ee106db59a4081b1f9d90e3e7b4cda6f63f804c",
       "path": "docs/assets/screenshots/inventory.png",
       "sha256": "f65c52fbf252847ee70a9d0302ffe60eada1f5f82b79f9a6977285bb89ea4570"
+    },
+    {
+      "file": "environment.png",
+      "path": "docs/assets/screenshots/environment.png",
+      "caption": "环境向导：运行环境与依赖检测",
+      "description": "环境向导检测结果：Node.js v24.24.0 可用、Chromium 可用、ffmpeg/ffprobe 已找到、下载/媒体目录通过、Telegram 已连接（mock 演示数据），待处理问题为空；卡片不显示本机绝对路径，路径仅保留在 title 中。",
+      "route": "/environment",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "deviceScaleFactor": 1,
+      "image": {
+        "width": 1440,
+        "height": 900,
+        "bytes": 119724
+      },
+      "sha256": "18d869b1d7f122024259e8f3a05153df027e177e26f2af73c34583c263bb62c7",
+      "captureMode": "viewport",
+      "mockDemoData": true,
+      "capturedAt": "2026-12-20T16:14:58.502Z",
+      "gitCommit": "d37fb5d21625d6778e0ebd6d3d1264a654514974"
+    },
+    {
+      "file": "setup-environment.png",
+      "path": "docs/assets/screenshots/setup-environment.png",
+      "caption": "首次启动向导：第 1 步“环境”依赖检测",
+      "description": "空数据目录首次启动显示 3 步初始化向导，当前为 1/3“环境”：Node.js v24.24.0、Chromium 与 ffmpeg/ffprobe 均可用，下方为“继续”；不是管理员表单。",
+      "route": "/",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "deviceScaleFactor": 1,
+      "image": {
+        "width": 1440,
+        "height": 900,
+        "bytes": 107197
+      },
+      "sha256": "f8c76736c47ca5b0d88fd0a63b8225be16384898221d5b746c21d46985972e7e",
+      "captureMode": "viewport",
+      "mockDemoData": true,
+      "capturedAt": "2026-12-20T17:48:16.686Z",
+      "gitCommit": "d37fb5d21625d6778e0ebd6d3d1264a654514974"
     },
     {
       "file": "mobile-dashboard.png",

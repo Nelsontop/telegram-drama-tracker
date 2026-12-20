@@ -1,14 +1,13 @@
 [Unit]
 Description=Health check for the Telegram proxy (re-syncs when 20970 is dead)
-Documentation=file:///vol3/1000/workspace/telegram-drama-tracker/docs/implementation/proxy-autosync.md
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=oneshot
-WorkingDirectory=/vol3/1000/workspace/telegram-drama-tracker
-Environment=PATH=/home/jingqi/.local/bin:/usr/local/bin:/usr/bin:/bin
-Environment=XDG_RUNTIME_DIR=/run/user/1000
-Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
-ExecStart=/home/jingqi/.local/bin/node /vol3/1000/workspace/telegram-drama-tracker/tools/tg-proxy/sync.mjs --check
+WorkingDirectory=/opt/telegram-drama-tracker
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=XDG_RUNTIME_DIR=%t
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
+ExecStart=/usr/bin/node /opt/telegram-drama-tracker/tools/tg-proxy/sync.mjs --check
 TimeoutStartSec=15min

@@ -1,9 +1,9 @@
 /**
- * Daily proxy (airport) traffic usage, parsed from the v2guard quota probe log.
+ * Daily proxy (airport) traffic usage, parsed from an external quota log.
  *
  * The probe appends one line per hour:
  *
- *   2026-12-05T15:04:53+08:00  remain=486.71GB  delta_remain=-3.16GB  reset=27d  source=103.14.76.98  nas_rx=11067.7MiB  nas_tx=660.6MiB
+ *   2026-12-05T15:04:53+08:00  remain=486.71GB  delta_remain=-3.16GB  reset=27d  source=203.0.113.10  nas_rx=11067.7MiB  nas_tx=660.6MiB
  *
  * `delta_remain` is the change of the remaining quota since the previous probe:
  *  - negative → that much quota was consumed;
@@ -21,8 +21,6 @@
  */
 
 import { readFile } from 'node:fs/promises';
-
-export const TRAFFIC_QUOTA_LOG_PATH = '/vol3/1000/workspace/ops/v2guard/quota.log';
 
 export interface QuotaLogOptions {
   /** Reference instant; its local calendar day is the day being measured. */
@@ -166,27 +164,32 @@ export function parseQuotaLog(text: string, options: QuotaLogOptions): DailyTraf
   return { dateKey, usedGb: roundGb(usedGb), remainingGb, source, samples };
 }
 
-/** Log path: `TRAFFIC_QUOTA_LOG` override, else the fixed v2guard location. */
+/** Configured quota log path (`TRAFFIC_QUOTA_LOG`); empty string means alerts stay silent. */
 export function trafficQuotaLogPath(): string {
-  const override = process.env.TRAFFIC_QUOTA_LOG?.trim() ?? '';
-  return override === '' ? TRAFFIC_QUOTA_LOG_PATH : override;
+  return process.env.TRAFFIC_QUOTA_LOG?.trim() ?? '';
+}
+
+function unavailableUsage(dateKey: string): DailyProxyUsage {
+  return { available: false, dateKey, usedGb: 0, remainingGb: null, source: null, samples: 0 };
 }
 
 /**
- * Read the quota log and parse today's usage. A missing/unreadable file is a
- * normal state (`available: false`), never an exception: the alert worker must
- * stay silent instead of pushing a "log is broken" page.
+ * Read the quota log and parse today's usage. An unconfigured path or a
+ * missing/unreadable file is a normal state (`available: false`), never an
+ * exception: the alert worker must stay silent instead of pushing a page.
  */
 export async function readDailyProxyUsage(
   options: ReadTrafficOptions = {},
 ): Promise<DailyProxyUsage> {
   const now = options.now ?? new Date();
   const dateKey = options.dateKey ?? quotaDateKeyOf(now);
+  const logPath = options.path?.trim() || trafficQuotaLogPath();
+  if (logPath === '') return unavailableUsage(dateKey);
   const reader = options.readFile ?? ((filePath: string) => readFile(filePath, 'utf8'));
   try {
-    const text = await reader(options.path ?? trafficQuotaLogPath());
+    const text = await reader(logPath);
     return { available: true, ...parseQuotaLog(text, { now, dateKey }) };
   } catch {
-    return { available: false, dateKey, usedGb: 0, remainingGb: null, source: null, samples: 0 };
+    return unavailableUsage(dateKey);
   }
 }

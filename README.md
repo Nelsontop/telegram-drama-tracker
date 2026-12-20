@@ -17,6 +17,14 @@
 
 *总览：追踪剧集、今日入库、已播缺集、待处理分类、Telegram/来源/存储状态与最近事件。*
 
+![首次启动环境检查](docs/assets/screenshots/setup-environment.png)
+
+*首次启动：第 1/3 步先自动检查并安装运行依赖，再创建管理员与存储；登录后可继续使用环境向导。*
+
+![环境向导](docs/assets/screenshots/environment.png)
+
+*环境向导：自动检测 Node、Chromium、ffmpeg、存储与 Telegram 连接，一键安装依赖并给出配置步骤（隔离 mock 演示数据）。*
+
 | 追剧库 | 剧集详情 |
 | --- | --- |
 | ![追剧库](docs/assets/screenshots/library.png) | ![剧集详情](docs/assets/screenshots/drama-detail.png) |
@@ -43,6 +51,7 @@
 | 模块 | 能做什么 |
 | --- | --- |
 | 追剧库与详情 | 管理电视剧、综艺、电影与未分类条目；维护别名、总集数、状态和海报；详情页展示进度、缺集与候选。 |
+| 环境向导与运行环境 | 首次启动即进入环境检查，自动检测 Node 24.x、Chromium 实际启动、ffmpeg、存储、代理、Telegram 与已有配置；可一键安装 Chromium/ffmpeg，登录后用 4 步引导完成配置；自动选择真实 Telegram 或 mock 适配器。 |
 | 候选审核 | 将资源分为匹配、待审、被拦；被拦候选展示中文原因，每条候选保留原消息链接；确认时可修正季/集/画质，也可排除（排除优先）。 |
 | 下载任务 | 按优先级排队，显示进度与 ETA；区分网络、存储、授权、资源失效等失败；支持取消、重试、置顶/降级、删除与尝试记录。 |
 | 来源与自动补集/换源 | 添加频道来源并扫描/回补；在已播或已观测范围内补缺；电视剧与非日期型（按集）综艺的主订阅参与自动换源，手动扫描不触发。 |
@@ -66,9 +75,9 @@
 
 ## 环境要求
 
-- **Node 24.x**：`engines` 为 `>=24 <25`，Node 23/25 均不在支持范围。`.nvmrc` 固定为 `24`。
-- **Chromium**：真实 Telegram 与百科补全需要无头 Chromium；服务不会在运行期下载浏览器，也找不到浏览器时不会回退到 mock。
-- **ffmpeg / ffprobe（可选）**：仅分段综艺合并需要，默认从 `PATH` 查找。
+- **Node 24.x**：唯一硬门槛，`engines` 为 `>=24 <25`，Node 23/25 均不在支持范围。`.nvmrc` 固定为 `24`；环境向导只检测版本，不能修复不匹配的 Node。
+- **Chromium**：真实 Telegram 与百科补全需要无头 Chromium。环境向导可检测并一键安装；没有 Chromium 时应用先以 mock 启动，装好后重启即启用真实模式。
+- **ffmpeg / ffprobe（可选）**：仅分段综艺合并需要。环境向导可检测并尝试安装，也可手动安装后提供路径。
 - **网络**：能访问 `web.telegram.org`（Web K），直连不通时可用应用内代理或 `TELEGRAM_PROXY_SERVER`。
 - **系统**：Linux 推荐用于常驻部署；Windows/macOS 可运行主服务。仓库没有 Docker 文件，也未声明 ARM64 支持。
 
@@ -81,61 +90,68 @@ git clone https://github.com/Nelsontop/telegram-drama-tracker.git
 cd telegram-drama-tracker
 nvm install 24 && nvm use 24   # 或自行确认 node -v 为 v24.x
 npm ci
-npx playwright-core install chromium
-# 也可以用系统 Chromium，并设置 CHROMIUM_EXECUTABLE=/usr/bin/chromium
 npm run build:web
-TELEGRAM_ADAPTER=playwright npm start
+npm start
 ```
 
-打开 `http://127.0.0.1:8787`。
+打开 `http://127.0.0.1:8787`，首次打开先进入环境检查，可安装 Chromium/ffmpeg，再创建管理员和存储；完成后自动进入环境向导连接 Telegram。无需手动运行浏览器安装命令。
 
-Windows 同样需要 Node 24.x；先完成 clone、进入仓库并执行 `npm ci` 与 `npx playwright-core install chromium`，然后用下面的 PowerShell 块替换 Linux 示例的最后两步（构建与启动）：
+Windows 同样需要 Node 24.x；clone、进入仓库、`npm ci` 与 `npm run build:web` 和上面相同，只把启动命令换成 PowerShell 执行，不需要设置 `TELEGRAM_ADAPTER`：
 
 ```powershell
-npm run build:web
-$env:TELEGRAM_ADAPTER="playwright"; npm start
+npm start
 ```
 
-- **`TELEGRAM_ADAPTER` 默认是 `mock`**。不设置就启动会看到 mock 实例，其二维码不能用于真实登录；页面会提示“二维码无法用于真实登录”。
-- `npm run dev` 同样是默认 mock 的 watch 模式；`npm run dev:web` 只启动监听 5173 的 Vite 前端，`/api` 代理到 8787。
+- **默认自动选择适配器**：未设置 `TELEGRAM_ADAPTER` 时，检测到 Chromium 可执行文件时使用真实 Telegram（playwright；启动是否可用由环境向导探测），否则以 mock 启动，供初始化与环境向导安装依赖。向导装好 Chromium 后按提示重启，自动模式会切到真实 Telegram；显式设置 `TELEGRAM_ADAPTER=playwright` 或 `mock` 可强制模式，显式 playwright 找不到浏览器时不会回退。
+- `npm run dev` 同样是自动选择适配器的 watch 模式；`npm run dev:web` 只启动监听 5173 的 Vite 前端，`/api` 代理到 8787。
 - 应用**不会自动加载 `.env`**。需要时用 Node 24 的 `node --env-file-if-exists=.env server/src/index.ts`，或由 systemd/进程管理器注入环境变量。
 
 ## 首次初始化
 
-首次打开会自动进入两步向导「初始化追剧服务」，初始化只能执行一次。
+首次打开会自动进入三步向导「初始化追剧服务」（环境 → 管理员 → 存储），初始化只能执行一次。
 
-1. **管理员**：用户名 3–32 个字符；密码至少 8 个字符并二次确认。系统只有单管理员，没有注册入口。
-2. **存储**：填写时区（默认 `Asia/Shanghai`）、下载暂存目录和媒体库目录。保持「建立媒体目录标识」勾选（默认开启）时，初始化会创建媒体目录并写入 `.drama-storage-id`；关闭该开关时，媒体目录必须已存在。运行期检查不会自动创建媒体目录。
+1. **环境**：自动检测 Node 24.x、Chromium 是否能真实启动与 ffmpeg/ffprobe；缺依赖时可一键安装 Chromium/ffmpeg 并查看任务输出。环境不完美也可点「继续」，环境检查不是初始化的硬条件。
+2. **管理员**：用户名 3–32 个字符；密码至少 8 个字符并二次确认。系统只有单管理员，没有注册入口。
+3. **存储**：填写时区（默认 `Asia/Shanghai`）、下载暂存目录和媒体库目录。保持「建立媒体目录标识」勾选（默认开启）时，初始化会创建媒体目录并写入 `.drama-storage-id`；关闭该开关时，媒体目录必须已存在。运行期检查不会自动创建媒体目录。
 
-任一步存储检查失败都会返回错误，且**不会写入管理员或设置**，修复后可重试；成功后页面会用同一账号自动登录。
+管理员或存储检查失败会留在向导中并允许重试，且**不会完成初始化或写入管理员/设置**；第 1 步环境检查或安装失败不阻止继续，可稍后在登录后的环境向导处理。成功后页面会自动登录并跳转到 `/environment` 环境向导。
 
 目录放置建议：`data/`（SQLite 数据库、密钥与海报）、`browser-profile/`、`downloads/` 放在本地磁盘，媒体目录 `media/` 可放 SMB/NFS。SQLite 与浏览器 profile 不适合远程共享，下载暂存还承担合并工作区，不建议放在网络盘。
 
 ## 使用手册
 
-### 1. 检查系统设置
+### 1. 完成环境检查与向导
+
+首次启动时，初始化的第 1 步就是环境检查：自动检测 Node 24.x、Chromium 是否能真实启动、ffmpeg/ffprobe，可一键安装 Chromium/ffmpeg 并查看任务输出；环境不完美也可点「继续」，之后创建管理员与存储，完成后自动登录并跳到 `/environment`。
+
+登录后的「环境向导」（也可从「管理 → 环境向导」进入；登录失效后重新登录也会先落到这里）继续做完整检测：下载/媒体目录、代理、Telegram 状态和已配置来源/剧集；支持「重新检测」、查看安装任务，并提供 4 步配置引导：运行环境 → Telegram 连接 → 添加频道来源 → 添加剧集与订阅。按页面顺序完成即可，已有来源与剧集配置会保留。
+
+- **安装依赖**：点击「安装 Chromium」会调用 Playwright 的 Chromium 安装 CLI；ffmpeg 则按平台尝试 winget/choco/scoop、brew 或 Linux 包管理器。安装以后台任务运行并显示输出，页面每 1.5 秒刷新，同一种工具不能并发安装；Linux 非 root 时通过 `sudo -n` 调用包管理器，部分系统仍需要管理员权限。失败时查看输出与提示，修复后再点「重新检测」。
+- **何时生效**：自动模式下若此前没有 Chromium，安装成功后页面会提示「重启服务后自动启用真实 Telegram 模式」。应用不会自动重启服务，手动重启后生效；没有 Chromium 时仍可用 mock 完成初始化与安装。
+
+### 2. 检查系统设置
 
 登录后打开「设置」。在「下载与存储」确认调度间隔（默认 3600 秒）、最大尝试次数（默认 3）、最小文件体积（默认 500 MB）、自动归档（默认开）和两个目录。点目录旁的「检查」查看读写、目录标识与剩余空间；保存后目录设置即时生效，无需重启。
 
 在「基础设置」配置网络代理，保存后需重新连接 Telegram。**「允许局域网访问」目前只保存开关，不改变服务监听或鉴权**，不能把它当作安全边界；真正的访问控制靠监听地址、防火墙或反向代理。
 
-### 2. 连接 Telegram
+### 3. 连接 Telegram
 
-进入「来源」，点击「连接 Telegram」，用手机 Telegram 的「设置 → 设备 → 扫描二维码」。账号开启两步验证时，在页面输入两步验证密码并提交。真实使用必须已用 `TELEGRAM_ADAPTER=playwright` 启动，且 Chromium 可用。
+进入「环境向导」的 Telegram 连接步骤或「来源」页，点击「连接 Telegram」，用手机 Telegram 的「设置 → 设备 → 扫描二维码」。账号开启两步验证时，在页面输入两步验证密码并提交。如果向导仍显示 mock 或未找到 Chromium，先回到向导完成 Chromium 安装并按提示重启，待真实 Telegram 模式启用后再连接。
 
 登录 profile 默认保存在数据目录下，重启后可复用，同一 profile 只应由一个服务实例使用。连接失败先用「诊断」检查网络、浏览器与页面探测；注销会停用依赖该账号的来源，之后需要重新扫码。
 
-### 3. 添加来源
+### 4. 添加来源
 
 在「来源」点击「添加来源」，支持 `@username`、频道链接或标题输入，添加前会校验可访问性。来源卡的「扫描」只读取消息并推进游标，**不会创建下载**。删除被订阅规则引用的来源会返回 409，需要先改掉订阅来源。
 
-### 4. 建立追剧库与订阅规则
+### 5. 建立追剧库与订阅规则
 
 在「追剧库」点击「添加剧集」，填写标题，按需补充年份、总集数、状态、类型、别名、海报地址和备注。保存后进入详情页，在「订阅规则」选择来源、包含词、排除词（排除优先）、画质偏好、起始集、调度间隔与时区，按需开启「启用自动追更」并「保存规则」。
 
 总集数不在订阅表单中修改，需回到「编辑剧集」调整；它会直接影响缺集统计。保存规则本身不会立即创建下载任务。
 
-### 5. 抓取资源与审核候选
+### 6. 抓取资源与审核候选
 
 详情页的「抓取资源」只抓取并合并候选，不下载。在「候选资源」中区分匹配、待审、被拦三类；被拦候选显示中文原因，每条候选保留原消息链接。点「确认」可修正季/集/画质（日期型综艺可改日期/上下），点「排除」填写原因；确认/排除都只更新集数或审核记录，此时仍不会创建下载任务。
 
@@ -143,19 +159,19 @@ $env:TELEGRAM_ADAPTER="playwright"; npm start
 - **电影**：不显示集数缺格，用「扫描电影资源」找候选，再点「下载电影资源」创建单资源任务；已入库后按钮会显示「已入库」。
 - **小体积资源**：低于门槛的候选会被拦下并提示，可在提示中强制「下载」或「全部下载」（仅针对被体积门槛拦下的候选），也可把最小体积调低或设为 0。
 
-### 6. 观察下载任务
+### 7. 观察下载任务
 
 在「任务」页查看进行中、等待、失败和已完成任务。任务可能处于等待网络、等待存储、等待授权、`needs_review`（同名但内容冲突）或 `awaiting_manual`（转人工）；下载中显示 ETA，详情里可看每次尝试。
 
 可取消排队、下载中或校验中的任务；失败、已取消、等待或需人工核对的任务可「重试」，重试会从头重下当前集。可置顶或降级优先级，只有终态任务可删除（删除任务行和暂存，不会删除已发布媒体）。下载为单车道执行，关闭管理页面不会中断；合并是另一条独立车道。
 
-### 7. 体检媒体库
+### 8. 体检媒体库
 
 「媒体库」的「扫描媒体库」是只读操作，不删除记录也不删除文件。问题分为文件缺失、大小不符、哈希不符与冲突：缺失可在所属剧详情页重新下载或把文件放回原路径；大小/哈希不符说明磁盘文件与归档记录不一致，按原路径修复或重新下载；`conflict` 表示目标位置被同名但并非该集的媒体占用，在纠正前该记录不可用。
 
 普通剧按集展示，日期型综艺同一天的上/下按期聚合；分段综艺合并完成后分段行会被替换为 canonical 文件，合并前暂存文件不会出现在媒体库列表里。
 
-### 8. 自动追更、补集、换源与元数据
+### 9. 自动追更、补集、换源与元数据
 
 - **自动追更**：开启订阅和后台 worker 后，到期订阅会按自己的间隔执行扫描。已播范围内缺集可由「立即扫描补集/补期」或符合条件的定时扫描补齐；未播出的集只显示待更新。
 - **自动换源**：默认开启（可用 `AUTO_SWITCH_SOURCE=0` 关闭）。只对电视剧或非日期型（按集）综艺的 primary、enabled、watching 主订阅生效，只在定时 tick 扫描后触发，**手动扫描不触发**。至少还要有另一个已配置来源并搜到更靠前的候选；日期型综艺、电影和 fallback 不参与。
@@ -165,39 +181,29 @@ $env:TELEGRAM_ADAPTER="playwright"; npm start
 
 ## 配置与环境变量
 
-网页「设置」保存在数据库，保存后即时生效；其中下载/媒体目录改完无需重启。启动期环境变量只提供首次默认值，或控制只能由部署侧决定的行为。下面是最常用的部署变量：
+初始化、网页「设置」与「环境向导」已接管大多数配置：适配器选择、Chromium/ffmpeg 检测与安装、下载/媒体目录、代理、时区、元数据与合并等通常都不需要写环境变量。部署侧主要保留监听、数据目录、密钥、自动备份、worker 与日志：
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `APP_HOST` | `0.0.0.0` | 监听地址。默认对网络可达且应用不提供 TLS；公网部署应改为 `127.0.0.1` 或放到带 TLS 的反向代理/访问控制之后。 |
-| `APP_PORT` | `8787` | HTTP 监听端口。 |
-| `APP_DATA_DIR` | `<仓库>/data` | SQLite、密钥、默认 downloads/media/backups/posters 的根目录。重启生效。 |
-| `APP_DOWNLOADS_DIR` | `<dataDir>/downloads` | 首次初始化的下载暂存默认值；初始化后数据库设置优先。 |
-| `APP_MEDIA_DIR` | `<dataDir>/media` | 首次初始化的媒体库默认值；初始化后数据库设置优先。 |
-| `APP_TIMEZONE` | `Asia/Shanghai` | 初始化向导默认 `Asia/Shanghai`；`APP_TIMEZONE` 仅作为尚未保存数据库设置时的回退默认值。 |
+| `APP_HOST` / `APP_PORT` | `0.0.0.0` / `8787` | 监听地址与端口。默认对网络可达且应用不提供 TLS；公网部署应改为 `127.0.0.1` 或放到带 TLS 的反向代理/访问控制之后。 |
+| `APP_DATA_DIR` | `<仓库>/data` | SQLite、密钥与默认 downloads/media/backups/posters 的根目录，重启生效。 |
 | `APP_SESSION_SECRET` | 自动生成 `<dataDir>/session-secret.key` | 至少 16 字符才采用；用于派生敏感数据加密密钥。保持稳定，更改后旧 QQ 凭据可能无法解密；Webhook 签名密钥无法解密时，投递将不带签名。 |
-| `TELEGRAM_ADAPTER` | `mock` | 设为 `playwright` 才启用真实 Telegram 适配器；失败不会回退 mock。 |
-| `CHROMIUM_EXECUTABLE` | 自动发现 | 指定 Chromium/Chrome 路径；显式设置但文件不存在时直接判为未找到，不继续回退。 |
-| `CHROMIUM_NO_SANDBOX` | 关闭 | `1/true/yes` 时追加 `--no-sandbox`，只用于确实受限的 Linux/容器环境。 |
-| `TELEGRAM_PROXY_SERVER` | 无 | `http(s)://` 或 `socks4/5://host:port`；网页代理设置优先，此项作为部署兜底。 |
-| `FFMPEG_PATH` / `FFPROBE_PATH` | `ffmpeg` / `ffprobe` | 分段合并使用的可执行文件，默认从 `PATH` 查找。 |
-| `MEDIA_MERGE_ENABLED` | 开启 | `0/false/off/no` 可关闭分段合并 worker。 |
-| `APP_BACKUP_ENABLED` | `false` | 主进程内自动备份开关；只在使用进程内备份、且未配置 systemd timer 时设为 1。 |
-| `APP_BACKUP_DIR` / `APP_BACKUP_RETENTION` / `APP_BACKUP_HOUR` / `APP_BACKUP_MINUTE` | `<dataDir>/backups` / `7` / `4` / `30` | 备份目录、保留份数与进程本地时钟的触发时刻。 |
 | `APP_BUILD_COMMIT` | 尝试 `git rev-parse HEAD` | 写入 `/api/health` 的构建标识；无 `.git` 的部署建议显式设置。 |
-| `APP_ALLOW_TEST_ROUTES` | mock 时开启，playwright 时关闭 | 暴露 `/api/_test/*`；生产环境应显式关闭。 |
-| `APP_METADATA_ENRICH` | 生产默认开，mock 默认关 | 百科/豆瓣元数据自动补全开关。 |
-| `APP_LOG_LEVEL` | `info` | `fatal/error/warn/info/debug/trace/silent`。 |
+| `APP_BACKUP_ENABLED` | `false` | 主进程内自动备份开关；与 systemd timer 二选一，只在使用进程内备份时设为 1。 |
+| `APP_BACKUP_DIR` / `APP_BACKUP_RETENTION` / `APP_BACKUP_HOUR` / `APP_BACKUP_MINUTE` | `<dataDir>/backups` / `7` / `4` / `30` | 备份目录、保留份数与进程本地时钟的触发时刻。 |
 | `APP_WORKER_ENABLED` / `APP_WORKER_INTERVAL_MS` | `true` / `1000` | 后台 worker 总开关与循环间隔。 |
+| `APP_LOG_LEVEL` | `info` | `fatal/error/warn/info/debug/trace/silent`。 |
 
-`APP_ALLOW_TEST_ROUTES` 在 mock 下默认开启，真实部署不要留下测试路由。若需要 `.env`，应用本身不会读取它：使用 `node --env-file-if-exists=.env server/src/index.ts`，或在 systemd 中配置环境变量。
+高级覆盖变量仍可用：`TELEGRAM_ADAPTER`（显式 `playwright`/`mock` 强制模式）、`CHROMIUM_EXECUTABLE`、`FFMPEG_PATH`/`FFPROBE_PATH`、`MEDIA_MERGE_ENABLED`、`APP_ALLOW_TEST_ROUTES`、`APP_METADATA_ENRICH` 等，仅用于自动化或特殊环境，正常安装无需设置；未设置适配器时按是否检测到 Chromium 可执行文件自动选择。环境向导会显示当前适配器 mode 与来源（env/auto/override）。`APP_ALLOW_TEST_ROUTES` 生产环境应关闭。时区由初始化/设置管理，`APP_TIMEZONE` 仅作为尚未保存数据库设置时的回退默认值。
+
+默认 `0.0.0.0:8787` 且应用本身没有 TLS；公网部署请使用反向代理与访问控制。设置页的「允许局域网访问」当前不改变服务监听或鉴权，不能当作安全边界。应用**不会自动加载 `.env`**，需要时使用 `node --env-file-if-exists=.env server/src/index.ts`。
 
 ## Linux systemd 部署
 
-下面是通用的用户级 unit 示例。请把 `/opt/telegram-drama-tracker`、`/usr/bin/node` 和提交 SHA 替换为实际部署路径与值；NVM 用户的 node 通常不在 `/usr/bin`。仓库 `deploy/systemd/` 下的样例含机器专用路径且端口可能与默认值不同，**不能原样复制**。
+下面是通用的用户级 unit 示例。请把 `/opt/telegram-drama-tracker`、`/usr/bin/node` 和提交 SHA 替换为实际部署路径与值；NVM 用户的 node 通常不在 `/usr/bin`。仓库 `deploy/systemd/` 样例使用 `/opt/telegram-drama-tracker` 与 `/usr/bin/node` 假设，请按实际部署环境替换路径、用户和提交占位。环境向导的一键安装会写入服务用户的 Playwright 缓存；系统级服务若无法写入该缓存，可用 `CHROMIUM_EXECUTABLE` 指向系统 Chromium。
 
 ```ini
-# ~/.config/systemd/user/telegram-drama-tracker.service
+# ~/.config/systemd/user/drama-tracker.service
 [Unit]
 Description=Telegram Drama Tracker
 After=network-online.target
@@ -205,7 +211,6 @@ After=network-online.target
 [Service]
 WorkingDirectory=/opt/telegram-drama-tracker
 ExecStart=/usr/bin/node server/src/index.ts
-Environment=TELEGRAM_ADAPTER=playwright
 Environment=APP_HOST=127.0.0.1
 Environment=APP_BUILD_COMMIT=REPLACE_WITH_COMMIT_SHA
 Environment=APP_BACKUP_ENABLED=0
@@ -219,7 +224,7 @@ WantedBy=default.target
 ```bash
 loginctl enable-linger "$USER"
 systemctl --user daemon-reload
-systemctl --user enable --now telegram-drama-tracker.service
+systemctl --user enable --now drama-tracker.service
 curl -fsS http://127.0.0.1:8787/api/health
 curl -fsS http://127.0.0.1:8787/api/health/ready
 ```
@@ -227,12 +232,12 @@ curl -fsS http://127.0.0.1:8787/api/health/ready
 `/api/health` 用于存活与版本/适配器/worker 心跳检查，`/api/health/ready` 检查数据库、前端产物和媒体目录可见性，可能返回 `degraded`。更新流程：
 
 ```bash
-systemctl --user stop telegram-drama-tracker.service
+systemctl --user stop drama-tracker.service
 # 先在网页创建备份，或运行维护脚本生成备份
 git pull --ff-only
 npm ci
 npm run build:web
-systemctl --user start telegram-drama-tracker.service
+systemctl --user start drama-tracker.service
 ```
 
 日志轮转不中断服务：`node scripts/rotate-logs.mjs`（默认按周保留最新 12 个文件）。自动备份二选一：要么设置 `APP_BACKUP_ENABLED=1` 让主进程执行，要么使用 `deploy/systemd/` 的 timer；两者默认都未启用，不要同时配置。仓库样例和参数说明见 [systemd 部署说明](deploy/systemd/README.md)。
@@ -259,8 +264,8 @@ node scripts/restore-backup.mjs --backup <备份ID或路径> --data-dir <目标�
 
 ## 常见问题
 
-- **启动了却仍显示 mock / 二维码不能登录**：没有设置 `TELEGRAM_ADAPTER=playwright`，或只启动了 `npm run dev` 的默认 mock。用真实适配器重启，并在「来源」重新连接。
-- **提示找不到 Chromium**：安装 Chromium，或运行 `npx playwright-core install chromium`；如用系统浏览器，设置真实存在的 `CHROMIUM_EXECUTABLE`。显式路径写错时不会自动回退。
+- **仍显示 mock / 二维码不能登录，或找不到 Chromium**：默认会按 Chromium 是否可用自动选择；没有 Chromium 时应用先以 mock 启动。进入「环境向导」安装 Chromium 并重新检测，按提示重启后自动切到真实 Telegram。只有显式 `TELEGRAM_ADAPTER=mock` 才强制 mock；显式 `playwright` 找不到浏览器会报错而不回退。
+- **环境向导安装失败或需要权限**：先查看安装任务输出与提示。Linux 非 root 安装 ffmpeg 依赖可用的 `sudo -n`，部分系统需要管理员权限；Windows/macOS 会尝试可用的包管理器，命令失败时可手动安装依赖，再点「重新检测」。Node 版本不符需自行切换到 Node 24.x。
 - **扫码后要求两步验证**：在「来源」页的密码框输入账号的两步验证密码并提交；不是登录密码，也不要填到初始化管理员表单。
 - **没有候选或没有下载**：检查包含/排除词、总集数、起始集、订阅是否启用、调度是否到期，以及 500 MB 最小体积是否为 0 或强制下载；手动扫描只读，确认候选也不会直接建任务。
 - **任务卡在 waiting_storage**：检查媒体/下载目录是否已挂载、路径是否存在、权限与剩余空间。运行期不会自动创建媒体目录；修复后等待预检通过或重试。
@@ -274,6 +279,7 @@ node scripts/restore-backup.mjs --backup <备份ID或路径> --data-dir <目标�
 
 - 真实 Telegram 的首次扫码、两步验证、附件下载、跨重启 profile 保持与失效恢复仍缺少完整真实环境验收；真实 QQ 平台、公网 LLM 调用、真实 NAS SMB/NFS 挂载也待验收。
 - 适配器驱动的是官方 Web K 页面而非公开 API，页面改版或风控变化可能导致读取、扫码或下载失败，需要更新适配器。
+- 环境向导的 Chromium/ffmpeg 安装依赖网络；Linux 安装 ffmpeg 可能需要 root 或免密 `sudo`，Windows/macOS 安装命令未在真实机器验证；Node 版本不符无法由向导修复。
 - 仓库没有 Docker 文件；Linux 原生与 ARM64、容器内 Chromium 均未形成已验证的支持矩阵。
 - 单管理员、无内建播放器。自动开发仅限 Linux，依赖 bwrap、用户级 systemd 与 opencode，完整上线链路仍待真实环境验收。
 - `allowLanAccess`（允许局域网访问）当前只存储不生效，不能作为访问控制。
@@ -287,7 +293,7 @@ npm run typecheck          # TypeScript 类型检查
 npm run build:web          # 构建 web 到 public/
 npm test                   # 全量约 6–7 分钟；日常按影响面定向执行
 node scripts/e2e-controlled.mjs   # 受控 E2E；基于 mock，不覆盖真实 Telegram/NAS
-npm run dev                # 服务端 watch，默认 mock
+npm run dev                # 服务端 watch，自动选择适配器
 npm run dev:web            # Vite 5173，/api 代理到 8787
 npm run hooks:install      # 安装仓库钩子
 ```

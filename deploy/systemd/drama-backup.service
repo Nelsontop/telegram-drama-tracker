@@ -1,6 +1,5 @@
 [Unit]
 Description=Daily drama-tracker backup (VACUUM INTO + manifest + verify + retention)
-Documentation=file:///vol3/1000/workspace/telegram-drama-tracker/deploy/systemd/README.md
 # Runs against the live data directory; the app's maintenance marker pauses
 # worker claiming for the duration of the snapshot.
 After=network-online.target
@@ -8,9 +7,9 @@ Requires=drama-tracker.service
 
 [Service]
 Type=oneshot
-WorkingDirectory=/vol3/1000/workspace/telegram-drama-tracker
-Environment=PATH=/home/jingqi/.local/bin:/usr/local/bin:/usr/bin:/bin
-Environment=APP_DATA_DIR=/vol3/1000/workspace/telegram-drama-tracker/data
+WorkingDirectory=/opt/telegram-drama-tracker
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=APP_DATA_DIR=/opt/telegram-drama-tracker/data
 # Same knobs as the in-process worker: retention 7, daily run at 04:30 local.
 # Keep APP_BACKUP_HOUR/MINUTE in sync with drama-backup.timer's OnCalendar.
 Environment=APP_BACKUP_ENABLED=1
@@ -21,7 +20,7 @@ Environment=APP_BACKUP_MINUTE=30
 # take the database and every snapshot at once (the run warns when it cannot).
 #Environment=APP_BACKUP_DIR=/mnt/backup/drama-tracker
 # Type=oneshot: a degraded snapshot (verify failed) exits 1 on purpose.
-ExecStart=/home/jingqi/.local/bin/node server/src/workers/backup.ts
+ExecStart=/usr/bin/node server/src/workers/backup.ts
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7

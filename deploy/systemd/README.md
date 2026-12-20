@@ -15,7 +15,7 @@ Manual: `node tools/tg-proxy/sync.mjs --once` / `--check`; state in `~/.local/st
 
 # drama-log-rotate units
 
-Copies of the user-level units installed in `~/.config/systemd/user/`.
+User-level unit samples; install them into `~/.config/systemd/user/`.
 The rotation is weekly (Monday 00:05 local time); `rotate-logs.mjs` is
 copy+truncate, so the running service keeps its append fd and loses no lines.
 
@@ -29,7 +29,9 @@ Manual run: `node scripts/rotate-logs.mjs --dry-run` then `node scripts/rotate-l
 # drama-tracker 主服务 + 每日备份
 
 `drama-tracker.service` 是生产主 unit 的样例（单进程 Node + `node:sqlite`，`Restart=always`）。
-它把 `Environment=APP_BUILD_COMMIT=<commit>` 显式钉进环境：`GET /api/health` 的 `build.commit`
+样例假设仓库位于 `/opt/telegram-drama-tracker`、`node` 位于 `/usr/bin/node`；如果部署路径不同，
+请相应调整 `WorkingDirectory`、`ExecStart` 与 `APP_DATA_DIR`。默认监听 `127.0.0.1:8787`。
+它把 `Environment=APP_BUILD_COMMIT=REPLACE_WITH_COMMIT_SHA` 显式钉进环境：`GET /api/health` 的 `build.commit`
 优先读这个变量，只有它为空时才回退到 `git rev-parse HEAD`——部署目录没有 `.git`（tarball、
 容器镜像）时，不设这一项的健康检查会静默报 `null`。
 
@@ -66,7 +68,7 @@ loginctl enable-linger "$USER"
 
 核对：`systemctl --user list-timers drama-backup.timer --no-pager`、
 `journalctl --user -u drama-backup.service`、
-`ls -1t <APP_DATA_DIR>/backups`、`curl -s localhost:3000/api/backups`。
+`ls -1t <APP_DATA_DIR>/backups`、`curl -s http://127.0.0.1:8787/api/backups`。
 
 手动跑一次：`systemctl --user start drama-backup.service`（跳过"到点"判断，但仍受"当天已备份"约束）；
 不起 systemd 时等价命令是 `APP_BACKUP_ENABLED=1 node server/src/workers/backup.ts`，输出一行 JSON 结果，
@@ -85,7 +87,7 @@ systemd-run --user --collect --no-block \
   --setenv=HOME=... --setenv=PATH=... \
   <absolute node> <repo>/scripts/dev-finalizer.mjs \
   --job-id <id> --db <repo>/data/app.db --repo <repo> \
-  --service drama-tracker --port 3000 \
+  --service drama-tracker --port 8787 \
   --prev-sha <prev> --merge-sha <merge> \
   --expected-schema <latest migration file> \
   --log <repo>/logs/dev-finalizer-<id>.log

@@ -1,26 +1,26 @@
 [Unit]
 Description=Telegram Drama Tracker (Fastify + node:sqlite, single process)
-Documentation=file:///vol3/1000/workspace/telegram-drama-tracker/README.md
-Documentation=file:///vol3/1000/workspace/telegram-drama-tracker/deploy/systemd/README.md
 # tg-proxy is only needed when the Telegram adapter reached through it is enabled.
 After=network-online.target tg-proxy.service
 Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/vol3/1000/workspace/telegram-drama-tracker
-Environment=PATH=/home/jingqi/.local/bin:/usr/local/bin:/usr/bin:/bin
-Environment=APP_DATA_DIR=/vol3/1000/workspace/telegram-drama-tracker/data
-Environment=APP_HOST=0.0.0.0
-Environment=APP_PORT=3000
+WorkingDirectory=/opt/telegram-drama-tracker
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=APP_DATA_DIR=/opt/telegram-drama-tracker/data
+Environment=APP_HOST=127.0.0.1
 Environment=APP_TIMEZONE=Asia/Shanghai
-Environment=TELEGRAM_ADAPTER=playwright
-Environment=CHROMIUM_NO_SANDBOX=1
+# The adapter (mock vs. playwright/Chromium) is auto-detected at startup:
+# playwright when Chromium is found, otherwise mock. Set TELEGRAM_ADAPTER to override.
+# Only needed in containers / restricted environments where Chromium cannot use
+# its sandbox; leave it off on a normal host.
+#Environment=CHROMIUM_NO_SANDBOX=1
 # Build identity reported by GET /api/health as `build.commit`.
 # Without it the value comes from `git rev-parse HEAD`, which is null when the
 # deployment has no .git (a tarball, a container image): pin the commit here
 # instead of letting the health check silently report nothing.
-Environment=APP_BUILD_COMMIT=<commit>
+Environment=APP_BUILD_COMMIT=REPLACE_WITH_COMMIT_SHA
 # Backup owner: **drama-backup.timer** (the recommended setup). Keep this 0 on
 # hosts that run the timer — one owner, one schedule. Set it to 1 only on a
 # deployment WITHOUT a systemd timer (container / another init); it then makes the
@@ -32,11 +32,11 @@ Environment=APP_BACKUP_ENABLED=0
 Environment=APP_BACKUP_RETENTION=7
 Environment=APP_BACKUP_HOUR=4
 Environment=APP_BACKUP_MINUTE=30
-ExecStart=/home/jingqi/.local/bin/node server/src/index.ts
+ExecStart=/usr/bin/node server/src/index.ts
 Restart=always
 RestartSec=5
-StandardOutput=append:/vol3/1000/workspace/telegram-drama-tracker/logs/app.log
-StandardError=append:/vol3/1000/workspace/telegram-drama-tracker/logs/app.log
+StandardOutput=append:/opt/telegram-drama-tracker/logs/app.log
+StandardError=append:/opt/telegram-drama-tracker/logs/app.log
 
 [Install]
 WantedBy=default.target

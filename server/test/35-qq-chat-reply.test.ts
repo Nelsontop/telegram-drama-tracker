@@ -322,7 +322,7 @@ test('help：URL/路径/Markdown/超长/无能力词/密钥/技术词 → 回退
     const invalid = [
       '详情看 https://example.com/help 就行。',
       '配置在 C:\\Users\\admin\\secret.txt 里。',
-      '文件在 /vol3/1000/workspace/data 里。',
+      '文件在 /srv/drama-tracker/data 里。',
       '**想看** 就能用，真的。',
       '用 `想看 剧名` 就能追剧。',
       '## 功能\n想看剧就发想看。',

@@ -1,8 +1,10 @@
 import path from 'node:path';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
+import { findChromiumExecutable } from './adapters/playwright/browser.ts';
 
 export type AdapterMode = 'mock' | 'playwright';
+export type AdapterModeSource = 'override' | 'env' | 'auto';
 
 export interface AppConfig {
   host: string;
@@ -14,6 +16,8 @@ export interface AppConfig {
   /** Default media root; DB settings may override at runtime. */
   mediaDir: string;
   adapterMode: AdapterMode;
+  /** How `adapterMode` was chosen: caller override, TELEGRAM_ADAPTER, or auto-detected Chromium. */
+  adapterModeSource?: AdapterModeSource;
   /** Directory with the built SPA; served in production. */
   staticDir: string;
   sessionSecret: string;
@@ -113,13 +117,33 @@ function loadSessionSecret(dataDir: string): string {
   return secret;
 }
 
+/**
+ * Adapter mode precedence: caller override → explicit TELEGRAM_ADAPTER
+ * (`playwright` / `mock`) → auto-detect Chromium. An explicit `playwright`
+ * still fails closed when the browser is missing; auto only picks it when the
+ * executable is actually present.
+ */
+function resolveAdapterMode(overrides: Partial<AppConfig>): {
+  mode: AdapterMode;
+  source: AdapterModeSource;
+} {
+  if (overrides.adapterMode !== undefined) {
+    return { mode: overrides.adapterMode, source: 'override' };
+  }
+  const envMode = process.env.TELEGRAM_ADAPTER;
+  if (envMode === 'playwright' || envMode === 'mock') {
+    return { mode: envMode, source: 'env' };
+  }
+  return { mode: findChromiumExecutable() ? 'playwright' : 'mock', source: 'auto' };
+}
+
 export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   const dataDir = path.resolve(
     overrides.dataDir ?? process.env.APP_DATA_DIR ?? path.join(repoRoot, 'data'),
   );
   mkdirSync(dataDir, { recursive: true });
-  const adapterMode = (overrides.adapterMode ??
-    (process.env.TELEGRAM_ADAPTER === 'playwright' ? 'playwright' : 'mock')) as AdapterMode;
+  const adapterDecision = resolveAdapterMode(overrides);
+  const adapterMode = adapterDecision.mode;
   const config: AppConfig = {
     host: overrides.host ?? process.env.APP_HOST ?? '0.0.0.0',
     port: overrides.port ?? Number(process.env.APP_PORT ?? 8787),
@@ -131,6 +155,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
       overrides.mediaDir ?? process.env.APP_MEDIA_DIR ?? path.join(dataDir, 'media'),
     ),
     adapterMode,
+    adapterModeSource: adapterDecision.source,
     staticDir: path.resolve(overrides.staticDir ?? path.join(repoRoot, 'public')),
     sessionSecret: overrides.sessionSecret ?? loadSessionSecret(dataDir),
     allowTestRoutes:

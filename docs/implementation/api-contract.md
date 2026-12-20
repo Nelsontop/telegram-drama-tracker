@@ -802,7 +802,7 @@ Finalizer 加固（`scripts/dev-finalizer.mjs`）：
 
 ## 11. 机器人查询（@Youxiu_bot，2026-12-05）
 
-第三方影视索引机器人 `@Youxiu_bot`（id `7487350635`）通过同一 Telegram Web 会话查询：
+第三方影视索引机器人 `@Youxiu_bot`（id `<bot_peer_id>`）通过同一 Telegram Web 会话查询：
 发片名 → 单条结果消息（20 条/页，页脚「第 n/N 页·影片 M 部」，每条结果带
 `t.me/Youxiu_bot?start=<token>`）→ 发 `/start <token>` → 回一条 `messageMediaDocument`
 视频（`video/mp4`，实测单集约 1.4 GiB）+ 元数据 caption。可行性证据见

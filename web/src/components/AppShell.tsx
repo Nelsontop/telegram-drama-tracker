@@ -23,6 +23,7 @@ const RESOURCE_NAV: readonly NavItem[] = [
 
 const MANAGE_NAV: readonly NavItem[] = [
   { to: '/watchdog', label: '自动值守', icon: 'shield' },
+  { to: '/environment', label: '环境向导', icon: 'server' },
   { to: '/settings', label: '系统设置', icon: 'settings' },
   { to: '/backup', label: '备份与恢复', icon: 'backup' },
   { to: '/dev-tasks', label: '开发任务', icon: 'sparkle' },

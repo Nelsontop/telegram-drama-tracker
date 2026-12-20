@@ -400,7 +400,7 @@ Telegram Web K 的下载通道是页面内 `appDownloadManager.downloadToDisc` +
 2. 用 `POST /api/dramas/:id/preview`（内部调用 `adapter.scan`）连续翻页：每次记录 `cursor`、`messages` 数量、`end`；确认多页均推进、最后 `end=true` 且不重复、不丢页。
 3. 对照基准清单核对候选与理由；修改排除词后重扫结果变化；重复预览不重复候选。
 4. 消息编辑/重发场景：确认 Web 消息 ID 与原始消息 ID 的映射有证据，编辑后重扫能得到应有修订或明确状态；不得依赖「恰好只有一页」。
-5. 当前状态：**部分验证 / 待验收**（2026-10-27 用真实频道 `tengxun4k` 预览 10 页/200 条消息得到 186 个候选、游标推进，见 §6.1；≥205 条人工基准对照、结束条件边界与消息编辑重算仍未验）。
+5. 当前状态：**部分验证 / 待验收**（2026-10-27 用真实频道 `demo_channel` 预览 10 页/200 条消息得到 186 个候选、游标推进，见 §6.1；≥205 条人工基准对照、结束条件边界与消息编辑重算仍未验）。
 
 ### 5.3 VS04：手动下载一集到 NAS
 
@@ -425,7 +425,7 @@ Telegram Web K 的下载通道是页面内 `appDownloadManager.downloadToDisc` +
 | 真实扫码授权（首次登录、二维码轮换） | **待验收** | 本机无真实账号；`getQr` 提取逻辑仅在编译与页面结构推断层面完成，未对官方线上页面执行 |
 | 两步验证密码交互 | **待验收** | 选择器与提交流程按 tweb 常见结构实现，未在真实 2FA 账号上执行 |
 | 账号标识 / build fingerprint 与线上构建对应 | **部分验证 / 待验收** | 2026-10-27 profile 副本真实会话取到数字型 `account_id`（已脱敏）与 `webk-9d9a97f986f97caa`（与线上库一致），见 §6.1；扫码前状态、多账号、重启后标识稳定性未验 |
-| 真实频道列表与 `resolveUsername` | **部分验证 / 待验收** | `resolveUsername('tengxun4k')` 与添加来源已真实通过；频道列表当前只走 DOM 回退，完整列表/分页渲染未验证 |
+| 真实频道列表与 `resolveUsername` | **部分验证 / 待验收** | `resolveUsername('demo_channel')` 与添加来源已真实通过；频道列表当前只走 DOM 回退，完整列表/分页渲染未验证 |
 | 真实频道分页（跨页、结束条件、消息编辑） | **部分验证 / 待验收** | 2026-10-27 真实频道验证连续 10 页（200 条）、游标推进；≥205 条人工基准、结束条件边界与消息编辑未验 |
 | 真实附件下载（Service Worker 流、大文件、进度） | **待验收** | 仅按旧原型机制实现，未在 Linux 无头环境实测 |
 | profile 跨重启保持授权 | **待验收** | 依赖 Playwright persistent context 语义与官方 Web 存储，未在容器重建场景验证 |
@@ -436,7 +436,7 @@ Telegram Web K 的下载通道是页面内 `appDownloadManager.downloadToDisc` +
 | 图片消息/相册多附件下载 | **未实现（边界）** | 当前只映射文档/视频附件；需在真实频道验证后决定是否扩展 |
 | 本地 passcode（Web 本地密码锁）解锁 | **待验收** | 若 profile 开启本地 passcode，浏览器启动后仍需单独解锁；适配器未实现该分支 |
 
-### 6.1 2026-10-27 真实接入验证（部分）：频道 `tengxun4k`
+### 6.1 2026-10-27 真实接入验证（部分）：频道 `demo_channel`
 
 - 证据目录：`artifacts/e2e/VS03/2026-10-27T035600Z/`（历史证据路径，当前未保留；原清单：`report.json`、`summary.md`、`run.log`、`verify-real-scan.mjs`）。
 - 方式：复制线上 `data/browser-profile` 到临时目录（robocopy，部分被占用文件未复制；清除 `.adapter-profile.lock` 与 Chromium `SingletonLock` 后仅启动一个副本会话），在**临时数据目录**内以真实服务/真实 SQLite/真实适配器运行，验证结束删除副本；线上 8787 进程未重启（`startedAt=2026-10-27T03:22:04.770Z` 不变）。

@@ -15,6 +15,10 @@ import {
 } from '../lib/validate.ts';
 import { getConfig } from '../runtime.ts';
 import {
+  buildEnvironmentStatus,
+  startEnvironmentInstall,
+} from '../services/environment.ts';
+import {
   probeStorage,
   publicSettings,
   resetSettingsCache,
@@ -70,6 +74,27 @@ export function register(app: FastifyInstance): void {
     if (adminCount() === 0) return { initialized: false };
     const row = get<{ username: string }>('SELECT username FROM admins WHERE id = 1');
     return { initialized: true, adminUsername: row?.username ?? null };
+  });
+
+  // First-run environment wizard: reachable before any administrator exists,
+  // closed for good once the system is initialized.
+  app.get('/api/setup/environment', async (request) => {
+    if (adminCount() > 0) {
+      throw errors.conflict('系统已完成初始化，请登录后使用环境向导');
+    }
+    const query = request.query as Record<string, unknown> | undefined;
+    const refresh = query?.refresh === '1' || query?.refresh === 'true';
+    return buildEnvironmentStatus({ refresh });
+  });
+
+  app.post('/api/setup/environment/install', async (request, reply) => {
+    if (adminCount() > 0) {
+      throw errors.conflict('系统已完成初始化，请登录后使用环境向导');
+    }
+    const body = bodyObject(request.body ?? {});
+    const job = await startEnvironmentInstall(body.tool);
+    reply.code(202);
+    return { job };
   });
 
   app.post('/api/setup', async (request, reply) => {

@@ -5,7 +5,7 @@
  * `TRAFFIC_ALERT_GB` (default 50GB), push one QQ group alert through the
  * existing P0 channel (`enqueueAlert` → most recent QQ group active message).
  *
- * Data comes from the v2guard probe log (`traffic-usage.ts`); this worker only
+ * Data comes from an external quota log (`traffic-usage.ts`); this worker only
  * decides *whether* today crossed the line. `alert_messages.dedupe_key =
  * 'traffic.daily.<dateKey>'` is the durable "already alerted today" ledger, so a
  * restart (or a second worker tick an hour later) cannot push the same page

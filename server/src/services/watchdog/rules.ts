@@ -648,7 +648,7 @@ const SECRET_ASSIGNMENT =
 const BEARER_TOKEN = /\bBearer\s+[A-Za-z0-9._~+/\-]+=*/gi;
 /** Windows 绝对路径；只用 ASCII 路径字符，避免误伤中文正文。 */
 const WINDOWS_PATH = /\b[A-Za-z]:\\(?:[A-Za-z0-9._@%+~-]+\\)*[A-Za-z0-9._@%+~-]+/g;
-/** POSIX 绝对路径，单段 `/data`、`/vol3` 也要吃掉。 */
+/** POSIX 绝对路径，单段 `/data`、`/srv` 也要吃掉。 */
 const POSIX_PATH = /(?<![\w./-])\/(?:[A-Za-z0-9._@%+~-]+)(?:\/[A-Za-z0-9._@%+~-]*)*/g;
 
 /**

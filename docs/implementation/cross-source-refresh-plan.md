@@ -3,7 +3,7 @@
 > **状态说明（2026-12-20）**：本切片契约已落地；当前实现见 `api-contract.md` 的 coverage 字段、`queryCrossSourceEpisodeEvidence()` 与 `server/test/58-cross-source-ingest.test.ts`。以下保留原计划。
 
 日期：2026-11-02
-背景：`尚公主` 在 source 1（4K影视剧场）已发 E22，但订阅 #1 绑定的 source 3 头部停在 E21；
+背景：`尚公主` 在 source 1（演示频道）已发 E22，但订阅 #1 绑定的 source 3 头部停在 E21；
 自动换源上一次探测 17:47 早于 E22 发布 18:47，6h 冷却导致 23:47 前不会再探测。
 缺集重算只读库，`airedBoundary` 来自 observed max（E21），E22 因此被归为「未播出」。
 

@@ -120,7 +120,7 @@ function seedInventory(mediaDir: string): SeededInventory {
   const source = db
     .prepare(
       `INSERT INTO sources (channel_key, title, username, health, last_scan_at, last_error, created_at, updated_at)
-       VALUES ('tengxun4k', '4K影视剧场', 'tengxun4k', 'ready', NULL, NULL, ?, ?)`,
+       VALUES ('demo_channel', '演示频道', 'demo_channel', 'ready', NULL, NULL, ?, ?)`,
     )
     .run(now, now);
   const sourceId = Number(source.lastInsertRowid);

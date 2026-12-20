@@ -261,7 +261,7 @@ test('adapter.scan: 同频道 3 次 stale（同一 fail 动作）→ 只有 1 �
       assert.match(events[0]!.message, /冷却中/);
       assert.doesNotMatch(
         events[0]!.message,
-        /access_hash|token|secret|\/vol3|browser-profile/i,
+        /access_hash|token|secret|\/srv|browser-profile/i,
       );
       assert.equal(harness.internals.headGuardSuppressed.get('testchannel:fail'), 2);
       assert.equal(events[0]!.data_json?.includes('"suppressed"'), false, '首条不带 suppressed');

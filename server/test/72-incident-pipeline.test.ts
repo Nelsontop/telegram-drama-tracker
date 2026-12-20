@@ -352,7 +352,7 @@ test('告警正文不含堆栈、绝对路径或源码行号', async () => {
     });
 
     const text = p.fake.sent.map((message) => message.text).join('\n');
-    for (const marker of ['    at ', '/vol3', '.ts:', 'node:internal']) {
+    for (const marker of ['    at ', '/srv', '.ts:', 'node:internal']) {
       assert.equal(text.includes(marker), false, `push text leaks ${marker}`);
     }
     assert.equal(/^\s*at\s/m.test(text), false, 'push text must not contain a stack frame');
@@ -380,7 +380,7 @@ test('位置显示端点（仅凭据脱敏），错误消息里的绝对路径�
     reportIncident({
       kind: 'incident.http_5xx',
       title: '接口请求异常',
-      error: new Error('failed to read /vol3/1000/workspace/app.db'),
+      error: new Error('failed to read /srv/drama-tracker/app.db'),
       context: { location: 'POST /api/_test/boom', method: 'POST', route: '/api/_test/boom' },
       dedupeExtra: 'POST /api/_test/boom 500',
     });
@@ -400,8 +400,8 @@ test('位置显示端点（仅凭据脱敏），错误消息里的绝对路径�
     // 端点必须可读（运营能定位）；修复前这里是 `POST [路径已省略]`。
     assert.match(first, /位置：POST api\/_test\/boom/);
     // 错误消息里的绝对路径仍然严格脱敏。
-    assert.equal(first.includes('/vol3/1000'), false);
-    assert.equal(first.includes('/vol3'), false);
+    assert.equal(first.includes('/srv/drama-tracker'), false);
+    assert.equal(first.includes('/srv'), false);
     assert.match(first, /\[路径已省略\]/);
 
     const second = p.fake.sent[1]?.text ?? '';

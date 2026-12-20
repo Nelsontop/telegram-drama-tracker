@@ -1,11 +1,8 @@
 /* Page-scoped rules for /setup — moved verbatim from web/src/styles.css. */
 
-
-
 .grow {
   flex: 1;
 }
-
 
 .auth-lead {
   font-size: 14px;
@@ -13,13 +10,11 @@
   line-height: 1.55;
 }
 
-
 .auth-footer {
   display: flex;
   justify-content: center;
   padding-top: 2px;
 }
-
 
 .link-button {
   border: 0;
@@ -32,7 +27,6 @@
   cursor: pointer;
 }
 
-
 .wizard-progress {
   display: flex;
   align-items: center;
@@ -41,23 +35,19 @@
   color: var(--text-3);
 }
 
-
 .wizard-step {
   font-weight: 500;
   white-space: nowrap;
 }
-
 
 .wizard-step[data-active='true'] {
   color: var(--tint);
   font-weight: 600;
 }
 
-
 .wizard-step[data-done='true'] {
   color: var(--green-text);
 }
-
 
 .wizard-bar {
   flex: 1;
@@ -66,7 +56,66 @@
   background: var(--sep);
 }
 
-
 .wizard-bar[data-done='true'] {
   background: var(--green);
+}
+
+/* ------------------------------------------------------------------ */
+/* first-run environment step (artifacts/onboarding/contract.md §2)   */
+/* Reuses .env-tool / .env-install / .env-job-* from environment.css. */
+/* ------------------------------------------------------------------ */
+
+.setup-env {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.setup-env-state {
+  display: grid;
+  place-items: center;
+  padding: 18px 0;
+}
+
+.setup-env-error {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.setup-env-error .btn {
+  align-self: flex-start;
+}
+
+.setup-env-item,
+.setup-env-jobs {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 12px 14px;
+  border-radius: var(--radius-lg);
+  background: var(--surface-2);
+}
+
+/* The job output keeps its own inset surface inside the tinted block. */
+.setup-env-jobs .env-job-output {
+  background: var(--surface);
+}
+
+.setup-env-note {
+  margin: -6px 0 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-3);
+  text-align: center;
+}
+
+@media (max-width: 380px) {
+  .wizard-progress {
+    gap: 6px;
+    font-size: 12px;
+  }
 }
