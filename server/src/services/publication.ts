@@ -25,6 +25,7 @@ import { TASK_ARCHIVE_OUTCOMES } from '../../../shared/taxonomy.ts';
 import { all, get, run } from '../db/index.ts';
 import { recordEvent } from '../events.ts';
 import { nowIso, pathExists, safeUnlink, sha256File } from '../lib/util.ts';
+import { STAGED_MEDIA_PREFIX, isStagedMediaPath, stagedMediaRoot } from '../lib/media.ts';
 import { getSettings } from './settings.ts';
 import { VERIFY_STATES, markMediaFileMissingByPath, type MediaFileRow } from './media-files.ts';
 import {
@@ -299,10 +300,21 @@ async function compareExistingTarget(
 
 /* ------------------------------------------------------------- paths */
 
-/** Media-root-relative path of an absolute target (absolute when outside root). */
+/**
+ * 把绝对目标路径转回 `media_files.path` 的相对形式：
+ *  - 落在 downloadsDir 暂存根（`.merge-staging`）下 → `@staging/<rest>`；
+ *  - 落在 mediaDir 下 → media 相对路径（旧行为）；
+ *  - 两处都不在 → 原样返回绝对路径（保持旧行为）。
+ */
 export function toMediaRelativePath(absolutePath: string): string {
-  const mediaDir = path.resolve(getSettings().mediaDir);
+  const settings = getSettings();
+  const mediaDir = path.resolve(settings.mediaDir);
   const absolute = path.resolve(absolutePath);
+  const stagedRoot = path.resolve(stagedMediaRoot(settings.downloadsDir));
+  const stagedRelative = path.relative(stagedRoot, absolute);
+  if (stagedRelative !== '' && !stagedRelative.startsWith('..') && !path.isAbsolute(stagedRelative)) {
+    return `${STAGED_MEDIA_PREFIX}${stagedRelative.split(path.sep).join('/')}`;
+  }
   const relative = path.relative(mediaDir, absolute);
   if (relative.startsWith('..') || path.isAbsolute(relative)) return absolute;
   return relative.split(path.sep).join('/');
@@ -450,15 +462,20 @@ export async function adoptPublishedTarget(
   task: TaskRow,
   targetAbs: string,
 ): Promise<'completed' | 'conflict' | 'none'> {
-  if (!(await pathExists(targetAbs))) return 'none';
   const ops = listArchiveOperations({ taskId: task.id });
   const intent = [...ops].reverse().find((op) => op.state === 'intent') ?? null;
+  // 暂存分段的归档目标在 downloadsDir 暂存根，不在 mediaDir；这里以 intent 的
+  // target_path 为准认领已发布文件，避免拿 task.target_path（mediaDir 里的规范名）
+  // 误判同名冲突。旧流程（intent 指向 mediaDir）行为不变。
+  const intentStaged = intent !== null && isStagedMediaPath(toMediaRelativePath(intent.target_path));
+  const effectiveTarget = intentStaged && intent ? intent.target_path : targetAbs;
+  if (!(await pathExists(effectiveTarget))) return 'none';
   const attempt = latestStagedAttempt(task.id);
   const expectedSize = intent?.expected_size ?? attempt?.bytes ?? null;
   const expectedSha = intent?.expected_sha256 ?? attempt?.sha256 ?? null;
   if (expectedSize === null || expectedSha === null || !task.episode_id) return 'none';
 
-  const facts = await targetFacts(targetAbs);
+  const facts = await targetFacts(effectiveTarget);
   if (facts.size !== expectedSize || facts.sha256 !== expectedSha) {
     if (intent) conflictArchiveOperation(intent.id);
     markTaskNeedsReview(task, {
@@ -486,7 +503,7 @@ export async function adoptPublishedTarget(
     episodeId: task.episode_id,
     taskId: task.id,
     quality: task.target_quality,
-    relativePath: toMediaRelativePath(targetAbs),
+    relativePath: toMediaRelativePath(effectiveTarget),
     sizeBytes: expectedSize,
     sha256: expectedSha,
     segmentIndex: task.segment_index,

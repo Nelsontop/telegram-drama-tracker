@@ -12,7 +12,7 @@
 
 import { all, get } from '../db/index.ts';
 import { resolveMediaAbsolutePath } from './archive.ts';
-import type { MediaFileRow } from './media-files.ts';
+import { visibleMediaSql, type MediaFileRow } from './media-files.ts';
 import type {
   WireLibraryEpisode,
   WireLibraryGroup,
@@ -91,11 +91,12 @@ export function buildLibraryGroups(dramaId?: number): WireLibraryGroup[] {
     dramaId === undefined
       ? all<LibraryRow>(
           `${projection}
+            WHERE ${visibleMediaSql('m')}
             ORDER BY d.title COLLATE NOCASE ASC, e.season_number ASC, e.episode_number ASC, m.id ASC`,
         )
       : all<LibraryRow>(
           `${projection}
-            WHERE m.drama_id = ?
+            WHERE m.drama_id = ? AND ${visibleMediaSql('m')}
             ORDER BY e.season_number ASC, e.episode_number ASC, m.id ASC`,
           dramaId,
         );
@@ -155,7 +156,7 @@ export function getTaskMediaFile(taskId: number): WireMediaFile | null {
   const row = get<MediaFileDtoRow>(
     `SELECT ${MEDIA_FILE_COLUMNS}
        FROM media_files AS m
-      WHERE m.task_id = ?
+      WHERE m.task_id = ? AND ${visibleMediaSql('m')}
       ORDER BY m.id ASC
       LIMIT 1`,
     taskId,

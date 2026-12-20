@@ -585,9 +585,10 @@ export async function preflightStagingStorage(
 /**
  * Claim and fully process at most one task. Returns null when the queue is idle.
  *
- * 媒体车道（docs/implementation/media-lane-plan.md §3.1）：同一个时刻只跑一条
- * 重媒体作业。抢不到车道就本轮不认领（返回 `null`），worker 语义不变，下一次
- * tick 再来；车道的释放放在 `finally`，认领失败/处理抛错都不会泄漏占用。
+ * 下载车道（docs/implementation/media-lane-plan.md §3.1）：同一个时刻只跑一个
+ * 下载任务；下载与合并各用独立车道，合并作业不阻塞下载认领。抢不到下载车道就
+ * 本轮不认领（返回 `null`），worker 语义不变，下一次 tick 再来；车道的释放放在
+ * `finally`，认领失败/处理抛错都不会泄漏占用。
  */
 export async function claimAndProcessOne(options: ProcessOptions): Promise<ProcessSummary | null> {
   const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;

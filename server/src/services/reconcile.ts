@@ -5,7 +5,12 @@ import { getAdapter, getRuntime } from '../runtime.ts';
 import type { WebAdapter, WebMessage } from '../adapters/types.ts';
 import { getDb } from '../db/index.ts';
 import { getSettings, probeStorage } from './settings.ts';
-import { requiredStorageBytes, resolveMediaAbsolutePath, volumeFreeBytes } from './archive.ts';
+import {
+  requiredStorageBytes,
+  resolveMediaAbsolutePath,
+  shouldStageBeforeMerge,
+  volumeFreeBytes,
+} from './archive.ts';
 import {
   adoptPublishedTarget,
   finalizePublishedOperation,
@@ -767,8 +772,10 @@ async function storageFullHeadroomCleared(
   if (task.error_code !== 'storage_full') return true;
   const settings = getSettings();
   const staged = queue.latestStagedAttempt(task.id);
+  // 多段综艺的分段归档目标在 downloadsDir 暂存根：等待的是中转卷空间，不是媒体卷。
+  const stagedForMerge = task.episode_id != null && shouldStageBeforeMerge(Number(task.episode_id));
   if (staged && staged.bytes > 0) {
-    const free = await freeBytes(settings.mediaDir);
+    const free = await freeBytes(stagedForMerge ? settings.downloadsDir : settings.mediaDir);
     return free === null ? true : free >= requiredStorageBytes(staged.bytes);
   }
   const free = await freeBytes(settings.downloadsDir);
@@ -841,7 +848,11 @@ export async function promoteWaitingTasks(options: {
   if (waitingStorage.length > 0) {
     const task = waitingStorage[0] as StorageWaiterRow;
     const settings = getSettings();
-    const diagnosis = await probeStorage('media', settings.mediaDir);
+    // 多段综艺暂存分段的 waiting_storage 只依赖 downloadsDir（合并发布时才需要 mediaDir）。
+    const stagedForMerge = task.episode_id != null && shouldStageBeforeMerge(Number(task.episode_id));
+    const diagnosis = stagedForMerge
+      ? await probeStorage('downloads', settings.downloadsDir)
+      : await probeStorage('media', settings.mediaDir);
     if (diagnosis.ok) {
       // R4：`storage_full` 只有在对应卷真的空出来时才拉回；不足就原样留着，
       // 不写事件（盘满期间每拍一条就是事件抖动，值守侧另有 storage.unhealthy 报）。

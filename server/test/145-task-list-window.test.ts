@@ -8,7 +8,8 @@
  *  - 竞态：手动刷新 / 实时重读后，旧 loadMore 的返回不污染新窗口；
  *  - 竞态：交错重读只有最新一次生效，陈旧成功/失败都被丢弃；
  *  - 失败：保留旧值并暴露 error，成功读清除；陈旧失败不落 error；
- *  - 投影：tab 筛选、剧名搜索（含回退标题）、优先级排序、归档字节聚合；
+ *  - 投影：tab 筛选、剧名搜索（含回退标题）、状态优先排序（同状态再优先级/更新时间）、
+ *    归档字节聚合；
  *  - 窗口上限与订阅/视图引用稳定性。
  *
  * Run: node --test --test-concurrency=1 server/test/145-task-list-window.test.ts
@@ -176,8 +177,8 @@ test('145: 首载从 offset 0 读一页，视图给出分组、tab 计数与继�
   assert.equal(alpha.title, 'Alpha');
   assert.deepEqual(
     alpha.tasks.map((entry) => entry.id),
-    [2, 1],
-    '同优先级按更新时间倒序',
+    [1, 2],
+    '状态优先：进行中(downloading)排在排队中(queued)之前，即便 queued 更新更晚',
   );
   assert.equal(alpha.counts.active, 1);
   assert.equal(alpha.counts.waiting, 1);
@@ -441,8 +442,8 @@ test('145: 视图投影——筛选、搜索、优先级排序、分组顺序、
   const drama1 = all.groups[1]!;
   assert.deepEqual(
     drama1.tasks.map((entry) => entry.id),
-    [3, 2, 1, 4],
-    '组内 priority DESC，再按更新时间 DESC',
+    [1, 3, 2, 4],
+    '组内状态优先：downloading(1) → archiving(3) → queued(2) → failed(4)',
   );
   assert.deepEqual(drama1.counts, { active: 2, waiting: 1, failed: 1, completed: 0 });
   assert.equal(drama1.aggregateProgress, 75, '归档任务用 archiveProgressBytes/archiveTotalBytes');
@@ -453,7 +454,7 @@ test('145: 视图投影——筛选、搜索、优先级排序、分组顺序、
   assert.deepEqual(
     drama2.tasks.map((entry) => entry.id),
     [6, 5],
-    '置顶任务排在前面',
+    '进行中(downloading)排在已完成(completed)之前，即使 completed 更新时间更晚',
   );
   assert.deepEqual(drama2.counts, { active: 1, waiting: 0, failed: 0, completed: 1 });
   assert.equal(drama2.aggregateProgress, 10);
@@ -472,7 +473,8 @@ test('145: 视图投影——筛选、搜索、优先级排序、分组顺序、
   );
   assert.deepEqual(
     active.groups[0]!.tasks.map((entry) => entry.id),
-    [3, 1],
+    [1, 3],
+    '进行中 tab 内仍是状态优先：downloading 在 archiving 之前（archiving 优先级更高也不越过）',
   );
 
   const failed = store.view('error', '');
@@ -504,6 +506,78 @@ test('145: 视图投影——筛选、搜索、优先级排序、分组顺序、
   const none = store.view('all', '不存在的剧');
   assert.equal(none.groups.length, 0);
   assert.equal(none.empty, false, '筛选后为空与整个窗口为空不同');
+});
+
+test('145: 组内状态优先——completed 永远最后，同状态才看 priority DESC 与更新时间 DESC', async () => {
+  const pager = new ManualPager();
+  const store = createTaskList(pager.load);
+  const first = store.reload();
+  pager.resolve(
+    0,
+    page(
+      [
+        task(1, {
+          dramaId: 1,
+          state: 'downloading',
+          priority: -10,
+          updatedAt: '2026-12-19T03:00:00.000Z',
+        }),
+        task(2, {
+          dramaId: 1,
+          state: 'queued',
+          priority: -10,
+          updatedAt: '2026-12-19T02:00:00.000Z',
+        }),
+        task(3, {
+          dramaId: 1,
+          state: 'failed',
+          priority: -10,
+          updatedAt: '2026-12-19T01:00:00.000Z',
+        }),
+        task(4, {
+          dramaId: 1,
+          state: 'failed',
+          priority: 5,
+          updatedAt: '2026-12-19T04:00:00.000Z',
+        }),
+        task(5, {
+          dramaId: 1,
+          state: 'failed',
+          priority: 5,
+          updatedAt: '2026-12-19T05:00:00.000Z',
+        }),
+        task(6, {
+          dramaId: 1,
+          state: 'failed',
+          priority: 0,
+          updatedAt: '2026-12-19T06:00:00.000Z',
+        }),
+        // completed 优先级最高、更新时间最新、id 最大，也必须排最后。
+        task(20, {
+          dramaId: 1,
+          state: 'completed',
+          priority: 10,
+          updatedAt: '2026-12-19T23:00:00.000Z',
+        }),
+      ],
+      7,
+      { downloading: 1, queued: 1, failed: 4, completed: 1 },
+    ),
+  );
+  await first;
+
+  const group = store.view('all', '').groups[0]!;
+  assert.deepEqual(
+    group.tasks.map((entry) => entry.id),
+    [1, 2, 5, 4, 6, 3, 20],
+    'downloading → queued → failed(priority DESC, updated DESC) → completed',
+  );
+  assert.equal(group.tasks.at(-1)?.state, 'completed');
+  assert.deepEqual(
+    group.tasks.filter((entry) => entry.state === 'failed').map((entry) => entry.id),
+    [5, 4, 6, 3],
+    '同状态内先 priority DESC（5 先于 0/-10），同优先级再更新时间 DESC（5 先于 4）',
+  );
 });
 
 test('145: 无 dramaId 时按标题分组（大小写不敏感），聚合进度缺总量时为 null', async () => {

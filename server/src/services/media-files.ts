@@ -22,6 +22,7 @@
 
 import { stat } from 'node:fs/promises';
 import { run } from '../db/index.ts';
+import { STAGED_MEDIA_PREFIX } from '../lib/media.ts';
 import { sha256File } from '../lib/util.ts';
 import { resolveMediaAbsolutePath } from './archive.ts';
 
@@ -48,6 +49,18 @@ export const UNUSABLE_VERIFY_STATES = [VERIFY_STATES.missing, VERIFY_STATES.conf
  */
 export function unusableVerifyStatesSql(alias: string): string {
   return `${alias}.verify_state IN (${UNUSABLE_VERIFY_STATES.map((state) => `'${state}'`).join(', ')})`;
+}
+
+/**
+ * 用户可见媒体的单一 SQL 谓词：把 `@staging/...` 暂存分段挡在库/进度/日报/
+ * 完成卡等面向用户的读取之外。
+ *
+ * 暂存行仍是「已归档、可用」的内部事实（`usableMediaSql` / units / 合并完整性
+ * 继续包含它们，防重下并触发合并），所以在这些内部读取上不要叠这个谓词。
+ * 前缀字面量只从 `lib/media.ts` 来，这里不复制字符串。
+ */
+export function visibleMediaSql(alias: string): string {
+  return `${alias}.path NOT LIKE '${STAGED_MEDIA_PREFIX}%'`;
 }
 
 /** One `media_files` row. The only declaration of this shape in the codebase. */

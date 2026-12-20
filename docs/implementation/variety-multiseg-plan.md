@@ -1,5 +1,16 @@
 # 综艺「多段视频」支持（seg1/seg2/seg3）实施契约
 
+> **2026-12-20 变更（merge-staging，已验收）**：§11 的原流程是分段先归档到
+> `mediaDir` 再在 `mediaDir` 合并。现行行为：会被合并的多段综艺（variety +
+> matched/confirmed 候选 distinct segment > 1）各分段先留在 `downloadsDir` 的
+> `.merge-staging/`（`media_files.path = '@staging/<media-relative target>'`），
+> 仍计入内部 `units`/coverage 防重下；用户可见的库/任务 media/卡片进度/日报/首页/
+> QQ 最近入库读取过滤暂存行。合并 worker 的 ffmpeg list/临时输出只在
+> `downloadsDir/.merge-staging/.work`，全部校验通过后才独占发布（首次）/原子替换
+> （append，跨卷先隐藏副本校验）到 `mediaDir` canonical，并在 merged 行落库后清理
+> 分段。单段综艺/TV/movie 仍直接归档到 `mediaDir`；已有旧分段/合并行（legacy）继续
+> 兼容。详见 `verification.md` 2026-12-20「merge-staging」节。
+
 状态：**已验收（PASS，2026-11-07）**——全量 819/819、tsc 0、build:web 0；
 分段独立场景 25/25，合并独立场景 48/48（含崩溃恢复与多分组守卫）。
 验收记录见 `docs/implementation/verification.md` §34/§35，证据

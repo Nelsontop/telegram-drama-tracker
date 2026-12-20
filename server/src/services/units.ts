@@ -841,6 +841,15 @@ export function multiSegmentUnits(dramaId: number): Set<string> {
 }
 
 /**
+ * True when this unit's usable (matched/confirmed) candidates cover more than one
+ * distinct segment. Archive uses it to decide whether segments must stay in the
+ * merge staging area (`@staging/...`) instead of entering the resource directory.
+ */
+export function isMultiSegmentUnit(dramaId: number, season: number, episode: number): boolean {
+  return multiSegmentUnits(dramaId).has(unitKey(Math.trunc(season), Math.trunc(episode)));
+}
+
+/**
  * Episodes of `season` that are complete units (every expected segment usable).
  * Iterates expected ∪ archived ∪ merged keys: a fully merged unit has no
  * segment rows left, so iterating archived alone would drop it (plan §11.3).

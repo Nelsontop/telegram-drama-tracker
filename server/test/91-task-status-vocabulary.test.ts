@@ -53,16 +53,19 @@ import {
   isTaskDeletable,
   isTaskRetryable,
   isTaskTerminal,
+  taskStateSortRank as webTaskStateSortRank,
   taskStatusBucket,
 } from '../../web/src/taskStatus.ts';
 import { taskStateMeta } from '../../web/src/labels.ts';
 import {
+  TASK_STATE_SORT_ORDER,
   TASK_ATTENTION_STATES as TAXONOMY_ATTENTION_STATES,
   TASK_GROUPS,
   TASK_STATES as TAXONOMY_TASK_STATES,
   TASK_TAB,
   TASK_TAB_OFF_ATTENTION,
   can,
+  taskStateSortRank as taxonomyTaskStateSortRank,
 } from '../../shared/taxonomy.ts';
 
 /**
@@ -141,6 +144,38 @@ test('单一 owner：server 与 web 直接引用 taxonomy 的清单，不再各�
   // Identity, not just equality: a copy would drift again.
   assert.equal(TASK_STATES, TAXONOMY_TASK_STATES);
   assert.equal(TASK_STATUSES, TAXONOMY_TASK_STATES);
+});
+
+test('排序清单：TASK_STATE_SORT_ORDER 恰好覆盖 13 个状态，completed 永远最后', () => {
+  assert.equal(TASK_STATE_SORT_ORDER.length, TASK_STATES.length);
+  assert.equal(
+    new Set(TASK_STATE_SORT_ORDER).size,
+    TASK_STATE_SORT_ORDER.length,
+    '排序清单内不得重复',
+  );
+  assert.deepEqual(
+    [...TASK_STATE_SORT_ORDER].sort(),
+    [...TASK_STATES].sort(),
+    '排序清单必须是 TASK_STATES 的排列（不多不少）',
+  );
+  assert.equal(
+    TASK_STATE_SORT_ORDER[TASK_STATE_SORT_ORDER.length - 1],
+    'completed',
+    'completed 必须排在最后',
+  );
+
+  for (const [rank, state] of TASK_STATE_SORT_ORDER.entries()) {
+    assert.equal(taxonomyTaskStateSortRank(state), rank, `${state} 的共享 rank`);
+    assert.equal(webTaskStateSortRank(state), rank, `${state} 的 web rank`);
+  }
+  const knownRanks = TASK_STATES.map((state) => taxonomyTaskStateSortRank(state));
+  assert.equal(
+    taxonomyTaskStateSortRank('completed'),
+    Math.max(...knownRanks),
+    'completed 的 rank 是所有已知状态里最大的',
+  );
+  assert.equal(taxonomyTaskStateSortRank('not_a_state'), TASK_STATE_SORT_ORDER.length);
+  assert.equal(webTaskStateSortRank('not_a_state'), TASK_STATE_SORT_ORDER.length);
 });
 
 test('能力清单：活跃/终态/可取消/可重试/可删除逐项一致', () => {

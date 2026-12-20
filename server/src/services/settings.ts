@@ -55,13 +55,14 @@ export interface AppSettings {
   /**
    * @deprecated 已停用（gap-review 2026-12-12 G5），**没有消费方**：
    * `workers/download-worker.ts` 的认领循环恒为单飞，`services/media-lane.ts`
-   * 是进程级排他闸，全仓没有任何代码读过这个值。字段与 `app_settings` 行保留
+   * 给下载与合并各一条独立的进程级车道（各自单飞），全仓没有任何代码读过
+   * 这个值。字段与 `app_settings` 行保留
    * 只为兼容既有数据库（不写迁移、不删列），`GET/PUT /api/settings` 都不再
    * 暴露它，任何写入都会被拒。
    *
-   * 真接线需要让媒体车道支持「N 个 download 占位、merge 仍排他」，落在
-   * `media-lane.ts` / `download.ts` 的接缝上（切片 4 的势力范围），所以本切片
-   * 选择「移除假开关」而不是「假装接线」。
+   * 真接线需要让 download 车道支持「N 个占位、merge 保持独立排他」，落在
+   * `media-lane.ts` / `download.ts` 的接缝上，所以本切片选择「移除假开关」
+   * 而不是「假装接线」。
    */
   workerConcurrency: number;
   /**
@@ -269,14 +270,15 @@ const TRUE_SETTING_VALUES = new Set(['1', 'true', 'yes', 'on']);
  * 已停用但仍留在存储里的设置键（gap-review 2026-12-12 G5）。
  *
  * `workerConcurrency` 能写、能存、网页上能调 1–4，但没有任何消费方：下载 worker
- * 恒单飞，媒体车道是进程级排他闸。「可调但零效果」比没有这个开关更糟，所以
+ * 恒单飞，`media-lane.ts` 的 download 车道是进程级单飞闸（merge 车道独立）。
+ * 「可调但零效果」比没有这个开关更糟，所以
  * 本切片把它降级为纯存储字段：
  *  - `app_settings` 行与 `AppSettings` 字段保留（迁移不动，老库不需要迁移）；
  *  - `publicSettings()` 把它从 `/api/settings` 的响应里剔掉；
  *  - `updateSettings()` 拒绝再写入，路由给字段级 400。
  *
- * 以后真要接线（方案 A），需要先让媒体车道支持 N 个 download 占位 + merge 排他，
- * 再把这张表删掉。
+ * 以后真要接线（方案 A），需要先让 download 车道支持 N 个占位（merge 车道保持
+ * 独立排他），再把这张表删掉。
  */
 export const DEPRECATED_SETTING_KEYS = ['workerConcurrency'] as const;
 

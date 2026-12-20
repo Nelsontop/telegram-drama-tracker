@@ -265,7 +265,6 @@ interface WriteCalls {
   metadata: number[];
   aliases: number;
   backfills: Array<'tv' | 'variety' | 'movie'>;
-  seeds: number;
   discovered: string[][];
   dropped: number[];
   requests: number[];
@@ -281,7 +280,6 @@ function recordingWriter(
     metadata: [],
     aliases: 0,
     backfills: [],
-    seeds: 0,
     discovered: [],
     dropped: [],
     requests: [],
@@ -316,10 +314,6 @@ function recordingWriter(
         enabled: input.enabled,
         allowSmallFiles: input.allowSmallFiles,
       });
-    },
-    seedBackfill: () => {
-      calls.writes.push('seedBackfill');
-      calls.seeds += 1;
     },
     seedDiscovered: (_subscriptionId, messages) => {
       calls.writes.push('seedDiscovered');
@@ -529,7 +523,7 @@ test('decide(resume)：八种结论各自由 facts 唯一决定', () => {
   });
 });
 
-test('decide(resume)：优先级与 HEAD 的内联梯子一致（错误 > 完成 > 回补 > 新任务 > 活跃 > 重试）', () => {
+test('decide(resume)：优先级与 HEAD 的内联梯子一致（错误 > 完成 > 新任务 > 回补 > 活跃 > 重试）', () => {
   // An error outranks "complete": the coverage read is not trusted after a failure.
   assert.equal(
     (
@@ -546,13 +540,26 @@ test('decide(resume)：优先级与 HEAD 的内联梯子一致（错误 > 完成
     ).action,
     'scan_failed',
   );
-  // `catching_up` outranks `started` and `active`.
+  // Created tasks win over a background catch-up budget (`started`).
   assert.equal(
     (
       decideWatchStep(
         resumeInput({
           catchupRemaining: 2,
           tasksCreated: 1,
+          facts: scanFacts({ latestTask: taskSummary() }),
+        }),
+      ) as { action: string }
+    ).action,
+    'started',
+  );
+  // With no task created, a pending catch-up still yields `catching_up`.
+  assert.equal(
+    (
+      decideWatchStep(
+        resumeInput({
+          catchupRemaining: 2,
+          tasksCreated: 0,
           facts: scanFacts({ latestTask: taskSummary() }),
         }),
       ) as { action: string }

@@ -12,10 +12,12 @@ import { all, get, getDb, run, transaction } from '../db/index.ts';
 import { getAdapter } from '../runtime.ts';
 import { isAdapterError, type ScanPage } from '../adapters/types.ts';
 import { AppError, errors } from '../lib/errors.ts';
-import { resolvePathUnder } from '../lib/media.ts';
+import { isStagedMediaPath, stagedMediaRoot } from '../lib/media.ts';
 import { nowIso } from '../lib/util.ts';
 import { recordEvent } from '../events.ts';
+import { resolveMediaAbsolutePath } from './archive.ts';
 import { getSettings } from './settings.ts';
+import { visibleMediaSql } from './media-files.ts';
 import { cancelTask, discardTask, isTaskCancellable } from './task-queue.ts';
 import { matchContextFor } from './match-context.ts';
 import {
@@ -731,32 +733,44 @@ export interface DeleteDramaSummary {
  * Unlink one drama's archived files and prune the folders they emptied.
  *
  * Only paths registered in `media_files` are touched, each one must resolve
- * inside the media root, and a folder is pruned only by `rmdir` — a directory
- * that still holds anything simply fails and stays. The media root itself is
- * never removed: files living directly in it are unlinked in place. Skipped or
- * failed paths come back as `leftovers` instead of being guessed at.
+ * inside its owner root (the media root, or the downloads staging root for
+ * `@staging/...` merge segments), and a folder is pruned only by `rmdir` — a
+ * directory that still holds anything simply fails and stays. The root itself
+ * is never removed: files living directly in it are unlinked in place. Skipped
+ * or failed paths come back as `leftovers` instead of being guessed at.
  *
  * `resolvePathUnder` is a lexical guard, and media volumes routinely contain
  * symlinks to other disks, so both the file and every folder to prune are
  * resolved again with `realpath` and must still live under the real media root;
  * a link that leaves it is reported as a leftover and never followed.
  */
+interface MediaRootInfo {
+  root: string;
+  realRoot: string;
+}
+
 async function removeDramaMediaFiles(mediaPaths: string[]): Promise<string[]> {
-  const mediaDir = path.resolve(getSettings().mediaDir);
-  const realRoot = await realPathOr(mediaDir);
+  const settings = getSettings();
+  const mediaDir = path.resolve(settings.mediaDir);
+  const stagedRoot = path.resolve(stagedMediaRoot(settings.downloadsDir));
+  const roots: MediaRootInfo[] = [
+    { root: mediaDir, realRoot: await realPathOr(mediaDir) },
+    { root: stagedRoot, realRoot: await realPathOr(stagedRoot) },
+  ];
   const leftovers: string[] = [];
-  const emptied = new Set<string>();
+  const emptied = new Map<string, MediaRootInfo>();
   for (const mediaPath of mediaPaths) {
+    const owner = roots[isStagedMediaPath(mediaPath) ? 1 : 0] as MediaRootInfo;
     let absolute: string;
     try {
-      absolute = resolvePathUnder(mediaDir, mediaPath);
+      absolute = resolveMediaAbsolutePath(mediaPath);
     } catch {
-      // Escape attempt: never delete outside the media volume.
+      // Escape attempt: never delete outside the path's root.
       leftovers.push(mediaPath);
       continue;
     }
     const resolved = path.resolve(absolute);
-    if (resolved === mediaDir) {
+    if (resolved === owner.root) {
       leftovers.push(mediaPath);
       continue;
     }
@@ -767,14 +781,14 @@ async function removeDramaMediaFiles(mediaPaths: string[]): Promise<string[]> {
       const code = (error as NodeJS.ErrnoException).code;
       // Already gone is not a failure, but its folders may still be prunable.
       if (code === 'ENOENT' || code === 'ENOTDIR') {
-        collectParentDirs(resolved, mediaDir, emptied);
+        collectParentDirs(resolved, owner, emptied);
         continue;
       }
       leftovers.push(mediaPath);
       continue;
     }
-    if (!isStrictlyInside(realRoot, real)) {
-      // A symlink below the media root can still point outside of it.
+    if (!isStrictlyInside(owner.realRoot, real)) {
+      // A symlink below the root can still point outside of it.
       leftovers.push(mediaPath);
       continue;
     }
@@ -788,17 +802,17 @@ async function removeDramaMediaFiles(mediaPaths: string[]): Promise<string[]> {
         continue;
       }
     }
-    collectParentDirs(resolved, mediaDir, emptied);
+    collectParentDirs(resolved, owner, emptied);
   }
   const prunable = new Set<string>();
-  for (const dir of emptied) {
+  for (const [dir, owner] of emptied) {
     let real: string;
     try {
       real = await realpath(dir);
     } catch {
       continue;
     }
-    if (isStrictlyInside(realRoot, real)) prunable.add(real);
+    if (isStrictlyInside(owner.realRoot, real)) prunable.add(real);
   }
   const deepestFirst = [...prunable].sort(
     (left, right) => right.split(path.sep).length - left.split(path.sep).length,
@@ -827,10 +841,10 @@ function isStrictlyInside(root: string, candidate: string): boolean {
   return candidate.startsWith(prefix);
 }
 
-/** Lexical parent folders of `file`, up to (excluding) the media root. */
-function collectParentDirs(file: string, mediaDir: string, into: Set<string>): void {
-  for (let dir = path.dirname(file); path.resolve(dir) !== mediaDir;) {
-    into.add(dir);
+/** Lexical parent folders of `file`, up to (excluding) its owner root. */
+function collectParentDirs(file: string, owner: MediaRootInfo, into: Map<string, MediaRootInfo>): void {
+  for (let dir = path.dirname(file); path.resolve(dir) !== owner.root;) {
+    into.set(dir, owner);
     const parent = path.dirname(dir);
     // Stop at the filesystem root if a path ever resolves unexpectedly.
     if (parent === dir) break;
@@ -1382,7 +1396,9 @@ export function ensureEpisode(
 function getEpisodeRow(id: number): EpisodeWithMediaFile {
   const row = get<EpisodeWithMediaFile>(
     `SELECT e.*, (
-       SELECT m.id FROM media_files m WHERE m.episode_id = e.id ORDER BY m.id ASC LIMIT 1
+       SELECT m.id FROM media_files m
+        WHERE m.episode_id = e.id AND ${visibleMediaSql('m')}
+        ORDER BY m.id ASC LIMIT 1
      ) AS media_file_id
      FROM episodes e WHERE e.id = ?`,
     id,
@@ -1512,7 +1528,9 @@ export function listEpisodes(dramaId: number): EpisodeDTO[] {
   assertDramaExists(dramaId);
   const rows = all<EpisodeWithMediaFile>(
     `SELECT e.*, (
-       SELECT m.id FROM media_files m WHERE m.episode_id = e.id ORDER BY m.id ASC LIMIT 1
+       SELECT m.id FROM media_files m
+        WHERE m.episode_id = e.id AND ${visibleMediaSql('m')}
+        ORDER BY m.id ASC LIMIT 1
      ) AS media_file_id
      FROM episodes e
      WHERE e.drama_id = ?

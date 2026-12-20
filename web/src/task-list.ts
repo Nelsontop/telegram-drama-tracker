@@ -20,7 +20,7 @@
  * 因此刷新/重读发起之后才返回的旧 `loadMore`、被更新一次重读超越的旧重读都会被丢弃，
  * 不会把深页拼到刚重置的一页上。这是相对旧页面唯一的语义变化（修竞态）。
  */
-import { TASK_STATUS_BUCKET, type TaskState } from './taskStatus.ts';
+import { TASK_STATUS_BUCKET, taskStateSortRank, type TaskState } from './taskStatus.ts';
 import type { TaskDTO } from './types.ts';
 
 /** The six task-center tabs (same values the URL `state` param accepts). */
@@ -186,9 +186,12 @@ function buildGroups(tasks: readonly TaskDTO[]): DramaGroup[] {
     group.tasks.push(task);
   }
   for (const group of map.values()) {
-    // 服务端已按 `priority DESC` 排好，但这里按剧分组合并后必须把优先级放在
-    // 时间前面，否则刚"置顶"的行会被"最近更新"挤回原位，看起来像没生效。
+    // 组内状态优先（共享 `TASK_STATE_SORT_ORDER`）：进行中 → 排队/等待 →
+    // 失败/核对 → 待人工 → 已取消 → 已完成，已完成永远排最后，不会被优先级或
+    // 更新时间顶到上面。同一状态内才按 priority DESC，再按更新时间 DESC。
     group.tasks.sort((a, b) => {
+      const byState = taskStateSortRank(a.state) - taskStateSortRank(b.state);
+      if (byState !== 0) return byState;
       const byPriority = (b.priority ?? 0) - (a.priority ?? 0);
       return byPriority !== 0 ? byPriority : taskTimestamp(b) - taskTimestamp(a);
     });

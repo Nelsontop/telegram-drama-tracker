@@ -1854,6 +1854,8 @@ test('搜索命中：QQ 新建多页剧直接建齐任务，跳过首建回补',
       initial_catchup_remaining: number;
     };
     assert.equal(cursor.initial_catchup_remaining, 0, '搜索命中必须跳过 100 页首建回补');
+    assert.equal(cursor.backfill_cursor, null, '搜索命中不得把回补位锚定在最老命中');
+    assert.equal(cursor.backfill_pages, 0);
 
     // The scheduler event records the search-first decision for audit.
     const event = getDb()

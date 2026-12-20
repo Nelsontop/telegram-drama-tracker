@@ -6,6 +6,7 @@ import { errors } from '../lib/errors.ts';
 import { getSettings, probeStorage, type StorageDiagnosis } from '../services/settings.ts';
 import { ACTIVE_TASK_STATES, ATTENTION_TASK_STATES } from '../services/task-queue.ts';
 import { progressOf } from '../services/drama-progress.ts';
+import { visibleMediaSql } from '../services/media-files.ts';
 import type { WireHomeSummary } from '../../../shared/wire.ts';
 
 /**
@@ -52,7 +53,8 @@ function dashboardCounts(dayStart: string): {
   }>(
     `SELECT
        (SELECT COUNT(*) FROM dramas) AS tracking,
-       (SELECT COUNT(*) FROM media_files WHERE archived_at >= ?) AS completedToday,
+       (SELECT COUNT(*) FROM media_files
+         WHERE archived_at >= ? AND ${visibleMediaSql('media_files')}) AS completedToday,
        (SELECT COUNT(*) FROM download_tasks
          WHERE state IN (${placeholders(HOME_ACTIVE_STATES.length)})) AS downloading,
        (SELECT COUNT(*) FROM download_tasks

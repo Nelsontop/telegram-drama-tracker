@@ -4,6 +4,12 @@
 （`bind.ts` 返回 `matchedMessages` / `matchedKeywords` / `search` / `usedFallbackScan`），
 本切片把搜索结果接进订阅与调度器，让**老剧不再等 100 页回补**。
 
+> **2026-12-20 修订（seed-gap-fix）**：§2/§3 中“用 `seedSubscriptionBackfill` 把回补位锚定在
+> 最老命中”的设计已删除。搜索种子不再移动 `backfill_cursor`；seeded 首扫仍立即建任务，并在
+> `message_id` 方言下用 `estimateSeedGapPages` 为“最新页末尾 → 最老命中”的缺口设置有界
+> 回补预算（`initial_catchup_remaining`），由后续调度 tick 批量扫完，之后按原小时回补继续。
+> 详见 `verification.md` 2026-12-20 节。
+
 ## 1. 语义
 
 | 绑定结果 | 订阅首扫 | 首建回补（100 页） | 用户文案 |

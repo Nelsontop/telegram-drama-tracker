@@ -76,7 +76,6 @@ import {
   requestImmediateScan,
   scanSubscriptionNow,
   seedDiscoveredMessages,
-  seedSubscriptionBackfill,
   type ManualScanResult,
 } from '../scheduler.ts';
 import { isTaskInFlight, retryTask } from '../task-queue.ts';
@@ -443,23 +442,6 @@ function persistSearchAliases(drama: DramaDTO, bind: BindResult): DramaDTO {
     data: { aliases: additions, matchedKeywords: bind.matchedKeywords },
   });
   return updated;
-}
-
-/**
- * Oldest numeric Telegram message id in the seed, or `null` when every key is
- * non-numeric (mock/fixture data). The hourly backfill continues from *older*
- * than this position instead of re-sweeping from the channel head.
- */
-function oldestNumericMessageKey(messages: WebMessage[]): string | null {
-  let oldest: number | null = null;
-  for (const message of messages) {
-    const raw = String(message.messageKey ?? '').trim();
-    if (!/^\d+$/.test(raw)) continue;
-    const value = Number(raw);
-    if (!Number.isSafeInteger(value)) continue;
-    if (oldest === null || value < oldest) oldest = value;
-  }
-  return oldest === null ? null : String(oldest);
 }
 
 /* --------------------------------------------------------------- scanning */
@@ -1248,8 +1230,8 @@ export type DecideInput =
  *
  *   scan error → scan_failed
  *   complete → already_done
- *   catch-up pending → catching_up
  *   tasks created → started
+ *   catch-up pending → catching_up
  *   latest task in flight → active
  *   latest task failed/cancelled → retry (retried / retry_failed)
  *   otherwise → no_candidate
@@ -1266,11 +1248,13 @@ export function decideWatchStep(input: DecideInput): WatchDecision {
       }
       const complete = resumeComplete(input.facts.mediaType, input.facts.archivedCount, input.facts.coverage);
       if (complete) return { kind: 'resume', action: 'already_done', retryTaskId: null };
-      if (input.catchupRemaining > 0) {
-        return { kind: 'resume', action: 'catching_up', retryTaskId: null };
-      }
+      // A seeded scan can create tasks now while leaving a background gap
+      // catch-up budget. Tasks matter first: the user already has downloads.
       if (input.tasksCreated > 0) {
         return { kind: 'resume', action: 'started', retryTaskId: null };
+      }
+      if (input.catchupRemaining > 0) {
+        return { kind: 'resume', action: 'catching_up', retryTaskId: null };
       }
       const latest = input.facts.latestTask;
       if (latest !== null && isTaskInFlight(latest.state)) {
@@ -1330,7 +1314,6 @@ export interface WatchWriter {
   persistAliases(drama: DramaDTO, bind: BindResult): DramaDTO;
   backfillMediaType(dramaId: number, inferred: 'tv' | 'variety' | 'movie', bind: BindResult): boolean;
   saveSubscription(dramaId: number, input: SubscriptionInput): WatchSubscription;
-  seedBackfill(subscriptionId: number, cursor: string | null): void;
   seedDiscovered(subscriptionId: number, messages: WebMessage[]): void;
   /** Drops the candidates a wrong quality rule judged, before a rescan. */
   dropCandidates(subscriptionId: number): void;
@@ -1346,7 +1329,6 @@ export function defaultWriter(): WatchWriter {
     persistAliases: persistSearchAliases,
     backfillMediaType: backfillInferredMediaType,
     saveSubscription,
-    seedBackfill: seedSubscriptionBackfill,
     seedDiscovered: (subscriptionId, messages) => {
       seedDiscoveredMessages(subscriptionId, messages, { queueMissing: true });
     },
@@ -1660,11 +1642,11 @@ async function runSubscription(
   let sub = writer.saveSubscription(drama.id, subInput);
 
   // Search-first seed (slice 4): the keyword search already located the older
-  // episodes, so anchor the hourly backfill at the oldest hit and ingest those
-  // messages in the first scan. `runSubscription` then skips the 100-page
-  // first-creation catch-up and queues every discovered gap immediately.
+  // episodes, so ingest those messages in the first scan. `runSubscription`
+  // then skips the 100-page first-creation catch-up and queues every discovered
+  // gap immediately; the scan-run gap budget keeps the background catch-up
+  // bounded without anchoring a backfill position on the oldest hit.
   const seed = run.seed;
-  if (seed.length > 0) writer.seedBackfill(sub.id, oldestNumericMessageKey(seed));
 
   // Without a seed a new subscription may have an initial catch-up pending (up to
   // `INITIAL_CATCHUP_PAGES` older pages). Its first scan only confirms the head:
@@ -2020,7 +2002,6 @@ async function executeResume(
         writer.saveSubscription(drama.id, subscriptionInputFrom(sub, { include, enabled: true }));
       }
       seed = rebound.matchedMessages;
-      if (seed.length > 0) writer.seedBackfill(sub.id, oldestNumericMessageKey(seed));
     }
   }
   const { scan, error } = await exec.scan(

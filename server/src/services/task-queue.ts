@@ -18,6 +18,7 @@ import {
   TASK_DELETABLE_STATES as TAXONOMY_DELETABLE_STATES,
   TASK_IN_FLIGHT_STATES as TAXONOMY_IN_FLIGHT_STATES,
   TASK_RETRYABLE_STATES as TAXONOMY_RETRYABLE_STATES,
+  TASK_STATE_SORT_ORDER as TAXONOMY_TASK_STATE_SORT_ORDER,
   TASK_STATES as TAXONOMY_TASK_STATES,
   TASK_TERMINAL_STATES as TAXONOMY_TERMINAL_STATES,
   TASK_UNSTARTED_STATES as TAXONOMY_UNSTARTED_STATES,
@@ -377,6 +378,15 @@ function taskFilter(filter: { state?: TaskState | null; kind?: string | null }):
   return { where: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '', params };
 }
 
+/**
+ * 状态档位 SQL：由共享的 `TASK_STATE_SORT_ORDER` 生成，与前端剧内排序读同一份
+ * 清单。未知 state 落进 ELSE，排在所有已知状态之后（与 `taskStateSortRank`
+ * 返回 length 一致）。片段只含 taxonomy 的固定状态字面量，不含请求输入。
+ */
+const TASK_STATE_SORT_RANK_SQL = `CASE state ${TAXONOMY_TASK_STATE_SORT_ORDER.map(
+  (state, rank) => `WHEN '${state}' THEN ${rank}`,
+).join(' ')} ELSE ${TAXONOMY_TASK_STATE_SORT_ORDER.length} END`;
+
 export function listTaskRows(filter: {
   state?: TaskState | null;
   kind?: string | null;
@@ -386,11 +396,11 @@ export function listTaskRows(filter: {
   const { where, params } = taskFilter(filter);
   const limit = Math.min(Math.max(filter.limit ?? 50, 1), 1000);
   const offset = Math.min(Math.max(Math.trunc(filter.offset ?? 0), 0), 100000);
-  // The ORDER BY is stable (priority, then descending id), so offset pagination
-  // never repeats or skips rows while the set of tasks is unchanged.
+  // 状态优先（共享 TASK_STATE_SORT_ORDER 的 rank），同状态内 priority DESC，
+  // 最后 id DESC 作为稳定 tie-break，set 不变时 offset 分页不重复不跳过。
   return all<TaskRow>(
     `SELECT * FROM download_tasks ${where} ORDER BY
-       CASE state WHEN 'downloading' THEN 0 WHEN 'verifying' THEN 1 WHEN 'archiving' THEN 2 ELSE 3 END,
+       ${TASK_STATE_SORT_RANK_SQL},
        priority DESC, id DESC
      LIMIT ? OFFSET ?`,
     ...params,

@@ -25,22 +25,25 @@
  */
 
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdir, rename, stat, writeFile } from 'node:fs/promises';
+import { copyFile, link, mkdir, rename, rmdir, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { all, get, run } from '../db/index.ts';
 import { recordEvent } from '../events.ts';
 import { newId, nowIso, pathExists, safeUnlink, sha256File } from '../lib/util.ts';
+import { mergeWorkDir, stagedMediaRoot } from '../lib/media.ts';
 import {
   buildMediaRelativePath,
   ensureMediaFileRecord,
   normalizeSegmentIndex,
+  publishExclusive,
   resolveMediaAbsolutePath,
 } from './archive.ts';
 import { VERIFY_STATES, type MediaFileRow } from './media-files.ts';
 import { segmentMaps, unitComplete, unitKey, usableMediaSql, type SegmentMaps } from './units.ts';
 import { usableCandidates } from './candidates.ts';
 import { isMaintenanceActive } from './maintenance.ts';
-import { clearMergeRequest, releaseMediaLane, requestMergeLane, tryAcquireMediaLane } from './media-lane.ts';
+import { releaseMediaLane, tryAcquireMediaLane } from './media-lane.ts';
+import { getSettings, probeStorage } from './settings.ts';
 
 const RUNNING_STALE_MS = 30 * 60 * 1000;
 
@@ -48,8 +51,8 @@ const RUNNING_STALE_MS = 30 * 60 * 1000;
 
 /**
  * ffmpeg/ffprobe 的硬超时（R3）。改造前 `runProcess` 没有 timeout/kill：
- * 一次挂死的 ffmpeg 会永久占住媒体车道（`media-lane.ts` 单飞），下载随之永久
- * 饥饿，而且没有任何规则能说出原因。
+ * 一次挂死的 ffmpeg 会永久占住合并车道（`media-lane.ts` 的 merge 车道单飞），
+ * 后续合并随之永久停摆，而且没有任何规则能说出原因。
  *
  * 取值：默认 2 小时（7 GB 级 `-c copy` 合并的正常耗时是**分钟**级，2 小时只可能
  * 是真的挂死）；再按分段数/输入体积线性放宽，避免「大合集正常但被误杀」。
@@ -70,8 +73,8 @@ export const MAX_PROCESS_TIMEOUT_MS = 6 * 60 * 60_000;
  */
 export const FFPROBE_TIMEOUT_MS = 2 * 60_000;
 /**
- * 合并占用媒体车道超过这个时长就记一条 warning（R3 可观测性）。
- * 合并期间下载是**设计上**停摆的，问题不是占用本身，而是没人知道占用了多久。
+ * 合并占用合并车道超过这个时长就记一条 warning（R3 可观测性）。
+ * 合并车道与下载车道相互独立，告警只记录本次合并占了多久。
  */
 export const MERGE_LANE_WARN_MS = 30 * 60_000;
 
@@ -684,6 +687,154 @@ async function deleteCoveredSegments(
   return rows.length;
 }
 
+/* ------------------------------------- staging work dir & verified publish */
+
+/** link() 在这些 errno 上意味着「不能直接硬链接」：跨卷或文件系统不支持。 */
+const LINK_FALLBACK_CODES = new Set(['EXDEV', 'EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EACCES']);
+
+function errnoCode(error: unknown): string {
+  return String((error as NodeJS.ErrnoException).code ?? 'unknown');
+}
+
+/**
+ * Copy the verified merge output to a hidden temporary file on the media volume
+ * and verify size + SHA-256 before it can be renamed/linked to the canonical
+ * name. The hidden file is removed on any failure; a crash may leave only a
+ * hidden `.drama-publish-*` temp, never a partial canonical file.
+ */
+async function hiddenPublishCopy(
+  sourcePath: string,
+  canonicalAbsolutePath: string,
+  expectedSize: number,
+  expectedSha256: string,
+  label: string,
+): Promise<string> {
+  const canonicalDir = path.dirname(canonicalAbsolutePath);
+  await mkdir(canonicalDir, { recursive: true });
+  const extension = path.extname(canonicalAbsolutePath) || '.mp4';
+  const hidden = path.join(canonicalDir, `.drama-publish-${newId()}${extension}`);
+  try {
+    await copyFile(sourcePath, hidden);
+    const info = await stat(hidden);
+    const actualSha = info.size === expectedSize ? await sha256File(hidden) : null;
+    if (info.size !== expectedSize || actualSha !== expectedSha256) {
+      throw new Error(`${label}：媒体卷副本校验失败（${info.size} 字节）`);
+    }
+    return hidden;
+  } catch (error) {
+    await safeUnlink(hidden);
+    throw error;
+  }
+}
+
+/** First merge: exclusive publish; an unknown canonical is never overwritten. */
+async function publishFirstMergeOutput(
+  tempOutput: string,
+  canonicalAbsolutePath: string,
+  expectedSize: number,
+  expectedSha256: string,
+): Promise<void> {
+  await mkdir(path.dirname(canonicalAbsolutePath), { recursive: true });
+  // 同一卷：link 是原子且独占的（目标已存在返回 EEXIST），零拷贝。本进程随后会
+  // 删除暂存工作区里的 tempOutput。
+  try {
+    await link(tempOutput, canonicalAbsolutePath);
+    return;
+  } catch (error) {
+    const code = errnoCode(error);
+    if (code === 'EEXIST') {
+      const existingSha = await sha256File(canonicalAbsolutePath);
+      if (existingSha !== expectedSha256) {
+        throw new Error(
+          `canonical 已存在且内容不同，拒绝覆盖未知文件：${path.basename(canonicalAbsolutePath)}`,
+        );
+      }
+      return;
+    }
+    if (!LINK_FALLBACK_CODES.has(code)) {
+      throw new Error(`无法发布合并产物（link 失败: ${code}），已保留分段`);
+    }
+  }
+  // 跨卷/不支持硬链接：先复制到 mediaDir 的隐藏临时文件并校验，再用独占发布原语。
+  const hidden = await hiddenPublishCopy(
+    tempOutput,
+    canonicalAbsolutePath,
+    expectedSize,
+    expectedSha256,
+    '合并产物发布',
+  );
+  try {
+    const published = await publishExclusive(hidden, canonicalAbsolutePath, expectedSha256);
+    if (published.outcome === 'conflict' || published.outcome === 'unsupported') {
+      throw new Error(published.reason ?? '发布合并产物失败，已保留分段');
+    }
+    if (published.outcome === 'copied') {
+      // 无硬链接文件系统上的独占复制回退：发布后再校验一次，坏文件不留在 canonical。
+      const info = await stat(canonicalAbsolutePath).catch(() => null);
+      const actualSha = info && info.size === expectedSize ? await sha256File(canonicalAbsolutePath) : null;
+      if (!info || info.size !== expectedSize || actualSha !== expectedSha256) {
+        await safeUnlink(canonicalAbsolutePath);
+        throw new Error('合并产物发布后校验失败，已保留分段');
+      }
+    }
+  } finally {
+    await safeUnlink(hidden);
+  }
+}
+
+/**
+ * Append: replace the canonical file this system already owns. Same-volume
+ * rename is atomic; cross-volume copies to a hidden temp in mediaDir, verifies,
+ * then renames over the canonical. Any failure before the final rename leaves
+ * the old canonical in place.
+ */
+async function replaceCanonicalOutput(
+  tempOutput: string,
+  canonicalAbsolutePath: string,
+  expectedSize: number,
+  expectedSha256: string,
+): Promise<void> {
+  try {
+    await rename(tempOutput, canonicalAbsolutePath);
+    return;
+  } catch (error) {
+    if (errnoCode(error) !== 'EXDEV') throw error;
+  }
+  const hidden = await hiddenPublishCopy(
+    tempOutput,
+    canonicalAbsolutePath,
+    expectedSize,
+    expectedSha256,
+    '合并产物追加发布',
+  );
+  try {
+    await rename(hidden, canonicalAbsolutePath);
+  } catch (error) {
+    await safeUnlink(hidden);
+    throw error;
+  }
+}
+
+/** Best-effort: drop empty staged directories left behind after segment deletion. */
+async function pruneEmptyStagedParents(absolutePath: string): Promise<void> {
+  const stagedRoot = path.resolve(stagedMediaRoot(getSettings().downloadsDir));
+  const isInside = (candidate: string): boolean => {
+    const relative = path.relative(stagedRoot, candidate);
+    return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
+  };
+  const resolved = path.resolve(absolutePath);
+  if (!isInside(resolved)) return;
+  let dir = path.dirname(resolved);
+  while (isInside(dir)) {
+    try {
+      await rmdir(dir);
+    } catch {
+      return;
+    }
+    dir = path.dirname(dir);
+  }
+}
+
 /* --------------------------------------------------------------- merging */
 
 async function processUnit(unit: MergeCandidateUnit): Promise<'merged' | 'adopted'> {
@@ -726,7 +877,6 @@ async function processUnit(unit: MergeCandidateUnit): Promise<'merged' | 'adopte
       segment: 1,
     });
   const canonicalAbsolutePath = resolveMediaAbsolutePath(canonicalRelativePath);
-  const canonicalDir = path.dirname(canonicalAbsolutePath);
 
   let canonicalOwnerRename: {
     mediaId: number;
@@ -989,11 +1139,14 @@ async function processUnit(unit: MergeCandidateUnit): Promise<'merged' | 'adopte
       return 'adopted';
     }
 
-    await mkdir(canonicalDir, { recursive: true });
+    // ffmpeg 的 list 与临时输出只落在 downloadsDir 的暂存工作区；mediaDir 在
+    // 校验全部通过之前不会出现任何 `.drama-merge-*`、临时输出或分段文件。
+    const workDir = mergeWorkDir(getSettings().downloadsDir);
+    await mkdir(workDir, { recursive: true });
     const opId = newId();
     const extension = path.extname(canonicalAbsolutePath) || '.mp4';
-    tempOutput = path.join(canonicalDir, `.drama-merge-${opId}${extension}`);
-    listFile = path.join(canonicalDir, `.drama-merge-${opId}.txt`);
+    tempOutput = path.join(workDir, `.drama-merge-${opId}${extension}`);
+    listFile = path.join(workDir, `.drama-merge-${opId}.txt`);
     const listBody = inputs.map((input) => `file '${input.absolutePath.replace(/'/g, "'\\''")}'`).join('\n');
     await writeFile(listFile, `${listBody}\n`, 'utf8');
 
@@ -1044,14 +1197,28 @@ async function processUnit(unit: MergeCandidateUnit): Promise<'merged' | 'adopte
     }
     const sha256 = await sha256File(tempOutput);
 
-    // Publish atomically. A merged row owns the canonical name for append merges;
-    // with no row we refuse to overwrite a file that appeared meanwhile.
-    if (!mergedRow && (await pathExists(canonicalAbsolutePath))) {
-      throw new Error('canonical 在合并期间出现，拒绝覆盖未知文件');
+    // 合并全程在 downloadsDir 暂存区完成；只有发布到资源目录这一步才要求 mediaDir
+    // 可用。`probeStorage('media')` 不创建缺失目录（避免本地回退目录）；不可用时保留
+    // 暂存分段与本轮失败退避，等存储恢复后重试。
+    const mediaDiagnosis = await probeStorage('media', getSettings().mediaDir);
+    if (!mediaDiagnosis.ok) {
+      throw new Error(`媒体目录不可用，暂不发布合并产物：${mediaDiagnosis.reason ?? '存储诊断失败'}`);
     }
-    await rename(tempOutput, canonicalAbsolutePath);
-    tempOutput = null;
+
+    // 全部校验已通过，才把输出发布到 mediaDir canonical：
+    //  - 首次合并独占发布：绝不覆盖未知文件；
+    //  - append 原子替换自己已拥有的 canonical（跨卷时先隐藏副本校验再 rename）。
+    if (mergedRow) {
+      await replaceCanonicalOutput(tempOutput, canonicalAbsolutePath, outputInfo.size, sha256);
+    } else {
+      if (await pathExists(canonicalAbsolutePath)) {
+        throw new Error('canonical 在合并期间出现，拒绝覆盖未知文件');
+      }
+      await publishFirstMergeOutput(tempOutput, canonicalAbsolutePath, outputInfo.size, sha256);
+    }
     published = true;
+    await safeUnlink(tempOutput);
+    tempOutput = null;
 
     const newMergedCount = normalizeSegmentIndex(newSegmentRows[newSegmentRows.length - 1]?.segment_index);
     await finalizeMergedRow({
@@ -1211,6 +1378,7 @@ async function deleteMergedSegments(
     }
     if (absolutePath === canonicalAbsolutePath) continue;
     await safeUnlink(absolutePath);
+    await pruneEmptyStagedParents(absolutePath);
   }
 }
 
@@ -1267,9 +1435,6 @@ async function cleanupCoveredUnit(
 export async function runMergeTick(options: { now?: Date } = {}): Promise<MediaMergeTickResult> {
   if (!mergeEnabled()) return { processed: false, outcome: 'disabled' };
   if (isMaintenanceActive()) return { processed: false, outcome: 'maintenance' };
-  // 每次 tick 先撤销上一轮的进场请求；只有本 tick 确实找到 due 作业又抢不到
-  // 车道时才重新置位，避免没有待合并工作时下载被永久挡住。
-  clearMergeRequest();
 
   const now = options.now ?? new Date();
   const nowMs = now.getTime();
@@ -1334,11 +1499,10 @@ export async function runMergeTick(options: { now?: Date } = {}): Promise<MediaM
     const job = selectDueJob(unit.episode_id, unit.drama_id, hasWork, nowMs);
     if (!job) continue;
 
-    // 媒体车道（docs/implementation/media-lane-plan.md §3.2）：下载正在跑就
-    // 不动这个作业——不标 running、不消耗 attempts、不写事件，只记录进场请求
-    // 让后续 download claim 让路；合并 tick 每 1s 重试。
+    // 合并车道独立于下载车道（docs/implementation/media-lane-plan.md）：download
+    // 占用自己的车道不影响本轮合并。只有 merge 车道自身被占（例如外部/测试占用）
+    // 时才不动这个作业——不标 running、不消耗 attempts、不写事件，下一 tick 重试。
     if (!tryAcquireMediaLane('merge')) {
-      requestMergeLane();
       return { processed: false, outcome: 'busy' };
     }
     let laneStartedAt = 0;
@@ -1377,9 +1541,9 @@ export async function runMergeTick(options: { now?: Date } = {}): Promise<MediaM
       });
       return { processed: true, outcome: 'failed', episodeId: unit.episode_id, error: message };
     } finally {
-      // R3 可观测性：合并期间车道被占着，下载按设计停摆——真正的问题是「占了多久
-      // 没人知道」。超过阈值记一条 warning，**失败/超时也要记**（挂死时这条是唯一
-      // 能说明「谁占着车道」的证据）。每轮合并最多一条，不刷屏。
+      // R3 可观测性：合并期间合并车道被占着——真正的问题是「占了多久没人知道」。
+      // 超过阈值记一条 warning，**失败/超时也要记**（挂死时这条是唯一能说明
+      // 「谁占着合并车道」的证据）。每轮合并最多一条，不刷屏。
       const laneHeldMs = laneStartedAt > 0 ? Date.now() - laneStartedAt : 0;
       if (laneHeldMs >= mergeLaneWarnMs()) {
         recordEvent({
@@ -1387,7 +1551,7 @@ export async function runMergeTick(options: { now?: Date } = {}): Promise<MediaM
           severity: 'warning',
           refType: 'episode',
           refId: unit.episode_id,
-          message: `media.merge_slow：本次合并占用媒体车道约 ${Math.round(laneHeldMs / 60_000)} 分钟（结果 ${laneOutcome}），期间下载无法认领`,
+          message: `media.merge_slow：本次合并占用合并车道约 ${Math.round(laneHeldMs / 60_000)} 分钟（结果 ${laneOutcome}）`,
           data: {
             kind: 'media.merge_slow',
             episodeId: unit.episode_id,

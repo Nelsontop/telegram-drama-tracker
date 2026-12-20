@@ -36,6 +36,7 @@ import {
   isTaskActive as taxonomyIsTaskActive,
   isTaskAttention as taxonomyIsTaskAttention,
   isTaskTerminal as taxonomyIsTaskTerminal,
+  taskStateSortRank as taxonomyTaskStateSortRank,
   type TaskCapability,
   type TaskState,
   type TaskTab,
@@ -91,6 +92,15 @@ export const TASK_STATUS_BUCKET: Record<string, TaskStatusBucket> = { ...TASK_TA
 /** Tab of a state, or `null` for a value this build does not know. */
 export function taskStatusBucket(state: string): TaskStatusBucket | null {
   return Object.hasOwn(TASK_STATUS_BUCKET, state) ? TASK_STATUS_BUCKET[state] : null;
+}
+
+/**
+ * Display rank of a state — the taxonomy's `taskStateSortRank` (`completed`
+ * last, unknown states after all known ones). The list order itself is owned by
+ * `shared/taxonomy.ts`; this is only the web-side entry point.
+ */
+export function taskStateSortRank(state: string): number {
+  return taxonomyTaskStateSortRank(state);
 }
 
 export function isTaskActive(state: string): boolean {

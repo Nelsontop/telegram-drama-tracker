@@ -580,9 +580,12 @@ test('ffmpeg 挂死：硬超时 SIGTERM 收掉、车道释放、job 失败可重
     assert.ok(elapsed < 10_000, `超时必须在预算内结束（实际 ${elapsed}ms）`);
     assert.equal(activeChildProcessCount(), 0, '被收掉的子进程不得留在活动集合里');
 
-    // 车道释放（try/finally）：否则下载永久饥饿。
-    assert.equal(mediaLaneState().owner, null, '合并失败后媒体车道必须释放');
-    assert.equal(mediaLaneState().mergeRequested, false);
+    // 车道释放（try/finally）：merge 车道必须归还，download 车道保持空闲。
+    assert.deepEqual(
+      mediaLaneState(),
+      { download: false, merge: false },
+      '合并失败后两条媒体车道都必须释放',
+    );
 
     // 分段全部保留（不允许半成品/丢文件）。
     assert.deepEqual(
@@ -603,8 +606,8 @@ test('ffmpeg 挂死：硬超时 SIGTERM 收掉、车道释放、job 失败可重
     assert.ok(slow, '合并占用车道超过阈值必须记一条 warning');
     assert.equal(slow?.severity, 'warning');
 
-    // 车道释放后下一次下载认领不被挡住（合并请求也撤销了）。
-    assert.equal(mediaLaneState().mergeRequested, false);
+    // 车道释放后下一次合并/下载认领不被挡住。
+    assert.deepEqual(mediaLaneState(), { download: false, merge: false });
   } finally {
     setProcessTimeoutsForTests(null);
     if (previousFfmpeg === undefined) delete process.env.FFMPEG_PATH;

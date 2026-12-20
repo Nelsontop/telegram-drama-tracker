@@ -262,8 +262,10 @@ function scheduleSlot(slot: HandlerSlot, dueAt: number): void {
  *    id = ? AND state = ? AND generation = ?`, `transitionTask` is `WHERE id = ?
  *    AND generation = ?`, `claimWaitingTask` is `WHERE id = ? AND state = ?`.
  *    A concurrent scheduler rebuild and a download claim cannot both win.
- *  - download vs media-merge heavy work is serialized by the process-wide media
- *    lane (`tryAcquireMediaLane`), not by the tick loop.
+ *  - download and media-merge each own an independent process-wide media lane
+ *    (`tryAcquireMediaLane('download' | 'merge')`): heavy work within one lane is
+ *    mutually exclusive, while a download and a merge may run concurrently.
+ *    Neither is serialized by the tick loop.
  *  - one handler never overlaps itself: `inFlight` is checked before running and
  *    the next slot is only scheduled after the previous run settled.
  */

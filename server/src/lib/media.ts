@@ -18,6 +18,49 @@ export type MediaExtensionFamily = 'mp4' | 'matroska' | null;
 /** Contract: a published file below this threshold is never trusted as media. */
 export const MIN_MEDIA_BYTES = 1024;
 
+/**
+ * 合并前暂存（merge staging）的唯一 owner。
+ *
+ * 需要合并的多段综艺，分段不再先进资源目录（mediaDir），而是留在下载中转目录
+ * （downloadsDir）下的 `.merge-staging`，`media_files.path` 记为
+ * `@staging/<media-relative target path>`；合并 worker 读这些分段，在下载中转卷
+ * 内完成 ffmpeg concat 与校验，只有校验通过后才把最终文件发布到 mediaDir。
+ * 暂存行仍计入 `usable`（防重下、合并完整性、coverage），但在用户可见的库/进度
+ * 读取里必须被过滤掉（`media-files.visibleMediaSql`）。
+ */
+export const STAGED_MEDIA_PREFIX = '@staging/';
+/** downloadsDir 下存放暂存分段与合并工作文件的隐藏目录名。 */
+export const MERGE_STAGING_DIR_NAME = '.merge-staging';
+/** 暂存根下的 ffmpeg 工作目录名（临时输出 / concat list）。 */
+export const MERGE_WORK_DIR_NAME = '.work';
+
+/** 暂存根实际路径：`<downloadsDir>/.merge-staging`。 */
+export function stagedMediaRoot(downloadsDir: string): string {
+  return path.join(path.resolve(downloadsDir), MERGE_STAGING_DIR_NAME);
+}
+
+/** 合并 worker 的 ffmpeg 工作目录：`<downloadsDir>/.merge-staging/.work`。 */
+export function mergeWorkDir(downloadsDir: string): string {
+  return path.join(stagedMediaRoot(downloadsDir), MERGE_WORK_DIR_NAME);
+}
+
+/** `media_files.path` 的暂存形式：`@staging/<rest>`。 */
+export function stagedMediaPath(relativeTargetPath: string): string {
+  return `${STAGED_MEDIA_PREFIX}${relativeTargetPath}`;
+}
+
+/** True when a `media_files.path` (or archive-relative path) names a staged row. */
+export function isStagedMediaPath(mediaPath: string): boolean {
+  return mediaPath.startsWith(STAGED_MEDIA_PREFIX);
+}
+
+/** Strip the staged prefix to obtain the path relative to the staging root. */
+export function stagedMediaRest(mediaPath: string): string {
+  return mediaPath.startsWith(STAGED_MEDIA_PREFIX)
+    ? mediaPath.slice(STAGED_MEDIA_PREFIX.length)
+    : mediaPath;
+}
+
 const HEADER_BYTES = 32;
 
 const MP4_EXTENSIONS = ['.mp4', '.m4v', '.mov'];

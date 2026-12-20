@@ -6,11 +6,19 @@ import { TASK_ARCHIVE_OUTCOMES } from '../../../shared/taxonomy.ts';
 import { get } from '../db/index.ts';
 import { recordEvent } from '../events.ts';
 import { newId, sha256File, safeUnlink } from '../lib/util.ts';
-import { archiveExtensionFor, probeMediaFile, resolvePathUnder } from '../lib/media.ts';
+import {
+  archiveExtensionFor,
+  isStagedMediaPath,
+  probeMediaFile,
+  resolvePathUnder,
+  stagedMediaPath,
+  stagedMediaRest,
+  stagedMediaRoot,
+} from '../lib/media.ts';
 import { syncAiredCompletion } from './coverage.ts';
 import { primarySubscriptionOf, refreshProgress } from './drama-progress.ts';
 import { getSettings, probeStorage } from './settings.ts';
-import { normalizeSegmentIndex } from './units.ts';
+import { isMultiSegmentUnit, normalizeSegmentIndex } from './units.ts';
 import {
   cancelArchiveOperation,
   createArchiveIntent,
@@ -227,8 +235,19 @@ export function buildMediaRelativePath(input: TargetPathInput): string {
   return path.posix.join(folder, seasonFolder, fileName);
 }
 
-/** Resolve a media-relative path and prove it stays inside the media root. */
+/**
+ * Resolve a media path and prove it stays inside its root.
+ *
+ * `@staging/...` rows live under `<downloadsDir>/.merge-staging` (segments kept
+ * out of the resource directory until the merge succeeds); every other path
+ * still resolves under `mediaDir`. The trailing `/../` escape is rejected by
+ * `resolvePathUnder` for both roots.
+ */
 export function resolveMediaAbsolutePath(relativeOrAbsolute: string): string {
+  if (isStagedMediaPath(relativeOrAbsolute)) {
+    const settings = getSettings();
+    return resolvePathUnder(stagedMediaRoot(settings.downloadsDir), stagedMediaRest(relativeOrAbsolute));
+  }
   return resolvePathUnder(getSettings().mediaDir, relativeOrAbsolute);
 }
 
@@ -412,6 +431,34 @@ function syncMovieCompletionAfterArchive(dramaId: number): void {
 }
 
 /**
+ * 该集是否属于「需要合并的多段综艺单元」。
+ *
+ * 判据：剧 `media_type='variety'`，且该单元 matched/confirmed 候选的 distinct
+ * segment 数 > 1（`units.multiSegmentUnits`，date 命名与期号命名都按同一 unit
+ * key 读）。这类单元的分段必须留在下载中转目录，等合并 worker 在暂存区完成
+ * concat 与校验后再把最终文件发布到 mediaDir。
+ *
+ * 单段综艺 / TV / movie 不暂存；只看得到 seg1 的多段综艺在候选补齐前仍按旧
+ * 流程进 mediaDir，后续新分段按多段规则暂存，由合并 worker 与 legacy 分段一起
+ * 合并（append 兼容）。
+ */
+export function shouldStageBeforeMerge(episodeId: number): boolean {
+  const row = get<{
+    drama_id: number;
+    season_number: number | null;
+    episode_number: number;
+    media_type: string | null;
+  }>(
+    `SELECT e.drama_id, e.season_number, e.episode_number, d.media_type
+       FROM episodes e JOIN dramas d ON d.id = e.drama_id
+      WHERE e.id = ?`,
+    episodeId,
+  );
+  if (!row || row.media_type !== 'variety') return false;
+  return isMultiSegmentUnit(Number(row.drama_id), Number(row.season_number ?? 1), Number(row.episode_number));
+}
+
+/**
  * Run the whole archive pipeline for one verified staging file.
  * Applies task state transitions itself so the worker and the recovery path
  * share exactly one implementation.
@@ -422,23 +469,30 @@ export async function archiveTask(
 ): Promise<ArchiveOutcome> {
   const settings = getSettings();
   const mediaDir = path.resolve(settings.mediaDir);
+  const downloadsDir = path.resolve(settings.downloadsDir);
   const task = input.task;
+  // 需要合并的多段单元：分段写在 downloadsDir 的暂存根，归档诊断/空间预检也只
+  // 要求 downloadsDir 可用（mediaDir 在合并发布时才需要，届时再由 merge worker 检查）。
+  const stagedForMerge = shouldStageBeforeMerge(input.episodeId);
+  const storageRoot = stagedForMerge ? downloadsDir : mediaDir;
+  const storageLabel = stagedForMerge ? '下载中转目录' : '媒体目录';
+  const volumeLabel = stagedForMerge ? '下载中转卷' : '媒体卷';
 
-  const diagnosis = await probeStorage('media', mediaDir);
+  const diagnosis = await probeStorage(stagedForMerge ? 'downloads' : 'media', storageRoot);
   if (!diagnosis.ok) {
-    const reason = diagnosis.reason ?? '媒体目录不可用';
+    const reason = diagnosis.reason ?? `${storageLabel}不可用`;
     recordEvent({
       category: 'storage',
       severity: 'warning',
       refType: 'task',
       refId: task.id,
-      message: `归档暂停：媒体目录不可用（${reason}），已保留下载暂存，不创建本地回退目录`,
-      data: { mediaDir: settings.mediaDir, diagnosis },
+      message: `归档暂停：${storageLabel}不可用（${reason}），已保留下载暂存，不创建本地回退目录`,
+      data: { mediaDir: settings.mediaDir, downloadsDir: settings.downloadsDir, stagedForMerge, diagnosis },
     });
     return {
       kind: 'waiting_storage',
       errorCode: 'storage_unavailable',
-      errorMessage: `媒体目录不可用：${reason}`,
+      errorMessage: `${storageLabel}不可用：${reason}`,
     };
   }
 
@@ -446,7 +500,7 @@ export async function archiveTask(
   // （`retry_scheduled`），并且把 SQLite 一起写爆的风险更高。这里在写意图行之前
   // 先用 statfs 判一次：空间不足直接落 `waiting_storage`（`storage_full`），
   // 不消耗 attempts，等 `promoteWaitingTasks` 在卷恢复后重新拉起。
-  const freeBytes = await volumeFreeBytes(mediaDir);
+  const freeBytes = await volumeFreeBytes(storageRoot);
   const neededBytes = requiredStorageBytes(input.expectedSize);
   if (freeBytes !== null && freeBytes < neededBytes) {
     recordEvent({
@@ -454,17 +508,22 @@ export async function archiveTask(
       severity: 'warning',
       refType: 'task',
       refId: task.id,
-      message: `归档暂停：媒体卷剩余空间不足（剩余 ${freeBytes} 字节，需要约 ${neededBytes} 字节）`,
-      data: { freeBytes, neededBytes, kind: 'storage.archive_preflight' },
+      message: `归档暂停：${volumeLabel}剩余空间不足（剩余 ${freeBytes} 字节，需要约 ${neededBytes} 字节）`,
+      data: { freeBytes, neededBytes, kind: 'storage.archive_preflight', stagedForMerge },
     });
     return {
       kind: 'waiting_storage',
       errorCode: 'storage_full',
-      errorMessage: `媒体卷剩余空间不足：剩余 ${freeBytes} 字节，需要约 ${neededBytes} 字节`,
+      errorMessage: `${volumeLabel}剩余空间不足：剩余 ${freeBytes} 字节，需要约 ${neededBytes} 字节`,
     };
   }
 
-  const targetAbs = resolveMediaAbsolutePath(input.relativeTargetPath);
+  // media_files.path / publication 行对暂存分段写 `@staging/<target>`，真实目标在
+  // downloadsDir 的暂存根；任务自身的 target_path 仍是规范媒体相对路径。
+  const targetRelativePath = stagedForMerge
+    ? stagedMediaPath(input.relativeTargetPath)
+    : input.relativeTargetPath;
+  const targetAbs = resolveMediaAbsolutePath(targetRelativePath);
   const targetDir = path.dirname(targetAbs);
   const opId = newId();
   const tempAbs = path.join(targetDir, `.drama-tmp-${opId}`);
@@ -508,8 +567,8 @@ export async function archiveTask(
     category: 'archive',
     refType: 'task',
     refId: task.id,
-    message: `任务 #${task.id} 写入归档意图（${input.relativeTargetPath}）`,
-    data: { archiveOpId: opId },
+    message: `任务 #${task.id} 写入归档意图（${targetRelativePath}）`,
+    data: { archiveOpId: opId, stagedForMerge },
   });
 
   const progress = createArchiveProgressReporter({
@@ -522,7 +581,7 @@ export async function archiveTask(
     await copyWithProgress(input.stagedPath, tempAbs, (bytes) => progress.addBytes(bytes));
   } catch (error) {
     progress.fail();
-    const message = `复制到媒体临时文件失败：${(error as Error).message}`;
+    const message = `复制到${stagedForMerge ? '中转' : '媒体'}临时文件失败：${(error as Error).message}`;
     failArchiveOperation(opId);
     await safeUnlink(tempAbs);
     // R4：卷写满/配额用尽是**环境**问题，不是这一次复制的偶发失败。
@@ -541,7 +600,7 @@ export async function archiveTask(
       return {
         kind: 'waiting_storage',
         errorCode: 'storage_full',
-        errorMessage: `媒体卷写入失败（${errnoCode(error)}）：空间不足，等待存储恢复`,
+        errorMessage: `${volumeLabel}写入失败（${errnoCode(error)}）：空间不足，等待存储恢复`,
         archiveOpId: opId,
       };
     }
@@ -630,7 +689,7 @@ export async function archiveTask(
     archiveOpId: opId,
     episodeId: input.episodeId,
     dramaId: episode.drama_id,
-    relativeTargetPath: input.relativeTargetPath,
+    relativeTargetPath: targetRelativePath,
     targetPath: targetAbs,
     tempPath: tempAbs,
     stagedPath: input.stagedPath,

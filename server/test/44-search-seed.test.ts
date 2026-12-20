@@ -4,9 +4,8 @@
  * Covers:
  *  - deep-history drama: the episodes are only findable by keyword search (the
  *    latest pages do not contain them); the QQ watch queues every task right
- *    away and skips the 100-page first-creation catch-up;
- *  - `seedSubscriptionBackfill` anchors the hourly backfill at the oldest numeric
- *    search hit (and ignores non-numeric keys);
+ *    away, skips the 100-page first-creation catch-up, and does not anchor a
+ *    backfill position at the oldest search hit;
  *  - the scheduler accepts a direct `seedMessages` seed: candidates + tasks in
  *    the same scan, `initialCatchupRemaining = 0`, `skippedCatchup = true`, and
  *    the scheduler event carries `discovery: 'search'`.
@@ -42,7 +41,7 @@ import {
   type QqTransport,
   type QqTransportStatus,
 } from '../src/services/qq/transport.ts';
-import { scanSubscriptionNow, seedSubscriptionBackfill } from '../src/services/scheduler.ts';
+import { scanSubscriptionNow } from '../src/services/scheduler.ts';
 import { updateSettings } from '../src/services/settings.ts';
 import {
   createTestApp,
@@ -303,7 +302,7 @@ function lastSchedulerEvent(subscriptionId: number): { message: string; data_jso
 
 /* ------------------------------------------------- deep-history QQ watch */
 
-test('深历史老剧：搜索命中直接下载，跳过 100 页首建回补，回补位锚定最老命中', async () => {
+test('深历史老剧：搜索命中直接下载，跳过 100 页首建回补，不写回填锚点', async () => {
   const scene = await createScene(deepHistoryFixtures('老剧'));
   try {
     const result = await scene.dispatch('想看 老剧');
@@ -333,10 +332,9 @@ test('深历史老剧：搜索命中直接下载，跳过 100 页首建回补，
     assert.ok(cursor, 'cursor row must exist');
     assert.equal(cursor.initial_catchup_remaining, 0, 'search hit skips the 100-page catch-up');
 
-    // Backfill anchored at the oldest numeric hit (episode 1 = 1101).
-    assert.equal(cursor.backfill_pages, 1);
-    // 游标值带方言前缀（mock = `off:`），位置本身仍是那一页的起点。
-    assert.equal(cursor.backfill_cursor, 'off:1101');
+    // No anchor on the oldest hit: the next backfill starts after the head page.
+    assert.equal(cursor.backfill_pages, 0);
+    assert.equal(cursor.backfill_cursor, null);
     assert.equal(cursor.backfill_done, 0, 'older history is still swept hourly');
 
     const event = lastSchedulerEvent(subscription.id);
@@ -345,57 +343,6 @@ test('深历史老剧：搜索命中直接下载，跳过 100 页首建回补，
     assert.equal(data.discovery, 'search');
     assert.equal(data.seedMessages, 6);
     assert.equal(data.skippedCatchup, true);
-  } finally {
-    await scene.close();
-  }
-});
-
-/* ------------------------------------------------- backfill seed helper */
-
-test('seedSubscriptionBackfill：只接受数字 mid，写入 backfill_pages=1 / backfill_done=0', async () => {
-  const scene = await createScene({ messages: [] });
-  try {
-    const now = nowIso();
-    const dramaId = Number(
-      getDb()
-        .prepare(
-          `INSERT INTO dramas (title, year, total_episodes, status, media_type, created_at, updated_at)
-           VALUES ('锚定剧', 2026, NULL, 'watching', 'tv', ?, ?)`,
-        )
-        .run(now, now).lastInsertRowid,
-    );
-    const sub = saveSubscription(dramaId, {
-      sourceId: scene.sourceId,
-      include: ['锚定剧'],
-      exclude: [],
-      qualityPref: '2160p',
-      startEpisode: 1,
-      scheduleIntervalSeconds: 3600,
-      timezone: 'Asia/Shanghai',
-      enabled: true,
-    });
-
-    // Nothing to anchor: no row is created for a missing/non-numeric cursor.
-    seedSubscriptionBackfill(sub.id, null);
-    seedSubscriptionBackfill(sub.id, 'not-a-mid');
-    assert.equal(cursorRow(sub.id), undefined, 'non-numeric cursor must not create a row');
-
-    seedSubscriptionBackfill(sub.id, '1101');
-    let cursor = cursorRow(sub.id);
-    assert.ok(cursor);
-    assert.equal(cursor.backfill_cursor, 'off:1101');
-    assert.equal(cursor.backfill_pages, 1);
-    assert.equal(cursor.backfill_done, 0);
-    assert.equal(cursor.initial_catchup_remaining, 0);
-    assert.equal(cursor.latest_cursor, null);
-
-    // Re-seeding replaces the anchor (trimmed numeric value).
-    seedSubscriptionBackfill(sub.id, ' 900 ');
-    cursor = cursorRow(sub.id);
-    assert.ok(cursor);
-    assert.equal(cursor.backfill_cursor, 'off:900');
-    assert.equal(cursor.backfill_pages, 1);
-    assert.equal(cursor.backfill_done, 0);
   } finally {
     await scene.close();
   }
@@ -467,9 +414,10 @@ test('调度器直连 seed：同轮建候选+任务，remaining=0、skippedCatch
     const cursor = cursorRow(sub.id);
     assert.ok(cursor);
     assert.equal(cursor.initial_catchup_remaining, 0);
-    // The direct caller seeds through `seedSubscriptionBackfill`; without it the
-    // cursor row is a plain first scan (no forced backfill anchor).
+    // The direct seed leaves the backfill side as a plain first scan: no
+    // forced anchor on the oldest hit.
     assert.equal(cursor.backfill_pages, 0);
+    assert.equal(cursor.backfill_cursor, null);
 
     const event = lastSchedulerEvent(sub.id);
     assert.match(event.message, /搜索命中 2 条，跳过首建回补/);
@@ -671,7 +619,8 @@ test('已有订阅回补中：译名搜索重绑同样写入别名/包含词并�
     const cursor = cursorRow(sub.id);
     assert.ok(cursor);
     assert.equal(cursor.initial_catchup_remaining, 0, 'the search hit skips the pending catch-up');
-    assert.equal(cursor.backfill_cursor, 'off:7101');
+    assert.equal(cursor.backfill_cursor, null, 'no backfill anchor is written');
+    assert.equal(cursor.backfill_pages, 0);
     const text = result.replies.join('\n');
     assert.match(text, /《中文剧名》找到了，已经开始下载/);
     assert.doesNotMatch(text, /正在回补|回补更早/);

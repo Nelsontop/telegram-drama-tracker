@@ -1246,6 +1246,80 @@ export interface ScanFactsInput {
   now: Date;
 }
 
+/** Input of the pure search-seed gap estimate (`estimateSeedGapPages`). */
+export interface SeedGapInput {
+  /** Cursor dialect: numeric mid spaces only (`offset`/unknown return 0). */
+  dialect: 'message_id' | 'offset' | null;
+  /** The scan carried search-hit messages. */
+  seeded: boolean;
+  /** An explicit first-creation catch-up already owns the sweep budget. */
+  catchUpActive: boolean;
+  /** The caller wants tasks queued (a read-only scan has no gap to chase). */
+  queueMissing: boolean;
+  /** The backfill sweep already reached the channel start. */
+  backfillDone: boolean;
+  /** Backfill pages this scan read. */
+  backfillPagesScanned: number;
+  /** This subscription has no stored backfill position yet (`backfill_pages=0`). */
+  backfillRestartsAtHead: boolean;
+  /** Cursor after the newest page (`null` = channel end). */
+  latestNextCursor: string | null;
+  /** Stored backfill position (bare value, no dialect prefix). */
+  backfillCursor: string | null;
+  /** `nextCursor` of the last backfill page read by this scan. */
+  lastBackfillNextCursor: string | null;
+  /** Messages located by keyword search. */
+  seedMessages: readonly { messageKey?: string | null }[];
+  /** Cap: the plan's first-creation budget (`INITIAL_CATCHUP_PAGES` / override). */
+  seedCatchUpPages: number;
+}
+
+/** Pure numeric position: pure digits, non-negative safe integer (`null` otherwise). */
+function numericCursorPosition(raw: string | null | undefined): number | null {
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  if (!/^\d+$/.test(text)) return null;
+  const value = Number(text);
+  return Number.isSafeInteger(value) ? value : null;
+}
+
+/**
+ * Bounded backfill budget for the gap between the next backfill continuation
+ * and the oldest search hit (`0` = no budget due).
+ *
+ * Search hits seed their own episodes/tasks immediately, but semantic hits can
+ * sit older than empty-text split segments (e.g. variety seg2/seg3) that keyword
+ * search cannot find. Anchoring the cursor at the oldest hit would permanently
+ * skip the messages between the newest page and that hit; instead the seeded
+ * scan starts a bounded catch-up from the next backfill position. Numeric
+ * message-id spaces only: mock offsets (or any non-numeric key) return `0`.
+ */
+export function estimateSeedGapPages(input: SeedGapInput): number {
+  if (input.dialect !== 'message_id') return 0;
+  if (!input.seeded || input.catchUpActive || !input.queueMissing) return 0;
+  if (input.backfillDone) return 0;
+  const frontierRaw =
+    input.backfillPagesScanned > 0 && !input.backfillDone
+      ? input.lastBackfillNextCursor
+      : input.backfillRestartsAtHead
+        ? input.latestNextCursor
+        : input.backfillCursor;
+  const frontier = numericCursorPosition(frontierRaw);
+  if (frontier === null) return 0;
+
+  let oldest: number | null = null;
+  for (const message of input.seedMessages) {
+    const value = numericCursorPosition(message.messageKey);
+    if (value === null) continue;
+    if (oldest === null || value < oldest) oldest = value;
+  }
+  if (oldest === null || frontier <= oldest) return 0;
+
+  const cap = Number.isFinite(input.seedCatchUpPages) ? Math.max(0, Math.trunc(input.seedCatchUpPages)) : 0;
+  if (cap === 0) return 0;
+  const pages = Math.ceil((frontier - oldest) / DEFAULT_SCAN_LIMIT);
+  return Math.min(Math.max(1, pages), cap);
+}
+
 /**
  * **Facts**: read the pages and settle the catch-up. Read-only towards the
  * database — the cursor advances are *journaled* into `cursorWrites` and the
@@ -1329,6 +1403,7 @@ export async function collectScanFacts(input: ScanFactsInput): Promise<ScanFacts
   // all (the plan above already cleared the budget).
   let backfillDone = plan.backfillDone;
   let backfillPagesScanned = 0;
+  let lastBackfillNextCursor: string | null = null;
   if (plan.backfillDue) {
     // A never-backfilled subscription starts right after the newest page,
     // ignoring any stored seed (see `plan.backfillRestartsAtHead`).
@@ -1341,6 +1416,7 @@ export async function collectScanFacts(input: ScanFactsInput): Promise<ScanFacts
       });
       pages += 1;
       backfillPagesScanned += 1;
+      lastBackfillNextCursor = backfillPage.nextCursor;
       // 「旧游标 + 空页 + end」= 这条位置指向不存在的消息（把 mid 当 offset，或
       // 反过来），不是「历史扫完了」。把它当终点就是永久漏历史，所以这里改为
       // 清游标重扫（只有第一页有证据：之后的位置来自本次的适配器）。
@@ -1395,7 +1471,35 @@ export async function collectScanFacts(input: ScanFactsInput): Promise<ScanFacts
     }
   }
 
-  const settlement = settleScan(plan, { channelEnd, backfillDone, backfillPagesScanned });
+  const settled = settleScan(plan, { channelEnd, backfillDone, backfillPagesScanned });
+  const queueMissing = intent.queueMissing ?? true;
+  const seedGapPages = estimateSeedGapPages({
+    dialect: cursorDialectOf(adapter.mode),
+    seeded,
+    catchUpActive: plan.catchUpActive,
+    queueMissing,
+    backfillDone,
+    backfillPagesScanned,
+    backfillRestartsAtHead: plan.backfillRestartsAtHead,
+    latestNextCursor: latestPage.nextCursor,
+    backfillCursor: plan.backfillCursor,
+    lastBackfillNextCursor,
+    seedMessages,
+    seedCatchUpPages: plan.seedCatchUpPages,
+  });
+  // Keep `catchUpContinues=false`: this seeded scan still queues its search
+  // hits now. The budget only schedules the next catch-up ticks to sweep the
+  // gap continuously from the newest page's end.
+  const settlement =
+    seedGapPages > 0
+      ? {
+          ...settled,
+          catchUpRemaining: seedGapPages,
+          catchUpFinished: false,
+          catchUpToPersist: seedGapPages,
+          nextRunHint: 'catchUpContinue' as const,
+        }
+      : settled;
   // Seed (search-hit) messages join the scanned pages; `messageKey` dedupes so a
   // hit that is also on the latest page is ingested once.
   const scanMessages = seeded ? mergeSeedMessages(seedMessages, messages) : messages;
@@ -1467,10 +1571,15 @@ export function decideScan(facts: ScanFacts): ScanDecisions {
         : 'catch-up-progress'
       : 'scan';
   // Size-floor acceptance is temporary: once the initial catch-up has queued its
-  // batch (finished / channel end / 100-page cap, or no sweep pending at all),
-  // restore the global floor. Tasks and media created by this scan are unaffected.
+  // batch and no older sweep remains (finished / channel end / 100-page cap, or
+  // no sweep pending at all), restore the global floor. A seeded gap budget
+  // keeps it alive until that background catch-up finishes too. Tasks and media
+  // created by this scan are unaffected.
   const clearAllowSmallFiles =
-    !movie && facts.subscription.allowSmallFiles && !facts.settlement.catchUpContinues;
+    !movie &&
+    facts.subscription.allowSmallFiles &&
+    !facts.settlement.catchUpContinues &&
+    facts.settlement.catchUpRemaining === 0;
   return {
     branch: movie ? 'movie' : 'episode',
     mediaType: facts.mediaType,

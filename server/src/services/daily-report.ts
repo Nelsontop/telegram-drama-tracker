@@ -12,6 +12,7 @@ import { formatEpisodeRanges } from '../lib/episodes.ts';
 import { formatAirDateLabel } from './coverage.ts';
 import { getSettings } from './settings.ts';
 import { usableMediaSql } from './units.ts';
+import { visibleMediaSql } from './media-files.ts';
 
 export const DAILY_SUMMARY_HOUR = 19;
 
@@ -166,6 +167,7 @@ export function buildDailyAdditions(
        LEFT JOIN episodes e ON e.id = mf.episode_id
       WHERE mf.archived_at >= ? AND mf.archived_at < ?
         AND ${usableMediaSql('mf')}
+        AND ${visibleMediaSql('mf')}
       ORDER BY d.title ASC, d.id ASC, e.episode_number ASC`,
     startIso,
     endIso,
@@ -265,7 +267,8 @@ export function buildDailySummary(now: Date = new Date()): DailySummary {
   const endIso = end.toISOString();
   const additions = buildDailyAdditions(startIso, endIso);
   const added = get<{ n: number }>(
-    'SELECT COUNT(*) AS n FROM media_files WHERE archived_at >= ? AND archived_at < ?',
+    `SELECT COUNT(*) AS n FROM media_files
+      WHERE archived_at >= ? AND archived_at < ? AND ${visibleMediaSql('media_files')}`,
     startIso,
     endIso,
   );

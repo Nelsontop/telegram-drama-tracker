@@ -1,5 +1,15 @@
 # 切片 H3：媒体车道（merge 与 download 不再抢同一时段）
 
+> **2026-12-20 变更（已验收）：本页 §1–§6 的「单 owner 互斥 + mergeRequested」
+> 已被双独立车道取代（历史 H3 记录保留在下方）。**现行契约：
+> `server/src/services/media-lane.ts` 是 `{download, merge}` 两条独立单飞闸；
+> `tryAcquireMediaLane(lane)` 只检查/占用本 lane，`releaseMediaLane(lane)` 只清本 lane，
+> `mediaLaneState()` 返回 `{download:boolean, merge:boolean}`；`requestMergeLane` /
+> `clearMergeRequest` / `mergeRequested` 已删除。download 占用时 `runMergeTick` 照常合并，
+> merge 占用时 `claimAndProcessOne` 照常认领；同一 lane 内仍互斥。测试见
+> `server/test/97-media-lane.test.ts`（9 用例）与 `server/test/70-media-merge.test.ts`；
+> 本轮验收记录见 `verification.md` 2026-12-20「媒体车道拆分（下载与合并独立）」。
+
 - 状态：已验收（2026-11-13）
 - 触发：2026-11-12《后会友期》期下 seg1 下载时，期上 7.15 GB 合并作业同时开始
   （合并入队 12:02:29.531Z，task #129 认领 12:02:29.519Z），下载流读取 65s 无响应。
@@ -133,4 +143,3 @@ npx tsc -p tsconfig.json --noEmit
   `npx tsc -p tsconfig.json --noEmit`（pass）；补充 download 相关回归
   `04` `96` `79`（29/29）与 `13` `34` `39` `49` `07`（28/28）。
 - 证据：`artifacts/e2e/media-lane-<runId>/`。
-

@@ -216,9 +216,6 @@ export function getInitialCatchupRemaining(subscriptionId: number): number {
   return Math.max(0, Number(cursorState(subscriptionId).catchUpRemaining ?? 0));
 }
 
-/** Search-first backfill seed (owner: `./scan-plan.ts`); re-exported for QQ. */
-export { seedBackfill as seedSubscriptionBackfill } from './scan-plan.ts';
-
 const FALLBACK_EVENT_CATEGORY = 'episode.fallback';
 
 function fallbackTargetKey(target: FallbackEpisodeTarget): string {
@@ -1066,22 +1063,6 @@ function toProbeSummary(hit: AutoSwitchSourceHit): AutoSwitchProbeSource {
   };
 }
 
-/**
- * Oldest hit as a numeric Telegram message id: the hourly backfill continues
- * towards older history from there instead of re-sweeping the channel head.
- * Non-numeric (fixture) keys are ignored — a bogus position would skip messages.
- */
-function oldestNumericMid(messages: WebMessage[]): string | null {
-  let oldest: number | null = null;
-  for (const message of messages) {
-    const key = String(message.messageKey ?? '').trim();
-    if (!/^\d+$/.test(key)) continue;
-    const value = Number(key);
-    if (oldest === null || value < oldest) oldest = value;
-  }
-  return oldest === null ? null : String(oldest);
-}
-
 /** `9–10` for a contiguous span, `9、11` otherwise. */
 function episodeSpanLabel(episodes: number[]): string {
   if (episodes.length === 0) return '无';
@@ -1209,12 +1190,11 @@ async function checkAndSwitchLaggingSource(subscriptionId: number, now: Date): P
     if (!won) return false;
     // Message ids belong to the channel: a position produced by channel A would
     // make the next sweep of channel B skip everything. `resetForSourceChange`
-    // owns that invariant (drop both positions, re-seed the backfill at the
-    // oldest hit of the new channel). `probe: 'keep'` leaves the post-switch
-    // baseline the UPDATE above just wrote in place.
+    // owns that invariant (drop both positions; the new channel starts from the
+    // head). `probe: 'keep'` leaves the post-switch baseline the UPDATE above
+    // just wrote in place.
     resetForSourceChange(subscriptionId, {
       probe: 'keep',
-      seedCursor: oldestNumericMid(winner.messages),
     });
     return true;
   });

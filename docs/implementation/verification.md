@@ -3025,3 +3025,212 @@ size-blocked/catalog/scan-run；全量 2 条 Chromium skip 未消除。
 
 **证据**：`artifacts/lead-acceptance/20261219-{d3,d6,d7,d8,d9,d10,d11,d12,d1,d1-followup,d4,d2,d5,final-gate}/`、
 `artifacts/e2e/{d3-media-files,d6-secret-envelope,d7-candidate-review,d8-size-blocked,d9-task-list,d10-inventory-protocol,d11-media-read-model,d1-task-transitions,d4-publication,d2-candidate-pool,d5-claimability,d12-settings-wire}/`。
+
+## 2026-12-20 搜索种子回补缺口修复（seed-gap-fix）
+
+**现象与根因**：QQ「想看 X」搜索命中新建订阅时，watch-plan 在首扫前把
+`subscription_cursors.backfill_cursor` 锚定在最老搜索命中（`seedBackfill` /
+`oldestNumericMessageKey`），首扫又是 `fromLatest`（只读最新页 + 搜索命中的文本消息）。
+关键词搜不到空正文的分段续传消息（综艺 seg2/seg3），它们位于最新页末尾与最老命中之间，
+被永久跳过：真实剧目《先出发再说》第 1/2 期此前各只下到 seg1（30:45 / 28:52），seg2/seg3
+无候选无任务。自动换源 `resetForSourceChange(seedCursor)` 有同样问题。
+
+**修复**：
+
+- 删除 `scan-plan.seedBackfill`、`SourceChangeResetOptions.seedCursor`、watch-plan 两处
+  `seedBackfill` 调用及 `WatchWriter` 成员、`oldestNumericMessageKey` /
+  `oldestNumericMid` 与 scheduler 的 `seedSubscriptionBackfill` 导出；自动换源只从新频道
+  头部重扫。
+- `scan-run.collectScanFacts` 新增纯函数 `estimateSeedGapPages`（仅 `dialect === 'message_id'`；
+  frontier 优先级：本次回补页 nextCursor > 从头 latestNextCursor > 已存 backfillCursor，
+  `ceil((frontier - oldest) / 50)`，至少 1，cap = `seedCatchUpPages`）。seeded 首扫有缺口时
+  保持 `catchUpContinues = false`（仍立即建任务），同时把 `catchUpRemaining` /
+  `catchUpToPersist` 置为缺口页数、`nextRunHint = 'catchUpContinue'`；后续调度 tick 从最新页
+  末尾起批量回补，无永久盲区。
+- `decideWatchStep` resume 优先级改为 `tasksCreated > 0 → started` 先于
+  `catchupRemaining > 0 → catching_up`（仅 seeded 首扫可能同时为真，避免已建任务却回复回补中）。
+- `decideScan.clearAllowSmallFiles` 追加 `settlement.catchUpRemaining === 0`，缺口预算未完成时
+  不清临时小文件豁免。
+- 测试：`44/15/83/84/54/124` 更新，新增 `server/test/155-seed-gap-fix.test.ts`（3 个
+  `estimateSeedGapPages` 单测、QQ 三段综艺 mock 端到端、numeric 缺口预算/小文件豁免/续追
+  started 断言）。
+
+**影响面 → 级别**：改 `scan-run` / `scan-plan` / `scheduler` / `qq/watch-plan` 四个模块
+（共享调度/扫描接缝）→ **L**。
+
+**权威命令与真实结果**（复验，`artifacts/lead-acceptance/seed-gap-fix-20261220T153057/`）：
+
+- 定向 13 文件：`188/188 pass, 0 fail`（`targeted-tests.log`）
+- `npx tsc -p tsconfig.json --noEmit`：exit 0（`tsc.log`）
+- 全量 `npm test`：`1886 tests / 1884 pass / 0 fail / 2 skipped`，414.8s
+  （`full-npm-test.log`；2 skipped 为既有 Chromium 条件跳过）
+- `git diff --check`：exit 0（`diff-check.log`）
+- 实现者证据：`artifacts/e2e/seed-gap-fix/20261220-seed-gap-impl-2/`
+
+**已接受边界 / 未覆盖**：
+
+- 真实 Playwright 适配器与线上 DB 端到端未重放（按代码路径 + mock/假适配器验证）；无前端
+  改动，未跑 `build:web`。
+- 存量旧版本已写入的最老命中 anchor 没有自动迁移/自愈；新播种不再产生坏锚点，
+  `drama 17` 数据已在此前人工补齐候选（4 条）并修复任务，既有坏订阅需另行重置回补位。
+- 旧设计文档（search-first-bind-plan / auto-switch-source-plan）已加 2026-12-20 修订批注，
+  原文保留为历史记录。
+
+**证据**：`artifacts/lead-acceptance/seed-gap-fix-20261220T153057/`、
+`artifacts/e2e/seed-gap-fix/20261220-seed-gap-impl-2/`
+
+## 2026-12-20 媒体车道拆分（下载与合并独立）
+
+**背景**：旧 `media-lane.ts` 让下载与合并共用一条单飞车道（单 owner +
+`mergeRequested`）。实际第 1 期三段下载齐后，8.4GB 合并作业排队 22 分钟等正在下载的
+第 2 期 seg1 释放车道（合并 17:01 启动、17:07 完成）；用户要求下载与合并分开。
+
+**改动**：
+
+- `server/src/services/media-lane.ts`：改为 `{download, merge}` 两条独立单飞闸；
+  `tryAcquireMediaLane(lane)` 只判本 lane；`releaseMediaLane(lane)` 只清本 lane 且幂等；
+  `mediaLaneState()` 返回 `{download:boolean, merge:boolean}`；删除
+  `requestMergeLane` / `clearMergeRequest` / `mergeRequested`。
+- `server/src/services/media-merge.ts`：去除 clear/request merge lane；`runMergeTick`
+  只受 merge 车道自身占用影响（仍返回 `busy` 且不标 running/不耗 attempts/不写事件），
+  download 车道占用时照常执行合并；`finally` 释放 merge；`media.merge_slow` 文案改为
+  「合并车道」并去掉“期间下载无法认领”。
+- `server/src/services/download.ts`：逻辑不变（仍单路认领 + `finally` 释放 download
+  车道），仅更新注释：merge 不再阻塞 download。
+- `server/src/workers/registry.ts`、`server/src/services/settings.ts`：注释同步双独立车道。
+- 测试：重写 `server/test/97-media-lane.test.ts`（9 用例：双 lane 独立占用/同 lane
+  互斥/release 幂等；merge 占用时下载仍认领；download 占用时 dummy 段进入 processUnit
+  失败记账与真实 ffmpeg 两段合并成功；merge lane 预占仍 busy；disabled/maintenance/idle
+  回归），更新 `server/test/70-media-merge.test.ts` 的 lane state 断言。
+
+**影响面 → 级别**：download / media-merge / media-lane / workers 注释，跨共享接缝但无
+schema/API/DTO/前端/迁移变化 → **M**。
+
+**权威命令与真实结果**（证据 `artifacts/lead-acceptance/lane-split-20261220-171849/`）：
+
+- 定向 16 文件（97/70/69/93/04/13/34/39/49/07/79/96/113/140/154/68）：
+  **131 pass / 0 fail**（`targeted-tests.log`）
+- `npx tsc -p tsconfig.json --noEmit`：exit 0（`tsc.log`）
+- `git diff --check`：exit 0（`git-diff-check.log`）
+
+**已接受边界 / 未覆盖**：
+
+- 未跑全量 `npm test`（M 级；按 AGENTS §7 选受影响集合）。
+- 并发验证用进程内 lane 占用模拟（不是真实“下载运行中 + ffmpeg 并行”端到端压测）；
+  车道闸门为同步布尔状态，逻辑等价。
+- 工作区同期存在其它会话的未提交改动（watchdog/probe、156 测试等），不属于本切片；
+  本切片只含上述 7 个文件及文档。
+
+**证据**：`artifacts/lead-acceptance/lane-split-20261220-171849/`、
+`artifacts/e2e/lane-split/20261220-lane-split-impl-1/`
+
+## 2026-12-20 多段综艺合并后再入资源目录（merge-staging）
+
+**需求**：「合并任务要完成后才中转目录移动到资源目录」。多段综艺的分段下载完成后
+应留在用户配置的 `downloadsDir`（资源中转，本机 `/vol4/1000/影视/资源中转`），
+不能在 `mediaDir`（资源目录 `/vol4/1000/影视/电视剧`）出现分段或半成品；合并
+任务在中转区完成并通过校验后才把唯一合并文件移动到 `mediaDir`。
+
+**实现**：
+
+- `server/src/lib/media.ts`：staged 路径唯一 owner（`STAGED_MEDIA_PREFIX='@staging/'`、
+  `stagedMediaRoot`/`mergeWorkDir`），实际暂存根 `<downloadsDir>/.merge-staging`。
+- `server/src/services/archive.ts`：`resolveMediaAbsolutePath` 支持 staged 根并保留
+  `resolvePathUnder` 防逃逸；`shouldStageBeforeMerge` 用 variety + `isMultiSegmentUnit`
+  判定；这类单元的分段归档诊断/空间预检改查 downloadsDir，`media_files.path` 写
+  `@staging/<target>`，任务 `target_path` 不变；单段综艺/TV/movie 仍直接进 mediaDir。
+- `server/src/services/publication.ts`：`toMediaRelativePath` 将暂存根绝对路径映射回
+  `@staging/...`；`adoptPublishedTarget` 优先使用 staged intent 目标，intent/published
+  恢复补写正确 staged 行。
+- `server/src/services/media-merge.ts`：ffmpeg list/临时输出只在
+  `downloadsDir/.merge-staging/.work`；合并期间 `mediaDir` 不产生 `.drama-merge-*`/分段；
+  全部校验通过并 probe mediaDir 可用后才发布：首次合并独占 `link`/`publishExclusive`
+  （跨卷先隐藏副本校验），append 同卷 `rename` 或跨卷隐藏副本校验后 `rename` 替换；
+  成功后 `finalizeMergedRow` 写 canonical（无前缀）并清理 staged/legacy 分段行与文件；
+  失败时旧 canonical/分段/行保留，job 按既有退避重试。
+- `server/src/services/media-files.ts`：`visibleMediaSql` 单一谓词过滤 staged 行；
+  已接入 `media-file-read`（库/任务 media）、`catalog` episode `media_file_id`、
+  `drama-progress` 两口径、`daily-report`、`routes/home` completedToday、QQ 最近入库。
+  内部 `units`/coverage/queue/reconcile/inventory 仍包含 staged（防重下、合并完整性、
+  文件核验）。
+- `catalog.ts` 删除剧目按路径根删 staged 并保留 realpath 安全包裹；`reconcile.ts` 的
+  staged `waiting_storage` 提升/空间预检只看 downloadsDir。
+- 新增 `server/test/157-merge-staging-release.test.ts`（12 用例），覆盖暂存归档/
+  合并期间 mediaDir 为空/成功发布/失败保留/重试/单段与 TV 回归/legacy append/
+  路径逃逸/删除/恢复与可见性过滤。
+
+**影响面 → 级别**：跨 archive/publication/media-merge/media-files/catalog/读取/恢复
+多个模块 + 存储布局 → **L**。
+
+**权威命令与真实结果**（独立验收，证据
+`artifacts/lead-acceptance/merge-staging-20261220T191156/`）：
+
+- 定向 14 文件（157/70/04/68/64/60/150/06/07/79/96/97/69/67）：
+  **145/145 pass, 0 fail**（`targeted-core.log`）
+- `npx tsc -p tsconfig.json --noEmit`：exit 0（`tsc.log`）
+- 全量 `npm test`：第 1 次 1911/1915 pass、2 个无关时序断言失败（`15-qq-workflow`
+  元数据 500ms 等待、`87-llm-typed-failure` 超时等待）；隔离重跑 15 → 52/52、
+  87 → 5/5 全过；**第 2 次全量 1915 tests / 1913 pass / 0 fail / 2 skipped**（408.3s，
+  `full-npm-test-run2.log`），判定为负载时序 flaky，非本切片引入。
+- `git diff --check`：exit 0（前后两次）。
+
+**已接受的边界/未覆盖**：
+
+- 合并完成前，`coverage` 派生给详情页/QQ 状态的「已入库 N 期」仍把已下齐的 staged
+  分段算入（内部可用性口径必需，防止重下与触发合并）；用户可见的库列表、任务 media、
+  卡片进度/日报/首页/QQ 最近入库已过滤。若产品要求详情页/QQ 完成卡也等合并后才显示
+  “已入库”，需要另拆展示层 coverage 并补 merge 后通知。
+- 正常失败路径清理临时文件；进程 SIGKILL 落在 mediaDir 隐藏副本 copy→rename 或
+  `.work` 窗口可能残留 `.drama-publish-*`/`.drama-merge-*`，启动对账未扫这些隐藏临时。
+- EXDEV 跨卷发布用代码路径 + 同卷测试验证，未在真实跨挂载点 E2E；legacy 分段占
+  canonical + 新 staged 分段首次合并组合、append 发布阶段失败注入未单独用例；
+  `discardTask` 保留 staged 行/文件为代码审阅。`/api/diagnostics` 的 media_files 计数
+  仍含 staged 行（诊断口径）。
+- 工作区同时存在其它切片的未提交改动（media-lane 拆分、seed-gap、watchdog 等），
+  本次不提交 git，合并提交时需按 hunk/切片拆分。
+
+**证据**：`artifacts/lead-acceptance/merge-staging-20261220T191156/`、
+`artifacts/e2e/merge-staging/run-20261220T1915/`
+
+## 2026-12-20 任务记录按状态排序（task-status-sort）
+
+**需求与根因**：任务中心按剧分组的卡片内原先只按 `priority DESC → updatedAt DESC`
+排任务，刚完成的 `completed` 同优先级时会排到最上面；服务端 `/api/tasks` 的
+`ORDER BY` 也只有 downloading/verifying/archiving 三档状态 rank，queued/failed/
+completed 同档，completed 可抢占分页窗口。用户要求按任务状态排序、已完成不要排最上。
+
+**改动**：
+
+- `shared/taxonomy.ts`：新增唯一状态顺序 owner `TASK_STATE_SORT_ORDER` 与
+  `taskStateSortRank(state)`（13 状态恰好一次：downloading → verifying → archiving →
+  queued → retry_scheduled → waiting_network → waiting_storage → waiting_auth →
+  failed → needs_review → awaiting_manual → cancelled → completed；未知状态 rank =
+  length 排在最后）。
+- `server/src/services/task-queue.ts`：由共享顺序生成 SQL CASE rank；`listTaskRows`
+  ORDER BY `rank ASC, priority DESC, id DESC`；`claimNextTask` 保持 `priority DESC,
+  id ASC` 不变，PATCH priority/过滤/计数不变。
+- `web/src/taskStatus.ts` 转发 `taskStateSortRank`；`web/src/task-list.ts::buildGroups`
+  组内排序改为 `state rank ASC → priority DESC → updatedAt DESC`；组间排序、筛选、
+  计数与聚合不变。
+- 测试：`test/145` 更新/新增组内状态排序断言（completed 即使 priority/updated/id
+  最大仍最后），`test/34` 新增 `/api/tasks` 混合 13 状态排序 + 同状态 priority +
+  offset 分页稳定断言，`test/91` 增加顺序覆盖/去重/completed 最后/未知值 rank 断言。
+- `npm run build:web` 重建 `public/` 产物（32 files / 64 rewritten，构建前后 sha256 一致）。
+
+**影响面 → 级别**：shared taxonomy + task-queue 列表排序 + 前端 task-list 投影 → **M**
+（无 schema/API 形状/状态机/认领顺序变化；前端已重建）。
+
+**权威命令与真实结果**（独立验收，证据
+`artifacts/lead-acceptance/task-status-sort-20261220-205853/`）：
+
+- 定向 8 文件（145/34/91/13/49/04/07/39）：**68/68 pass, 0 fail**（`targeted-tests.log`）
+- `npx tsc -p tsconfig.json --noEmit`：exit 0（`tsc.log`）
+- `npm run build:web`：exit 0（`build-web.log`；构建前后 `public/` sha256 一致）
+- `git diff --check`：exit 0（`git-diff-check.log`）
+
+**已接受边界 / 未覆盖**：无 DB CHECK 约束法定 13 状态之外值；脏状态在两端都排
+completed 之后（rank=13）。未跑全量 `npm test`/浏览器 E2E（M 级，定向已覆盖依赖）。
+`public/` 产物基于当前工作区 web 源码构建（与其它未提交 web 改动保持同步）。
+
+**证据**：`artifacts/lead-acceptance/task-status-sort-20261220-205853/report.md`、
+`artifacts/e2e/task-status-sort/20261220-205604/`

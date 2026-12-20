@@ -391,9 +391,9 @@ export class MockTelegramAdapter implements WebAdapter {
    * **一定不是游标**的串（`parseInt` 会得 NaN 然后静默从头开始）：非十进制串、
    * 超出安全整数范围。
    *
-   * 为什么不在这一层判「mid 当下标」：mock 的**播种**游标本身就是消息 key
-   * （`seedBackfill` 收的是 mid，见 `scan-plan`），与下标同为十进制数字，adapter
-   * 无法按值区分。跨适配器的形状校验落在 `scan-plan.planScan` 的方言检查上
+   * 为什么不在这一层判「mid 当下标」：搜索命中消息的 `messageKey` 可以是任意
+   * 十进制数字 fixture key，与这类 offset 游标同为数字串，adapter 无法按值区分。
+   * 跨适配器的形状校验落在 `scan-plan.planScan` 的方言检查上
    * （`cursorDialectOf(adapter.mode)`）——那里知道用的是哪套适配器（S5/E5）。
    */
   private offsetOf(cursor: string | null | undefined, label: string): number {

@@ -338,6 +338,51 @@ export const TASK_STATE_META: Readonly<Record<TaskState, { label: string; tone: 
   awaiting_manual: { label: '待人工处理', tone: 'orange' },
 };
 
+/* --------------------------------------------------- task-list ordering */
+
+/**
+ * Display order of task states, owned once for the web task center
+ * (`web/src/task-list.ts` group sort) and the server `GET /api/tasks` rank
+ * (`services/task-queue.ts` SQL CASE).
+ *
+ * 进行中 → 排队/等待 → 失败/核对 → 待人工 → 已取消 → 已完成. `completed` is last
+ * on purpose: a finished row falls to the bottom of its drama's card no matter
+ * how recently it updated, how new its id is or how high its priority is.
+ * Priority and update time only order tasks within the same state.
+ *
+ * Must be a permutation of `TASK_STATES` (every state exactly once);
+ * `server/test/91-task-status-vocabulary.test.ts` pins that coverage, so
+ * adding a state to `TASK_STATES` fails until its place here is chosen.
+ */
+export const TASK_STATE_SORT_ORDER = [
+  'downloading',
+  'verifying',
+  'archiving',
+  'queued',
+  'retry_scheduled',
+  'waiting_network',
+  'waiting_storage',
+  'waiting_auth',
+  'failed',
+  'needs_review',
+  'awaiting_manual',
+  'cancelled',
+  'completed',
+] as const satisfies readonly TaskState[];
+
+const TASK_STATE_SORT_RANK: ReadonlyMap<string, number> = new Map(
+  TASK_STATE_SORT_ORDER.map((state, rank) => [state, rank] as const),
+);
+
+/**
+ * Rank of a state in `TASK_STATE_SORT_ORDER` (lower sorts first). Unknown
+ * states rank after every known state (`TASK_STATE_SORT_ORDER.length`), the
+ * same bucket the server SQL `ELSE` uses.
+ */
+export function taskStateSortRank(state: string): number {
+  return TASK_STATE_SORT_RANK.get(state) ?? TASK_STATE_SORT_ORDER.length;
+}
+
 /* ==================================================================== */
 /* dev job states (dev_jobs.status)                                     */
 /* ==================================================================== */

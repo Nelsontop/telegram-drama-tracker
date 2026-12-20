@@ -41,6 +41,7 @@
 
 import { all, get, run, transaction, getDb } from '../db/index.ts';
 import { usableMediaSql } from './units.ts';
+import { visibleMediaSql } from './media-files.ts';
 import { coverageFor } from './coverage.ts';
 import type { SubscriptionRow } from './subscriptions.ts';
 import { unitKey } from './units.ts';
@@ -104,11 +105,11 @@ export function progressOf(
       ? `SELECT m.drama_id AS drama_id, COUNT(DISTINCT m.episode_id) AS have,
                 MAX(m.archived_at) AS latest
            FROM media_files m
-          WHERE m.drama_id IN (${marks}) AND ${usableMediaSql('m')}
+          WHERE m.drama_id IN (${marks}) AND ${usableMediaSql('m')} AND ${visibleMediaSql('m')}
           GROUP BY m.drama_id`
       : `SELECT drama_id, COUNT(DISTINCT episode_id) AS have, MAX(archived_at) AS latest
            FROM media_files
-          WHERE drama_id IN (${marks})
+          WHERE drama_id IN (${marks}) AND ${visibleMediaSql('media_files')}
           GROUP BY drama_id`,
     ...ids,
   );

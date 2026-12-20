@@ -13,7 +13,7 @@
  *  - `recordScan` is the only writer: it materialises a first row with the
  *    `INITIAL_CATCHUP_PAGES` budget and then merges partial observations.
  *  - `resetForSourceChange` drops both positions (message ids of the old
- *    channel) and re-seeds the backfill of the new channel.
+ *    channel); the next scan starts over from the head.
  */
 
 import assert from 'node:assert/strict';
@@ -456,44 +456,7 @@ test('resetForSourceChange: drops both positions and clears the probe baseline',
     assert.equal(plan.backfillCursor, null);
   }));
 
-test('resetForSourceChange: a numeric seed re-anchors the backfill at the new channel', () =>
-  withDb(() => {
-    const subscriptionId = insertSubscription();
-    recordScan(subscriptionId, { createCatchUp: 0 });
-    recordScan(subscriptionId, { latestCursor: '7777', backfill: '6000', backfillDone: true });
-
-    resetForSourceChange(subscriptionId, {
-      probe: 'keep',
-      seedCursor: '4200',
-    });
-
-    const state = cursorState(subscriptionId);
-    assert.equal(state.exists, true, 'the seed materialises a fresh row');
-    assert.equal(state.latestCursor, null, 'the old head position is gone');
-    assert.equal(state.backfillCursor, '4200');
-    assert.equal(state.backfillPages, 1);
-    assert.equal(state.backfillDone, false);
-    assert.equal(state.catchUpRemaining, 0, 'a seeded subscription queues its tasks now');
-
-    // `probe: 'keep'` leaves the automatic switch's post-switch baseline alone.
-    assert.deepEqual(subscriptionProbeFields(subscriptionId), {
-      probeAt: null,
-      seenMax: 0,
-      outcome: null,
-    });
-  }));
-
-test('resetForSourceChange: a non-numeric seed is ignored (mock keys are no position)', () =>
-  withDb(() => {
-    const subscriptionId = insertSubscription();
-    recordScan(subscriptionId, { createCatchUp: 0, latestCursor: '42' });
-
-    resetForSourceChange(subscriptionId, { seedCursor: 'mock-msg-1' });
-
-    assert.equal(cursorState(subscriptionId).exists, false, 'no bogus position is written');
-  }));
-
-test('resetForSourceChange: probe "keep" preserves the switch bookkeeping', () =>
+test('resetForSourceChange: no backfill anchor is written; probe "keep" preserves the switch bookkeeping', () =>
   withDb(() => {
     const subscriptionId = insertSubscription();
     getDb()
@@ -505,12 +468,12 @@ test('resetForSourceChange: probe "keep" preserves the switch bookkeeping', () =
       )
       .run('2026-11-10T00:00:00.000Z', subscriptionId);
 
-    resetForSourceChange(subscriptionId, { probe: 'keep', seedCursor: '900' });
+    resetForSourceChange(subscriptionId, { probe: 'keep' });
 
     assert.deepEqual(subscriptionProbeFields(subscriptionId), {
       probeAt: '2026-11-10T00:00:00.000Z',
       seenMax: 9,
       outcome: 'switched',
     });
-    assert.equal(cursorState(subscriptionId).backfillCursor, '900');
+    assert.deepEqual(cursorState(subscriptionId), NEVER_SCANNED, 'no seed row or anchor is written');
   }));

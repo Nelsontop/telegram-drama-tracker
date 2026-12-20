@@ -8,7 +8,7 @@
  *
  * Covered here (plan §8):
  *  1. `target_ahead`: A stops at E8, B has E9 → switch, count/time, new-origin
- *     candidates, E9 task, event data, reset cursor + backfill seed;
+ *     candidates, E9 task, event data, reset cursor (no backfill anchor);
  *  2. no better source → no switch, only `probe_at`, no new candidates/tasks;
  *  3. `stalled` mode (unknown target) and the cooldown gate;
  *  4. second lag → switch back, `count = 2`, one switch per tick;
@@ -90,7 +90,7 @@ function plusMs(iso: string, ms: number): string {
   return new Date(Date.parse(iso) + ms).toISOString();
 }
 
-/** `base + episode` keeps message keys numeric (the backfill seed needs a mid). */
+/** `base + episode` keeps message keys numeric (search hits carry a mid). */
 function episodeMessage(
   title: string,
   episode: number,
@@ -387,12 +387,14 @@ test('自动换源：已播第 9 集而当前来源只到 E8 → 搜索并固定
     assert.deepEqual(matchedCandidateEpisodes(subscriptionId, sourceB), [9], 'candidate comes from B');
     assert.deepEqual(matchedCandidateEpisodes(subscriptionId, sourceA), [1, 2, 3, 4, 5, 6, 7, 8]);
 
-    // Cursor: channel A's position is gone, the backfill is anchored at B's hit.
+    // Cursor: channel A's position is gone; the new channel starts from the
+    // head with no backfill anchor on the oldest hit.
     const cursor = cursorRow(subscriptionId);
     assert.ok(cursor, 'the re-scan recreates the cursor row');
     assert.equal(cursor.latest_cursor, null, 'stale cursor of the old channel is reset');
-    // 游标值带方言前缀（mock = `off:`），位置本身仍是 B 源最老那一页的 mid。
-    assert.equal(cursor.backfill_cursor, 'off:2009', 'backfill anchored at the oldest new-source hit');
+    assert.equal(cursor.backfill_cursor, null, 'no backfill anchor is written');
+    assert.equal(cursor.backfill_pages, 0);
+    assert.equal(cursor.backfill_done, 1, 'the single-message source already reached its end');
 
     const events = switchEvents(subscriptionId);
     assert.equal(events.length, 1);

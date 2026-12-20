@@ -22,9 +22,9 @@
  *    the scan loop.
  *  - `resetForSourceChange()` owns the source-change reset: both positions are
  *    message ids of the *old* channel, so both are dropped and the new channel
- *    starts over from the head (or from a search-hit seed). The two callers
- *    keep their own follow-ups (catalog still drops machine candidates; the
- *    automatic switch still passes its post-switch probe baseline).
+ *    starts over from the head. The two callers keep their own follow-ups
+ *    (catalog still drops machine candidates; the automatic switch still passes
+ *    its post-switch probe baseline).
  */
 import { get, run } from '../db/index.ts';
 import type { AdapterMode } from '../adapters/types.ts';
@@ -359,8 +359,8 @@ export function cursorDialectFor(subscriptionId: number): CursorDialect | undefi
 /**
  * 当前进程的适配器方言；`null` = 没有 runtime（纯单元测试）。
  *
- * 写点（`recordScan` / `seedBackfill`）与 `planScan` 的默认方言都问这里，
- * 调用方不必（也不能，例如 `services/qq/**`）自己传。
+ * 写点（`recordScan`）与 `planScan` 的默认方言都问这里，调用方不必（也不能，
+ * 例如 `services/qq/**`）自己传。
  */
 export function activeCursorDialect(): CursorDialect | null {
   try {
@@ -468,9 +468,9 @@ function noteCursorDialect(
 /**
  * 清掉一条订阅的两个游标位置，并把方言认领给当前适配器，记一条事件。
  *
- * `subscription_cursors` 的写入口只有：`recordScan`（列）、`seedBackfill`（播种）、
- * 本函数与 `resetForSourceChange`（整行 DELETE）。「方言不符 → 从头部重扫」必须
- * 走这里，否则事件与方言认领会漏半边。
+ * `subscription_cursors` 的写入口只有：`recordScan`（列）、本函数与
+ * `resetForSourceChange`（整行 DELETE）。「方言不符 → 从头部重扫」必须走这里，
+ * 否则事件与方言认领会漏半边。
  */
 export function recoverCursorDialect(input: CursorRecoveryRequest): void {
   run('DELETE FROM subscription_cursors WHERE subscription_id = ?', input.subscriptionId);
@@ -603,12 +603,13 @@ export interface ScanRecord {
 }
 
 /**
- * The only writer of `subscription_cursors`. A missing row is materialised on a
- * first scan (`createCatchUp` seeds `initial_catchup_remaining`); an existing
- * row only receives the fields the caller passed. The materialising insert is
- * conflict-tolerant, so two scans racing on a first scan cannot fail a tick
- * (`INSERT ... ON CONFLICT DO NOTHING`, exactly what `ensureSubscriptionCursor`
- * used to issue).
+ * The only writer of `subscription_cursors` columns (row drops are owned by
+ * `recoverCursorDialect` / `resetForSourceChange`). A missing row is
+ * materialised on a first scan (`createCatchUp` seeds
+ * `initial_catchup_remaining`); an existing row only receives the fields the
+ * caller passed. The materialising insert is conflict-tolerant, so two scans
+ * racing on a first scan cannot fail a tick (`INSERT ... ON CONFLICT DO
+ * NOTHING`, exactly what `ensureSubscriptionCursor` used to issue).
  */
 export function recordScan(
   subscriptionId: number,
@@ -691,48 +692,6 @@ export function recordScan(
   return cursorState(subscriptionId);
 }
 
-/**
- * Search-first discovery: anchor the hourly backfill at the *oldest* search hit
- * so it continues towards older history instead of re-sweeping from the head,
- * and clear the first-creation catch-up (the search already found the older
- * episodes, so their tasks are queued now).
- *
- * `cursor` is a Telegram message id; anything non-numeric (mock/fixture keys) is
- * ignored — a bogus position would make the next sweep skip real messages.
- */
-export function seedBackfill(
-  subscriptionId: number,
-  cursor: string | null,
-  options: ScanWriteOptions = {},
-): void {
-  // 播种位置也是一个**分页位置**：与 `recordScan` 用同一条前缀规则，两列不许
-  // 各写一半。数字校验只看裸值（非数字的位置会被下一次扫描跳过）。
-  const raw = parseCursorValue(cursor)?.value ?? '';
-  if (!/^\d+$/.test(raw)) return;
-  const dialect = options.dialect ?? activeCursorDialect();
-  const stored = formatCursorValue(dialect, raw) ?? raw;
-  if (dialect !== null) cursorDialects.set(subscriptionId, dialect);
-  const stamp = nowIso();
-  run(
-    `INSERT INTO subscription_cursors
-       (subscription_id, latest_cursor, latest_scanned_at, backfill_cursor,
-        backfill_scanned_at, backfill_done, backfill_pages,
-        initial_catchup_remaining, created_at, updated_at)
-     VALUES (?, NULL, NULL, ?, NULL, 0, 1, 0, ?, ?)
-     ON CONFLICT(subscription_id) DO UPDATE SET
-       backfill_cursor = excluded.backfill_cursor,
-       backfill_scanned_at = NULL,
-       backfill_done = 0,
-       backfill_pages = 1,
-       initial_catchup_remaining = 0,
-       updated_at = excluded.updated_at`,
-    subscriptionId,
-    stored,
-    stamp,
-    stamp,
-  );
-}
-
 /* ----------------------------------------------------------------- settling */
 
 export interface ScanSettlementInput {
@@ -804,11 +763,6 @@ export function settleScan(plan: ScanPlan, outcome: ScanSettlementInput): ScanSe
 
 export interface SourceChangeResetOptions {
   /**
-   * Backfill seed on the new channel (oldest search hit of the switch probe).
-   * Non-numeric keys are ignored, leaving the new channel to start from head.
-   */
-  seedCursor?: string | null;
-  /**
    * Automatic source-switch bookkeeping (`auto_switch_probe_*` / `seen_max`):
    * `clear` for a manual change (the new channel is a fresh baseline), `keep`
    * for an automatic switch, which has just written its own post-switch
@@ -827,7 +781,7 @@ export interface SourceChangeResetOptions {
  * byte-identical to a never-scanned subscription (`backfill_pages === 0`).
  *
  * Callers keep their own follow-ups: catalog drops machine candidates around
- * this call, the automatic switch passes `probe: 'keep'` + its seed cursor.
+ * this call, the automatic switch passes `probe: 'keep'`.
  */
 export function resetForSourceChange(
   subscriptionId: number,
@@ -839,5 +793,4 @@ export function resetForSourceChange(
     // belongs to `./subscriptions.ts`, this module only owns the cursors.
     recordAutoSwitchChange(subscriptionId, { action: 'reset', at: options.at });
   }
-  seedBackfill(subscriptionId, options.seedCursor ?? null);
 }

@@ -92,8 +92,9 @@ target      = dramas.aired_episodes > 0
    auto_switch_seen_max=?, auto_switch_count=auto_switch_count+1, updated_at=?
    WHERE id=? AND source_id=<探测时的 source_id>`（乐观锁，失败则放弃）。
 2. 重置该订阅游标：`DELETE FROM subscription_cursors WHERE subscription_id=?`（新频道消息 id 与旧频道不可比）。
-3. `seedSubscriptionBackfill(subscriptionId, oldestNumericMid(winnerMessages))`：小时级回补从最老命中继续，
-   不重扫新频道头部。
+3. ~~`seedSubscriptionBackfill(subscriptionId, oldestNumericMid(winnerMessages))`：小时级回补从最老命中继续，
+   不重扫新频道头部。~~（**2026-12-20 修订**：该锚定已删除；重置游标后直接重扫，`seedMessages`
+   立即建任务，回补从新频道头部按 `estimateSeedGapPages` 的缺口预算接续。）
 4. 记录事件（`category='scheduler'`，`refType='subscription'`）：
    `订阅 #X 来源「A」落后（最高 E8），已自动切换并固定到「B」（最高 E10，命中第 9–10 集）`；
    `data_json` 带 `fromSourceId/fromMax/toSourceId/toMax/episodes/mode/probe`（候选来源与命中数）。

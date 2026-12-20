@@ -406,8 +406,8 @@ test('E5 mock: 一定不是游标的串 → invalid_cursor（不再静默从头�
     assert.equal(second.messages.length, 2);
     assert.equal(second.end, true);
 
-    // 为什么 adapter 不判「mid 当下标」：mock 的**播种**游标本身就是消息 key
-    // （`seedBackfill` 收 mid），与下标同为十进制数字，按值分不开。跨适配器的
+    // 为什么 adapter 不判「mid 当下标」：搜索命中消息的 `messageKey` 可以是任意
+    // 十进制数字 fixture key，与 offset 同为数字串，按值分不开。跨适配器的
     // 形状校验因此在 `scan-plan.planScan` 的方言检查里（上面两条用例钉住）。
     const seeded = await adapter.scan({ channelKey: CHANNEL_KEY, cursor: '2009', limit: 2 });
     assert.deepEqual(seeded.messages, [], '越界下标仍按「本频道到底了」处理（既有 fixture 语义）');

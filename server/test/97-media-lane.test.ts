@@ -1,18 +1,18 @@
 /**
  * 切片 H3：媒体车道（docs/implementation/media-lane-plan.md §4）。
  *
- * 2026-11-12《后会友期》期下 seg1 下载与期上 7.15 GB 合并同时开始，下载流读取
- * 65s 无响应。本用例钉住车道的四组契约：
+ * 2026-12-20 起 download 与 merge 各用独立车道（可同时各跑一个，同车道内互斥），
+ * 合并不再被下载挡住、下载也不再因 merge 请求停止认领。本用例钉住契约：
  *
- *  1. 纯状态机：download/merge 互斥、merge 请求挡住 download、release 不越权、
- *     reset 清空；
- *  2. `claimAndProcessOne`：车道被 merge 占用时本轮不认领；释放后下一次正常
- *     认领（ESM 命名空间导出只读，无法 monkey-patch `claimNextTask`，因此用
- *     认领本应产生的 DB 副作用——state/attempts/lease_owner/task_attempts——
- *     作为“未被调用”的等价证据）；
- *  3. `runMergeTick`：车道被 download 占用时返回 `busy`，job 仍 pending、
- *     attempts 不变、不写事件；释放后下一个 tick 进入合并；
- *  4. 回归：`MEDIA_MERGE_ENABLED=0`、维护态、无候选时行为不变。
+ *  1. 纯状态机：download/merge 独立占用、同 lane 重复 acquire 失败、release
+ *     幂等且不越权、reset 清空、state 形状 `{download, merge}`；
+ *  2. `claimAndProcessOne`：download 车道被占时本轮不认领；merge 车道被占时
+ *     下载仍正常认领处理（ESM 命名空间导出只读，无法 monkey-patch
+ *     `claimNextTask`，因此用认领本应产生的 DB 副作用——state/attempts/
+ *     lease_owner/task_attempts——作为“未被调用”的等价证据）；
+ *  3. `runMergeTick`：download 车道被占时仍进入合并（真实 ffmpeg 两段成功、
+ *     merge 车道仍被占时返回 busy 且 job 仍 pending/attempts 0/不写事件）；
+ *  4. 回归：`MEDIA_MERGE_ENABLED=0`、维护态、无候选时行为不变且不碰车道。
  *
  * Run: node --test server/test/97-media-lane.test.ts
  */
@@ -27,10 +27,8 @@ import { nowIso, sha256File } from '../src/lib/util.ts';
 import { buildMediaRelativePath, resolveMediaAbsolutePath } from '../src/services/archive.ts';
 import { claimAndProcessOne, ensureEpisode } from '../src/services/download.ts';
 import {
-  clearMergeRequest,
   mediaLaneState,
   releaseMediaLane,
-  requestMergeLane,
   resetMediaLaneForTests,
   tryAcquireMediaLane,
 } from '../src/services/media-lane.ts';
@@ -144,8 +142,8 @@ function addCandidate(scene: Scene, segment: number): void {
 }
 
 /**
- * 只登记媒体行、不生成真实文件：足以让 `runMergeTick` 走到 due 作业与车道
- * 闸门；真正合并会在探测输入时失败，正好用来验证“释放后确实进入了工作”。
+ * 只登记媒体行、不生成真实文件：足以让 `runMergeTick` 走到 due 作业并进入
+ * processUnit；真正合并会在探测输入时失败，用来验证“确实进入了合并工作”。
  */
 function addDummySegment(scene: Scene, segment: number): void {
   const stamp = nowIso();
@@ -284,89 +282,102 @@ function attemptCount(taskId: number): number {
 /* 1. 纯状态机                                                         */
 /* ------------------------------------------------------------------ */
 
-test('车道纯状态机：download/merge 互斥、merge 请求挡住 download、release 不越权、reset 清空', () => {
+test('车道纯状态机：download/merge 独立占用、同 lane 重复占用失败、release 幂等且不越权、reset 清空', () => {
   resetMediaLaneForTests();
   try {
-    assert.deepEqual(mediaLaneState(), { owner: null, mergeRequested: false });
+    assert.deepEqual(mediaLaneState(), { download: false, merge: false });
 
     assert.equal(tryAcquireMediaLane('download'), true);
-    assert.equal(tryAcquireMediaLane('merge'), false, 'download 占用时 merge 必须失败');
+    assert.deepEqual(mediaLaneState(), { download: true, merge: false });
     assert.equal(tryAcquireMediaLane('download'), false, '同一车道不可重复占用');
 
-    releaseMediaLane('merge');
+    assert.equal(
+      tryAcquireMediaLane('merge'),
+      true,
+      'download 占用时 merge 必须能独立占用',
+    );
+    assert.deepEqual(mediaLaneState(), { download: true, merge: true });
+    assert.equal(tryAcquireMediaLane('merge'), false, 'merge 车道不可重复占用');
+
+    releaseMediaLane('download');
     assert.deepEqual(
       mediaLaneState(),
-      { owner: 'download', mergeRequested: false },
-      '错误 lane 的 release 不得清掉别人的 owner',
+      { download: false, merge: true },
+      '释放 download 不得清掉 merge 的占用',
+    );
+    releaseMediaLane('download');
+    assert.deepEqual(
+      mediaLaneState(),
+      { download: false, merge: true },
+      '重复 release 是幂等的且不影响另一车道',
     );
 
-    releaseMediaLane('download');
-    assert.equal(mediaLaneState().owner, null);
-
-    requestMergeLane();
-    assert.equal(tryAcquireMediaLane('download'), false, 'merge 请求期间的 download 必须失败');
-    assert.equal(tryAcquireMediaLane('merge'), true, 'merge 空闲时可以进场');
-    assert.equal(mediaLaneState().mergeRequested, false, 'merge 进场后撤销自己的请求');
-    assert.equal(mediaLaneState().owner, 'merge');
-
-    releaseMediaLane('download');
-    assert.equal(mediaLaneState().owner, 'merge', '不同 lane 的 release 无效');
+    assert.equal(tryAcquireMediaLane('download'), true, 'merge 占用时 download 可独立占用');
     releaseMediaLane('merge');
+    assert.deepEqual(mediaLaneState(), { download: true, merge: false });
     releaseMediaLane('merge');
     releaseMediaLane('download');
-    assert.equal(mediaLaneState().owner, null, '重复 release 是幂等的');
+    assert.deepEqual(mediaLaneState(), { download: false, merge: false });
 
-    requestMergeLane();
+    assert.equal(tryAcquireMediaLane('download'), true);
+    assert.equal(tryAcquireMediaLane('merge'), true);
     resetMediaLaneForTests();
-    assert.deepEqual(mediaLaneState(), { owner: null, mergeRequested: false });
+    assert.deepEqual(mediaLaneState(), { download: false, merge: false }, 'reset 必须清空两条车道');
   } finally {
     resetMediaLaneForTests();
   }
 });
 
 /* ------------------------------------------------------------------ */
-/* 2. claimAndProcessOne：拿不到车道就不认领                            */
+/* 2. claimAndProcessOne：车道语义                                     */
 /* ------------------------------------------------------------------ */
 
-test('claimAndProcessOne：车道被 merge 占用时不认领（无 state/attempts/租约副作用），释放后正常认领', async () => {
+test('claimAndProcessOne：download 车道被占时不认领（无 state/attempts/租约副作用），释放后正常认领', async () => {
   resetMediaLaneForTests();
   const t = await createTestApp();
   try {
-    const taskId = insertQueuedTask('media-lane-gate-merge');
-    assert.equal(tryAcquireMediaLane('merge'), true);
+    const taskId = insertQueuedTask('media-lane-gate-download');
+    assert.equal(tryAcquireMediaLane('download'), true);
 
     const blocked = await claimAndProcessOne({ owner: 'media-lane-owner' });
-    assert.equal(blocked, null, '车道被占时必须返回 null');
+    assert.equal(blocked, null, 'download 车道被占时必须返回 null');
     assert.deepEqual(taskRow(taskId), { state: 'queued', attempts: 0, lease_owner: null });
     assert.equal(attemptCount(taskId), 0, 'claimNextTask 的副作用（attempts 行）不得出现');
+    assert.deepEqual(mediaLaneState(), { download: true, merge: false });
 
-    releaseMediaLane('merge');
+    releaseMediaLane('download');
     const claimed = await claimAndProcessOne({ owner: 'media-lane-owner' });
     assert.equal(claimed?.taskId, taskId);
     const after = taskRow(taskId);
     assert.equal(after?.attempts, 1, '释放后必须真的认领（attempts +1）');
     assert.equal(after?.state, 'needs_review', '无候选的任务在本用例里直接进入待核对');
-    assert.equal(mediaLaneState().owner, null, '处理完成后车道必须释放');
+    assert.deepEqual(mediaLaneState(), { download: false, merge: false }, '处理完成后 download 车道必须释放');
   } finally {
     resetMediaLaneForTests();
     await t.close();
   }
 });
 
-test('claimAndProcessOne：merge 请求挡住 download claim，撤销后恢复认领', async () => {
+test('claimAndProcessOne：merge 车道被占时 download 仍正常认领处理（并行语义）', async () => {
   resetMediaLaneForTests();
   const t = await createTestApp();
   try {
-    const taskId = insertQueuedTask('media-lane-gate-request');
-    requestMergeLane();
-    assert.equal(await claimAndProcessOne({ owner: 'media-lane-owner' }), null);
-    assert.deepEqual(taskRow(taskId), { state: 'queued', attempts: 0, lease_owner: null });
+    const taskId = insertQueuedTask('media-lane-parallel-merge');
+    assert.equal(tryAcquireMediaLane('merge'), true);
 
-    clearMergeRequest();
     const claimed = await claimAndProcessOne({ owner: 'media-lane-owner' });
-    assert.equal(claimed?.taskId, taskId);
-    assert.equal(taskRow(taskId)?.attempts, 1);
-    assert.equal(mediaLaneState().owner, null);
+    assert.equal(claimed?.taskId, taskId, 'merge 占用不得挡住 download 认领');
+    const after = taskRow(taskId);
+    assert.equal(after?.attempts, 1, 'download 正常认领（attempts +1）');
+    assert.equal(after?.state, 'needs_review');
+    assert.deepEqual(
+      mediaLaneState(),
+      { download: false, merge: true },
+      'download 处理完成后只释放自己的车道，merge 占用保持不变',
+    );
+
+    releaseMediaLane('merge');
+    assert.deepEqual(mediaLaneState(), { download: false, merge: false });
   } finally {
     resetMediaLaneForTests();
     await t.close();
@@ -374,10 +385,10 @@ test('claimAndProcessOne：merge 请求挡住 download claim，撤销后恢复�
 });
 
 /* ------------------------------------------------------------------ */
-/* 3. runMergeTick：download 占用 → busy，不耗 attempts、不写事件       */
+/* 3. runMergeTick：独立车道语义                                       */
 /* ------------------------------------------------------------------ */
 
-test('runMergeTick：download 占用返回 busy，job 仍 pending/attempts=0；释放后进入合并', async () => {
+test('runMergeTick：download 车道被占用时仍进入合并（dummy 段走到 processUnit 失败），不返回 busy', async () => {
   resetMediaLaneForTests();
   const scene = await createScene();
   try {
@@ -387,43 +398,33 @@ test('runMergeTick：download 占用返回 busy，job 仍 pending/attempts=0；�
     addDummySegment(scene, 2);
 
     assert.equal(tryAcquireMediaLane('download'), true);
-    const busy = await runMergeTick();
+    const result = await runMergeTick();
     assert.deepEqual(
-      { processed: busy.processed, outcome: busy.outcome },
-      { processed: false, outcome: 'busy' },
+      { processed: result.processed, outcome: result.outcome },
+      { processed: true, outcome: 'failed' },
+      'download 占用时 merge 必须照常进场，而不是 busy',
     );
-    assert.deepEqual(mediaLaneState(), { owner: 'download', mergeRequested: true });
+    assert.equal(result.episodeId, scene.episodeId);
+    const job = mergeJob(scene);
+    assert.equal(job?.state, 'failed', '进入合并后正常记账失败状态');
+    assert.equal(job?.attempts, 1, '进入合并后正常记账 attempts=1（输入文件不存在所以失败）');
+    assert.ok(job?.last_error, '失败必须记录 last_error');
     assert.deepEqual(
-      mergeJob(scene),
-      { state: 'pending', attempts: 0, last_error: null },
-      'busy 不得标记 running、不得消耗 attempts',
+      mediaLaneState(),
+      { download: true, merge: false },
+      '合并失败后只释放 merge 车道，download 车道仍保持占用',
     );
-    assert.equal(mediaEventCount(), 0, 'busy 不写媒体事件');
-
-    // busy 期间 merge 请求必须挡住 download：新任务保持 queued。
-    const taskId = insertQueuedTask('media-lane-busy-download');
-    assert.equal(await claimAndProcessOne({ owner: 'media-lane-owner' }), null);
-    assert.deepEqual(taskRow(taskId), { state: 'queued', attempts: 0, lease_owner: null });
+    assert.ok(mediaEventCount() >= 1, '进入合并后的失败必须记媒体事件');
 
     releaseMediaLane('download');
-    const next = await runMergeTick();
-    // 输入文件不存在 → 明确进入 processUnit 后失败；证明车道已放行且 finally 释放。
-    assert.equal(next.outcome, 'failed', JSON.stringify(next));
-    const job = mergeJob(scene);
-    assert.equal(job?.state, 'failed');
-    assert.equal(job?.attempts, 1, '放行后 merge 正常记账 attempts');
-    assert.deepEqual(mediaLaneState(), { owner: null, mergeRequested: false });
-
-    // 车道清空后下载恢复，不会永久饥饿。
-    const claimed = await claimAndProcessOne({ owner: 'media-lane-owner' });
-    assert.equal(claimed?.taskId, taskId);
+    assert.deepEqual(mediaLaneState(), { download: false, merge: false });
   } finally {
     resetMediaLaneForTests();
     await scene.close();
   }
 });
 
-test('runMergeTick：download 释放后真实合并成功（ffmpeg 两段）', { skip: SKIP }, async () => {
+test('runMergeTick：download 占用下真实合并成功（ffmpeg 两段），download 车道保持占用直到手动释放', { skip: SKIP }, async () => {
   resetMediaLaneForTests();
   const scene = await createScene();
   try {
@@ -433,13 +434,6 @@ test('runMergeTick：download 释放后真实合并成功（ffmpeg 两段）', {
     await addRealSegment(scene, 2);
 
     assert.equal(tryAcquireMediaLane('download'), true);
-    const busy = await runMergeTick();
-    assert.equal(busy.outcome, 'busy', JSON.stringify(busy));
-    assert.deepEqual(mediaLaneState().owner, 'download');
-    assert.equal(mergeJob(scene)?.state, 'pending');
-    assert.equal(mergeJob(scene)?.attempts, 0);
-
-    releaseMediaLane('download');
     const merged = await runMergeTick();
     assert.equal(merged.outcome, 'merged', JSON.stringify(merged));
     assert.equal(merged.episodeId, scene.episodeId);
@@ -450,7 +444,56 @@ test('runMergeTick：download 释放后真实合并成功（ffmpeg 两段）', {
     );
     assert.equal(Number(rows?.n ?? 0), 1, '两段应合并为一行');
     assert.equal(mergeJob(scene)?.state, 'done');
-    assert.deepEqual(mediaLaneState(), { owner: null, mergeRequested: false });
+    assert.deepEqual(
+      mediaLaneState(),
+      { download: true, merge: false },
+      '合并释放 merge 车道，download 车道仍保持占用',
+    );
+
+    releaseMediaLane('download');
+    assert.deepEqual(mediaLaneState(), { download: false, merge: false });
+  } finally {
+    resetMediaLaneForTests();
+    await scene.close();
+  }
+});
+
+test('runMergeTick：merge 车道已被占时返回 busy，job 仍 pending/attempts=0、不写事件', async () => {
+  resetMediaLaneForTests();
+  const scene = await createScene();
+  try {
+    addCandidate(scene, 1);
+    addCandidate(scene, 2);
+    addDummySegment(scene, 1);
+    addDummySegment(scene, 2);
+
+    assert.equal(tryAcquireMediaLane('merge'), true);
+    const busy = await runMergeTick();
+    assert.deepEqual(
+      { processed: busy.processed, outcome: busy.outcome },
+      { processed: false, outcome: 'busy' },
+    );
+    assert.deepEqual(
+      mergeJob(scene),
+      { state: 'pending', attempts: 0, last_error: null },
+      'busy 不得标记 running、不得消耗 attempts',
+    );
+    assert.equal(mediaEventCount(), 0, 'busy 不写媒体事件');
+    assert.deepEqual(
+      mediaLaneState(),
+      { download: false, merge: true },
+      '抢不到 merge 车道不得释放已有占用',
+    );
+
+    releaseMediaLane('merge');
+    const next = await runMergeTick();
+    assert.deepEqual(
+      { processed: next.processed, outcome: next.outcome },
+      { processed: true, outcome: 'failed' },
+      '释放 merge 车道后下一个 tick 正常进入合并（dummy 段失败）',
+    );
+    assert.equal(mergeJob(scene)?.attempts, 1);
+    assert.deepEqual(mediaLaneState(), { download: false, merge: false });
   } finally {
     resetMediaLaneForTests();
     await scene.close();
@@ -461,18 +504,23 @@ test('runMergeTick：download 释放后真实合并成功（ffmpeg 两段）', {
 /* 4. 回归：disabled / maintenance / 无候选                             */
 /* ------------------------------------------------------------------ */
 
-test('回归：无候选时 idle 并撤销 merge 请求（下载不会被永久挡住）', async () => {
+test('回归：无候选时 idle，不碰任何车道', async () => {
   resetMediaLaneForTests();
   const scene = await createScene();
   try {
-    requestMergeLane();
+    assert.equal(tryAcquireMediaLane('download'), true);
     const result = await runMergeTick();
     assert.deepEqual(
       { processed: result.processed, outcome: result.outcome },
       { processed: false, outcome: 'idle' },
     );
-    assert.equal(mediaLaneState().mergeRequested, false, '无待合并工作时必须撤销请求');
+    assert.deepEqual(
+      mediaLaneState(),
+      { download: true, merge: false },
+      'idle 不碰车道（download 占用保留、merge 未被占用）',
+    );
     assert.equal(mediaEventCount(), 0);
+    releaseMediaLane('download');
   } finally {
     resetMediaLaneForTests();
     await scene.close();
@@ -490,14 +538,16 @@ test('回归：MEDIA_MERGE_ENABLED=0 行为不变（disabled，不碰车道、�
     addDummySegment(scene, 2);
 
     process.env.MEDIA_MERGE_ENABLED = '0';
+    assert.equal(tryAcquireMediaLane('download'), true);
     const result = await runMergeTick();
     assert.deepEqual(
       { processed: result.processed, outcome: result.outcome },
       { processed: false, outcome: 'disabled' },
     );
     assert.equal(mergeJob(scene), undefined, 'disabled 不创建合并 job');
-    assert.deepEqual(mediaLaneState(), { owner: null, mergeRequested: false });
+    assert.deepEqual(mediaLaneState(), { download: true, merge: false }, 'disabled 不碰车道');
     assert.equal(mediaEventCount(), 0);
+    releaseMediaLane('download');
   } finally {
     if (previous === undefined) delete process.env.MEDIA_MERGE_ENABLED;
     else process.env.MEDIA_MERGE_ENABLED = previous;
@@ -516,13 +566,16 @@ test('回归：维护态行为不变（maintenance，不碰车道、不建 job�
     addDummySegment(scene, 2);
 
     setMaintenance(true);
-    const result = await runMergeTick();    assert.deepEqual(
+    assert.equal(tryAcquireMediaLane('download'), true);
+    const result = await runMergeTick();
+    assert.deepEqual(
       { processed: result.processed, outcome: result.outcome },
       { processed: false, outcome: 'maintenance' },
     );
     assert.equal(mergeJob(scene), undefined, '维护态不创建合并 job');
-    assert.deepEqual(mediaLaneState(), { owner: null, mergeRequested: false });
+    assert.deepEqual(mediaLaneState(), { download: true, merge: false }, '维护态不碰车道');
     assert.equal(mediaEventCount(), 0);
+    releaseMediaLane('download');
   } finally {
     setMaintenance(false);
     resetMediaLaneForTests();
