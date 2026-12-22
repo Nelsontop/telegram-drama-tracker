@@ -12,7 +12,7 @@
 | --- | --- |
 | `tools/tg-proxy/sync.mjs` | 同步脚本（Node ESM，零第三方依赖） |
 | `deploy/systemd/tg-proxy*.{service,timer}` | 单元文件（仓库副本） |
-| `~/.config/tg-proxy/config.json` | 运行配置（600，含订阅令牌） |
+| `~/.config/tg-proxy/config.json` | 运行配置（600，含订阅令牌；`subscriptionSocksPort` 控制订阅拉取的本地 SOCKS 端口） |
 | `~/.local/state/tg-proxy/xray.json` | 生成的 xray 配置（600，含节点凭据） |
 | `~/.local/state/tg-proxy/state.json` | 状态（无 uuid / 无链接 / 无订阅地址） |
 | `~/.local/state/tg-proxy/sync.log` | 运行日志（2 MB 轮转，链接脱敏） |
@@ -53,7 +53,7 @@ node tools/tg-proxy/sync.mjs             # 等价于 --once
 
 一次完整同步：
 
-1. `GET` 订阅（`User-Agent: v2rayN/6.31`，20 s 超时）；正文不是 `xxx://` 开头就按 base64 解码
+1. `GET` 订阅：优先经本机 SOCKS 代理（`subscriptionSocksPort`，默认 `20170`，v2rayA 的 socks 入口）拉取，UA `v2rayN/6.42`，20 s 超时；SOCKS 失败才回退直连（直连常被机场限流/403）。正文不是 `xxx://` 开头就按 base64 解码
    （自动补 padding、兼容 `-` `_`）。
 2. 解析 `vless`（`type=tcp|ws|grpc`、`security=reality|tls`、`flow`、`sni`、`pbk`、`sid`、`fp`、
    `path`、`host`、`serviceName`）与 `trojan`（`security=tls`、`sni`、`path`）；hysteria2 /

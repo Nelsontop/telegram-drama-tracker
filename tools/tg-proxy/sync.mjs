@@ -45,6 +45,8 @@ const PROXY_SERVICE = 'tg-proxy.service';
 
 const DEFAULTS = {
   subscriptionUrl: '',
+  // 拉订阅优先走的本地 SOCKS 端口（v2rayA 的 socks 入口）；直连只做兜底
+  subscriptionSocksPort: 20170,
   socksPort: 20970,
   httpPort: 20971,
   probeUrl: 'https://api.telegram.org',
@@ -139,6 +141,8 @@ function loadConfig() {
   cfg.socksPort = Number(cfg.socksPort);
   cfg.httpPort = Number(cfg.httpPort);
   cfg.probeTimeoutMs = Number(cfg.probeTimeoutMs) || DEFAULTS.probeTimeoutMs;
+  const subSocks = Number(cfg.subscriptionSocksPort);
+  cfg.subscriptionSocksPort = Number.isInteger(subSocks) && subSocks > 0 && subSocks < 65536 ? subSocks : DEFAULTS.subscriptionSocksPort;
   cfg.xrayBin = cfg.xrayBin || DEFAULTS.xrayBin;
   const hosts = Array.isArray(cfg.listenHosts) ? cfg.listenHosts : DEFAULTS.listenHosts;
   cfg.listenHosts = [...new Set(hosts.filter((h) => typeof h === 'string' && h.trim()).map((h) => h.trim()))];
@@ -216,7 +220,90 @@ function extractLinks(body) {
     .filter((s) => /^[a-z0-9]+:\/\//i.test(s));
 }
 
-function fetchSubscription(cfg, redirects = 0) {
+function fetchSubscriptionViaSocks(cfg, redirects = 0) {
+  return new Promise((resolve, reject) => {
+    if (!cfg.subscriptionUrl) return reject(new Error('config.subscriptionUrl is empty'));
+    let url;
+    try {
+      url = new URL(cfg.subscriptionUrl);
+    } catch {
+      return reject(new Error('config.subscriptionUrl is not a valid URL'));
+    }
+    const useTls = url.protocol === 'https:';
+    const destPort = Number(url.port || (useTls ? 443 : 80));
+    const reqPath = `${url.pathname || '/'}${url.search || ''}`;
+    socksConnect(cfg.subscriptionSocksPort, url.hostname, destPort, SUBSCRIPTION_TIMEOUT_MS)
+      .then((sock) => {
+        let stream = sock;
+        let settled = false;
+        let timer = null;
+        const finish = (err, value) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          try {
+            stream.destroy();
+          } catch {
+            /* ignore */
+          }
+          if (err) reject(err);
+          else resolve(value);
+        };
+        const sendRequest = () => {
+          stream.write(
+            `GET ${reqPath} HTTP/1.1\r\nHost: ${url.host}\r\nUser-Agent: v2rayN/6.42\r\nAccept: */*\r\nConnection: close\r\n\r\n`,
+          );
+        };
+        timer = setTimeout(() => finish(new Error('subscription timeout')), SUBSCRIPTION_TIMEOUT_MS);
+        if (useTls) {
+          stream = tls.connect({ socket: sock, host: url.hostname, ...(net.isIP(url.hostname) ? {} : { servername: url.hostname }), ALPNProtocols: ['http/1.1'] });
+          stream.on('secureConnect', sendRequest);
+          stream.on('error', (e) => finish(new Error(`subscription tls: ${e.code ?? e.message}`)));
+        } else {
+          stream.on('error', (e) => finish(new Error(`subscription http: ${e.code ?? e.message}`)));
+          sendRequest();
+        }
+        const chunks = [];
+        stream.on('data', (c) => chunks.push(Buffer.from(c)));
+        stream.on('end', () => {
+          const buf = Buffer.concat(chunks);
+          const sep = buf.indexOf('\r\n\r\n');
+          if (sep < 0) return finish(new Error('subscription bad response'));
+          const lines = buf.subarray(0, sep).toString('latin1').split('\r\n');
+          const m = /^HTTP\/1\.[01] (\d{3})/.exec(lines[0] || '');
+          if (!m) return finish(new Error('subscription bad status'));
+          const status = Number(m[1]);
+          const headers = {};
+          for (const line of lines.slice(1)) {
+            const i = line.indexOf(':');
+            if (i > 0) headers[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim();
+          }
+          if (status >= 300 && status < 400 && headers.location && redirects < 5) {
+            let next;
+            try {
+              next = new URL(headers.location, url).href;
+            } catch {
+              return finish(new Error('subscription bad redirect'));
+            }
+            secrets.add(next);
+            try {
+              stream.destroy();
+            } catch {
+              /* ignore */
+            }
+            settled = true;
+            clearTimeout(timer);
+            return resolve(fetchSubscriptionViaSocks({ ...cfg, subscriptionUrl: next }, redirects + 1));
+          }
+          if (status !== 200) return finish(new Error(`subscription http ${status}`));
+          finish(null, buf.subarray(sep + 4).toString('utf8'));
+        });
+      })
+      .catch((e) => reject(e));
+  });
+}
+
+function fetchSubscriptionDirect(cfg, redirects = 0) {
   return new Promise((resolve, reject) => {
     if (!cfg.subscriptionUrl) return reject(new Error('config.subscriptionUrl is empty'));
     let url;
@@ -228,13 +315,13 @@ function fetchSubscription(cfg, redirects = 0) {
     const mod = url.protocol === 'https:' ? https : http;
     const req = mod.get(
       url,
-      { headers: { 'User-Agent': 'v2rayN/6.31', Accept: '*/*' }, timeout: SUBSCRIPTION_TIMEOUT_MS },
+      { headers: { 'User-Agent': 'v2rayN/6.42', Accept: '*/*' }, timeout: SUBSCRIPTION_TIMEOUT_MS },
       (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirects < 5) {
           res.resume();
           const next = new URL(res.headers.location, url).href;
           secrets.add(next);
-          return resolve(fetchSubscription({ ...cfg, subscriptionUrl: next }, redirects + 1));
+          return resolve(fetchSubscriptionDirect({ ...cfg, subscriptionUrl: next }, redirects + 1));
         }
         if (res.statusCode !== 200) {
           res.resume();
@@ -249,6 +336,15 @@ function fetchSubscription(cfg, redirects = 0) {
     req.on('timeout', () => req.destroy(new Error('subscription timeout')));
     req.on('error', (e) => reject(new Error(`subscription fetch: ${e.code ?? e.message}`)));
   });
+}
+
+async function fetchSubscription(cfg, redirects = 0) {
+  try {
+    return await fetchSubscriptionViaSocks(cfg, redirects);
+  } catch (e) {
+    warn(`subscription socks fetch failed: ${scrub(e.message ?? e)}; falling back to direct`);
+  }
+  return fetchSubscriptionDirect(cfg, redirects);
 }
 
 function splitHostPort(hostPort) {
