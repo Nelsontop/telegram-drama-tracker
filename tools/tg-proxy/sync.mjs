@@ -47,6 +47,8 @@ const DEFAULTS = {
   subscriptionUrl: '',
   // 拉订阅优先走的本地 SOCKS 端口（v2rayA 的 socks 入口）；直连只做兜底
   subscriptionSocksPort: 20170,
+  // 拉订阅时依次探测的本地 SOCKS 端口；第一个可用即采用，全部失败才回退直连
+  subscriptionSocksPorts: [],
   socksPort: 20970,
   httpPort: 20971,
   probeUrl: 'https://api.telegram.org',
@@ -143,6 +145,11 @@ function loadConfig() {
   cfg.probeTimeoutMs = Number(cfg.probeTimeoutMs) || DEFAULTS.probeTimeoutMs;
   const subSocks = Number(cfg.subscriptionSocksPort);
   cfg.subscriptionSocksPort = Number.isInteger(subSocks) && subSocks > 0 && subSocks < 65536 ? subSocks : DEFAULTS.subscriptionSocksPort;
+  const extraPorts = Array.isArray(cfg.subscriptionSocksPorts) ? cfg.subscriptionSocksPorts : [];
+  const normalizedPorts = extraPorts.map(Number).filter((n) => Number.isInteger(n) && n > 0 && n < 65536);
+  cfg.subscriptionSocksPorts = [...new Set([...normalizedPorts, cfg.subscriptionSocksPort, cfg.socksPort])].filter(
+    (n) => Number.isInteger(n) && n > 0 && n < 65536,
+  );
   cfg.xrayBin = cfg.xrayBin || DEFAULTS.xrayBin;
   const hosts = Array.isArray(cfg.listenHosts) ? cfg.listenHosts : DEFAULTS.listenHosts;
   cfg.listenHosts = [...new Set(hosts.filter((h) => typeof h === 'string' && h.trim()).map((h) => h.trim()))];
@@ -339,11 +346,18 @@ function fetchSubscriptionDirect(cfg, redirects = 0) {
 }
 
 async function fetchSubscription(cfg, redirects = 0) {
-  try {
-    return await fetchSubscriptionViaSocks(cfg, redirects);
-  } catch (e) {
-    warn(`subscription socks fetch failed: ${scrub(e.message ?? e)}; falling back to direct`);
+  const ports = Array.isArray(cfg.subscriptionSocksPorts) && cfg.subscriptionSocksPorts.length > 0
+    ? cfg.subscriptionSocksPorts
+    : [cfg.subscriptionSocksPort];
+  const errors = [];
+  for (const port of ports) {
+    try {
+      return await fetchSubscriptionViaSocks({ ...cfg, subscriptionSocksPort: port }, redirects);
+    } catch (e) {
+      errors.push(`${port}:${scrub(e.message ?? e)}`);
+    }
   }
+  warn(`subscription socks fetch failed on all candidates (${errors.join(' | ')}); falling back to direct`);
   return fetchSubscriptionDirect(cfg, redirects);
 }
 

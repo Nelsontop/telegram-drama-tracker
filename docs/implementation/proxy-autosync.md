@@ -53,7 +53,7 @@ node tools/tg-proxy/sync.mjs             # 等价于 --once
 
 一次完整同步：
 
-1. `GET` 订阅：优先经本机 SOCKS 代理（`subscriptionSocksPort`，默认 `20170`，v2rayA 的 socks 入口）拉取，UA `v2rayN/6.42`，20 s 超时；SOCKS 失败才回退直连（直连常被机场限流/403）。正文不是 `xxx://` 开头就按 base64 解码
+1. `GET` 订阅：优先经本机 SOCKS 代理拉取（候选端口自动探测：`subscriptionSocksPorts` → `subscriptionSocksPort`（默认 `20170`）→ 本模块的 `socksPort`（默认 `20970`），第一个成功即采用），UA `v2rayN/6.42`，20 s 超时；全部 SOCKS 失败才回退直连（直连常被机场限流/403）。正文不是 `xxx://` 开头就按 base64 解码
    （自动补 padding、兼容 `-` `_`）。
 2. 解析 `vless`（`type=tcp|ws|grpc`、`security=reality|tls`、`flow`、`sni`、`pbk`、`sid`、`fp`、
    `path`、`host`、`serviceName`）与 `trojan`（`security=tls`、`sni`、`path`）；hysteria2 /
