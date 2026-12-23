@@ -16,6 +16,7 @@ import {
   evaluateDiff,
   hasDependencyChange,
   isUnsafeMigrationSql,
+  isWatchdogOwnedPath,
   MAX_DIFF_FILES,
   MAX_DIFF_LINES,
   MAX_GENERATED_FILES,
@@ -481,6 +482,92 @@ test('policy：受保护路径强制 branch-only', () => {
     assert.equal(result.branchOnly, true, file);
     assert.ok(result.reasons.some((reason) => reason.includes('受保护路径')), file);
   }
+});
+
+test('policy：isWatchdogOwnedPath 只认 watchdog 三个专属面', () => {
+  const owned = [
+    'server/src/services/watchdog/rules.ts',
+    'server/src/services/watchdog/probe.ts',
+    'server/src/workers/watchdog-worker.ts',
+    'server/src/routes/watchdog.ts',
+    './server/src/services/watchdog/tick.ts',
+    'server\\src\\routes\\watchdog.ts',
+  ];
+  for (const file of owned) {
+    assert.equal(isWatchdogOwnedPath(file), true, file);
+  }
+  const notOwned = [
+    'server/src/workers/registry.ts',
+    'server/src/services/dev/runner.ts',
+    'server/src/services/qq/workflow.ts',
+    'server/src/routes/auth.ts',
+    'server/src/services/settings.ts',
+    'server/src/services/watchdog-evil/rules.ts',
+    'server/src/services/watchdog/../qq/workflow.ts',
+  ];
+  for (const file of notOwned) {
+    assert.equal(isWatchdogOwnedPath(file), false, file);
+  }
+});
+
+test('policy：rename 源路径同样受 forbidden/package/migration/protected 规则约束', () => {
+  // 受保护源路径改名为 watchdog 专属目标路径：branchOnly 原因必须带源路径。
+  const protectedRename = evaluateDiff({
+    files: [
+      {
+        path: 'server/src/services/watchdog/rules.ts',
+        status: 'renamed',
+        from: 'server/src/workers/registry.ts',
+      },
+    ],
+    diffText: [
+      'diff --git a/server/src/workers/registry.ts b/server/src/services/watchdog/rules.ts',
+      'similarity index 100%',
+      'rename from server/src/workers/registry.ts',
+      'rename to server/src/services/watchdog/rules.ts',
+    ].join('\n'),
+  });
+  assert.equal(protectedRename.branchOnly, true);
+  assert.ok(
+    protectedRename.reasons.some((reason) => reason.includes('server/src/workers/registry.ts')),
+    JSON.stringify(protectedRename.reasons),
+  );
+
+  // 禁止路径 / 锁文件 / package.json 作为 rename 源路径同样违规。
+  const forbiddenRename = evaluateDiff({
+    files: [{ path: 'docs/env-notes.md', status: 'renamed', from: '.env' }],
+    diffText: '',
+  });
+  assert.equal(forbiddenRename.ok, false);
+  assert.ok(forbiddenRename.violations.includes('forbidden_path:.env'));
+
+  const lockRename = evaluateDiff({
+    files: [{ path: 'docs/deps.md', status: 'renamed', from: 'package-lock.json' }],
+    diffText: '',
+  });
+  assert.equal(lockRename.ok, false);
+  assert.ok(lockRename.violations.includes('dependency_change'));
+
+  const packageRename = evaluateDiff({
+    files: [{ path: 'docs/package.md', status: 'renamed', from: 'package.json' }],
+    diffText: '',
+  });
+  assert.equal(packageRename.ok, false);
+  assert.ok(packageRename.violations.includes('package_json_changed'));
+
+  // 迁移源路径 rename 出去仍按修改已有迁移拒绝。
+  const migrationRename = evaluateDiff({
+    files: [
+      {
+        path: 'server/src/services/coverage.ts',
+        status: 'renamed',
+        from: 'server/src/db/migrations/027_dev_automerge.sql',
+      },
+    ],
+    diffText: '',
+  });
+  assert.equal(migrationRename.ok, false);
+  assert.ok(migrationRename.violations.includes('migration_modified'));
 });
 
 /* ---------------------------------------------------------------- limits */

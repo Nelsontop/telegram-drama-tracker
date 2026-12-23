@@ -297,6 +297,41 @@ function queueJob(commandId: number | null = null): number {
   }).job.id;
 }
 
+function queueWatchdogJob(): number {
+  messageCounter += 1;
+  return createJob({
+    groupOpenId: 'watchdog',
+    requesterOpenid: 'watchdog',
+    requesterRole: 'system',
+    sourceMessageId: `watchdog:test-incident:${messageCounter}`,
+    commandId: null,
+    title: '值守自动修复测试',
+    requestText: '修复值守异常',
+    status: 'queued',
+    brief: {
+      goal: '目标',
+      current: '现状',
+      expected: '期望',
+      acceptance: '验收',
+      outOfScope: '范围外',
+      risk: '低',
+    },
+    risk: '低',
+  }).job.id;
+}
+
+function modifiedDiff(file: string): string {
+  return [
+    `diff --git a/${file} b/${file}`,
+    `--- a/${file}`,
+    `+++ b/${file}`,
+    '@@ -1 +1 @@',
+    '-const x = 1;',
+    '+const x = 2;',
+    '',
+  ].join('\n');
+}
+
 function planFor(level: VerifyLevel) {
   return {
     level,
@@ -529,6 +564,152 @@ test('Phase C：受保护路径仍然 branch_only，不合并', async () => {
     assert.equal(git.mergeRefs.length, 0);
     assert.deepEqual(deps.launches, []);
     assert.ok(kindsFor(jobId).includes('branch_only'));
+  } finally {
+    await scene.close();
+  }
+});
+
+test('Phase C：watchdog 来源自动修复任务可自动合并 watchdog 专属路径', async () => {
+  const scene = await createScene();
+  try {
+    updateSettings({ qqDevAutoMergeEnabled: true, qqDevPhaseCEnabled: true });
+    const jobId = queueWatchdogJob();
+    const files = [
+      'server/src/services/watchdog/rules.ts',
+      'server/test/75-dev-automerge.test.ts',
+    ];
+    const git = createFakeGit({
+      files: files.map((filePath): DevDiffFile => ({ path: filePath, status: 'modified' })),
+      diff: files.map(modifiedDiff).join('\n'),
+    });
+    const deps = scene.deps(git);
+    const result = await runDevJob(jobId, deps);
+
+    assert.equal(result.status, 'restarting');
+    assert.equal(result.merged, true);
+    assert.equal(result.ok, true);
+    assert.deepEqual(git.mergeRefs, ['FETCH_HEAD']);
+    assert.equal(git.mergeNoFfRefs.length, 0, '无需 resync 时不应调用 merge --no-ff');
+    assert.equal(git.pushCalls, 1);
+    assert.equal(deps.launches.length, 1);
+    assert.ok(kindsFor(jobId).includes('merging'));
+    assert.ok(kindsFor(jobId).includes('restarting'));
+    assert.equal(kindsFor(jobId).includes('branch_only'), false);
+  } finally {
+    await scene.close();
+  }
+});
+
+test('Phase C：非 watchdog 来源任务改 watchdog 专属路径仍 branch_only', async () => {
+  const scene = await createScene();
+  try {
+    updateSettings({ qqDevAutoMergeEnabled: true, qqDevPhaseCEnabled: true });
+    const jobId = queueJob();
+    const file = 'server/src/services/watchdog/rules.ts';
+    const git = createFakeGit({
+      files: [{ path: file, status: 'modified' }],
+      diff: modifiedDiff(file),
+    });
+    const deps = scene.deps(git);
+    const result = await runDevJob(jobId, deps);
+
+    assert.equal(result.status, 'branch_ready');
+    assert.equal(git.mergeRefs.length, 0);
+    assert.deepEqual(deps.launches, []);
+    assert.ok(kindsFor(jobId).includes('branch_only'));
+  } finally {
+    await scene.close();
+  }
+});
+
+test('Phase C：watchdog 来源任务改 auth/registry/dev/qq/settings 等其它受保护路径仍 branch_only', async () => {
+  const scene = await createScene();
+  try {
+    updateSettings({ qqDevAutoMergeEnabled: true, qqDevPhaseCEnabled: true });
+    const protectedFiles = [
+      'server/src/routes/auth.ts',
+      'server/src/workers/registry.ts',
+      'server/src/services/dev/runner.ts',
+      'server/src/services/qq/workflow.ts',
+      'server/src/services/settings.ts',
+    ];
+    for (const file of protectedFiles) {
+      const jobId = queueWatchdogJob();
+      const git = createFakeGit({
+        files: [{ path: file, status: 'modified' }],
+        diff: modifiedDiff(file),
+      });
+      const deps = scene.deps(git);
+      const result = await runDevJob(jobId, deps);
+
+      assert.equal(result.status, 'branch_ready', file);
+      assert.equal(git.mergeRefs.length, 0, file);
+      assert.deepEqual(deps.launches, [], file);
+      assert.ok(kindsFor(jobId).includes('branch_only'), file);
+    }
+  } finally {
+    await scene.close();
+  }
+});
+
+test('Phase C：watchdog 来源任务 rename registry.ts → watchdog 路径仍 branch_only', async () => {
+  const scene = await createScene();
+  try {
+    updateSettings({ qqDevAutoMergeEnabled: true, qqDevPhaseCEnabled: true });
+    const jobId = queueWatchdogJob();
+    const git = createFakeGit({
+      files: [
+        {
+          path: 'server/src/services/watchdog/rules.ts',
+          status: 'renamed',
+          from: 'server/src/workers/registry.ts',
+        },
+      ],
+      diff: [
+        'diff --git a/server/src/workers/registry.ts b/server/src/services/watchdog/rules.ts',
+        'similarity index 100%',
+        'rename from server/src/workers/registry.ts',
+        'rename to server/src/services/watchdog/rules.ts',
+        '',
+      ].join('\n'),
+    });
+    const deps = scene.deps(git);
+    const result = await runDevJob(jobId, deps);
+
+    assert.equal(result.status, 'branch_ready');
+    assert.equal(git.mergeRefs.length, 0);
+    assert.deepEqual(deps.launches, []);
+    assert.ok(kindsFor(jobId).includes('branch_only'));
+  } finally {
+    await scene.close();
+  }
+});
+
+test('watchdog 来源任务：autoMerge 关闭或 Phase B 时行为不变', async () => {
+  const scene = await createScene();
+  try {
+    const file = 'server/src/services/watchdog/rules.ts';
+
+    const disabledJob = queueWatchdogJob();
+    const disabledGit = createFakeGit({
+      files: [{ path: file, status: 'modified' }],
+      diff: modifiedDiff(file),
+    });
+    const disabledResult = await runDevJob(disabledJob, scene.deps(disabledGit));
+    assert.equal(disabledResult.status, 'branch_ready');
+    assert.equal(disabledGit.mergeRefs.length, 0);
+    assert.ok(kindsFor(disabledJob).includes('auto_merge_disabled'));
+
+    updateSettings({ qqDevAutoMergeEnabled: true, qqDevPhaseCEnabled: false });
+    const phaseBJob = queueWatchdogJob();
+    const phaseBGit = createFakeGit({
+      files: [{ path: file, status: 'modified' }],
+      diff: modifiedDiff(file),
+    });
+    const phaseBResult = await runDevJob(phaseBJob, scene.deps(phaseBGit));
+    assert.equal(phaseBResult.status, 'branch_ready');
+    assert.equal(phaseBGit.mergeRefs.length, 0);
+    assert.ok(kindsFor(phaseBJob).includes('phase_c_required'));
   } finally {
     await scene.close();
   }

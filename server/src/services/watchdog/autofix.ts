@@ -166,7 +166,7 @@ export function buildFixBrief(incident: WatchdogIncident): DevBrief {
     acceptance:
       '回归测试（受影响模块定向用例）通过；tsc --noEmit 无错误；不修改值守阈值/开关；观察窗口内不再出现该异常',
     outOfScope: '不关闭/放宽检测、不删除告警/任务/数据、不改依赖、不 force push',
-    risk: 'watchdog 自身路径受保护，需人工合并；不得为了让任务通过而放宽检测',
+    risk: 'watchdog 自身路径受保护；值守修复任务验收通过且开启自动上线时可自动合并；不得为了让任务通过而放宽检测',
   };
 }
 

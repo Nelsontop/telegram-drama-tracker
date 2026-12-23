@@ -27,8 +27,13 @@ agent 通过关闭检测来让异常消失。
    `succeeded` 后进入 `observing`，窗口内同一 fingerprint 不再出现才 `resolved(fix_verified)`；
    复发立即 `escalated`。`branch_ready`/`push_failed` 一律升级人工，绝不冒充修复完成。
 6. `services/watchdog/**`、`workers/watchdog-worker.ts`、`routes/watchdog.ts`、
-   `workers/registry.ts` 加入 dev-agent 保护路径，只能出分支；agent 不能通过关闭检测或摘掉 tick
-   来“修复”异常。
+   `workers/registry.ts` 加入 dev-agent 保护路径，默认只能出分支；agent 不能通过关闭检测或摘掉 tick
+   来“修复”异常。唯一例外：`dev_jobs` 中 `group_openid='watchdog'`、`requester_role='system'`、
+   `source_message_id` 以 `watchdog:` 开头的值守自动修复任务，在 `qqDevAutoMergeEnabled=true`
+   且 `qqDevPhaseCEnabled=true`（Phase C）时，验收通过后可以自动合并
+   `services/watchdog/**`、`workers/watchdog-worker.ts`、`routes/watchdog.ts` 三个 watchdog
+   专属面；`workers/registry.ts`、`services/dev/**`、`services/qq/**`、auth、settings、依赖、
+   迁移等其它受保护路径仍 `branch_only`。
 7. 证据/brief/告警只含计数、状态、错误码和样本 id；不写路径、凭据、消息正文。
 
 ## Consequences
@@ -37,6 +42,7 @@ agent 通过关闭检测来让异常消失。
   要真正闭环上线，仍需按既有 Phase B/C 门槛开启自动合并。
 - 相关异常可能产生多条 fingerprint，由单活跃任务、全局冷却和每日上限兜底；一期不做跨
   fingerprint 合并。
-- 检测规则和阈值本身是受保护代码：调整它们必须人工合并，避免“把报警关掉”式修复。
+- 检测规则和阈值本身是受保护代码：非 watchdog 来源任务调整它们仍需人工合并；watchdog 来源
+  自动修复任务仅在 Phase C + 自动上线开启且验收通过时例外。不得为了让报警消失而放宽检测。
 - P0 异常的升级/复发告警保持 P0（实时），不会被降级进每日汇总。
 - 瞬时异常会在连续两次扫描后才建任务；排队中的任务若异常自愈会被取消，避免浪费 agent 时间。

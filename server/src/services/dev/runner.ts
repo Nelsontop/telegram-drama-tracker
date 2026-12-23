@@ -37,7 +37,7 @@ import {
   type DevJobRunResult,
 } from './jobs.ts';
 import { notifyDevJob, type DevNotifier } from './notify.ts';
-import { evaluateDiff, type EvaluateDiffResult } from './policy.ts';
+import { evaluateDiff, isWatchdogOwnedPath, type EvaluateDiffResult } from './policy.ts';
 import {
   runVerification,
   selectVerification,
@@ -181,11 +181,12 @@ function migrationPrefix(filePath: string): string | null {
  * Phase B/C gate (plan §5). Phase A never merges. Phase B allows only small or
  * medium changes with no migrations and no frontend output. Phase C also allows
  * M/L, additive migrations and built frontend assets, but never a protected
- * path (the diff policy marks those `branchOnly`).
+ * path (the diff policy marks those `branchOnly`) except migrations and, for
+ * watchdog-originated auto-fix jobs only, watchdog-owned paths.
  *
- * `policy.ts` is not in this slice's write scope, so protected-path detection
- * reads the policy's own branch-only reasons and only treats *migration* paths
- * as mergeable in Phase C. Any unrecognized branch-only reason fails closed.
+ * Protected-path detection reads the policy's own branch-only reasons and only
+ * treats *migration* paths and, for `watchdogAutoFix`, watchdog-owned paths as
+ * mergeable in Phase C. Any unrecognized branch-only reason fails closed.
  */
 export function decideAutoMerge(input: {
   settings: Pick<AppSettings, 'qqDevAutoMergeEnabled' | 'qqDevPhaseCEnabled'>;
@@ -193,6 +194,8 @@ export function decideAutoMerge(input: {
   branchOnly: boolean;
   files: string[];
   reasons: string[];
+  /** True only for system watchdog auto-fix jobs (`watchdog:` source). */
+  watchdogAutoFix?: boolean;
 }): AutoMergeDecision {
   if (input.settings.qqDevAutoMergeEnabled !== true) {
     return { merge: false, phase: 'A', code: 'auto_merge_disabled', reasons: [] };
@@ -216,7 +219,8 @@ export function decideAutoMerge(input: {
       input.reasons.some((reason) => {
         if (!reason.startsWith('触及受保护路径')) return false;
         const filePath = /：(.+)$/.exec(reason)?.[1] ?? '';
-        return !migrationPaths.has(filePath);
+        if (migrationPaths.has(filePath)) return false;
+        return !(input.watchdogAutoFix === true && isWatchdogOwnedPath(filePath));
       }));
   return blockedByBranchOnly
     ? { merge: false, phase: 'C', code: 'branch_only', reasons: ['branch_only'] }
@@ -414,6 +418,10 @@ export async function runDevJob(
       merged: false,
     };
   }
+  const watchdogAutoFix =
+    initial.groupOpenId === 'watchdog' &&
+    initial.requesterRole === 'system' &&
+    initial.sourceMessageId.startsWith('watchdog:');
 
   const startedAt = clock();
   const deadlineAt =
@@ -711,7 +719,25 @@ export async function runDevJob(
   }
 
   let { head, files, policy } = current;
-  if (policy.branchOnly) {
+  // Watchdog auto-fix jobs may merge watchdog-owned paths in Phase C, so the
+  // early informational branch_only event must not fire when the policy has
+  // nothing left that would actually block the merge.
+  const watchdogMergeExemption =
+    watchdogAutoFix &&
+    settings.qqDevAutoMergeEnabled === true &&
+    settings.qqDevPhaseCEnabled === true;
+  const branchOnlyStillBlocks = (): boolean => {
+    const protectedReasons = policy.reasons.filter((reason) =>
+      reason.startsWith('触及受保护路径'),
+    );
+    if (protectedReasons.length === 0) return true;
+    return protectedReasons.some((reason) => {
+      const filePath = /：(.+)$/.exec(reason)?.[1] ?? '';
+      if (MIGRATION_PATH.test(filePath)) return false;
+      return !(watchdogAutoFix && isWatchdogOwnedPath(filePath));
+    });
+  };
+  if (policy.branchOnly && (!watchdogMergeExemption || branchOnlyStillBlocks())) {
     recordEvent(jobId, 'branch_only', '受保护路径，仅保留分支', {
       reasons: policy.reasons,
     });
@@ -845,6 +871,7 @@ export async function runDevJob(
     branchOnly: policy.branchOnly,
     files: files.map((file) => file.path),
     reasons: policy.reasons,
+    watchdogAutoFix,
   });
   if (!decision.merge) {
     if (decision.code === 'phase_c_required') {
@@ -1080,6 +1107,7 @@ export async function runDevJob(
         branchOnly: policy.branchOnly,
         files: files.map((file) => file.path),
         reasons: policy.reasons,
+        watchdogAutoFix,
       });
       if (!nextDecision.merge) {
         recordEvent(

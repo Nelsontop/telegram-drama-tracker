@@ -58,6 +58,13 @@ interface ProtectedRule {
   reason: string;
 }
 
+/** Paths a watchdog-originated auto-fix job may change without losing auto-merge. */
+const WATCHDOG_OWNED_PATTERNS: readonly RegExp[] = [
+  /^server\/src\/services\/watchdog\//,
+  /^server\/src\/workers\/watchdog-worker\.ts$/,
+  /^server\/src\/routes\/watchdog\.ts$/,
+];
+
 /** Plan §1/§4 E2: these surfaces always stay branch-only. */
 const PROTECTED_PATHS: readonly ProtectedRule[] = [
   { pattern: /^server\/src\/services\/qq\//, reason: 'QQ 工作流模块' },
@@ -197,6 +204,17 @@ function normalizeFiles(files: DevDiffEntry[]): DevDiffFile[] {
  */
 function normalizeRepoPath(filePath: string): string {
   return path.posix.normalize(String(filePath ?? '').replace(/\\/g, '/'));
+}
+
+/**
+ * The three watchdog-own code surfaces (`services/watchdog/**`,
+ * `workers/watchdog-worker.ts`, `routes/watchdog.ts`). Only watchdog-originated
+ * auto-fix jobs may auto-merge changes to these; every other task keeps the
+ * `branchOnly` protection from `PROTECTED_PATHS`.
+ */
+export function isWatchdogOwnedPath(filePath: string): boolean {
+  const normalized = normalizeRepoPath(filePath);
+  return WATCHDOG_OWNED_PATTERNS.some((pattern) => pattern.test(normalized));
 }
 
 function isGeneratedPath(filePath: string): boolean {
@@ -431,35 +449,46 @@ export function evaluateDiff(input: EvaluateDiffInput): EvaluateDiffResult {
 
   /* --------------------------------------------------------------- paths */
   for (const { file, repoPath: filePath } of entries) {
-    if (FORBIDDEN_PATH_PATTERNS.some((pattern) => pattern.test(filePath))) {
-      addViolation(`forbidden_path:${filePath}`, `禁止修改 ${filePath}`);
+    // A rename touches both its source and target path. Check both with the
+    // same rules so renaming a protected/forbidden file into an allowed path
+    // cannot launder it (the target path stays checked as before).
+    const checkedPaths = [filePath];
+    if (file.from) {
+      const sourcePath = normalizeRepoPath(file.from);
+      if (sourcePath !== filePath) checkedPaths.push(sourcePath);
     }
+    for (const checkedPath of checkedPaths) {
+      if (FORBIDDEN_PATH_PATTERNS.some((pattern) => pattern.test(checkedPath))) {
+        addViolation(`forbidden_path:${checkedPath}`, `禁止修改 ${checkedPath}`);
+      }
 
-    if (LOCK_FILES.has(filePath)) {
-      addViolation('dependency_change', '禁止变更依赖锁文件');
-    }
-    // Any package.json edit is rejected: even a metadata/script change can alter
-    // install/build behavior, which the dev agent must never do unattended.
-    if (filePath === 'package.json') {
-      addViolation('package_json_changed', '禁止修改 package.json（含依赖、脚本与版本）');
-    }
+      if (LOCK_FILES.has(checkedPath)) {
+        addViolation('dependency_change', '禁止变更依赖锁文件');
+      }
+      // Any package.json edit is rejected: even a metadata/script change can
+      // alter install/build behavior, which the dev agent must never do
+      // unattended.
+      if (checkedPath === 'package.json') {
+        addViolation('package_json_changed', '禁止修改 package.json（含依赖、脚本与版本）');
+      }
 
-    if (/^server\/src\/db\/migrations\//.test(filePath) && filePath.endsWith('.sql')) {
-      if (file.status === 'deleted') {
-        addViolation('migration_deleted', `禁止删除迁移 ${filePath}`);
-      } else if (file.status === 'modified' || file.status === 'renamed') {
-        addViolation('migration_modified', `禁止修改已有迁移 ${filePath}`);
-      } else if (file.status === 'added') {
-        const sql = addedLinesForFile(input.diffText, filePath).join('\n');
-        if (isUnsafeMigrationSql(sql)) {
-          addViolation('migration_unsafe', `迁移只能新增表/索引/列：${filePath}`);
+      if (/^server\/src\/db\/migrations\//.test(checkedPath) && checkedPath.endsWith('.sql')) {
+        if (file.status === 'deleted') {
+          addViolation('migration_deleted', `禁止删除迁移 ${checkedPath}`);
+        } else if (file.status === 'modified' || file.status === 'renamed') {
+          addViolation('migration_modified', `禁止修改已有迁移 ${checkedPath}`);
+        } else if (file.status === 'added') {
+          const sql = addedLinesForFile(input.diffText, checkedPath).join('\n');
+          if (isUnsafeMigrationSql(sql)) {
+            addViolation('migration_unsafe', `迁移只能新增表/索引/列：${checkedPath}`);
+          }
         }
       }
-    }
 
-    const protectedRule = PROTECTED_PATHS.find((rule) => rule.pattern.test(filePath));
-    if (protectedRule) {
-      addBranchOnly(`触及受保护路径（${protectedRule.reason}）：${filePath}`);
+      const protectedRule = PROTECTED_PATHS.find((rule) => rule.pattern.test(checkedPath));
+      if (protectedRule) {
+        addBranchOnly(`触及受保护路径（${protectedRule.reason}）：${checkedPath}`);
+      }
     }
   }
 

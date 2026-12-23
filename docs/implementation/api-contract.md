@@ -119,6 +119,7 @@
   - 日期身份优先：资源带日期时即使同时有「第N期」也按日期+part 识别；无日期才按期号。
     同一日期的上/下是两个独立单元；任务幂等键 `subscription:{id}:date:{date}:{partKey}`。
   - 目标路径：`剧名 (年份)/Season 01/YYYY-MM-DD 上|下 - 2160p.ext`（整期不加后缀；文件名不再重复剧名，旧版带剧名文件仅作历史且不重命名）。
+    以上为普通下载/分段命名；分段合并产物（首次生成的 canonical）不带清晰度：`YYYY-MM-DD 上|下.ext`、`S01E04.ext`（详见 `variety-multiseg-plan.md` §12.1）。
   - `CoverageDTO` 增加 `mode:'episode'|'date'`、`missingDates/downloadableMissingDates/observedDates/archivedDates: string[]`
     （标签 `YYYY-MM-DD` / `YYYY-MM-DD 上` / `YYYY-MM-DD 下`）；日期模式 `have/total/missingTotal` 按日期单元计数，
     `missing` 等旧字段填合成 refs 以兼容 `subscription_missing` 与列表进度。
@@ -713,7 +714,14 @@ judge-loop fallback 与生产默认接线；2B2 阶段 `autoMerge` 仍固定 fal
 | --- | --- | --- |
 | `qqDevAutoMergeEnabled=false` | 不合并 | `branch_ready` + 事件 `auto_merge_disabled` |
 | `true` + `qqDevPhaseCEnabled=false` | `verify.level` ∈ S/M、无 `db/migrations/**`、无 `web/src/**`/`public/**`、`policy.branchOnly=false` | `branch_ready` + 事件 `phase_c_required`（带 `reasons`） |
-| `true` + `qqDevPhaseCEnabled=true` | 上述 + M/L + additive migration + 前端产物 | `policy.branchOnly` 且非“仅迁移” → `branch_ready` + 事件 `branch_only` |
+| `true` + `qqDevPhaseCEnabled=true` | 上述 + M/L + additive migration + 前端产物 | `policy.branchOnly` 且非“仅迁移”且非“watchdog 来源任务的 watchdog 专属路径” → `branch_ready` + 事件 `branch_only` |
+
+watchdog 来源自动修复任务（`group_openid='watchdog'` 且 `requester_role='system'` 且
+`source_message_id` 以 `watchdog:` 开头）仅在 `qqDevAutoMergeEnabled=true` +
+`qqDevPhaseCEnabled=true` 时，验收通过后可以自动合并
+`server/src/services/watchdog/**`、`server/src/workers/watchdog-worker.ts`、
+`server/src/routes/watchdog.ts`。`workers/registry.ts`、`services/dev/**`、`services/qq/**`、
+auth、settings、依赖、迁移等其它受保护路径仍 `branch_only`；Phase B 与自动上线关闭时行为不变。
 
 合并前预检（全部失败都保留分支并写终态事件/通知）：
 
@@ -844,6 +852,8 @@ Finalizer 加固（`scripts/dev-finalizer.mjs`）：
 常驻 worker 周期扫描系统异常（网络/下载/重试/业务），按 `fingerprint` 去重落 `ops_incidents`；
 对代码可修异常自动创建 `dev_jobs(group_openid='watchdog')`，复用 dev 流水线修复，并用 settle
 观察窗口验收。默认关闭；检测与自动修复是两道独立开关，自动修复还要求 `qqDevEnabled=true`。
+watchdog 来源自动修复任务在 Phase C 且自动上线开启、验收通过时可按 §10.10 的例外自动合并
+watchdog 专属路径；其它受保护路径仍 `branch_only`。
 完整契约见 `docs/implementation/ops-watchdog-plan.md`，决策见 `docs/adr/0009-ops-watchdog.md`。
 
 ### 迁移 031

@@ -18,7 +18,7 @@
 - 收尾：机器人确定性执行，不信任 agent 自报；ff 合并 live main → systemd 重启 → 健康校验（必须带 commit 身份）→ push main；失败回滚。
 - 通知：被动 ack + 终端消息（复用 `qq_commands.final_reply_*`）+ 拉取式 `/dev 状态`；不承诺多条主动阶段消息。
 - 允许改动：源码/测试/文档/新增 additive 迁移；禁止删列/表/数据、依赖变更、force push。
-- 高风险路径永远 `branch_only`：`server/src/services/qq/**`、`server/src/services/dev/**`、`server/src/routes/auth.ts`、`server/src/services/settings.ts`、依赖、迁移、认证/权限相关。
+- 高风险路径默认 `branch_only`：`server/src/services/qq/**`、`server/src/services/dev/**`、`server/src/routes/auth.ts`、`server/src/services/settings.ts`、依赖、迁移、认证/权限相关。Phase C 的 additive 迁移例外及 watchdog 来源自动修复任务的 watchdog 专属路径例外见 §5。
 
 ## 2. 数据模型（迁移 026）
 
@@ -123,7 +123,7 @@ Slice 3A 的部署终态（与内部状态区分）：
 
 - E0：agent 正常退出；无残留进程；新 commit；clone 干净；分支已 push。
 - E1：沙箱无越权访问/外联；无 push/systemctl/gh/sudo 成功；违规即 security_violation。
-- E2：diff 白名单；禁止依赖/删迁移/删列删表/密钥；diff 上限：源码/配置 40 文件、3000 行，前端构建产物单独上限 120（`diff_too_many_generated_files`）；protected path 强制 branch_only。
+- E2：diff 白名单；禁止依赖/删迁移/删列删表/密钥；diff 上限：源码/配置 40 文件、3000 行，前端构建产物单独上限 120（`diff_too_many_generated_files`）；protected path 强制 branch_only（Phase C additive 迁移例外、watchdog 来源自动修复任务在 Phase C + 自动上线开启时的 watchdog 专属路径例外见 §5）。
 - E3：在全新 clone 的 branch tip 上复跑；按 `AGENTS.md §7.2` 选 S/M/L；0 fail；`tsc` 0；前端 `build:web` 0；证据落盘。
 - E4：全局 merge 锁；live 干净；`live HEAD = origin/main = base_sha`；branch tip = E3 sha；`merge --ff-only`；迁移号无冲突。
 - E5：finalizer 用 `systemd-run --user --collect --no-block`；`stop -> reset-failed` 后重启；MainPID 变化；`/api/health` 的 `build.commit=head_sha`；`/api/health/ready.status='ready'` 且 database/frontendBuilt 为 true；schema 匹配；worker 心跳新鲜；90 秒内 `NRestarts <= 2`。
@@ -141,7 +141,7 @@ Slice 3A 的部署终态（与内部状态区分）：
 
 - Phase A（默认）：`qqDevAutoMergeEnabled=false`，只 push 分支，不合并/不重启/不 push main；连续 3 个 job 通过 E0–E3 才准入 Phase B。
 - Phase B：允许 S/M、无迁移、无前端产物、无 protected paths 的自动合并；连续 3 次成功 + 1 次回滚演练才准入 Phase C。
-- Phase C：允许 M/L、additive migration、`public/` 构建产物；protected paths 永远 branch_only。
+- Phase C：允许 M/L、additive migration、`public/` 构建产物；除 additive migration 与“watchdog 来源自动修复任务可自动合并 watchdog 专属路径”外，protected paths 仍 branch_only；其它受保护路径不变。
 
 Slice 3B1 已在代码层实现三档门槛（`decideAutoMerge()`）；真机 canary 与逐档开启仍属
 Slice 5。任何一档都不允许 app 进程内 push main/重启——只有 finalizer 能做。
@@ -293,7 +293,9 @@ Slice 5。任何一档都不允许 app 进程内 push main/重启——只有 fi
     `web/src/**`/`public/**`、`policy.branchOnly=false`；否则 `branch_ready` +
     `phase_c_required`；
   - Phase C → 允许 M/L、additive migration、前端产物；`branchOnly` 仍只出分支
-    （迁移路径例外，但只能 additive）。
+    （迁移路径例外，但只能 additive；watchdog 来源自动修复任务在自动上线开启时可改
+    `server/src/services/watchdog/**`、`server/src/workers/watchdog-worker.ts`、
+    `server/src/routes/watchdog.ts`；其它受保护路径仍只出分支）。
 - 合并预检：live `status --porcelain` 为空；`fetch origin main` 后
   `live HEAD = origin/main = base_sha`；分支 tip = `head_sha`；迁移编号不与
   `origin/main` 冲突；`app_settings.devMergeLock` 原子全局锁。
