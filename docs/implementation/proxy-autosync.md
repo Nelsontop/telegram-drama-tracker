@@ -149,27 +149,9 @@ updatedAt, lastError, tried:[{host,port,protocol,ok,ms,status|error}] }`。
   `linger` 已开启。xray 与容器已解耦，但**不要**升级容器时顺带删掉家目录里的这份二进制。
 - `--check` 每 15 分钟跑；节点全挂的那天每次都会做实测（约 20-30 s 的 CPU/网络开销）。
 
-## 8. 2026-12-05 实测：全挂的根因是账号配额，不是协议或网络
+## 8. 订阅或节点不可用时
 
-当天订阅 70 个节点（29 hysteria2 / 22 anytls / 19 vless）**无一可用**。用临时
-`sing-box 1.14.7`（支持全部三种协议）逐个真机验证，并用旧凭据节点
-`edge-a.example.com:443`（vless+REALITY）作控制组：
-
-| 协议 | 节点 | 成功 | 服务端表现 |
-| --- | --- | --- | --- |
-| hysteria2 | 29 | 0 | QUIC/TLS1.3 握手成功，随后 **404 认证失败**（Hysteria 服务端拒绝凭据） |
-| anytls | 21（去重） | 0 | TLS 建连成功后**静默断开**，无协议层报错 |
-| vless（对照） | 19 | 0 | 同样被服务端秒关 |
-| 控制组 edge-a | 1 | **1（302 / 1.49s）** | 同样的 sing-box、同样的 socks 入站，全链路正常 |
-
-订阅自带的状态节点写明：`剩余流量：0`、`距离下次重置剩余：8 天`、`套餐到期 2027-01-13`。
-
-结论：
-- **不是 UDP/QUIC 被墙，也不是 anytls 不被本机支持**——握手都到了服务端，是**账号配额耗尽 / 凭据被拒**。
-- 现在 20970 之所以还能用，是 sticky 保住的**旧凭据节点**（与当天订阅里的 UUID 不是同一套）。
-- 换内核（xray → sing-box）解决不了配额问题，但**配额恢复后**能让 51 个 hysteria2/anytls
-  节点一起参与选优；切换时的关键点：订阅按 `UA=sing-box/1.14.7` 直接返回 JSON、
-  删掉 `dns`/`tun`/`route` 段只留 socks 入站、hy2 与 vless 分组独立探活（hy2 超时 6s 会拖垮判定）。
+检查订阅账号配额、有效期与服务端认证状态。不要将网络故障直接归因于协议；比较已知可用的对照节点与新节点。原始账户状态与运行记录不公开。
 
 ## 9. 供容器使用的监听地址（2026-12-05 追加）
 
@@ -182,8 +164,7 @@ updatedAt, lastError, tried:[{host,port,protocol,ok,ms,status|error}] }`。
 
 生成器按 `listenHosts × {socks,http}` 展开 inbounds，每个地址一组 `socks-in@<host>`
 与 `http-in@<host>`；`127.0.0.1` 永远会被补上。示例部署把 `127.0.0.1` 与 docker0 及若干 `br-*` 网关
-（如 `172.17.0.1`–`172.31.0.1`）一起挂上。实测：`172.17.0.1` / `172.31.0.1` 的 `:20971` 走 `generate_204`
-均 `204`（1.15–2.43s）；`<api-container>` 容器内经 `http://172.17.0.1:20971` 取 `204 / 1.16s`。
+（如 `172.17.0.1`–`172.31.0.1`）一起挂上。部署者应在自身网络验证每个容器的网关连通性。
 
 注意：这只对 docker 网桥开放（如 `172.17.0.0/16`），局域网其它设备仍连不上；
 要对外提供再加对应网卡地址，**不要**直接写 `0.0.0.0`（xray 的 socks/http 入站是
@@ -198,8 +179,8 @@ updatedAt, lastError, tried:[{host,port,protocol,ok,ms,status|error}] }`。
 
 ```json
 "lanListen": {
-  "hosts": ["192.168.1.10", "192.168.1.11", "10.0.0.10"],
-  "username": "drama",
+  "hosts": ["<你的LAN地址>"],
+  "username": "<自定义用户名>",
   "password": "<随机>"
 }
 ```
@@ -211,8 +192,7 @@ updatedAt, lastError, tried:[{host,port,protocol,ok,ms,status|error}] }`。
 `hosts` 与账号缺一不可：只填 hosts 不填账号会被忽略并告警（拒绝暴露无认证代理）。
 回环（`127.0.0.1`）与 docker 网桥仍是无认证的，只服务本机与容器。
 
-实测：无认证 `192.168.1.10:20971` 被拒；带认证 http `204 / 2.13s`、socks `302 / 1.78s`；
-`192.168.1.11`（WiFi 网卡）同样 `204`；`127.0.0.1:20970`（应用）不受影响 `302`。
+验证无认证请求被拒绝、带认证请求可用、回环请求不受影响。
 
 > 换密码：改 config 的 `password` 后跑一次 `node tools/tg-proxy/sync.mjs --once`，
 > 或直接重建 `xray.json` 并 `systemctl --user restart tg-proxy`。
@@ -283,7 +263,4 @@ systemctl --user daemon-reload && systemctl --user restart drama-tracker
 "v2raya": { "container": "v2raya", "configPath": "/etc/v2raya/config.json" }
 ```
 
-实测（2026-12-05 23:52）：面板在 `edge-b.example.com:443` → `--once` 采到
-`mode=v2raya / source=v2raya`，重启后 `20970 → 302 / 2.17s`；把 state 伪造成旧节点再
-跑 `--check`，日志出现 `panel is on edge-b… (we are on stale.example), following the
-panel`，随后自动切回并 302。
+部署者应以自己获授权的节点复验切换与回滚行为。
