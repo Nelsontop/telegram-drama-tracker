@@ -641,6 +641,50 @@ test('100 规则 7：重试风暴每任务独立，最多 5 条，重建次数�
   assert.equal(rebuild[2]?.evidence.errorCode, 'web_changed');
 });
 
+test('100 规则 7：重建达上限后的退避/终态任务不算重试风暴，真实风暴仍命中', () => {
+  // 任务 #287：第 3 次调度重建后等待 6h 退避（attempts=9、rebuilds=3、error_code=null），
+  // 重试次数在退避窗口内已停止增长，不应判为 P1 重试风暴。
+  const incident = task(287, {
+    state: 'retry_scheduled',
+    attempts: 9,
+    schedulerRebuilds: 3,
+    errorCode: null,
+  });
+  const stopped = [
+    task(1, { state: 'awaiting_manual', schedulerRebuilds: 3 }),
+    task(2, { state: 'completed', networkRetries: 25 }),
+    task(3, { state: 'cancelled', attempts: 12 }),
+    task(4, { state: 'needs_review', errorCode: 'archive_conflict', networkRetries: 25 }),
+  ];
+  const quiet = evaluateRules(snap({ tasks: { retryStorm: [incident, ...stopped] } }));
+  assert.deepEqual(quiet, []);
+
+  // 阈值不变：活跃执行中的重建超限、累计网络重试/尝试超限、以及失败循环仍命中。
+  const active = evaluateRules(
+    snap({
+      tasks: {
+        retryStorm: [
+          task(10, { state: 'downloading', attempts: 3, schedulerRebuilds: 3 }),
+          task(11, { state: 'retry_scheduled', networkRetries: 20 }),
+          task(12, { state: 'failed', attempts: 10 }),
+          task(13, { state: 'needs_review', errorCode: 'media_invalid', attempts: 10 }),
+        ],
+      },
+    }),
+  );
+  assert.deepEqual(
+    active.map((finding) => finding.fingerprint),
+    [
+      'download.retry_storm:task:10',
+      'download.retry_storm:task:11',
+      'download.retry_storm:task:12',
+      'download.retry_storm:task:13',
+    ],
+  );
+  assert.equal(active[0]?.autoFixable, true, 'active task at rebuild threshold stays autoFixable');
+  assert.equal(active[0]?.evidence.schedulerRebuilds, 3);
+});
+
 test('100 错误码归一化：大小写/非法字符合并，空值为 unknown 且三处 fingerprint 一致', () => {
   assert.equal(normalizeErrorCode('WEB_CHANGED'), 'web_changed');
   assert.equal(normalizeErrorCode(' web changed '), 'web_changed');
@@ -1414,6 +1458,61 @@ test('100 collectWatchSnapshot：时间窗口边界 14m59s/15m01s、9m/11m、29m
       'download.stalled:verifying',
       'queue.retry_overdue',
     ]);
+  } finally {
+    await t.close();
+  }
+});
+
+test('100 collectWatchSnapshot：达到重建上限并等待退避的任务不进入 retryStorm', async () => {
+  const t = await createTestApp({ initialized: true });
+  try {
+    const now = new Date();
+    const at = (deltaMs: number): string => new Date(now.getTime() + deltaMs).toISOString();
+    const waitingId = insertTaskRow({
+      key: 'retry-storm-cap-wait',
+      state: 'retry_scheduled',
+      updatedAt: at(-1 * MIN),
+      nextRetryAt: at(6 * HOUR),
+      attempts: 9,
+      schedulerRebuilds: 3,
+      errorCode: null,
+    });
+    const manualId = insertTaskRow({
+      key: 'retry-storm-manual',
+      state: 'awaiting_manual',
+      updatedAt: at(-1 * MIN),
+      attempts: 9,
+      schedulerRebuilds: 3,
+      errorCode: null,
+    });
+    const activeId = insertTaskRow({
+      key: 'retry-storm-active',
+      state: 'downloading',
+      updatedAt: at(-1 * MIN),
+      attempts: 10,
+      schedulerRebuilds: 3,
+      errorCode: 'network',
+    });
+
+    const { snapshot, errors } = await collectWatchSnapshot({
+      now,
+      settings: getSettings(),
+      proxy: healthy(),
+      egress: healthy(),
+      storage: { downloads: null, media: null },
+      adapterPausedUntil: null,
+    });
+
+    assert.deepEqual(errors, []);
+    assert.deepEqual(
+      snapshot.tasks.retryStorm.map((item) => item.id),
+      [activeId],
+    );
+    assert.ok(waitingId > 0 && manualId > 0);
+    assert.deepEqual(
+      evaluateRules(snapshot).map((finding) => finding.fingerprint),
+      [`download.retry_storm:task:${activeId}`],
+    );
   } finally {
     await t.close();
   }
