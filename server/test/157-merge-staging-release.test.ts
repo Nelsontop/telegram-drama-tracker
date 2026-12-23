@@ -258,6 +258,21 @@ function dateRelativePath(airDate: string, part: number, segment = 1): string {
   });
 }
 
+/** 首次合并产物的 canonical 路径：date 型综艺不带清晰度标签。 */
+function mergedDateRelativePath(airDate: string, part: number): string {
+  return buildMediaRelativePath({
+    title: TITLE,
+    year: YEAR,
+    season: 1,
+    episode: 0,
+    quality: QUALITY,
+    airDate,
+    part,
+    segment: 1,
+    omitQuality: true,
+  });
+}
+
 function episodeRelativePath(segment: number): string {
   return buildMediaRelativePath({
     title: TITLE,
@@ -266,6 +281,19 @@ function episodeRelativePath(segment: number): string {
     episode: 1,
     quality: QUALITY,
     segment,
+  });
+}
+
+/** 首次合并产物的 canonical 路径：episode 型综艺不带清晰度标签。 */
+function mergedEpisodeRelativePath(): string {
+  return buildMediaRelativePath({
+    title: TITLE,
+    year: YEAR,
+    season: 1,
+    episode: 1,
+    quality: QUALITY,
+    segment: 1,
+    omitQuality: true,
   });
 }
 
@@ -558,7 +586,7 @@ test(
         assert.equal(section, '', `ffmpeg 合并期间资源目录必须没有任何文件/目录：${section}`);
       }
 
-      const canonicalRelative = dateRelativePath(AIR_DATE, PART_DOWN, 1);
+      const canonicalRelative = mergedDateRelativePath(AIR_DATE, PART_DOWN);
       const canonicalAbs = resolveMediaAbsolutePath(canonicalRelative);
       const facts = await listFileFacts(scene.mediaDir);
       assert.deepEqual(
@@ -675,7 +703,7 @@ test(
       assert.equal(retry.outcome, 'merged', JSON.stringify(retry));
       assert.deepEqual(
         (await listFileFacts(scene.mediaDir)).map((file) => file.relativePath),
-        [dateRelativePath(AIR_DATE, PART_DOWN, 1)],
+        [mergedDateRelativePath(AIR_DATE, PART_DOWN)],
       );
       assert.equal(episodeMediaRows(episodeId).length, 1);
     } finally {
@@ -720,7 +748,7 @@ test(
       assert.equal(retry.outcome, 'merged', JSON.stringify(retry));
       assert.deepEqual(
         (await listFileFacts(scene.mediaDir)).map((file) => file.relativePath),
-        [dateRelativePath(AIR_DATE, PART_DOWN, 1)],
+        [mergedDateRelativePath(AIR_DATE, PART_DOWN)],
       );
       assert.equal(episodeMediaRows(episodeId).length, 1);
     } finally {
@@ -1051,7 +1079,7 @@ test(
       await addMediaRow(2, false);
       const firstMerge = await runMergeTick();
       assert.equal(firstMerge.outcome, 'merged', JSON.stringify(firstMerge));
-      const canonical = episodeRelativePath(1);
+      const canonical = mergedEpisodeRelativePath();
       assert.deepEqual(
         (await listFileFacts(scene.mediaDir)).map((file) => file.relativePath),
         [canonical],
@@ -1384,7 +1412,7 @@ test('QQ 状态：staged 行不计入「最近入库」，合并完成后（无�
       ).lastInsertRowid,
     );
     const episode = ensureEpisode(dramaId, 1, dateEpisodeKey('2026-12-03', 2), '2026-12-03', 2);
-    const canonicalRelative = buildMediaRelativePath({
+    const stagedRelative = buildMediaRelativePath({
       title: '后会友期',
       year: 2026,
       season: 1,
@@ -1394,6 +1422,17 @@ test('QQ 状态：staged 行不计入「最近入库」，合并完成后（无�
       part: 2,
       segment: 1,
     });
+    const canonicalRelative = buildMediaRelativePath({
+      title: '后会友期',
+      year: 2026,
+      season: 1,
+      episode: 0,
+      quality: QUALITY,
+      airDate: '2026-12-03',
+      part: 2,
+      segment: 1,
+      omitQuality: true,
+    });
     run(
       `INSERT INTO media_files
          (drama_id, episode_id, task_id, quality, path, size_bytes, sha256, verify_state,
@@ -1402,7 +1441,7 @@ test('QQ 状态：staged 行不计入「最近入库」，合并完成后（无�
       dramaId,
       episode.id,
       QUALITY,
-      `${STAGED_MEDIA_PREFIX}${canonicalRelative}`,
+      `${STAGED_MEDIA_PREFIX}${stagedRelative}`,
       'a'.repeat(64),
       stamp,
       stamp,

@@ -455,3 +455,11 @@ CREATE INDEX IF NOT EXISTS idx_merge_due ON media_merge_jobs(state, next_retry_a
   已存在的媒体文件**不会**被重命名/迁移。
 - 合并服务对已有合并行必须继续使用 `mergedRow.path`（可能是旧的带剧名路径）：
   append 原地替换、D3 残留清理也针对旧路径，不得把旧合并文件改名成新命名。
+
+### 12.1 合并产物文件名不带清晰度（2026-12-22）
+
+- 首次合并生成的 canonical 路径不再附加清晰度标签（不出现 ` - 2160p` / ` - 1080p` / ` - unknown`）：
+  - 日期单元：`后会友期 (2026)/Season 01/2026-11-05 上.mp4`
+  - 期号/集号单元：`后会友期 (2026)/Season 01/S01E04.mp4`
+- 仅合并产物省略清晰度（`buildMediaRelativePath` 传 `omitQuality: true`）；分段文件与普通下载文件仍按既有规则携带清晰度。
+- 已有合并产物继续使用 `media_files.path`，不重命名；`media_files.quality` 字段的写入规则不变。

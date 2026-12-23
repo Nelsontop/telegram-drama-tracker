@@ -61,6 +61,64 @@ const FFPROBE_BIN = process.env.FFPROBE_PATH?.trim() || 'ffprobe';
 const HAS_FFMPEG = spawnSync(FFMPEG_BIN, ['-version'], { stdio: 'ignore' }).status === 0;
 const SKIP = HAS_FFMPEG ? false : `ffmpeg 不可用（${FFMPEG_BIN}）`;
 
+test('buildMediaRelativePath：默认仍带清晰度；omitQuality 两个分支都不带', () => {
+  const base = { title: TITLE, year: YEAR, season: SEASON };
+  assert.equal(
+    buildMediaRelativePath({ ...base, episode: EPISODE, quality: QUALITY, segment: 1 }),
+    `${TITLE} (${YEAR})/Season 01/S01E01 - ${QUALITY}.mp4`,
+  );
+  assert.equal(
+    buildMediaRelativePath({ ...base, episode: EPISODE, quality: QUALITY, segment: 2 }),
+    `${TITLE} (${YEAR})/Season 01/S01E01 - ${QUALITY} - seg2.mp4`,
+  );
+  assert.equal(
+    buildMediaRelativePath({ ...base, episode: EPISODE, quality: QUALITY, omitQuality: true }),
+    `${TITLE} (${YEAR})/Season 01/S01E01.mp4`,
+  );
+  assert.equal(
+    buildMediaRelativePath({
+      ...base,
+      episode: 0,
+      quality: QUALITY,
+      airDate: '2026-11-05',
+      part: 2,
+    }),
+    `${TITLE} (${YEAR})/Season 01/2026-11-05 下 - ${QUALITY}.mp4`,
+  );
+  assert.equal(
+    buildMediaRelativePath({
+      ...base,
+      episode: 0,
+      quality: null,
+      airDate: '2026-11-05',
+      part: 2,
+    }),
+    `${TITLE} (${YEAR})/Season 01/2026-11-05 下 - unknown.mp4`,
+  );
+  assert.equal(
+    buildMediaRelativePath({
+      ...base,
+      episode: 0,
+      quality: QUALITY,
+      airDate: '2026-11-05',
+      part: 2,
+      omitQuality: true,
+    }),
+    `${TITLE} (${YEAR})/Season 01/2026-11-05 下.mp4`,
+  );
+  assert.equal(
+    buildMediaRelativePath({
+      ...base,
+      episode: 0,
+      quality: null,
+      airDate: '2026-11-05',
+      part: 2,
+      omitQuality: true,
+    }),
+    `${TITLE} (${YEAR})/Season 01/2026-11-05 下.mp4`,
+  );
+});
+
 /* ------------------------------------------------------------------ */
 /* helpers                                                            */
 /* ------------------------------------------------------------------ */
@@ -157,6 +215,7 @@ function canonicalRelativePath(): string {
     episode: EPISODE,
     quality: QUALITY,
     segment: 1,
+    omitQuality: true,
   });
 }
 
@@ -388,10 +447,11 @@ test('三段合并：canonical 单文件、media 只剩合并行、coverage have
 
     assert.equal(
       canonicalRelativePath(),
-      `${TITLE} (${YEAR})/Season 01/S01E01 - ${QUALITY}.mp4`,
-      '首次合并必须使用 §12 的无剧名文件命名',
+      `${TITLE} (${YEAR})/Season 01/S01E01.mp4`,
+      '首次合并必须使用 §12 的无剧名、无清晰度文件命名',
     );
     assert.equal(canonicalRelativePath().includes(`${TITLE} - `), false);
+    assert.equal(canonicalRelativePath().includes(QUALITY), false);
 
     const canonicalAbs = resolveMediaAbsolutePath(canonicalRelativePath());
     const files = await listFileFacts(scene.mediaDir);
@@ -450,7 +510,8 @@ test('seg1 占用 canonical 名：先改名再合并，最终只剩一个 canoni
   const scene = await createScene();
   try {
     for (const segment of [1, 2, 3]) addCandidate(scene, segment);
-    await addSegment(scene, 1);
+    // seg1 直接归档在合并产物 canonical 名（不带清晰度），验证改名让位逻辑。
+    await addSegment(scene, 1, { relativePath: canonicalRelativePath() });
     await addSegment(scene, 2);
     await addSegment(scene, 3);
 
@@ -482,7 +543,8 @@ test('ffmpeg 不可用：分段保留、job failed 带退避、coverage 仍完�
   const previousFfmpeg = process.env.FFMPEG_PATH;
   try {
     for (const segment of [1, 2, 3]) addCandidate(scene, segment);
-    await addSegment(scene, 1);
+    // seg1 占 canonical 名（旧形态）：失败后必须回滚到 canonical，分段文件全部保留。
+    await addSegment(scene, 1, { relativePath: canonicalRelativePath() });
     await addSegment(scene, 2);
     await addSegment(scene, 3);
 
@@ -493,13 +555,17 @@ test('ffmpeg 不可用：分段保留、job failed 带退避、coverage 仍完�
 
     assert.deepEqual(
       (await listFileFacts(scene.mediaDir)).map((file) => file.relativePath).sort(),
-      [segmentRelativePath(1), segmentRelativePath(2), segmentRelativePath(3)].sort(),
+      [canonicalRelativePath(), segmentRelativePath(2), segmentRelativePath(3)].sort(),
       '失败后三段文件必须都在，且 canonical 已回滚给 seg1',
     );
     const rows = mediaRows(scene);
     assert.equal(rows.length, 3);
     assert.ok(rows.every((row) => row.merged_at === null));
-    assert.equal(rows.filter((row) => row.path === canonicalRelativePath()).length, 1);
+    assert.equal(
+      rows.filter((row) => row.path === canonicalRelativePath()).length,
+      1,
+      'seg1 行必须回滚到 canonical 名',
+    );
 
     const job = mergeJob(scene);
     assert.equal(job?.state, 'failed');
@@ -849,7 +915,7 @@ test('D2a 崩溃：文件已在 - seg1、DB 仍指向 canonical → 修复 DB �
   const scene = await createScene();
   try {
     for (const segment of [1, 2, 3]) addCandidate(scene, segment);
-    const seg1 = await addSegment(scene, 1);
+    const seg1 = await addSegment(scene, 1, { relativePath: canonicalRelativePath() });
     await addSegment(scene, 2);
     await addSegment(scene, 3);
 
@@ -884,7 +950,7 @@ test('D2b 崩溃：DB 已在 - seg1、文件仍在 canonical → 改名后合并
   const scene = await createScene();
   try {
     for (const segment of [1, 2, 3]) addCandidate(scene, segment);
-    const seg1 = await addSegment(scene, 1);
+    const seg1 = await addSegment(scene, 1, { relativePath: canonicalRelativePath() });
     await addSegment(scene, 2);
     await addSegment(scene, 3);
 
@@ -1105,8 +1171,18 @@ test('类型门禁：variety date 模式同形态仍自动合并', { skip: SKIP 
         part,
         segment,
       });
-    const canonical = pathFor(1);
-    await addSegment(scene, 1, { relativePath: canonical });
+    const canonical = buildMediaRelativePath({
+      title: TITLE,
+      year: YEAR,
+      season: SEASON,
+      episode: episodeNumber,
+      quality: QUALITY,
+      airDate,
+      part,
+      segment: 1,
+      omitQuality: true,
+    });
+    await addSegment(scene, 1, { relativePath: pathFor(1) });
     await addSegment(scene, 2, { relativePath: pathFor(2) });
     await addSegment(scene, 3, { relativePath: pathFor(3) });
 
@@ -1116,7 +1192,9 @@ test('类型门禁：variety date 模式同形态仍自动合并', { skip: SKIP 
       (await listFileFacts(scene.mediaDir)).map((file) => file.relativePath),
       [canonical],
     );
+    assert.equal(canonical, `${TITLE} (${YEAR})/Season 01/${airDate} 下.mp4`);
     assert.match(canonical, /2026-11-05 下/);
+    assert.equal(canonical.includes(QUALITY), false, '合并产物不得带清晰度标签');
     const rows = mediaRows(scene);
     assert.equal(rows.length, 1);
     assert.equal(rows[0]?.merged_segment_count, 3);

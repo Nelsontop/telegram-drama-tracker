@@ -189,6 +189,11 @@ export interface TargetPathInput {
   part?: number | null;
   /** Split-期 segment (1..99); `null` = not a segment. */
   segment?: number | null;
+  /**
+   * 合并产物首次落盘时省略清晰度标签（默认 false）。普通下载/分段命名仍带清晰度，
+   * 只有 variety 首次合并计算 canonical 路径时传 true。
+   */
+  omitQuality?: boolean;
 }
 
 /**
@@ -199,9 +204,17 @@ export interface TargetPathInput {
 export { normalizeSegmentIndex };
 
 /**
- * Plan §8 naming: `剧名 (年份)/Season 01/剧名 - S01E01 - 2160p.ext`.
- * Date-named variety units use
- * `剧名 (年份)/Season 01/剧名 - YYYY-MM-DD[ 上| 下] - 2160p.ext` instead.
+ * Plan §8 naming: `剧名 (年份)/Season 01/S01E01 - 2160p.ext` (plain
+ * downloads/segments keep the quality tag). Date-named variety units use
+ * `剧名 (年份)/Season 01/YYYY-MM-DD[ 上| 下] - 2160p.ext` instead (falling
+ * back to `unknown` only when the quality is absent).
+ *
+ * Merged variety products are different: `omitQuality: true` drops the quality
+ * tag from both branches (date units no longer fall back to `unknown`), so a
+ * first merge lands on e.g. `剧名 (年份)/Season 01/S01E01.ext` or
+ * `剧名 (年份)/Season 01/YYYY-MM-DD 下.ext`. Already-merged rows keep their
+ * stored `path`, and split-期 segments still use the quality-bearing names.
+ *
  * The relative path doubles as part of the task idempotency key, so it must be
  * deterministic for a given (drama, season, episode/date, quality, attachment).
  *
@@ -218,16 +231,22 @@ export function buildMediaRelativePath(input: TargetPathInput): string {
   const format = ext.replace(/^\./, '');
   const segment = normalizeSegmentIndex(input.segment);
   const segmentSuffix = segment >= 2 ? ` - seg${segment}` : '';
+  let qualityTag = '';
+  if (!input.omitQuality) {
+    // Date units fall back to `unknown` so the name stays stable.
+    qualityTag = input.airDate
+      ? ` - ${sanitizeSegment(input.quality ?? 'unknown', 24)}`
+      : input.quality
+        ? ` - ${sanitizeSegment(input.quality, 24)}`
+        : '';
+  }
   if (input.airDate) {
-    // Quality falls back to `unknown` for date units (the name must stay stable).
-    const qualityTag = ` - ${sanitizeSegment(input.quality ?? 'unknown', 24)}`;
     const partSuffix = input.part === 1 ? ' 上' : input.part === 2 ? ' 下' : '';
     // Folders already carry the drama title; the filename must not repeat it.
     const fileName = `${input.airDate}${partSuffix}${qualityTag}${segmentSuffix}.${format}`;
     return path.posix.join(folder, seasonFolder, fileName);
   }
   const episodeNumber = Math.max(1, Math.trunc(input.episode));
-  const qualityTag = input.quality ? ` - ${sanitizeSegment(input.quality, 24)}` : '';
   const fileName = `S${String(seasonNumber).padStart(2, '0')}E${String(episodeNumber).padStart(
     2,
     '0',

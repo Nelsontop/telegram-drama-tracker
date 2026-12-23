@@ -863,7 +863,7 @@ async function processUnit(unit: MergeCandidateUnit): Promise<'merged' | 'adopte
   const quality = mergedRow?.quality ?? segmentRows[0]?.quality ?? null;
   // Existing merged rows may still use a legacy titled filename. Append/cleanup
   // must keep publishing to that exact path; only a FIRST merge computes the
-  // (currently title-less) canonical name.
+  // (title-less, quality-less) canonical name.
   const canonicalRelativePath =
     mergedRow?.path ??
     buildMediaRelativePath({
@@ -875,6 +875,7 @@ async function processUnit(unit: MergeCandidateUnit): Promise<'merged' | 'adopte
       airDate: episode.air_date,
       part: episode.part,
       segment: 1,
+      omitQuality: true,
     });
   const canonicalAbsolutePath = resolveMediaAbsolutePath(canonicalRelativePath);
 
