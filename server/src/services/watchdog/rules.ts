@@ -15,7 +15,7 @@
 
 import { all, get } from '../../db/index.ts';
 import { telegramRecoveryPaused } from '../telegram-recovery.ts';
-import { TASK_ACTIVE_STATES } from '../../../../shared/taxonomy.ts';
+import { TASK_ACTIVE_STATES, isTaskActive } from '../../../../shared/taxonomy.ts';
 import type { AppSettings, StorageDiagnosis } from '../settings.ts';
 import type { ProbeHealth } from './probe.ts';
 import type { WatchdogFinding, WatchdogSeverity } from './types.ts';
@@ -400,7 +400,7 @@ export async function collectWatchSnapshot(
           WHERE updated_at >= ?
             AND (network_retries >= ? OR attempts >= ? OR scheduler_rebuilds >= ?)
           ORDER BY updated_at DESC, id ASC
-          LIMIT 10`,
+          LIMIT 50`,
         ago(t.failureWindowMs),
         t.retryStormNetwork,
         t.retryStormAttempts,
@@ -593,7 +593,10 @@ export async function collectWatchSnapshot(
       stalled: stalledRows.map((row) => toTaskLite(row, nowIso)),
       retryOverdue: Number(retryOverdueRow?.n ?? 0),
       waitingNetworkOld: Number(waitingNetworkRow?.n ?? 0),
-      retryStorm: retryStormRows.map((row) => toTaskLite(row, nowIso)),
+      retryStorm: retryStormRows
+        .map((row) => toTaskLite(row, nowIso))
+        .filter((task) => isRetryStormTask(task, t, nowMs))
+        .slice(0, 10),
       awaitingManual: awaitingManualRows.map((row) => toTaskLite(row, nowIso)),
     },
     attempts: {
@@ -681,6 +684,43 @@ function formatGiB(bytes: number): string {
 function parseIso(value: string | null | undefined): number {
   if (!value) return Number.NaN;
   return Date.parse(value);
+}
+
+/** States in which automatic retries are over, so counters are history, not a storm. */
+const RETRY_STOPPED_STATES: ReadonlySet<string> = new Set([
+  'completed',
+  'cancelled',
+  'awaiting_manual',
+]);
+
+/**
+ * Rule 7 candidate predicate. Thresholds stay unchanged; a task only counts
+ * while it is still part of the automatic retry loop:
+ *  - finished/cancelled/manual-parked tasks are no longer retrying;
+ *  - `needs_review` other than media_invalid is parked for a human too;
+ *  - `scheduler_rebuilds` alone is a rebuild *cadence* counter. Reaching it
+ *    while the task is not active (for example the 6h wait after the 3rd and
+ *    final rebuild, state `retry_scheduled`) means the retry count has already
+ *    stopped growing, so it is not a retry storm. High network retries or
+ *    cumulative attempts still trigger in any non-stopped state.
+ */
+function isRetryStormTask(
+  task: TaskLite,
+  thresholds: WatchThresholds,
+  nowMs: number,
+): boolean {
+  const updatedMs = parseIso(task.updatedAt);
+  if (!Number.isFinite(updatedMs) || updatedMs < nowMs - thresholds.failureWindowMs) return false;
+  const networkHit = task.networkRetries >= thresholds.retryStormNetwork;
+  const attemptsHit = task.attempts >= thresholds.retryStormAttempts;
+  const rebuildHit = task.schedulerRebuilds >= thresholds.retryStormRebuilds;
+  if (!networkHit && !attemptsHit && !rebuildHit) return false;
+  if (RETRY_STOPPED_STATES.has(task.state)) return false;
+  if (task.state === 'needs_review' && normalizeErrorCode(task.errorCode) !== 'media_invalid') {
+    return false;
+  }
+  if (rebuildHit && !networkHit && !attemptsHit && !isTaskActive(task.state)) return false;
+  return true;
 }
 
 /** 输出顺序稳定：状态按字母序、id 升序，证据里的样本 id 最多 10 个。 */
@@ -1149,15 +1189,7 @@ export function evaluateRules(
   /* 7. download.retry_storm:task:<id> */
   {
     const storms = snapshot.tasks.retryStorm
-      .filter((task) => {
-        const updatedMs = parseIso(task.updatedAt);
-        if (!Number.isFinite(updatedMs) || updatedMs < nowMs - t.failureWindowMs) return false;
-        return (
-          task.networkRetries >= t.retryStormNetwork ||
-          task.attempts >= t.retryStormAttempts ||
-          task.schedulerRebuilds >= t.retryStormRebuilds
-        );
-      })
+      .filter((task) => isRetryStormTask(task, t, nowMs))
       .sort((a, b) => a.id - b.id)
       .slice(0, 5);
     for (const task of storms) {
