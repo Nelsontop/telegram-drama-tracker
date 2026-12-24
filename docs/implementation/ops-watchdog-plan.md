@@ -92,9 +92,14 @@ CREATE INDEX IF NOT EXISTS idx_ops_incident_events ON ops_incident_events(incide
 | `business.qq_final_reply_stuck` | `final_reply_state='pending'` 逾期 | ≥3，超 30 分钟 | P1 | 是 |
 | `storage.unhealthy` | 存储探测 | 不可用或 free <2 GiB | P0 | 否 |
 
-代码类错误码（可自动修复）：`web_changed`、`staging_corrupted`、`download_failed`、`unknown`。
-基础设施类（不可自动修复）：`network`、`unauthorized`、`not_connected`、`flood_wait`、`storage`、
-`message_deleted`、`attachment_unavailable`、`media_invalid`。
+代码/数据不变量类错误码（可自动修复）：`web_changed`、`staging_corrupted`、`download_failed`、
+`candidate_missing`、`source_missing`、`media_invalid`、`media_too_small`、`episode_missing`、`archive_conflict`、
+`publish_unsupported`、`published_file_missing`、`archive_target_missing`、`archive_copy_mismatch`、`stale_history`、
+`invalid_cursor`、`invalid_request`、`unknown`。
+基础设施/环境类（不可自动修复，只告警）：`network`、`unauthorized`、`not_connected`、`flood_wait`、`storage`、
+`storage_full`、`storage_unavailable`、`message_deleted`、`attachment_unavailable`、`truncated`、
+`staging_missing`、`staging_unreadable`、`staging_unavailable`、`archive_copy_failed`、`archive_temp_missing`、
+`browser_launch_failed`、`unsupported`、`bot_chat_busy`。
 
 实现补充（Slice 2 验收确定）：
 

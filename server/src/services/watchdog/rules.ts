@@ -105,14 +105,41 @@ export const DEFAULT_WATCH_THRESHOLDS: WatchThresholds = {
 };
 
 /**
- * 「代码类」错误码：修复方式在仓库里（换源/重下/提升适配器），值守可以自动
- * 交给 dev-agent。基础设施类（network/unauthorized/storage/…）只告警。
- * `unknown` 表示失败没带分类信息，仍按代码类处理（至少可复跑验证）。
+ * 「代码/数据不变量类」错误码：根因在仓库代码或持久化数据的约束上（页面变化、
+ * 暂存损坏、下载失败、候选/来源/剧集缺失、媒体文件非法或过小、归档冲突、
+ * 发布不支持或产物缺失、归档目标/拷贝不一致、历史游标/请求非法），修复路径
+ * 可落到代码或数据修复，值守可以自动交给 dev-agent。
+ *
+ * 基础设施/环境类（network/unauthorized/not_connected/flood_wait/storage/
+ * storage_full/storage_unavailable/message_deleted/attachment_unavailable/
+ * truncated/staging_missing/staging_unreadable/staging_unavailable/
+ * archive_copy_failed/archive_temp_missing/browser_launch_failed/unsupported/
+ * bot_chat_busy）只告警，不自动修复——它们的恢复依赖外部条件或人工介入。
+ *
+ * 新增码归类理由：候选/来源/剧集缺失与媒体非法/过小暴露的是目录或数据不变量
+ * 破损，归档冲突/目标缺失/拷贝不一致与发布产物缺失暴露的是归档与发布状态机
+ * 违反不变量，历史游标/请求非法与过期历史暴露的是调用方或持久状态被污染；
+ * 这些都可在仓库内定位并修复。`unknown` 保留在末尾：失败没带分类信息时仍按
+ * 可复跑验证的代码类候选处理（`download.failure_spike` 的无码兜底另由
+ * hasRealCodes 拦截为不可自动修复）。
  */
 export const CODE_FIX_CODES: readonly string[] = [
   'web_changed',
   'staging_corrupted',
   'download_failed',
+  'candidate_missing',
+  'source_missing',
+  'media_invalid',
+  'media_too_small',
+  'episode_missing',
+  'archive_conflict',
+  'publish_unsupported',
+  'published_file_missing',
+  'archive_target_missing',
+  'archive_copy_mismatch',
+  'stale_history',
+  'invalid_cursor',
+  'invalid_request',
   'unknown',
 ];
 

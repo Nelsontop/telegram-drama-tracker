@@ -202,12 +202,53 @@ test('100 阈值常量：默认值与计划 §4 一致，代码类错误码集�
     'web_changed',
     'staging_corrupted',
     'download_failed',
+    'candidate_missing',
+    'source_missing',
+    'media_invalid',
+    'media_too_small',
+    'episode_missing',
+    'archive_conflict',
+    'publish_unsupported',
+    'published_file_missing',
+    'archive_target_missing',
+    'archive_copy_mismatch',
+    'stale_history',
+    'invalid_cursor',
+    'invalid_request',
     'unknown',
   ]);
   assert.equal(isCodeFixableErrorCode('web_changed'), true);
   assert.equal(isCodeFixableErrorCode('UNKNOWN'), true);
+  // 新增代码/数据不变量类错误码（含大小写归一化）都可自动修复。
+  for (const code of [
+    'candidate_missing',
+    'source_missing',
+    'media_invalid',
+    'media_too_small',
+    'episode_missing',
+    'archive_conflict',
+    'publish_unsupported',
+    'published_file_missing',
+    'archive_target_missing',
+    'archive_copy_mismatch',
+    'stale_history',
+    'invalid_cursor',
+    'invalid_request',
+  ]) {
+    assert.equal(isCodeFixableErrorCode(code), true, `${code} should be fixable`);
+  }
+  assert.equal(isCodeFixableErrorCode('MEDIA_INVALID'), true);
+  assert.equal(isCodeFixableErrorCode(' Archive_Conflict '), true);
+  // 基础设施/环境类错误码仍只告警，不可自动修复。
   assert.equal(isCodeFixableErrorCode('network'), false);
   assert.equal(isCodeFixableErrorCode('unauthorized'), false);
+  assert.equal(isCodeFixableErrorCode('storage'), false);
+  assert.equal(isCodeFixableErrorCode('message_deleted'), false);
+  assert.equal(isCodeFixableErrorCode('truncated'), false);
+  assert.equal(isCodeFixableErrorCode('archive_copy_failed'), false);
+  assert.equal(isCodeFixableErrorCode('staging_missing'), false);
+  assert.equal(isCodeFixableErrorCode('browser_launch_failed'), false);
+  assert.equal(isCodeFixableErrorCode('bot_chat_busy'), false);
   assert.equal(isCodeFixableErrorCode(null), false);
   assert.equal(isCodeFixableErrorCode(''), false);
 
@@ -594,6 +635,23 @@ test('100 规则 6：失败 5 次且占比 50% 才触发；<3 次的码并入 un
   );
   assert.equal(mixed[0]?.autoFixable, false);
   assert.equal(mixed[1]?.autoFixable, true);
+
+  // 新增代码/数据不变量类：media_invalid 可自动修复；基础设施类 archive_copy_failed 仍不可。
+  const extended = evaluateRules(
+    snap({
+      attempts: {
+        windowTotal: 10,
+        failedTotal: 7,
+        failedByCode: { media_invalid: 4, archive_copy_failed: 3 },
+      },
+    }),
+  );
+  assert.deepEqual(
+    extended.map((finding) => finding.fingerprint),
+    ['download.failure_spike:media_invalid', 'download.failure_spike:archive_copy_failed'],
+  );
+  assert.equal(extended[0]?.autoFixable, true);
+  assert.equal(extended[1]?.autoFixable, false);
 });
 
 test('100 规则 7：重试风暴每任务独立，最多 5 条，重建次数达标可自动修复', () => {
@@ -639,6 +697,24 @@ test('100 规则 7：重试风暴每任务独立，最多 5 条，重建次数�
   assert.equal(rebuild[1]?.autoFixable, false);
   assert.equal(rebuild[2]?.autoFixable, true);
   assert.equal(rebuild[2]?.evidence.errorCode, 'web_changed');
+
+  // 新增代码/数据不变量类：archive_conflict 可自动修复；基础设施类 storage 仍不可。
+  const codeMatrix = evaluateRules(
+    snap({
+      tasks: {
+        retryStorm: [
+          task(21, { networkRetries: 25, errorCode: 'archive_conflict' }),
+          task(22, { networkRetries: 25, errorCode: 'storage' }),
+        ],
+      },
+    }),
+  );
+  assert.deepEqual(
+    codeMatrix.map((finding) => finding.fingerprint),
+    ['download.retry_storm:task:21', 'download.retry_storm:task:22'],
+  );
+  assert.equal(codeMatrix[0]?.autoFixable, true);
+  assert.equal(codeMatrix[1]?.autoFixable, false);
 });
 
 test('100 规则 7：重建达上限后的退避/终态任务不算重试风暴，真实风暴仍命中', () => {
