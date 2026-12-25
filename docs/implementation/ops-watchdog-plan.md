@@ -197,7 +197,7 @@ escalated ──人工重试──> fix_queued
 
 - 采集层每条查询独立 try/catch；`evaluateRules` 入口先归一化畸形快照。整体扫描连续失败 3 次记 `watchdog.scan_failed` 并 P1 告警（同一失败 streak 只告警一次，成功清零）。
 - 维护窗口 `isMaintenanceActive()` 时跳过扫描。
-- 探针有界：TCP 2s、HTTP 3s、存储探测 15 分钟节流。
+- 探针有界：TCP 2s、HTTP 出网 10s（`DEFAULT_EGRESS_TIMEOUT_MS`，覆盖代理/TLS 慢响应）、存储探测 15 分钟节流。
 - 告警 dedupe key `watchdog:<fingerprint>:<status>`；P0 实时、P1 每日汇总。
 - 证据复用脱敏规则；测试断言无绝对路径、token、消息正文。
 - 扫描异步启动，不阻塞下载/调度 worker。

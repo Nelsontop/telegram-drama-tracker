@@ -41,7 +41,14 @@ import {
   queueFixJob,
   type FixGateReason,
 } from './autofix.ts';
-import { advanceProbeHealth, probeHttp, probeTcp, type ProbeHealth, type ProbeResult } from './probe.ts';
+import {
+  DEFAULT_EGRESS_TIMEOUT_MS,
+  advanceProbeHealth,
+  probeHttp,
+  probeTcp,
+  type ProbeHealth,
+  type ProbeResult,
+} from './probe.ts';
 import {
   collectWatchSnapshot,
   evaluateRules,
@@ -219,7 +226,7 @@ function defaultProbeProxy(settings: AppSettings): Promise<ProbeResult> {
 export function defaultProbeEgress(settings: AppSettings): Promise<ProbeResult> {
   const fromSettings = buildProxyFromSettings(settings);
   const proxy = fromSettings ?? (settings.networkProxyEnabled ? null : resolveProxySettings());
-  return probeHttp(settings.opsWatchdogProbeUrl, 3000, proxy);
+  return probeHttp(settings.opsWatchdogProbeUrl, DEFAULT_EGRESS_TIMEOUT_MS, proxy);
 }
 
 /** 探针唯一允许的失败形态是「一条失败结果」，绝不允许把异常抛给扫描。 */

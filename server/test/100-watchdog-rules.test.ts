@@ -1233,7 +1233,7 @@ test('100 配置判定：代理需开关+主机+合法端口，探测地址非�
 
 test('100 probe：非法目标、不可达端口都不抛异常且 ok=false', async () => {
   assert.equal(DEFAULT_PROBE_TIMEOUT_MS, 2000);
-  assert.equal(DEFAULT_EGRESS_TIMEOUT_MS, 3000);
+  assert.equal(DEFAULT_EGRESS_TIMEOUT_MS, 10_000);
 
   assert.deepEqual(await probeTcp('', 0), {
     ok: false,

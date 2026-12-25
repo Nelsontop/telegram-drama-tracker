@@ -50,8 +50,11 @@ export interface ProbeProxySettings {
 
 /** 代理 TCP 探测默认超时。 */
 export const DEFAULT_PROBE_TIMEOUT_MS = 2000;
-/** HTTP 出网探测默认超时（比 TCP 多留 1s 握手/首字节）。 */
-export const DEFAULT_EGRESS_TIMEOUT_MS = 3000;
+/**
+ * HTTP 出网探测默认超时：10s，比 TCP 探测的 2s 多留 8s，覆盖代理/TLS 握手与
+ * 慢首字节响应，避免探测链路稍慢就被误报为出网不可达。
+ */
+export const DEFAULT_EGRESS_TIMEOUT_MS = 10_000;
 /** 超时下限：低于 50ms 在告警脚本里等于必然失败。 */
 export const PROBE_TIMEOUT_MIN_MS = 50;
 /** 超时上限：再好用的探针也不该占住 worker 30s 以上。 */
