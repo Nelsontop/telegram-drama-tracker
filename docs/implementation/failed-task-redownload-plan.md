@@ -4,13 +4,7 @@ Lead 侧规划/契约。实现与验证由子 agent 执行。
 
 ## 1. 现象与根因（基于生产只读诊断）
 
-生产库快照（2026-11-09T08:33Z）中没有 `failed` 行；真正卡住的是任务 **#106**：
-
-- 2026-11-08 S01E08 下载完成后媒体头校验失败 → `needs_review`（`error_code='media_invalid'`），暂存已清理；
-- 2026-11-09 手动扫描 #11：`覆盖率缺集 1 个 … 可自动下载 0 个`；
-- 原因是 `scheduler.hasLiveTask()` 把所有非 `failed`/`cancelled` 状态都算“仍在跟踪”，
-  `needs_review` 永远算 live，`computeMissingEpisodes()` 不会重建它，扫描也不会把它排回队列；
-- 唯一出路是操作员手动 `DELETE /api/tasks/106`，再扫描才创建 #110。
+在隔离环境中复现：一个下载任务完成后因媒体头校验失败进入 needs_review（media_invalid），重新扫描未排队。scheduler.hasLiveTask() 将该状态视为 live，computeMissingEpisodes() 不会创建新任务。历史的具体任务 ID、运行时间与用户操作记录不公开。
 
 同时存在第二处阻塞：`createTask()` 只要幂等键或同目标已有行就一律返回 `duplicate`，
 即使该行是 `failed` / `cancelled` / `needs_review(media_invalid)`。因此：
